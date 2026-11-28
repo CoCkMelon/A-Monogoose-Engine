@@ -1,0 +1,114 @@
+================================================================
+AME S3 api_counts v2 — baseline
+root: /tmp/basewt/R
+sha : (no git)
+================================================================
+
+== builder surface: occurrences / definitions / call sites ========
+# grep -rhoE '<family>' --include='*.c' examples templates tests src | wc -l
+camera        occ=244  def=12  call sites=232
+rp_desc_*     occ=77   def=8   call sites=69
+text_draw     occ=29   def=2   call sites=27
+TOTAL call sites = 328
+  positive hit (camera)   : examples/tilemap_render/tile_app.c:29:camera_desc(
+  positive hit (rp_desc)  : examples/tilemap_render/tile_app.c:36:rp_desc_begin
+  positive hit (text_draw): examples/text_editor/ed_app.c:506:text_draw_screen(
+  text_draw engine call sites (src/, excluding text.c definitions):
+    src/debug_watch.c:201:text_draw_screen(
+    src/debug_watch.c:202:text_draw_screen(
+
+== app-facing LINES (a different metric from call sites) =========
+# grep -rnE '<family>' --include='*.c' examples templates tests | wc -l
+camera lines=169  rp_desc lines=69  text_draw lines=25  TOTAL=263
+  NOTE: lines != calls for camera (nested/chained calls share a line):
+        camera lines=169 calls=232  (deliberate gap: the churn metric counts LINES,
+        the migration metric counts CALLS; quoting 217 next to 278 mixes them)
+  positive hit: examples/tilemap_render/tile_app.c:29:    camera_viewport(camera_ortho2d(camera_desc(&CAM)), 800, 600);
+
+== text_draw signature gate (param-list commas at depth 1) =======
+# join each declaration to its ');', count top-level commas: 0 = migrated
+  LEGACY commas at depth 1 = 5   void text_draw_screen(const ame_text_layout *l, float x, float y, const float tint[4], f
+  LEGACY commas at depth 1 = 4   void text_draw_world(const ame_text_layout *l, const float pose[16], const float tint[4]
+  ame_text_draw_arg struct : MISSING
+  ame_text_draw decl: MISSING
+  GATE: FAIL
+
+== camera division surface (/ c->zoom) ===========================
+# grep -n '/ c->zoom' src/camera.c   -> count, lines, enclosing fn
+expressions : 9
+  lines      : 57 163 164 193 207 208 230 241 275
+  camera_viewport                            1
+  ortho_tx_ty                                2
+  camera_world_top_left_y_up                 1
+  camera_build                               2
+  camera_screen_y_down_to_world_y_up         1
+  camera_world_y_up_to_screen_y_down         1
+  camera_screen_ray                          1
+  distinct enclosing functions: 7
+
+== rp_init error surface (SCOPED to the function body) ===========
+# negative returns only mean something inside rp_init's body
+  body: render.c:758-907
+  legacy return -N  : 6
+  error-code returns: 0
+  unscoped control  : 22 in whole file (why scoping matters)
+  app callers discarding the result:
+    examples/memory_game/mem_app.c:187:    rp_init(&d);
+
+== S.desc field reads (why the replacement is 20 B) ==============
+# grep -c 'S.desc.<field>' src/render.c
+  S.desc.gles        3
+  S.desc.depth_test  5
+  S.desc.blend       3
+  S.desc.clear       2
+  S.desc.cam         0
+  S.desc.width       0
+  S.desc.height      0
+  S.desc.max_quads   0
+
+== public int-returning declarations ============================
+# grep -h ');$' include/ame/*.h | grep -oE '^int [A-Za-z_]+' | sort -u | wc -l
+  int  : 42   (recipe: ^\s*int ... ( -- NOT scoped to lines ending ");" )
+  bool : 50   (excluded by an int recipe; stated so 42 is not read as all predicates)
+  int|bool : 92
+  control: the ');'-scoped recipe sees only 31 single-line int decls - multi-line ones (rp_init, ...) are missed, which is why the recipe is stated above the number
+
+== census (gate the DELTA, never the absolute) ===================
+  declaration lines ending ');' : 334
+  distinct names before first '(' : 240
+  NOTE: recipe is prose-sensitive (continuation lines). Expected delta: -19
+        (20 removed = 11 camera builders + camera_build + 8 rp_desc_*; +1 camera_make)
+
+== reference template ===========================================
+  templates/game/main.c: 59 total, 44 code lines
+  ACCEPT <= 44; measured floor 35 (no text), full 40
+
+== Lean mirror ==================================================
+  lean/Ame/*.lean : 9 modules / 1452 lines
+
+== style gate: withdrawn builder vocabulary =====================
+# three numbers: withdrawn 11 -> 2, survivors named, replacement 0 -> 5
+  withdrawn : 11
+  survivors (expected, dated records - do NOT edit):
+    ./BENCH_REPORT.md:146
+    ./AGENT_HANDOFF.txt:16
+  control, bare 'builder' (do NOT gate on this):
+    --exclude-dir=tools, *.txt/*.md/*.h, minus agent-sequence: 22
+    (load-bearing elsewhere: prefab callbacks, particles doc, README item 2 that survives S3;
+     without --exclude-dir=tools this rises by 3 once baseline_*.txt is committed)
+  replacement rule ('struct[ -]literal' in the 5 live files) : 0
+    (0 today -> 5 after S3; a deletion-only gate is passable by amputation)
+    hyphen class matters: 0 vs 1 (plain vs class)
+  docs/render.txt stale rp_desc_* references : 4
+    (4 today -> 0 after S3; the code gate never sees docs/)
+  docs/ stale text_draw multi-arg references : 2
+    (control: docs/ text_draw mentions that are single-arg or prose: 10 total)
+
+== goldens ======================================================
+# headless golden recipes; opus example only with AME_OPUS
+  examples/memory_game/mem_config.c
+  audio_opus present -> 9 goldens with AME_OPUS, 8 without
+
+================================================================
+done. diff this output against tools/baseline_8a0b7530df.txt
+================================================================
