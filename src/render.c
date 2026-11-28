@@ -895,7 +895,7 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     /* white 1x1 texture = id 0 (always) */
     uint8_t white[4] = { 255, 255, 255, 255 };
     if (rp_load_texture(white, 1, 1, 4, true) < 0)
-        return -6;
+        return ame_last_error_code();   /* the texture loader already set it */
 
     /* unit 1 always holds a COMPLETE texture (an unsatisfied sampler is
      * undefined on llvmpipe, even unsampled): a 1x1 dummy until a

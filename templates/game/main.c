@@ -1,25 +1,16 @@
 #include <ame/ame_all.h>
 
-static ame_camera    camera;
-static ame_cam_desc camera_desc;   /* setup state: the ONE source of truth */
+static ame_camera camera;
+static ame_cam_desc cam_desc;   /* setup state: the ONE source of truth */
 
 int app_init(void) {
-    camera_desc = (ame_cam_desc){
-        .kind = AME_CAM_ORTHO2D,
-        .vw = 800, .vh = 600,
-        .pos = { 400.0f, 300.0f, 0.0f },   /* view centre = window centre */
-        .zn = -1000.0f, .zf = 1000.0f,
-        .zoom = 1,
-        .snap = 1,                          /* crisp text: whole-pixel view */
-    };
-    camera = camera_make(&camera_desc);
-
-ame_rp_desc render = {
-        .width = 800, .height = 600,
-        .max_quads = 16384,
-        .cam = camera,
-    };
-    if (rp_init(&render) != 0) {
+    cam_desc = (ame_cam_desc){ .kind = AME_CAM_ORTHO2D, .vw = 800, .vh = 600,
+        .pos = { 400, 300, 0 },     /* view centre = window centre */
+        .zn = -1000, .zf = 1000, .zoom = 1, .snap = 1 };  /* snap: crisp text */
+    camera = camera_make(&cam_desc);
+    ame_rp_desc rd = { .width = 800, .height = 600,
+        .max_quads = 16384, .cam = camera };
+    if (rp_init(&rd) != 0) {
         ame_log_last_error();
         return 1;
     }
@@ -49,14 +40,12 @@ int app_step(float dt) {
 }
 
 void app_resize(int w, int h) {
-    /* app_resize MUST rebuild the projection (app.h): change the descriptor
-     * and re-make, never leave a camera sized for the old window. */
-    camera_desc.vw = w;
-    camera_desc.vh = h;
-    camera_desc.pos = ame_v3_(w * 0.5f, h * 0.5f, 0.0f);   /* keep the window centred */
-    camera = camera_make(&camera_desc);
-    rp_viewport(w, h);
-    rp_set_camera(&camera);
+    /* app_resize MUST rebuild the projection (app.h). A camera is a VALUE now,
+     * so re-make it from the descriptor instead of mutating it in place. */
+    cam_desc.vw = w; cam_desc.vh = h;
+    cam_desc.pos = ame_v3_(w * 0.5f, h * 0.5f, 0);
+    camera = camera_make(&cam_desc);
+    rp_viewport(w, h); rp_set_camera(&camera);
 }
 
 int app_render(void) {

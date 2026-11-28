@@ -190,7 +190,13 @@ ame_rp_desc d = {
         .cam = CAM,
         .clear = { 0.07f, 0.08f, 0.12f, 1.0f },
     };
-    rp_init(&d);
+    /* rp_init returns the code now; this app used to discard it, so a
+     * malformed descriptor fell through to the first frame and the failure
+     * surfaced as a blank screen with no message. */
+    if (rp_init(&d) != AME_ERR_OK) {
+        ame_log_last_error();
+        return 1;
+    }
 
     /* Passes the app needs: LIT for the table/cards, SHADOW for the key
      * light's card shadows, POST for the subtle Stage 2 vignette. */
