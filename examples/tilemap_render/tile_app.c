@@ -10,6 +10,7 @@
 #include <stdio.h>
 
 static ame_camera CAM;
+static ame_cam_desc CAM_desc;
 static ame_tilemap TM;
 static float g_ox, g_oy;
 
@@ -26,17 +27,23 @@ int app_init(void) {
         || !in_bind_key(AME_ACT_UP, AME_KEY_UP)
         || !in_bind_key(AME_ACT_DOWN, AME_KEY_DOWN))
         return 1;
-    camera_viewport(camera_ortho2d(camera_desc(&CAM)), 800, 600);
+    CAM_desc = (ame_cam_desc){
+        .kind = AME_CAM_ORTHO2D,
+        .vw = 800, .vh = 600,
+        .pos = { (float)800 * 0.5f, (float)600 * 0.5f, 0 },
+        .zn = -1000.0f, .zf = 1000.0f,
+        .zoom = 1,
+        .snap = 1,
+    };
+    CAM = camera_make(&CAM_desc);
     /* world (0,0) = window TOP-LEFT: pos = view center. Without
      * this the view centers on world origin and every sprite
      * pushed in window-px coordinates lands half a window off. */
-    camera_pos(&CAM, (float)800 * 0.5f, (float)600 * 0.5f, 0);
-    camera_build(&CAM);
-    ame_rp_desc d;
-    rp_desc_begin(&d);
-    rp_desc_blend(&d, true);
-    rp_desc_size(&d, 800, 600);
-    rp_desc_camera(&d, &CAM);
+ame_rp_desc d = {
+        .width = 800, .height = 600,
+        .max_quads = 16384,
+        .cam = CAM,
+    };
     if (rp_init(&d))
         return 1;
     char err[128];
@@ -67,9 +74,10 @@ int app_fixed(float dt) {
     return 0;
 }
 void app_resize(int w, int h) {
-    camera_viewport(&CAM, w, h);
-    camera_pos(&CAM, w * 0.5f, h * 0.5f, 0);
-    camera_build(&CAM);
+    CAM_desc.vw = w;
+    CAM_desc.vh = h;
+    CAM_desc.pos = ame_v3_(w * 0.5f, h * 0.5f, 0.0f);
+    CAM = camera_make(&CAM_desc);
     rp_viewport(w, h);
     rp_set_camera(&CAM);
 }

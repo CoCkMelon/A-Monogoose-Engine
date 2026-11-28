@@ -10,16 +10,24 @@ ame_loop_desc app_loop(void) {
 
 int app_init(void) {
     ame_camera cam;
-    camera_viewport(camera_ortho2d(camera_desc(&cam)), 64, 64);
-    camera_pos(&cam, 32.0f, 32.0f, 0.0f);
-    camera_build(&cam);
+    cam = camera_make(&(ame_cam_desc){
+        .kind = AME_CAM_ORTHO2D,
+        .vw = 64, .vh = 64,
+        .pos = { 32.0f, 32.0f, 0.0f },
+        .zn = -1000.0f, .zf = 1000.0f,
+        .zoom = 1,
+        .snap = 1,
+    });
 
     const char *mode = getenv("PROBE_CAMERA_MODE");
-    ame_rp_desc d;
-    rp_desc_begin(&d);
-    rp_desc_size(&d, 64, 64);
-    if (!mode || strcmp(mode, "desc") == 0)
-        rp_desc_camera(&d, &cam);
+/* the two modes differ ONLY in how the camera reaches the renderer:
+     * descriptor field here, rp_set_camera below */
+    int via_desc = !mode || strcmp(mode, "desc") == 0;
+    ame_rp_desc d = {
+        .width = 64, .height = 64,
+        .max_quads = 16384,
+        .cam = via_desc ? cam : (ame_camera){ 0 },  /* .cam is a VALUE, not a call */
+    };
     if (rp_init(&d) != 0)
         return 1;
     if (mode && strcmp(mode, "set_camera") == 0)

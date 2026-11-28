@@ -258,7 +258,7 @@ static char *shader_compose(const char *src) {
 /* ------------------------------------------------------------------ */
 /* batch state (hot: rewritten in place every frame)                   */
 /* ------------------------------------------------------------------ */
-#define RP_MAX_QUADS_DEFAULT 16384
+#define RP_MAX_QUADS_DEFAULT 16384  /* the documented default for .max_quads */
 #define RP_TEX_MAX 32
 #define RP_LAYERS 256
 #define RP_PAGES (RP_TEX_MAX) /* sort key = pass*pages*layers + tex*layers + layer */
@@ -461,38 +461,6 @@ static GLuint make_program(const char *vs, const char *fs, bool custom,
     free(vs_src);
     free(fs_src);
     return prog;
-}
-
-/* --- fluent descriptor ---------------------------------------------------- */
-ame_rp_desc *rp_desc_begin(ame_rp_desc *d) {
-    memset(d, 0, sizeof *d);
-    d->depth_test = true;
-    d->blend = true;
-    d->gles = false;
-    d->clear[0] = 0.08f; d->clear[1] = 0.09f; d->clear[2] = 0.12f; d->clear[3] = 1.0f;
-    d->max_quads = RP_MAX_QUADS_DEFAULT;
-    return d;
-}
-ame_rp_desc *rp_desc_depth(ame_rp_desc *d, bool on)  { d->depth_test = on; return d; }
-ame_rp_desc *rp_desc_blend(ame_rp_desc *d, bool on)  { d->blend = on; return d; }
-ame_rp_desc *rp_desc_gles(ame_rp_desc *d, bool on)   { d->gles = on; return d; }
-ame_rp_desc *rp_desc_clear(ame_rp_desc *d, float r, float g, float b, float a) {
-    d->clear[0] = r; d->clear[1] = g; d->clear[2] = b; d->clear[3] = a;
-    return d;
-}
-ame_rp_desc *rp_desc_max_quads(ame_rp_desc *d, int n) {
-    d->max_quads = n > 64 ? n : 64;
-    return d;
-}
-ame_rp_desc *rp_desc_size(ame_rp_desc *d, int w, int h) {
-    d->width = w;
-    d->height = h;
-    return d;
-}
-ame_rp_desc *rp_desc_camera(ame_rp_desc *d, const ame_camera *cam) {
-    if (cam)
-        d->cam = *cam;
-    return d;
 }
 
 /* --- lifecycle ------------------------------------------------------------- */
@@ -755,27 +723,73 @@ static bool cam_is_installed(const ame_camera *c) {
     return false;
 }
 
-int rp_init(const ame_rp_desc *desc) {
+ame_error_code rp_init(const ame_rp_desc *desc) {
     ame_clear_error();
     if (S.inited)
         rp_shutdown();
+    /* EVERY descriptor check happens here, before load_gl() and before the
+     * default pass is created. A malformed descriptor must cost nothing:
+     * load_gl() latches g_loader_consumed, pass 0 compiles shaders, and the
+     * batch allocates - all of which a late rejection would leave behind for
+     * the next rp_init in the same process (a test binary, a recovery path). */
     if (!desc) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT, "render descriptor is NULL");
-        return -1;
+        return AME_ERR_INVALID_ARGUMENT;
     }
     if (desc->width <= 0 || desc->height <= 0) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT,
                       "render viewport must have positive dimensions");
-        return -1;
+        return AME_ERR_INVALID_ARGUMENT;
     }
-    if (!load_gl())
-        return -2;
+    /* max_quads is REQUIRED and must be positive: the batch allocates
+     * quad_cap entries and push refuses at quad_count >= quad_cap, so 0 is a
+     * renderer that silently drops every quad with AME_ERR_BATCH_FULL -
+     * "capacity exceeded" about a capacity the caller never chose. There is no
+     * default here to fall back on: the old rp_desc_begin() seeded
+     * RP_MAX_QUADS_DEFAULT (16384) inside the descriptor, which meant a
+     * zeroed struct quietly got a working batch. That seed is gone, so an
+     * omitted .max_quads is now an ERROR - loud, and caught at startup. */
+    if (desc->max_quads <= 0) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "render max_quads must be positive (e.g. 16384)");
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+    /* .cam is OPTIONAL: an all-zero camera means "no camera yet" (the app
+     * installs one with rp_set_camera, see app.h's resize rule). Anything
+     * else must be a camera camera_make produced. */
+    if (desc->cam.kind != AME_CAM_UNSET
+        && desc->cam.kind != AME_CAM_ORTHO2D
+        && desc->cam.kind != AME_CAM_PERSP3D) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "render camera was rejected by camera_make");
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+    {
+        const ame_camera *c = &desc->cam;
+        if ((c->kind == AME_CAM_ORTHO2D || c->kind == AME_CAM_PERSP3D)
+            && (c->vw <= 0 || c->vh <= 0 || c->zoom < 1)) {
+            ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                          "render camera has no usable viewport/zoom");
+            return AME_ERR_INVALID_ARGUMENT;
+        }
+    }
+
+    if (!load_gl()) {
+        if (ame_last_error_code() == AME_ERR_OK)
+            ame_set_error(AME_ERR_GL_LOADER, "GL entry points are unavailable");
+        return ame_last_error_code();
+    }
     g_loader_consumed = true; /* the loader has done its job: late calls are
                                * no longer meaningful until a shutdown */
 
     S.desc = *desc;
     S.desc.gles = desc->gles || gl_is_es();
     S.cam = desc->cam;
+    /* rp_init already refused AME_CAM_INVALID above, so this only has to
+     * distinguish "a camera was supplied" (kind set, vw/vh > 0) from "no
+     * camera yet" (all-zero). The vp-bytes scan in cam_is_installed is kept
+     * for cameras handed in from other code paths; it is no longer the only
+     * thing standing between a broken camera and the frame. */
     S.has_cam = cam_is_installed(&desc->cam);
     S.vw = desc->width;
     S.vh = desc->height;
@@ -800,7 +814,7 @@ int rp_init(const ame_rp_desc *desc) {
                           NULL, NULL) != 0) {
         if (ame_last_error_code() == AME_ERR_OK)
             ame_set_error(AME_ERR_SHADER_COMPILE, "default textured pass failed");
-        return -3;
+        return ame_last_error_code();
     }
 
     /* batch buffers: allocated ONCE (setup), rewritten in place (hot) */
@@ -821,7 +835,7 @@ int rp_init(const ame_rp_desc *desc) {
         || !S.batch.counts || !S.batch.starts || !S.batch.touched) {
         rp_free_batch();
         ame_set_error(AME_ERR_OUT_OF_MEMORY, "render batch allocation failed");
-        return -5;
+        return ame_last_error_code();
     }
     memset(S.batch.counts, 0, sizeof(uint32_t) * (size_t)S.batch.bucket_count);
     for (int i = 0; i < S.batch.quad_cap * 6; i += 6) {
@@ -903,7 +917,7 @@ int rp_init(const ame_rp_desc *desc) {
     rp_viewport(S.vw, S.vh);
     S.inited = true;
     S.draws = S.quads = 0;
-    return 0;
+    return AME_ERR_OK;
 }
 
 void rp_shutdown(void) {

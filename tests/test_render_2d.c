@@ -142,15 +142,21 @@ int main(void) {
 
     UT_CASE("1000 sprites + tilemap in a handful of draw calls");
     {
-        ame_camera cam2;
-        camera_viewport(camera_ortho2d(camera_desc(&cam2)), W, H);
-        camera_build(&cam2);
+        /* the descriptor is the retained setup state: every re-position below
+         * updates it and re-makes, exactly as an app's resize hook does */
+        ame_cam_desc cam2_desc = {
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .zn = -1000.0f, .zf = 1000.0f,
+            .zoom = 1, .snap = 1,
+        };
+        ame_camera cam2 = camera_make(&cam2_desc);
         rp_set_gl_loader(egl_proc);
-        ame_rp_desc d;
-        rp_desc_begin(&d);
-        rp_desc_clear(&d, 0.05f, 0.06f, 0.09f, 1.0f);
-        rp_desc_size(&d, W, H);
-        rp_desc_camera(&d, &cam2);
+ame_rp_desc d = {
+        .width = W, .height = H,
+        .max_quads = 16384,
+        .cam = cam2,
+        .clear = { 0.05f, 0.06f, 0.09f, 1.0f },
+    };
         int rc = rp_init(&d);
         UT_ASSERTF(rc == 0, "rp_init rc=%d (%s)", rc, rp_gl_renderer());
 
@@ -189,8 +195,8 @@ int main(void) {
         UT_CASE("pixel-perfect camera: sub-pixel moves snap");
         {
             /* +0.9px camera move must NOT change a snapped frame */
-            cam2.pos.x += 0.9f;
-            camera_build(&cam2);
+            cam2_desc.pos.x += 0.9f;
+            cam2 = camera_make(&cam2_desc);
             rp_set_camera(&cam2);
             rp_begin_frame();
             ame_tilemap_draw(&tm, 0, 0, 0, 0);
@@ -206,8 +212,8 @@ int main(void) {
             UT_ASSERTF(h2 == h1, "0.9px camera move changed pixels "
                                  "(snap not on?)");
             /* a full pixel move DOES change the frame */
-            cam2.pos.x += 0.1f; /* total 1.0 */
-            camera_build(&cam2);
+            cam2_desc.pos.x += 0.1f; /* total 1.0 */
+            cam2 = camera_make(&cam2_desc);
             rp_set_camera(&cam2);
             rp_begin_frame();
             ame_tilemap_draw(&tm, 0, 0, 0, 0);
@@ -225,8 +231,8 @@ int main(void) {
 
         UT_CASE("resize cycle keeps pixels aligned");
         {
-            cam2.pos.x = 0.0f;
-            camera_build(&cam2);
+            cam2_desc.pos.x = 0.0f;
+            cam2 = camera_make(&cam2_desc);
             rp_set_camera(&cam2);
             rp_viewport(W / 2, H / 2);
             rp_viewport(W, H);

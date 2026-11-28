@@ -39,6 +39,7 @@ typedef struct {
 AME_SNAP_DEFINE(ed_snap_t)
 
 static ame_camera CAM;
+static ame_cam_desc CAM_desc;
 static ed_snap_t_snap SNAP;
 
 /* --- per-thread line geometry (text_layout is pure CPU) ------------------- */
@@ -126,7 +127,7 @@ static void index_to_px(const ed_geom *g, int idx, float *x, float *y) {
     int col = glyph_cols(g, l, idx); /* BYTES -> glyph column */
     const ame_text_layout *lay = &g->lay[l];
     /* BOTH coordinates are PAD-relative (the same basis
-       text_draw_screen uses: origin + PAD + pen). The historic
+       ame_text_draw uses: origin + PAD + pen). The historic
        "caret 24px too left" was exactly this inconsistency: x was a
        raw pen, y carried PAD - every internal A/B check passed
        because both sides were wrong by the same constant, and only
@@ -255,18 +256,24 @@ int app_init(void) {
     if (!in_bind_key(AME_ACT_CANCEL, AME_KEY_ESCAPE)
         || !in_bind_button(AME_ACT_CONFIRM, AME_BTN_LEFT))
         return 1;
-    camera_viewport(camera_ortho2d(camera_desc(&CAM)), VIEW_W, VIEW_H);
+    CAM_desc = (ame_cam_desc){
+        .kind = AME_CAM_ORTHO2D,
+        .vw = VIEW_W, .vh = VIEW_H,
+        .pos = { (float)VIEW_W * 0.5f, (float)VIEW_H * 0.5f, 0 },
+        .zn = -1000.0f, .zf = 1000.0f,
+        .zoom = 1,
+        .snap = 1,
+    };
+    CAM = camera_make(&CAM_desc);
     /* world (0,0) = window TOP-LEFT: pos = view center. Without
      * this the view centers on world origin and every sprite
      * pushed in window-px coordinates lands half a window off. */
-    camera_pos(&CAM, (float)VIEW_W * 0.5f, (float)VIEW_H * 0.5f, 0);
-    camera_build(&CAM);
-    ame_rp_desc d;
-    rp_desc_begin(&d);
-    rp_desc_depth(&d, false);
-    rp_desc_blend(&d, true);
-    rp_desc_size(&d, VIEW_W, VIEW_H);
-    rp_desc_camera(&d, &CAM);
+ame_rp_desc d = {
+        .width = VIEW_W, .height = VIEW_H,
+        .max_quads = 16384,
+        .cam = CAM,
+        .depth_test = false,
+    };
     if (rp_init(&d))
         return 1;
     if (text_init(true) < 0) {
@@ -448,9 +455,10 @@ static int ed_fixed(float dt) {
 }
 
 void app_resize(int w, int h) {
-    camera_viewport(&CAM, w, h);
-    camera_pos(&CAM, w * 0.5f, h * 0.5f, 0);
-    camera_build(&CAM);
+    CAM_desc.vw = w;
+    CAM_desc.vh = h;
+    CAM_desc.pos = ame_v3_(w * 0.5f, h * 0.5f, 0.0f);
+    CAM = camera_make(&CAM_desc);
     rp_viewport(w, h);
     rp_set_camera(&CAM);
 }
@@ -472,7 +480,7 @@ int app_render(void) {
     rp_begin_frame();
     /* the text grid: index_to_px is already PAD-relative px_y_down, which is
      * exactly the space rp_push_sprite_screen takes - so the manual caret and
-     * selection quads go straight through the same conversion text_draw_screen
+     * selection quads go straight through the same conversion ame_text_draw
      * uses, with no hand-rolled origin (coords.txt rule 2). */
 
     /* selection highlights (behind text) */
@@ -500,11 +508,16 @@ int app_render(void) {
         }
     }
 
-    /* text, line by line (text_draw_screen applies the same conversion) */
+    /* text, line by line (ame_text_draw applies the same conversion) */
     float white[4] = { 0.9f, 0.9f, 0.92f, 1 };
     for (int l = 0; l < draw_geom.line_count; l++)
-        text_draw_screen(&draw_geom.lay[l], PAD,
-                         PAD + l * draw_geom.line_h, white, 10, g_face);
+        ame_text_draw(&(ame_text_draw_arg){
+            .layout = &draw_geom.lay[l],
+            .x = PAD, .y = PAD + l * draw_geom.line_h,
+            .tint = { white[0], white[1], white[2], white[3] },
+            .layer = 10,
+            .face = g_face,
+        });
 
     /* caret (blink 1 Hz - presentation-only clock; solid for QA) */
     static double t0;
@@ -713,7 +726,7 @@ int main(void) {
     }
 
     /* absolute basis: index_to_px must equal PAD + (el pen | w) -
-       the exact quantity text_draw_screen renders. A constant
+       the exact quantity ame_text_draw renders. A constant
        offset here (the historic 24px) hides from every relative
        A/B check but breaks caret-vs-ink on screen. */
     {

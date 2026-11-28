@@ -42,6 +42,7 @@ typedef struct {
 AME_SNAP_DEFINE(rm_snap_t)
 
 static ame_camera CAM;
+static ame_cam_desc CAM_desc;
 static rm_snap_t_snap SNAP;
 
 /* logic-side state. Proper integer LCG (float state lost precision
@@ -87,17 +88,24 @@ int app_init(void) {
     (void)in_bind_gamepad_axis(AME_ACT_LEFT, 0, AME_GP_AXIS_LX, -0.35f);
     (void)in_bind_gamepad(AME_ACT_RIGHT, 0, AME_GP_DPAD_RIGHT);
     (void)in_bind_gamepad_axis(AME_ACT_RIGHT, 0, AME_GP_AXIS_LX, 0.35f);
-    camera_viewport(camera_ortho2d(camera_desc(&CAM)), VIEW_W, VIEW_H);
+    CAM_desc = (ame_cam_desc){
+        .kind = AME_CAM_ORTHO2D,
+        .vw = VIEW_W, .vh = VIEW_H,
+        .pos = { (float)VIEW_W * 0.5f, (float)VIEW_H * 0.5f, 0 },
+        .zn = -1000.0f, .zf = 1000.0f,
+        .zoom = 1,
+        .snap = 1,
+    };
+    CAM = camera_make(&CAM_desc);
     /* world (0,0) = window TOP-LEFT: pos = view center. Without
      * this the view centers on world origin and every sprite
      * pushed in window-px coordinates lands half a window off. */
-    camera_pos(&CAM, (float)VIEW_W * 0.5f, (float)VIEW_H * 0.5f, 0);
-    camera_build(&CAM);
-    ame_rp_desc d;
-    rp_desc_begin(&d);
-    rp_desc_clear(&d, 0.02f, 0.02f, 0.03f, 1.0f);
-    rp_desc_size(&d, VIEW_W, VIEW_H);
-    rp_desc_camera(&d, &CAM);
+ame_rp_desc d = {
+        .width = VIEW_W, .height = VIEW_H,
+        .max_quads = 16384,
+        .cam = CAM,
+        .clear = { 0.02f, 0.02f, 0.03f, 1.0f },
+    };
     if (rp_init(&d))
         return 1;
     rm_snap_t_snap_init(&SNAP);
@@ -193,9 +201,10 @@ int app_fixed(float dt) {
 }
 
 void app_resize(int w, int h) {
-    camera_viewport(&CAM, w, h);
-    camera_pos(&CAM, w * 0.5f, h * 0.5f, 0);
-    camera_build(&CAM);
+    CAM_desc.vw = w;
+    CAM_desc.vh = h;
+    CAM_desc.pos = ame_v3_(w * 0.5f, h * 0.5f, 0.0f);
+    CAM = camera_make(&CAM_desc);
     rp_viewport(w, h);
     rp_set_camera(&CAM);
 }

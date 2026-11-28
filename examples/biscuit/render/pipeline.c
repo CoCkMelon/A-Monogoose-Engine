@@ -79,9 +79,16 @@ int bf_view_reload_level(bf_view *v)
 static void view_camera(bf_view *v)
 {
     v->ppu = (float)v->vh / APP_CAMERA_HEIGHT;
-    camera_viewport(camera_ortho2d(camera_desc(&v->cam)), v->vw, v->vh);
-    camera_snap(&v->cam, true);
-    camera_build(&v->cam);
+    /* the descriptor is the retained setup state; cam_make applies it */
+    v->cam_desc = (ame_cam_desc){
+        .kind = AME_CAM_ORTHO2D,
+        .vw = v->vw, .vh = v->vh,
+        .pos = { v->cam_x * v->ppu, -v->cam_y * v->ppu, 0.0f },
+        .zn = -1000.0f, .zf = 1000.0f,
+        .zoom = 1,
+        .snap = 1,                  /* the 2D crisp-text rule */
+    };
+    v->cam = camera_make(&v->cam_desc);
 }
 
 int bf_view_init(bf_view *v, int vw, int vh)
@@ -206,9 +213,11 @@ void bf_view_draw(bf_view *v, const BfSnap *s)
 {
     v->cam_x = s->cam_x;
     v->cam_y = s->cam_y;
-    /* pixel space is world * ppu; the camera centre is the actor */
-    camera_pos(&v->cam, s->cam_x * v->ppu, -s->cam_y * v->ppu, 0.0f);
-    camera_build(&v->cam);
+    /* pixel space is world * ppu; the camera centre is the actor.
+     * Per-frame position: update the descriptor, re-make. camera_make is
+     * pure arithmetic on a 196-byte value - no allocation, no GL call. */
+    v->cam_desc.pos = ame_v3_(s->cam_x * v->ppu, -s->cam_y * v->ppu, 0.0f);
+    v->cam = camera_make(&v->cam_desc);
     rp_set_camera(&v->cam);
 
     rp_begin_frame();

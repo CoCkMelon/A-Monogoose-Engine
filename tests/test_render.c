@@ -229,7 +229,7 @@ static long lum_case(bool face_up, const float t0[3], const float t1[3],
         .p3 = { c1[3][0], c1[3][1], c1[3][2] },
         .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
         .tint = { blue[0], blue[1], blue[2], blue[3] }, .layer = 10 });
-    text_draw_world(hello, pose, tint_w, 20, AME_FONT_PIXEL);
+    ame_text_draw(&(ame_text_draw_arg){ .layout = hello, .pose = pose, .tint = { (float)(tint_w)[0], (float)(tint_w)[1], (float)(tint_w)[2], (float)(tint_w)[3] }, .layer = 20, .face = AME_FONT_PIXEL });
     rp_end_frame();
     static uint8_t px[W * H * 4];
     rp_read_pixels(px, W, H);
@@ -264,22 +264,27 @@ int main(void) {
     /* --- 3D camera scene: one card-like quad + text world --------------- */
     UT_CASE("render pipeline init (fluent desc)");
     ame_camera cam3;
-    camera_viewport(camera_pos(camera_persp3d(camera_desc(&cam3)),
-                               0, 3.2f, 3.4f), W, H);
-    camera_look(&cam3, 0, 0, 0);
-    camera_fov_deg(&cam3, 50.0f);
-    camera_depth_range(&cam3, 0.1f, 100.0f);
-    camera_build(&cam3);
+    cam3 = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_PERSP3D,
+            .pos = { 0, 3.2f, 3.4f },
+            .look = { 0, 0, 0 },
+            .up = { 0.0f, 1.0f, 0.0f },
+            .fov_deg = 50.0f,
+            .zn = 0.1f, .zf = 100.0f,
+            .zoom = 1, .snap = 0,
+            .vw = W, .vh = H,
+        });
 
     UT_ASSERTF(make_fbo(W, H, &(GLuint){0}),
                "FBO creation failed (no default fb in surfaceless EGL)");
 
     rp_set_gl_loader(egl_proc);
-    ame_rp_desc d;
-    rp_desc_begin(&d);
-    rp_desc_clear(&d, 0.10f, 0.12f, 0.16f, 1.0f);
-    rp_desc_size(&d, W, H);
-    rp_desc_camera(&d, &cam3);
+ame_rp_desc d = {
+        .width = W, .height = H,
+        .max_quads = 16384,
+        .cam = cam3,
+        .clear = { 0.10f, 0.12f, 0.16f, 1.0f },
+    };
     int rc = rp_init(&d);
     UT_ASSERTF(rc == 0, "rp_init rc=%d (renderer=%s)", rc, rp_gl_renderer());
     printf("    GL_RENDERER = %s\n", rp_gl_renderer());
@@ -333,7 +338,7 @@ int main(void) {
         .p3 = { c1[3][0], c1[3][1], c1[3][2] },
         .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
         .tint = { blue[0], blue[1], blue[2], blue[3] }, .layer = 10 });
-    text_draw_world(&hello, pose, tint_w, 20, AME_FONT_PIXEL);
+    ame_text_draw(&(ame_text_draw_arg){ .layout = &hello, .pose = pose, .tint = { (float)(tint_w)[0], (float)(tint_w)[1], (float)(tint_w)[2], (float)(tint_w)[3] }, .layer = 20, .face = AME_FONT_PIXEL });
     rp_end_frame();
     uint32_t h1 = hash_frame();
     printf("    frame1 hash=0x%08x draws=%d quads=%d\n", h1,
@@ -362,7 +367,7 @@ int main(void) {
         .p3 = { c1[3][0], c1[3][1], c1[3][2] },
         .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
         .tint = { blue[0], blue[1], blue[2], blue[3] }, .layer = 10 });
-    text_draw_world(&hello, pose, tint_w, 20, AME_FONT_PIXEL);
+    ame_text_draw(&(ame_text_draw_arg){ .layout = &hello, .pose = pose, .tint = { (float)(tint_w)[0], (float)(tint_w)[1], (float)(tint_w)[2], (float)(tint_w)[3] }, .layer = 20, .face = AME_FONT_PIXEL });
     rp_end_frame();
     uint32_t h2 = hash_frame();
     UT_ASSERT(h1 == h2);
@@ -396,7 +401,7 @@ int main(void) {
             .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
             .tint = { blue[0], blue[1], blue[2], blue[3] },
             .layer = 10 });
-        text_draw_world(&hello, pose, tint_w, 20, AME_FONT_PIXEL);
+        ame_text_draw(&(ame_text_draw_arg){ .layout = &hello, .pose = pose, .tint = { (float)(tint_w)[0], (float)(tint_w)[1], (float)(tint_w)[2], (float)(tint_w)[3] }, .layer = 20, .face = AME_FONT_PIXEL });
         rp_end_frame();
         UT_ASSERT(hash_frame() == h1); /* unlit: byte-identical */
 
@@ -547,7 +552,7 @@ int main(void) {
         /* pixel reference (crisp path is the face named at the call) */
         UT_ASSERT(text_face_resolve(AME_FONT_PIXEL) == AME_FONT_PIXEL);
         rp_begin_frame();
-        text_draw_world(&lg, pose2, white, 20, AME_FONT_PIXEL);
+        ame_text_draw(&(ame_text_draw_arg){ .layout = &lg, .pose = pose2, .tint = { (float)(white)[0], (float)(white)[1], (float)(white)[2], (float)(white)[3] }, .layer = 20, .face = AME_FONT_PIXEL });
         rp_end_frame();
         uint32_t hp = hash_frame();
         rp_read_pixels(px, W, H);
@@ -560,7 +565,7 @@ int main(void) {
         /* smooth face: same string/origin/scale (plain textured pass) */
         UT_ASSERT(text_face_resolve(AME_FONT_SMOOTH) == AME_FONT_SMOOTH);
         rp_begin_frame();
-        text_draw_world(&lg, pose2, white, 20, AME_FONT_SMOOTH);
+        ame_text_draw(&(ame_text_draw_arg){ .layout = &lg, .pose = pose2, .tint = { (float)(white)[0], (float)(white)[1], (float)(white)[2], (float)(white)[3] }, .layer = 20, .face = AME_FONT_SMOOTH });
         rp_end_frame();
         uint32_t hd = hash_frame();
         rp_read_pixels(px, W, H);
@@ -600,14 +605,14 @@ int main(void) {
         UT_ASSERTF(ink > 300, "too little ink (%d)", ink);
         /* deterministic */
         rp_begin_frame();
-        text_draw_world(&lg, pose2, white, 20, AME_FONT_SMOOTH);
+        ame_text_draw(&(ame_text_draw_arg){ .layout = &lg, .pose = pose2, .tint = { (float)(white)[0], (float)(white)[1], (float)(white)[2], (float)(white)[3] }, .layer = 20, .face = AME_FONT_SMOOTH });
         rp_end_frame();
         UT_ASSERT(hash_frame() == hd);
 
         /* asking for the pixel face is byte-identical to hp - no call in
          * between can have moved it, because nothing is stored */
         rp_begin_frame();
-        text_draw_world(&lg, pose2, white, 20, AME_FONT_PIXEL);
+        ame_text_draw(&(ame_text_draw_arg){ .layout = &lg, .pose = pose2, .tint = { (float)(white)[0], (float)(white)[1], (float)(white)[2], (float)(white)[3] }, .layer = 20, .face = AME_FONT_PIXEL });
         rp_end_frame();
         UT_ASSERT(hash_frame() == hp);
 
@@ -619,9 +624,11 @@ int main(void) {
          * after it (caret oracle). */
         ame_camera c2;
         {
-            camera_viewport(camera_ortho2d(camera_desc(&c2)), W, H);
-            camera_pos(&c2, (float)W * 0.5f, (float)H * 0.5f, 0);
-            camera_build(&c2);
+            c2 = camera_make(&(ame_cam_desc){
+                .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+                .pos = { (float)W * 0.5f, (float)H * 0.5f, 0.0f },
+                .zn = -1000.0f, .zf = 1000.0f, .zoom = 1, .snap = 1,
+            });
             rp_set_camera(&c2);
             rp_begin_frame();
             rp_end_frame();
@@ -630,7 +637,7 @@ int main(void) {
             memcpy(bg2, px, sizeof bg2);
             long bg2_r = bg2[0];
             rp_begin_frame();
-            text_draw_screen(&lg, 20, 20, white, 0, AME_FONT_SMOOTH);
+            ame_text_draw(&(ame_text_draw_arg){ .layout = &lg, .x = 20, .y = 20, .tint = { (float)(white)[0], (float)(white)[1], (float)(white)[2], (float)(white)[3] }, .layer = 0, .face = AME_FONT_SMOOTH });
             rp_end_frame();
             rp_read_pixels(px, W, H);
             long mass2 = 0;
@@ -674,7 +681,7 @@ int main(void) {
             long bg3_r = px[0];
             rp_begin_frame();
             rp_pass_begin(&dsdf);
-            text_draw_world(&lg, pose2, white, 20, AME_FONT_DSDF);
+            ame_text_draw(&(ame_text_draw_arg){ .layout = &lg, .pose = pose2, .tint = { (float)(white)[0], (float)(white)[1], (float)(white)[2], (float)(white)[3] }, .layer = 20, .face = AME_FONT_DSDF });
             rp_end_frame();
             uint32_t hd3 = hash_frame();
             rp_read_pixels(px, W, H);
@@ -704,7 +711,7 @@ int main(void) {
             UT_ASSERTF(ink3 > 300, "dsdf pass: too little ink (%d)", ink3);
             rp_begin_frame();
             rp_pass_begin(&dsdf);
-            text_draw_world(&lg, pose2, white, 20, AME_FONT_DSDF);
+            ame_text_draw(&(ame_text_draw_arg){ .layout = &lg, .pose = pose2, .tint = { (float)(white)[0], (float)(white)[1], (float)(white)[2], (float)(white)[3] }, .layer = 20, .face = AME_FONT_DSDF });
             rp_end_frame();
             UT_ASSERT(hash_frame() == hd3);
             /* back to the UI pass + 2D camera for the screen-space cases
@@ -728,7 +735,7 @@ int main(void) {
             for (int k = 0; k <= lpc.count; k++) {
                 float penx = k < lpc.count ? lpc.el[k].x : lpc.w;
                 rp_begin_frame();
-                text_draw_screen(&lpc, OX, OY, white, 0, AME_FONT_PIXEL);
+                ame_text_draw(&(ame_text_draw_arg){ .layout = &lpc, .x = OX, .y = OY, .tint = { (float)(white)[0], (float)(white)[1], (float)(white)[2], (float)(white)[3] }, .layer = 0, .face = AME_FONT_PIXEL });
                 /* solid 2px caret bar at the element's snapped pen */
                 rp_push_sprite(&(ame_rp_sprite){
                     .tex = rp_white_texture(), .x = OX + penx, .y = OY,
@@ -800,10 +807,12 @@ int main(void) {
         /* un-inited fallback: without init_hires the smooth request is
          * a no-op (proved by a fresh shutdown/init cycle) */
         rp_shutdown();
-        rp_desc_begin(&d);
-        rp_desc_clear(&d, 0, 0, 0, 1);
-        rp_desc_size(&d, W, H);
-        rp_desc_camera(&d, &cam3);
+ame_rp_desc d = {
+        .width = W, .height = H,
+        .max_quads = 16384,
+        .cam = cam3,
+        .clear = { 0, 0, 0, 1 },
+    };
         UT_ASSERT(rp_init(&d) == 0);
         text_init(true);
         /* the atlases went stale with the old GL context: a SMOOTH request
@@ -814,10 +823,12 @@ int main(void) {
     UT_CASE("Stage 2 post: offscreen round trip is pixel-exact");
     {
         rp_shutdown();
-        rp_desc_begin(&d);
-        rp_desc_clear(&d, 0.10f, 0.12f, 0.16f, 1.0f);
-        rp_desc_size(&d, W, H);
-        rp_desc_camera(&d, &cam3);
+ame_rp_desc d = {
+        .width = W, .height = H,
+        .max_quads = 16384,
+        .cam = cam3,
+        .clear = { 0.10f, 0.12f, 0.16f, 1.0f },
+    };
         int rc = rp_init(&d);
         UT_ASSERTF(rc == 0, "post rp_init rc=%d", rc);
         ame_rp_pass_desc postd = { .kind = AME_RP_PASS_POST };
@@ -846,7 +857,7 @@ int main(void) {
             .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
             .tint = { blue[0], blue[1], blue[2], blue[3] },
             .layer = 10 });
-        text_draw_world(&hello, pose, tint_w, 20, AME_FONT_PIXEL);
+        ame_text_draw(&(ame_text_draw_arg){ .layout = &hello, .pose = pose, .tint = { (float)(tint_w)[0], (float)(tint_w)[1], (float)(tint_w)[2], (float)(tint_w)[3] }, .layer = 20, .face = AME_FONT_PIXEL });
         rp_end_frame();
         UT_ASSERTF(hash_frame() == h1,
                    "identity post (tint=1,vig=0) must equal the direct path");
@@ -879,7 +890,7 @@ int main(void) {
             .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
             .tint = { blue[0], blue[1], blue[2], blue[3] },
             .layer = 10 });
-        text_draw_world(&hello, pose, tint_w, 20, AME_FONT_PIXEL);
+        ame_text_draw(&(ame_text_draw_arg){ .layout = &hello, .pose = pose, .tint = { (float)(tint_w)[0], (float)(tint_w)[1], (float)(tint_w)[2], (float)(tint_w)[3] }, .layer = 20, .face = AME_FONT_PIXEL });
         rp_end_frame();
         UT_ASSERTF(hash_frame() == h1, "resize cycle must not change pixels");
 
@@ -908,7 +919,7 @@ int main(void) {
             .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
             .tint = { blue[0], blue[1], blue[2], blue[3] },
             .layer = 10 });
-        text_draw_world(&hello, pose, tint_w, 20, AME_FONT_PIXEL);
+        ame_text_draw(&(ame_text_draw_arg){ .layout = &hello, .pose = pose, .tint = { (float)(tint_w)[0], (float)(tint_w)[1], (float)(tint_w)[2], (float)(tint_w)[3] }, .layer = 20, .face = AME_FONT_PIXEL });
         rp_end_frame();
         rp_read_pixels(px, W, H);
         int cc = ((H / 2) * W + W / 2) * 4;          /* center */
@@ -921,11 +932,13 @@ int main(void) {
         rp_post(&(ame_rp_post){ .tint = { 1, 1, 1 },
             .vignette = 0 });
         rp_shutdown();
-        rp_desc_begin(&d);
-        rp_desc_clear(&d, 0.10f, 0.12f, 0.16f, 1.0f);
-        rp_desc_size(&d, W, H);
-        rp_desc_camera(&d, &cam3);
-        rc = rp_init(&d);
+ame_rp_desc d_restore = {
+            .width = W, .height = H,
+            .max_quads = 16384,
+            .cam = cam3,
+            .clear = { 0.10f, 0.12f, 0.16f, 1.0f },
+        };
+        rc = rp_init(&d_restore);
         UT_ASSERTF(rc == 0, "restore direct rp_init rc=%d", rc);
         UT_ASSERT(text_init(true) >= 0);
         ame_rp_pass_desc litd2 = { .kind = AME_RP_PASS_LIT };
@@ -979,13 +992,15 @@ int main(void) {
      * horizontally-flipped hypothesis. Catches any L-R mirroring. */
     UT_CASE("particles survive a straight-down camera (basis guard)");
     {
-        ame_camera down;
-        camera_viewport(camera_pos(camera_persp3d(camera_desc(&down)),
-                                   0, 4, 0), W, H);
-        camera_look(&down, 0, 0, 0); /* f = (0,-1,0) PARALLEL to up */
-        camera_fov_deg(&down, 50.0f);
-        camera_depth_range(&down, 0.1f, 100.0f);
-        camera_build(&down);
+        /* f = (0,-1,0) PARALLEL to up: camera_make must ACCEPT this and let
+         * look_at substitute the fallback axis (settled in PR #17) */
+        ame_camera down = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_PERSP3D,
+            .pos = { 0.0f, 4.0f, 0.0f }, .look = { 0, 0, 0 }, .up = { 0, 1, 0 },
+            .fov_deg = 50.0f, .zn = 0.1f, .zf = 100.0f,
+            .zoom = 1, .snap = 0, .vw = W, .vh = H,
+        });
+        UT_ASSERT(ame_last_error_code() == AME_ERR_OK);
         rp_set_camera(&down);
         ame_particles *pt = &(ame_particles){ 0 };
         pt_reset(pt);
@@ -1104,14 +1119,19 @@ int main(void) {
 
     UT_CASE("text orientation matches atlas (SCREEN path)");
     {
-        ame_camera cam2;
-        camera_viewport(camera_ortho2d(camera_desc(&cam2)), W, H);
-        camera_build(&cam2);
+        ame_camera cam2 = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .zn = -1000.0f, .zf = 1000.0f, .zoom = 1, .snap = 1,
+        });
         rp_set_camera(&cam2);
         ame_text_layout f;
         text_layout("F", 0, AME_TEXT_ALIGN_L, 4.0f, AME_FONT_PIXEL , &f);
         rp_begin_frame();
-        text_draw_screen(&f, 40, 40, (float[4]){ 1, 1, 1, 1 }, 10, AME_FONT_PIXEL);
+        ame_text_draw(&(ame_text_draw_arg){
+            .layout = &f, .x = 40, .y = 40,
+            .tint = { 1.0f, 1.0f, 1.0f, 1.0f },
+            .layer = 10, .face = AME_FONT_PIXEL,
+        });
         rp_end_frame();
         rp_read_pixels(px, W, H);
         const ame_font_glyph *fg = find_glyph('F');
@@ -1125,9 +1145,10 @@ int main(void) {
 
     UT_CASE("text orientation matches atlas (WORLD path, identity pose)");
     {
-        ame_camera cam2;
-        camera_viewport(camera_ortho2d(camera_desc(&cam2)), W, H);
-        camera_build(&cam2);
+        ame_camera cam2 = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .zn = -1000.0f, .zf = 1000.0f, .zoom = 1, .snap = 1,
+        });
         rp_set_camera(&cam2);
         ame_text_layout f;
         text_layout("F", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL , &f);
@@ -1139,7 +1160,11 @@ int main(void) {
         float pose[16] = { 4,0,0,0,  0,4,0,0,  0,0,4,0,
                            40 + oxx, oyy - 40, 0, 1 };
         rp_begin_frame();
-        text_draw_world(&f, pose, (float[4]){ 1, 1, 1, 1 }, 10, AME_FONT_PIXEL);
+        ame_text_draw(&(ame_text_draw_arg){
+            .layout = &f, .pose = pose,
+            .tint = { 1.0f, 1.0f, 1.0f, 1.0f },
+            .layer = 10, .face = AME_FONT_PIXEL,
+        });
         rp_end_frame();
         rp_read_pixels(px, W, H);
         const ame_font_glyph *fg = find_glyph('F');
@@ -1153,15 +1178,19 @@ int main(void) {
     UT_CASE("text orientation matches atlas (BILLBOARD pose, 3D camera)");
     {
         /* the exact pose construction the game's scoreboard uses:
-         * col0 = camera right, col1 = camera UP: text_draw_world negates the
+         * col0 = camera right, col1 = camera UP: ame_text_draw negates the
          * layout's y-down offsets itself, so the pose's +y is world/up */
         ame_camera camF;
-        camera_viewport(camera_pos(camera_persp3d(camera_desc(&camF)),
-                                   0, 0, 5), W, H);
-        camera_look(&camF, 0, 0, 0);
-        camera_fov_deg(&camF, 50.0f);
-        camera_depth_range(&camF, 0.1f, 100.0f);
-        camera_build(&camF);
+        camF = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_PERSP3D,
+            .pos = { 0, 0, 5 },
+            .look = { 0, 0, 0 },
+            .up = { 0.0f, 1.0f, 0.0f },
+            .fov_deg = 50.0f,
+            .zn = 0.1f, .zf = 100.0f,
+            .zoom = 1, .snap = 0,
+            .vw = W, .vh = H,
+        });
         rp_set_camera(&camF);
         ame_v3 fw = ame_v3_norm(ame_v3_sub(camF.look, camF.pos));
         ame_v3 r  = ame_v3_norm(ame_v3_cross(fw, camF.up));
@@ -1177,7 +1206,11 @@ int main(void) {
         ame_text_layout f;
         text_layout("F", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL , &f);
         rp_begin_frame();
-        text_draw_world(&f, pose, (float[4]){ 1, 1, 1, 1 }, 10, AME_FONT_PIXEL);
+        ame_text_draw(&(ame_text_draw_arg){
+            .layout = &f, .pose = pose,
+            .tint = { 1.0f, 1.0f, 1.0f, 1.0f },
+            .layer = 10, .face = AME_FONT_PIXEL,
+        });
         rp_end_frame();
         rp_read_pixels(px, W, H);
         const ame_font_glyph *fg = find_glyph('F');
@@ -1229,13 +1262,15 @@ int main(void) {
             *(ox) = (cx_ / cw_ * 0.5f + 0.5f) * (c)->vw; \
             *(oy) = (0.5f - cy_ / cw_ * 0.5f) * (c)->vh; \
         } while (0)
-        ame_camera c;
-        camera_viewport(camera_persp3d(camera_desc(&c)), 800, 600);
-        camera_pos(&c, 0, 0, 5);
-        camera_look(&c, 0, 0, 0);
-        camera_fov_deg(&c, 50.0f);
-        camera_depth_range(&c, 0.1f, 100.0f);
-        camera_build(&c);
+        /* the aspect case re-makes from the descriptor after changing vw -
+         * that IS the resize rule this test exists to check */
+        ame_cam_desc cdesc = {
+            .kind = AME_CAM_PERSP3D,
+            .pos = { 0, 0, 5 }, .look = { 0, 0, 0 }, .up = { 0, 1, 0 },
+            .fov_deg = 50.0f, .zn = 0.1f, .zf = 100.0f,
+            .zoom = 1, .snap = 0, .vw = 800, .vh = 600,
+        };
+        ame_camera c = camera_make(&cdesc);
         float x0, y0, x1, y1;
         PROJ_PX(&c, -1, -1, &x0, &y0);
         PROJ_PX(&c,  1,  1, &x1, &y1);
@@ -1246,8 +1281,8 @@ int main(void) {
         float ex, ey;
         PROJ_PX(&c, 3.2f, 0, &ex, &ey);
         UT_ASSERTF(ex > 800.0f, "point should be off-right at 800x600 (%.0f)", ex);
-        camera_viewport(&c, 1600, 600); /* 8:3 viewport, aspect must follow */
-        camera_build(&c);
+        cdesc.vw = 1600;                     /* 8:3 viewport, aspect must follow */
+        c = camera_make(&cdesc);
         PROJ_PX(&c, -1, -1, &x0, &y0);
         PROJ_PX(&c,  1,  1, &x1, &y1);
         float w2 = fabsf(x1 - x0), h2 = fabsf(y1 - y0);
@@ -1290,9 +1325,11 @@ int main(void) {
         /* deliberately OFF-CENTRE: the overlay must map window px to
          * world px through rp_screen_origin_y_up (biscuit's camera follows
          * the car); a raw-window-coord push would land off-screen */
-        camera_viewport(camera_ortho2d(camera_desc(&cw)), W, H);
-        camera_pos(&cw, (float)W * 0.5f + 137.0f, (float)H * 0.5f - 41.0f, 0);
-        camera_build(&cw);
+        cw = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { (float)W * 0.5f + 137.0f, (float)H * 0.5f - 41.0f, 0.0f },
+            .zn = -1000.0f, .zf = 1000.0f, .zoom = 1, .snap = 1,
+        });
         rp_set_camera(&cw);
         ame_debug_watch_style st = {
             .scale = 2.0f,
@@ -1385,9 +1422,11 @@ int main(void) {
     UT_CASE("frame independence: lit + normal stamps do not survive a frame");
     {
         ame_camera c2;
-        camera_viewport(camera_ortho2d(camera_desc(&c2)), W, H);
-        camera_pos(&c2, (float)W * 0.5f, (float)H * 0.5f, 0);
-        camera_build(&c2);
+        c2 = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { (float)W * 0.5f, (float)H * 0.5f, 0.0f },
+            .zn = -1000.0f, .zf = 1000.0f, .zoom = 1, .snap = 1,
+        });
         rp_set_camera(&c2);
         /* a HALF-intensity light that lights ONLY +z faces: travels -z, no
          * ambient. The documented default normal (0,0,1) then renders at
@@ -1479,9 +1518,11 @@ int main(void) {
         UT_ASSERT(text_init_dsdf() >= 0);
 
         ame_camera c2;
-        camera_viewport(camera_ortho2d(camera_desc(&c2)), W, H);
-        camera_pos(&c2, (float)W * 0.5f, (float)H * 0.5f, 0);
-        camera_build(&c2);
+        c2 = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { (float)W * 0.5f, (float)H * 0.5f, 0.0f },
+            .zn = -1000.0f, .zf = 1000.0f, .zoom = 1, .snap = 1,
+        });
         rp_set_camera(&c2);
 
         static uint8_t ref[W * H * 4], got[W * H * 4];
@@ -1491,7 +1532,7 @@ int main(void) {
         /* reference: text in the default pass, selected explicitly */
         rp_begin_frame();
         rp_pass_begin(&(ame_rp_pass_frame){ 0 });
-        text_draw_screen(&hello, 20, 20, wt, 0, AME_FONT_PIXEL);
+        ame_text_draw(&(ame_text_draw_arg){ .layout = &hello, .x = 20, .y = 20, .tint = { (float)(wt)[0], (float)(wt)[1], (float)(wt)[2], (float)(wt)[3] }, .layer = 0, .face = AME_FONT_PIXEL });
         rp_end_frame();
         rp_read_pixels(ref, W, H);
 
@@ -1502,7 +1543,7 @@ int main(void) {
 
         /* frame N+1: text, with NO rp_pass_begin call of its own */
         rp_begin_frame();
-        text_draw_screen(&hello, 20, 20, wt, 0, AME_FONT_PIXEL);
+        ame_text_draw(&(ame_text_draw_arg){ .layout = &hello, .x = 20, .y = 20, .tint = { (float)(wt)[0], (float)(wt)[1], (float)(wt)[2], (float)(wt)[3] }, .layer = 0, .face = AME_FONT_PIXEL });
         rp_end_frame();
         rp_read_pixels(got, W, H);
         int d = first_diff(ref, got, sizeof ref);

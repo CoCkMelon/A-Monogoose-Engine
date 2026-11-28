@@ -125,13 +125,35 @@ void text_measure(const char *utf8, float box_w, int align, float scale,
                   int face, float *w, float *h);
 
 /* drawing submits glyph quads to the render batch (render.txt single pass).
- * tint is rgba floats multiplied with per-run colors. */
-void text_draw_screen(const ame_text_layout *l, float x, float y,
-                      const float tint[4], float layer, int face);
-/* world pose: 4x4 column-major transform applied to each glyph quad
- * (planar mode); billboard helpers live in the game/camera layer */
-void text_draw_world(const ame_text_layout *l, const float pose[16],
-                     const float tint[4], float layer, int face);
+ *
+ * ONE entry point, one descriptor. The old pair (text_draw_screen/_world) took
+ * seven positional arguments whose last four were float/int and therefore
+ * silently transposable; naming them makes a wrong argument a compile error
+ * rather than a wrong-looking frame.
+ *
+ * Position: screen px_y_down when .pose is NULL, otherwise the glyph quads
+ * are transformed by that 4x4 column-major pose (the old _world path) and
+ * .x/.y are ignored. Billboard helpers stay in the game/camera layer.
+ *
+ * .tint is rgba, multiplied with each run's own colour; the ALPHA term is the
+ * one to get right - tint[3] = 0 draws every quad and every pixel of it is
+ * blended away, so text silently disappears with no error and an unchanged
+ * quad count. It is required, not defaulted (a zeroed descriptor would
+ * otherwise mean "invisible" by omission).
+ *
+ * .face is AME_FONT_PIXEL (0), AME_FONT_SMOOTH or AME_FONT_DSDF; a face whose
+ * texture is not resident falls back to PIXEL, so omitting .face is safe -
+ * 0 is the value the overwhelming majority of call sites want anyway. */
+typedef struct {
+    const ame_text_layout *layout;  /* required; NULL draws nothing */
+    float  x, y;                    /* screen px_y_down anchor (pose == NULL) */
+    const float *pose;              /* optional 4x4 column-major world pose */
+    float  tint[4];                 /* REQUIRED rgba; tint[3] = 0 is invisible */
+    float  layer;                   /* batch draw order within a texture page */
+    int    face;                    /* AME_FONT_* ; 0 == PIXEL */
+} ame_text_draw_arg;
+
+void ame_text_draw(const ame_text_draw_arg *a);
 
 /* baked atlas info (for tests and draw math) */
 int   text_font_px(void);
