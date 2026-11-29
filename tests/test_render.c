@@ -1794,16 +1794,37 @@ ame_rp_desc d_restore = {
                    "z == layer*0.001 must be the same frame (%08x vs %08x)",
                    h_derived, hash_frame());
 
+        /* The clip boundary is NOT at zn. ame_m4_ortho_px_y_up maps
+         * [zn, zf] onto NDC [-1, +1], so with zn=-1000, zf=1000:
+         *     ndc_z = 0.0005*z + 0.5
+         * and clipping starts below -3000, not below -1000. My first two
+         * attempts used z = -2000 (ndc -0.500, comfortably visible) and the
+         * assertion failed for arithmetic reasons, not engine ones.
+         * Values measured with a probe before being written here:
+         *     z = -2000 -> -0.500 visible
+         *     z = -3000 -> -1.000 exactly at the plane
+         *     z = -5000 -> -2.000 clipped
+         * -5000 is used for margin, and -50 as a control that must survive. */
         rp_begin_frame();
         ame_rp_sprite clipped = base;
-        clipped.z = -2000.0f;                   /* outside cam_px zn..zf */
+        clipped.z = -5000.0f;                   /* ndc_z = -2.0: clipped */
         rp_push_sprite(&clipped);
         rp_end_frame();
         long lum_clipped = frame_lum();
         UT_ASSERTF(lum_clipped < lum_derived,
-                   "a sprite at z=-2000 is outside the ortho zn..zf (-1000..1000) "
-                   "and must be clipped, but the frame is as bright as the "
-                   "unclipped one (%ld vs %ld)", lum_clipped, lum_derived);
+                   "a sprite at z=-5000 is outside the clip volume "
+                   "(ndc_z -2.0) and must be clipped, but the frame is as "
+                   "bright as the unclipped one (%ld vs %ld)",
+                   lum_clipped, lum_derived);
+
+        rp_begin_frame();                       /* control: must still draw */
+        ame_rp_sprite near = base;
+        near.z = -50.0f;                        /* ndc_z 0.475: visible */
+        rp_push_sprite(&near);
+        rp_end_frame();
+        UT_ASSERTF(frame_lum() == lum_derived,
+                   "a sprite at z=-50 is inside the volume and must draw "
+                   "exactly as at z=0");
     }
 
     rp_set_camera(&cam3);   /* the pass-view case tests against perspective */
