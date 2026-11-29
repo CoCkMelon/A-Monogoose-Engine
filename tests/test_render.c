@@ -50,6 +50,12 @@ static const ame_font_glyph *find_glyph(uint32_t cp) {
     return NULL;
 }
 
+/* ORDER 0 constants: keep in sync with rp_desc_clear() below and the tint
+ * passed by the three f_ssd call sites (all white). */
+#define BG_R   0.10f
+#define TINT_R 1.0f
+#define TINT_A 1.0f
+
 /* SSD of the RENDERED glyph vs the atlas bitmap, direct and h-flipped.
  * ox,oy = expected cell origin in screen px; sx,sy = px per glyph-cell
  * pixel (computed EXACTLY per draw path - bbox inference drifts). */
@@ -67,8 +73,30 @@ static void f_ssd(const ame_font_glyph *g, float ox, float oy, float sx,
                 continue;
             float rd = px[(ry * W + rxd) * 4] / 255.0f;
             float rf = px[(ry * W + rxf) * 4] / 255.0f;
-            sd += (rd - cov) * (rd - cov);
-            sf += (rf - cov) * (rf - cov);
+            /* ORDER 0: the render is NOT raw atlas coverage. text.c:640-644
+             * premultiplies rgb by tint with alpha = tint[3] (col4), and
+             * render.c blends SRC_ALPHA / ONE_MINUS_SRC_ALPHA onto the clear
+             * colour, so the reference is
+             *     expected = bg + cov * tint[3] * (tint - bg)
+             * Comparing against raw `cov` scored the BACKGROUND as if it were
+             * ink: 0.10 rendered vs 0.00 expected = 0.01 per background
+             * sample, which dominated sd (measured 1.7049 for 'F' where the
+             * repaired model gives 0.0006, the RGBA8 quantisation floor).
+             * sd is now ~2900x smaller, so the `sd < sf * 0.6` assertion below
+             * has headroom to catch a wrong render instead of absorbing it.
+             * bg = the clear colour at the rp_desc_clear() call in main();
+             * tint = white at all three f_ssd call sites.
+             *
+             * BOTH hypotheses are scored against the DIRECT coverage: the flip
+             * hypothesis says "the image is mirrored", so the pixel read at the
+             * mirrored position should carry what the direct model puts here.
+             * Scoring it against mirrored coverage makes sd == sf on every
+             * glyph in the atlas and the assertion vacuous - measured, and the
+             * reason this comment exists. */
+            float a  = cov * TINT_A;
+            float ed = BG_R + a * (TINT_R - BG_R);
+            sd += (rd - ed) * (rd - ed);
+            sf += (rf - ed) * (rf - ed);
         }
     *direct = sd;
     *flip = sf;
