@@ -208,6 +208,42 @@ rp_init returns ame_error_code and validates the whole descriptor
 BEFORE load_gl() and before pass 0 is created, so a malformed
 descriptor costs no loader latch and no shader. AME_ERR_OK == 0.
 
+RENDER TARGETS ARE THE APP'S TOO
+rp_render_target(desc) makes an offscreen color buffer the app owns and
+draws into: .width/.height (both > 0, each <= 16384), .depth, .nearest.
+The handle it returns IS a texture id - the same registry rp_load_texture
+uses - so rp_push_sprite takes it as .tex directly and rp_texture_size
+sizes it. Name it on a pass (.target, or rp_pass_target afterwards) and
+that pass draws there instead of into the window.
+
+Why it had to exist: the engine owned exactly ONE offscreen buffer
+(S.scene_tex, created by the POST pass). Passes could already be
+assembled by the app, but where their pixels LANDED was fixed, so
+"render to X, then sample X" - a reflection, a mini-map, a captured
+painter's surface, a feedback distortion - was not expressible at all.
+
+The rules, all of them deliberate:
+  - A pass draws into its target WHENEVER it runs, interleaved with the
+    other passes in .order. A target drawn by an early pass is complete
+    and sampleable by a later pass IN THE SAME FRAME (test_render asserts
+    exactly this, and asserts WHERE the content lands).
+  - Binding a target takes a glViewport of ITS size. The frame's own
+    viewport comes back before the next pass that draws to the window, so
+    a 64x64 target in a 256x160 frame crops nothing (test-proven).
+  - The frame's own framebuffer is captured every frame in
+    rp_begin_frame (S.present_fbo), not only when a POST pass exists. It
+    used to be captured only in the post branch, which was invisible
+    while nothing ever rebound mid-frame - with targets, a pass
+    restoring "the window" would have bound whatever the last post pass
+    in the process captured.
+  - No flip is needed. rp_push_sprite already swaps v for world y-up, so
+    a plain 0..1 uv samples a target upright. An app that ALSO flips
+    gets the image upside down; there is no .flip_v field because it
+    would be a second, redundant mechanism with its own sign error.
+  - rp_free_render_target (NOT rp_free_texture) frees it, and resets any
+    pass still naming it back to the window - the alternative is drawing
+    into a deleted framebuffer, which no driver reports.
+
 THE CAPS ARE THE APP'S, NOT THE ENGINE'S
 .max_passes, .max_textures and .max_layers are the three capacity
 numbers an app used to have to recompile to change; they are fields

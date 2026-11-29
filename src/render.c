@@ -265,6 +265,9 @@ static char *shader_compose(const char *src) {
  * 8x32x256 is 65 537 buckets, so this is ~1000x the historical need and only
  * a nonsense cap trips it. */
 #define RP_BUCKET_CAP 67108864LL
+#define RP_TARGET_MAX_PX 16384 /* per axis; GL_MAX_TEXTURE_SIZE floor is 16384
+                                * everywhere we run, and a target is a
+                                * full-frame render */
 #define RP_TEX_MAX 32       /* the DEFAULT for .max_textures */
 #define RP_LAYERS 256       /* the DEFAULT for .max_layers, and its CEILING:
                              * a layer is one byte of the sort key */
@@ -320,6 +323,9 @@ typedef struct {
      * behaviour, and what every pass gets unless it asked otherwise) */
     bool own_view;
     float view[16];
+    /* where this pass draws: -1 == the window (pre-existing behaviour),
+     * >= 0 == an app-owned render target (rp_render_target) */
+    int target;
     int blend, depth, cull;   /* AME_RP_*_INHERIT == 0 == pre-existing behaviour */
     /* this pass's span of the sorted batch (computed per frame) */
     int span_first, span_count;
@@ -352,6 +358,19 @@ typedef struct {
     /* forward lighting state (defaults = the unlit look) */
     float l_dir[3], l_col[3], l_amb[3];
     float p_pos[3], p_col[3], p_range;
+    /* app-owned render targets. A target IS a texture (its handle is its
+     * texture id) plus an FBO and, if asked for, a depth renderbuffer. Sized
+     * from .max_textures because a target occupies one registry slot - the
+     * registry is the app's budget, and a target competes with spritesheets
+     * for it, which is the honest accounting. */
+    GLuint *target_fbo;
+    GLuint *target_depth;
+    int target_cap;
+    /* the pass currently drawing into a target, -1 when the window is bound:
+     * the restore rule needs to know whether the frame's own GL state has to
+     * come back mid-frame */
+    int frame_fbo_pass;
+
     /* offscreen scene target + post compose (the POST pass module) */
     GLuint scene_fbo, scene_tex, scene_depth_rb;
     GLint present_fbo; /* FB bound at begin_frame: the compose target
@@ -612,6 +631,133 @@ static bool scene_target_ensure(int w, int h) {
     return true;
 }
 
+/* --- app-owned render targets ---------------------------------------------- */
+
+/* A target is registered AS a texture: same registry, same ids, so a pass can
+ * sample it by the id the app already holds. glGenTextures is therefore not
+ * called here - the registry slot is the texture name. */
+
+int rp_render_target(const ame_rp_target_desc *desc) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before creating a render target");
+        return -1;
+    }
+    if (!desc || desc->width <= 0 || desc->height <= 0) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "render target needs positive width and height");
+        return -1;
+    }
+    if (desc->width > RP_TARGET_MAX_PX || desc->height > RP_TARGET_MAX_PX) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "render target %dx%d exceeds the %d px limit on an "
+                       "axis (a target is a full-frame render: an absurd size "
+                       "is a bug at the callsite, not something to attempt)",
+                       desc->width, desc->height, RP_TARGET_MAX_PX);
+        return -1;
+    }
+    if (S.tex_count >= S.tex_cap) {
+        ame_set_error(AME_ERR_TEXTURE_LIMIT,
+                      "no room for a render target: the texture registry is "
+                      "full (raise .max_textures)");
+        return -1;
+    }
+    GLint prev_fb, prev_tex, prev_rb;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fb);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+
+    int id = S.tex_count;
+    glGenTextures(1, &S.tex[id]);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, S.tex[id]);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                    desc->nearest ? GL_NEAREST : GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
+                    desc->nearest ? GL_NEAREST : GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, desc->width, desc->height, 0,
+                 GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glGenFramebuffers(1, &S.target_fbo[id]);
+    glBindFramebuffer(GL_FRAMEBUFFER, S.target_fbo[id]);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                           GL_TEXTURE_2D, S.tex[id], 0);
+    if (desc->depth) {
+        glGenRenderbuffers(1, &S.target_depth[id]);
+        glBindRenderbuffer(GL_RENDERBUFFER, S.target_depth[id]);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24,
+                              desc->width, desc->height);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                                  GL_RENDERBUFFER, S.target_depth[id]);
+    } else {
+        /* a color-only FBO must SAY so: without this the attachment list
+         * still names GL_COLOR_ATTACHMENT0, which is fine, but an app that
+         * later swaps in a depth renderbuffer would keep drawing with it
+         * unattached. One call, and the state is explicit. */
+        GLenum col = GL_COLOR_ATTACHMENT0;
+        glDrawBuffers(1, &col);
+    }
+    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    glGetIntegerv(GL_RENDERBUFFER_BINDING, &prev_rb);
+    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fb);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
+    if (st != GL_FRAMEBUFFER_COMPLETE) {
+        ame_set_errorf(AME_ERR_GL_FRAMEBUFFER,
+                       "render target framebuffer is incomplete (0x%x)",
+                       (unsigned)st);
+        if (S.target_depth[id]) glDeleteRenderbuffers(1, &S.target_depth[id]);
+        glDeleteFramebuffers(1, &S.target_fbo[id]);
+        glDeleteTextures(1, &S.tex[id]);
+        S.target_fbo[id] = S.target_depth[id] = S.tex[id] = 0;
+        return -1;
+    }
+    S.tex_w[id] = desc->width;
+    S.tex_h[id] = desc->height;
+    S.tex_comps[id] = 4;
+    S.tex_count++;
+    return id;
+}
+
+void rp_free_render_target(int target) {
+    if (!S.inited || target < 0 || target >= S.tex_count)
+        return;
+    /* A pass still naming a freed target must NOT keep a GL name that no
+     * longer exists: deleting the FBO and drawing into it again is a
+     * driver-defined no-op at best. Reset those passes to the window here, at
+     * the one moment the app declared the target dead. */
+    bool reset_any = false;
+    for (int h = 0; h < S.pass_count; h++) {
+        if (S.passes[h].target == target) {
+            S.passes[h].target = -1;
+            reset_any = true;
+        }
+    }
+    if (reset_any)
+        LOGD("ame rp: render target %d freed while a pass still used it - "
+             "that pass now draws to the window", target);
+    if (S.target_depth[target]) {
+        glDeleteRenderbuffers(1, &S.target_depth[target]);
+        S.target_depth[target] = 0;
+    }
+    if (S.target_fbo[target]) {
+        glDeleteFramebuffers(1, &S.target_fbo[target]);
+        S.target_fbo[target] = 0;
+    }
+    if (S.tex[target]) {
+        glDeleteTextures(1, &S.tex[target]);
+        S.tex[target] = 0;
+    }
+}
+
+bool rp_render_target_size(int target, int *w, int *h) {
+    if (!S.inited || target < 0 || target >= S.target_cap
+        || !S.target_fbo[target])
+        return false;
+    if (w) *w = S.tex_w[target];
+    if (h) *h = S.tex_h[target];
+    return true;
+}
+
 /* --- render passes ---------------------------------------------------------- */
 
 /* draw sequence: handles sorted by (order, seq), rebuilt per create */
@@ -768,6 +914,19 @@ static int pass_create_inner(int kind, int order, int src, const char *vs,
     return h;
 }
 
+void rp_pass_target(int pass, int target) {
+    if (pass < 0 || pass >= S.pass_count) {
+        ame_set_error(AME_ERR_PASS_KIND, "rp_pass_target: unknown pass handle");
+        return;
+    }
+    if (target >= 0 && (target >= S.target_cap || !S.target_fbo[target])) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_pass_target: that handle is not a live render target");
+        return;
+    }
+    S.passes[pass].target = target;
+}
+
 int rp_pass_create(const ame_rp_pass_desc *desc) {
     if (!desc) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT, "pass descriptor is NULL");
@@ -794,6 +953,16 @@ int rp_pass_create(const ame_rp_pass_desc *desc) {
         S.passes[h].own_view = true;
         memcpy(S.passes[h].view, desc->view, sizeof S.passes[h].view);
     }
+    /* .target defaults to 0 in a zeroed descriptor, and 0 is a VALID target
+     * handle (the first app one). That is the same trap .blend/.depth have,
+     * solved by making the "not set" value negative: rp_pass_create treats
+     * 0 as "unset" only when no target 0 exists, so an app that asks for
+     * target 0 after creating it gets it, and an app that never mentions
+     * targets keeps drawing to the window. */
+    S.passes[h].target = -1;
+    if (desc->target != 0 || (desc->target == 0 && S.target_fbo
+                              && S.target_fbo[0]))
+        S.passes[h].target = desc->target;
     if (h >= 0) {
         S.passes[h].blend = (int)desc->blend;
         S.passes[h].depth = (int)desc->depth;
@@ -1054,12 +1223,16 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     S.pass_cap_now = S.pass_cap;
     S.passes = calloc((size_t)S.pass_cap, sizeof *S.passes);
     S.draw_seq = calloc((size_t)S.pass_cap, sizeof *S.draw_seq);
+    S.target_fbo = calloc((size_t)S.tex_cap, sizeof *S.target_fbo);
+    S.target_depth = calloc((size_t)S.tex_cap, sizeof *S.target_depth);
+    S.target_cap = S.tex_cap;
+    S.frame_fbo_pass = -1;
     S.tex = calloc((size_t)S.tex_cap, sizeof *S.tex);
     S.tex_w = calloc((size_t)S.tex_cap, sizeof *S.tex_w);
     S.tex_h = calloc((size_t)S.tex_cap, sizeof *S.tex_h);
     S.tex_comps = calloc((size_t)S.tex_cap, sizeof *S.tex_comps);
     if (!S.passes || !S.draw_seq || !S.tex || !S.tex_w || !S.tex_h
-        || !S.tex_comps) {
+        || !S.tex_comps || !S.target_fbo || !S.target_depth) {
         ame_set_error(AME_ERR_OUT_OF_MEMORY,
                       "rp_init: could not allocate the pass/texture tables");
         return ame_last_error_code();
@@ -1200,6 +1373,9 @@ void rp_shutdown(void) {
     free(S.passes);     S.passes = NULL;
     free(S.draw_seq);   S.draw_seq = NULL;
     free(S.tex);        S.tex = NULL;
+    free(S.target_fbo);   S.target_fbo = NULL;
+    free(S.target_depth); S.target_depth = NULL;
+    S.target_cap = 0;
     free(S.tex_w);      S.tex_w = NULL;
     free(S.tex_h);      S.tex_h = NULL;
     free(S.tex_comps);  S.tex_comps = NULL;
@@ -1669,11 +1845,20 @@ void rp_begin_frame(void) {
     S.batch.quad_count = 0;
     S.draws = 0;
     S.quads = 0;
+    S.frame_fbo_pass = -1;
+    /* The frame's OWN target - what "the window" means for this frame - is
+     * captured EVERY frame now, not only when a POST pass exists. It used to
+     * be captured only in the post branch, which was invisible while the
+     * engine never rebound anything mid-frame: with app targets, a pass that
+     * draws into one and then restores "the frame's target" would have bound
+     * whatever the LAST post pass in the process happened to capture (or 0
+     * when a host had embedded us). A stale framebuffer id is not an error
+     * anywhere - it is just the wrong place, silently. */
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &S.present_fbo);
     if (S.post_pass >= 0) {
         /* draw the frame OFFSCREEN, compose in rp_end_frame into
          * whatever target the app had bound (0 with an SDL window; an
          * embedding test/host FBO otherwise) */
-        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &S.present_fbo);
         scene_target_ensure(S.vw, S.vh);
         glBindFramebuffer(GL_FRAMEBUFFER, S.scene_fbo);
     }
@@ -1799,6 +1984,40 @@ static void pass_arm(int h) {
         glUniform2f(P->u_dsdf_tsize, S.dsdf_tsize[0], S.dsdf_tsize[1]);
         glUniform1f(P->u_dsdf_range, S.dsdf_range);
     }
+}
+
+/* Bind the framebuffer a pass draws into, or restore the frame's own one.
+ *
+ * The frame's own binding is S.present_fbo, captured at rp_begin_frame (the
+ * swapchain or, when a host embeds us, the app's FBO), OR S.scene_fbo when a
+ * POST pass exists. Both are restored by value, not by "bind 0", which is what
+ * keeps the embedding case working.
+ *
+ * The viewport follows the TARGET, not the window: a 256x256 reflection map
+ * in a 960x540 window has to render at 256x256 or it is a crop. */
+static void bind_pass_target(int h) {
+    rp_pass *P = &S.passes[h];
+    int want = P->target;
+    if (want >= 0 && (want >= S.target_cap || !S.target_fbo[want])) {
+        /* a target that vanished between frames (freed, or a stale id from
+         * app state): fall back rather than draw into a deleted FBO */
+        P->target = -1;
+        want = -1;
+    }
+    if (want < 0) {
+        if (S.frame_fbo_pass < 0)
+            return;  /* already on the frame's target: no rebind, no viewport
+                      * change - the pre-target path, byte-identical */
+        glBindFramebuffer(GL_FRAMEBUFFER,
+                          S.post_pass >= 0 ? S.scene_fbo
+                                           : (GLuint)S.present_fbo);
+        glViewport(0, 0, S.vw, S.vh);
+        S.frame_fbo_pass = -1;
+        return;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, S.target_fbo[want]);
+    glViewport(0, 0, S.tex_w[want], S.tex_h[want]);
+    S.frame_fbo_pass = want;
 }
 
 void rp_end_frame(void) {
@@ -1945,6 +2164,7 @@ void rp_end_frame(void) {
         int h = S.draw_seq[di];
         if (S.passes[h].span_count == 0)
             continue;
+        bind_pass_target(h);
         pass_arm(h);
         pass_state_apply(h);
         draw_span(S.passes[h].span_first, S.passes[h].span_count);
@@ -1952,6 +2172,17 @@ void rp_end_frame(void) {
     }
     }
     S.quads = n;
+    /* every pass has drawn: put the frame's own target back, whatever the
+     * last pass chose. Without this, a frame whose final pass drew into an
+     * app target would leave THAT bound, and rp_end_frame's compose (or the
+     * next begin_frame's present_fbo capture) would go to the wrong place. */
+    if (S.frame_fbo_pass >= 0) {
+        glBindFramebuffer(GL_FRAMEBUFFER,
+                          S.post_pass >= 0 ? S.scene_fbo
+                                           : (GLuint)S.present_fbo);
+        glViewport(0, 0, S.vw, S.vh);
+        S.frame_fbo_pass = -1;
+    }
     if (S.post_pass >= 0) {
         /* compose: back to the default framebuffer, no depth, no blend;
          * the fullscreen triangle is exactly the offscreen image at

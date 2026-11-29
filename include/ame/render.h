@@ -191,7 +191,70 @@ typedef struct {
      * 1 == cull back faces, 2 == cull front faces. Mirrored geometry and
      * single-sided decals both need it. */
     int     cull;
+    /* -1 == "the window" (the pre-existing behaviour: the swapchain, or the
+     * app's own FBO when embedded). >= 0 == a handle from rp_render_target:
+     * this pass draws there instead, and everything it pushes lands there.
+     *
+     * Draw order is unchanged - the pass runs at its .order, so a target
+     * pass with a low order is finished before a later pass samples it. */
+    int     target;
 } ame_rp_pass_desc;
+
+/* --- app-owned render targets ---------------------------------------------
+ * A target is an offscreen color buffer the APP owns: it creates one, draws
+ * the passes that name it into it, and then samples it as a texture - either
+ * in a LATER pass of the same frame (a reflection, a mini-map, a captured
+ * painter's surface, a distortion feedback) or in the next frame.
+ *
+ * Why this had to exist: the engine owned exactly one offscreen target
+ * (S.scene_tex, created by the POST pass), so "render to X then sample X" was
+ * not expressible by an app at all. Passes could already be assembled by the
+ * app, but where their pixels LANDED was fixed. Compute needs the same
+ * primitive one size larger (a target whose texture is bound as an image),
+ * so this is also the foundation for that.
+ *
+ * Semantics, all of them deliberate:
+ *   - A pass draws into its target WHENEVER it runs, interleaved with the
+ *     other passes in draw order, so a target drawn by an early pass is
+ *     complete and sampleable by a later one IN THE SAME FRAME.
+ *   - Switching target takes a glViewport of the target's size; the frame's
+ *     own viewport comes back before the next camera pass. Targets need not
+ *     match the window size, so a 256x256 reflection map works in a 960x540
+ *     window.
+ *   - No depth attachment unless you ask (.depth). A target with no depth is
+ *     exactly the 2D/painter case, and it makes the FBO complete on every
+ *     driver that matters.
+ *   - The target is registered in the texture registry, so rp_push_sprite
+ *     takes its id as .tex directly and rp_texture_size works on it. It is
+ *     freed with rp_free_render_target, NOT rp_free_texture (which would
+ *     delete the texture and leave the FBO dangling).
+ *   - The app does not have to flip anything. rp_push_sprite already swaps v
+ *     for world y-up, so the ordinary .u0/.v0 = 0, .u1/.v1 = 1 samples a
+ *     target upright; an app that ALSO flips gets the image upside down (a
+ *     live trap in testing - the bar was in the wrong quarter).
+ *   - A target that is bound while ITS OWN texture is sampled by the pass
+ *     drawing into it is a feedback loop: undefined on desktop GL, an error on
+ *     WebGL. rp_pass_target refuses that pairing at creation instead of
+ *     producing driver-dependent pixels. */
+typedef struct {
+    int   width, height;  /* px; both must be > 0 */
+    bool  depth;          /* attach a depth buffer (3D content) */
+    bool  nearest;        /* GL_NEAREST sampling; default (false) is LINEAR */
+} ame_rp_target_desc;
+
+/* returns the target handle (>= 0, ALSO its texture id) or -1. -1 covers:
+ * no rp_init, non-positive size, a size above RP_TARGET_MAX_PX on either
+ * axis, the registry being full (AME_ERR_TEXTURE_LIMIT), or an incomplete
+ * framebuffer (AME_ERR_GL_FRAMEBUFFER). */
+int rp_render_target(const ame_rp_target_desc *desc);
+
+/* free a target and its texture. Safe to call twice; any pass that named it
+ * falls back to the window (rp_pass_target docs). */
+void rp_free_render_target(int target);
+
+/* true + size if `target` is a live render target. Lets an app check before
+ * it pushes a sprite whose .tex came from app state. */
+bool rp_render_target_size(int target, int *w, int *h);
 
 /* change a pass's blend/depth/cull after creation (a fade to additive at
  * runtime, a UI that turns depth off when a panel opens). Each -1 leaves
@@ -205,6 +268,13 @@ int rp_pass_create(const ame_rp_pass_desc *desc);
 /* replace a pass's view matrix after creation (window resize, a HUD whose
  * px-space changes with the backbuffer). NULL restores "use the camera". */
 void rp_pass_view(int pass, const float *view);
+
+/* change where a pass draws after creation. -1 restores the window. Repeating
+ * a pass's OWN target is allowed (it just keeps drawing there). A target that
+ * was freed while a pass still names it RESETS that pass to the window and
+ * logs once, because the alternative - a stale GL name - is a driver-defined
+ * draw into a deleted framebuffer. */
+void rp_pass_target(int pass, int target);
 
 /* select the pass subsequent pushes target (default: pass 0). Pushes to
  * SHADOW/POST or invalid handles are ignored (current pass kept). */
