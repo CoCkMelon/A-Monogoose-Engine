@@ -980,8 +980,22 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     S.p_range = 0;
     S.dsdf_range = 8.0f; /* sane defaults until an atlas binds */
     S.dsdf_tsize[0] = 1.0f; S.dsdf_tsize[1] = 1.0f;
+    /* rp_frame_blend applied GL state immediately, so resetting the FLAG here
+     * is not enough: the blend func itself has to go back to the descriptor's
+     * mode or the override leaks into the next frame's first draw. Caught by
+     * the "override does not survive its frame" case, which compared two
+     * frames and got the same hash - i.e. the leak was total, not subtle. */
+    if (S.frame_blend != -1) {
+        S.frame_blend = -1;
+        if (S.live.blend) {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        } else {
+            glDisable(GL_BLEND);
+        }
+    }
+
     S.cur_pass = 0;
-    S.frame_blend = -1;   /* per-frame override does not survive a frame */
     S.shadow_pass = -1;
     S.post_pass = -1;
 
