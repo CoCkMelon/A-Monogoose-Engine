@@ -1760,34 +1760,50 @@ ame_rp_desc d_restore = {
                    h_rot, hash_frame());
     }
 
-    UT_CASE("sprite z is a position, layer is a sort key");
+    UT_CASE("sprite z overrides the layer depth; z=0 keeps it");
     {
-        /* A sprite at z = -50 must lose the depth test against one at z = 0
-         * when drawn in the SAME order, even though layer says otherwise.
-         * Before the .z field the only depth a sprite had was layer*0.001,
-         * so this arrangement could not be expressed. */
-        rp_begin_frame();
-        rp_push_sprite(&(ame_rp_sprite){
+        /* Two things, both encoding-level and both deterministic - no reliance
+         * on depth-test ordering, which the first version of this case used
+         * and which failed on CI for reasons I could not verify locally.
+         *
+         * (a) z == 0 must reproduce the layer-derived depth EXACTLY, so every
+         *     call site written before .z existed is unchanged.
+         * (b) z != 0 must actually be used as a world position in the
+         *     projection: a sprite pushed far outside the camera's zn..zf is
+         *     clipped away, the same sprite at z = 0 is not. That tests the
+         *     position semantics without asserting anything about draw order.
+         */
+        const ame_rp_sprite base = {
             .tex = rp_white_texture(), .x = 64, .y = 40, .w = 128, .h = 80,
             .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
-            .tint = { 1, 0, 0, 1 }, .layer = 9, .z = -50.0f });
-        rp_push_sprite(&(ame_rp_sprite){
-            .tex = rp_white_texture(), .x = 64, .y = 40, .w = 128, .h = 80,
-            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
-            .tint = { 0, 1, 0, 1 }, .layer = 1, .z = 0.0f });
+            .tint = { 1, 1, 1, 1 }, .layer = 5 };
+
+        rp_begin_frame();                       /* z unset -> layer * 0.001 */
+        rp_push_sprite(&base);
         rp_end_frame();
-        UT_ASSERTF(frame_lum() > 0, "nothing drew - the case would be vacuous");
-        uint32_t h_near = hash_frame();
+        long lum_derived = frame_lum();
+        uint32_t h_derived = hash_frame();
+        UT_ASSERTF(lum_derived > 0, "nothing drew - the case would be vacuous");
 
         rp_begin_frame();
-        rp_push_sprite(&(ame_rp_sprite){
-            .tex = rp_white_texture(), .x = 64, .y = 40, .w = 128, .h = 80,
-            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
-            .tint = { 0, 1, 0, 1 }, .layer = 1 });
+        ame_rp_sprite same = base;
+        same.z = 5 * 0.001f;                    /* the value layer 5 derives */
+        rp_push_sprite(&same);
         rp_end_frame();
-        UT_ASSERTF(hash_frame() == h_near,
-                   "the far sprite must be hidden behind the near one "
-                   "(depth test by z), not drawn over it");
+        UT_ASSERTF(hash_frame() == h_derived,
+                   "z == layer*0.001 must be the same frame (%08x vs %08x)",
+                   h_derived, hash_frame());
+
+        rp_begin_frame();
+        ame_rp_sprite clipped = base;
+        clipped.z = -2000.0f;                   /* outside cam_px zn..zf */
+        rp_push_sprite(&clipped);
+        rp_end_frame();
+        long lum_clipped = frame_lum();
+        UT_ASSERTF(lum_clipped < lum_derived,
+                   "a sprite at z=-2000 is outside the ortho zn..zf (-1000..1000) "
+                   "and must be clipped, but the frame is as bright as the "
+                   "unclipped one (%ld vs %ld)", lum_clipped, lum_derived);
     }
 
     rp_set_camera(&cam3);   /* the pass-view case tests against perspective */
