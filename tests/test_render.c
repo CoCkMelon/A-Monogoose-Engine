@@ -2023,6 +2023,8 @@ ame_rp_desc d_restore = {
          * cases above spent the default 8) */
         UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
                                           .max_quads = 16384, .cam = cam3,
+                                          .depth_test = false, .blend = false,
+                                          .clear = { 0, 0, 0, 0 },
                                           .max_passes = 16,
                                           .max_textures = 48 }) == 0,
                    "re-init for the target case failed: %s", ame_last_error());
@@ -2183,7 +2185,9 @@ ame_rp_desc d_restore = {
          * (the target case above raised them on purpose) */
         rp_shutdown();
         UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
-                                          .max_quads = 4096, .cam = cam3 }) == 0,
+                                          .max_quads = 4096, .cam = cam3,
+                                          .depth_test = false, .blend = false,
+                                          .clear = { 0, 0, 0, 0 } }) == 0,
                    "re-init to defaults failed: %s", ame_last_error());
         /* the defaults must be exactly the historical constants, or every app
          * that never set a cap silently changes behaviour */
@@ -2201,6 +2205,8 @@ ame_rp_desc d_restore = {
                        .width = W, .height = H, .max_quads = 4096,
                        .cam = cam3,
                        .max_passes = 40, .max_textures = 64, .max_layers = 16,
+                       .depth_test = false, .blend = false,
+                       .clear = { 0, 0, 0, 0 },
                    }) == 0,
                    "rp_init with raised caps failed: %s", ame_last_error());
         UT_ASSERTF(rp_caps()->passes == 40 && rp_caps()->textures == 64
@@ -2242,7 +2248,9 @@ ame_rp_desc d_restore = {
             rp_shutdown();
             UT_ASSERTF(rp_init(&(ame_rp_desc){
                            .width = W, .height = H, .max_quads = 4096,
-                           .cam = cam3 }) == 0, "re-init failed");
+                           .cam = cam3,
+                           .depth_test = false, .blend = false,
+                           .clear = { 0, 0, 0, 0 } }) == 0, "re-init failed");
             rp_begin_frame();
             rp_push_sprite(&(ame_rp_sprite){
                 .tex = rp_white_texture(), .x = 100, .y = 70, .w = 40, .h = 40,
@@ -2265,12 +2273,15 @@ ame_rp_desc d_restore = {
                                   "was identical-but-empty", ink);
         }
 
-        /* impossible caps are refused at init, not at draw time */
+        /* impossible caps are refused at init, not at draw time - and no
+           camera is installed either, because nothing is ever drawn */
         rp_shutdown();
         ame_clear_error();
         UT_ASSERTF(rp_init(&(ame_rp_desc){
                        .width = W, .height = H, .max_quads = 1024,
-                       .max_layers = 257 }) == AME_ERR_INVALID_ARGUMENT,
+                       .max_layers = 257,
+                       .depth_test = false, .blend = false,
+                       .clear = { 0, 0, 0, 0 } }) == AME_ERR_INVALID_ARGUMENT,
                    "max_layers 257 (layer is one byte of the sort key) must be "
                    "refused");
         UT_ASSERTF(strstr(ame_last_error(), "ONE BYTE") != NULL,
@@ -2279,16 +2290,22 @@ ame_rp_desc d_restore = {
 
         rp_shutdown();
         ame_clear_error();
+        /* refused at init; no camera needed, nothing is drawn */
         UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
                                           .max_quads = 1024,
+                                          .depth_test = false, .blend = false,
+                                          .clear = { 0, 0, 0, 0 },
                                           .max_passes = 1000 })
                        == AME_ERR_INVALID_ARGUMENT,
                    "max_passes 1000 must be refused");
 
         rp_shutdown();
         ame_clear_error();
+        /* refused at init; no camera needed, nothing is drawn */
         UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
                                           .max_quads = 1024,
+                                          .depth_test = false, .blend = false,
+                                          .clear = { 0, 0, 0, 0 },
                                           .max_layers = 256,
                                           .max_textures = 60000 })
                        == AME_ERR_INVALID_ARGUMENT,
@@ -2300,7 +2317,8 @@ ame_rp_desc d_restore = {
         UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
                                           .max_quads = 16384, .cam = cam3,
                                           .depth_test = true,
-                                          .blend = true }) == 0,
+                                          .blend = true,
+                                          .clear = { 0, 0, 0, 0 } }) == 0,
                    "rp_init back to defaults failed: %s", ame_last_error());
     }
 
