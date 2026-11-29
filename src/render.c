@@ -321,7 +321,12 @@ static bool pass_has_batch(int kind) {
 }
 
 typedef struct {
-    ame_rp_desc desc;
+    /* There is deliberately NO `ame_rp_desc desc;` member here. It was removed
+     * in S4 cleanup after the shrink below left it dead: 228 B of BSS with 0
+     * reads and 0 writes repo-wide, 196 of it a second ame_camera. Keeping an
+     * unused copy of the descriptor is not neutral - it is a standing
+     * invitation to read setup state at draw time, which is the habit that
+     * produced the S.live omission in the first place. */
     ame_camera cam;
     int vw, vh;
     rp_pass passes[AME_RP_PASS_MAX];
@@ -367,12 +372,22 @@ typedef struct {
     bool has_cam;
     /* ORDER-1 (S4): the LIVE set, not a copy of the setup descriptor.
      *
-     * S.desc used to be the whole ame_rp_desc (228 B), of which render.c ever
-     * reads four fields - depth_test (5x), clear (4x), gles (3x), blend (3x) -
-     * and zero reads of cam/width/height/max_quads. 196 of those 228 bytes
-     * were an ame_camera copied here AND into S.cam, two answers to "which
-     * camera is installed" that can disagree. The setup-only fields are
-     * consumed once, in rp_init, and the camera lives in S.cam alone. */
+     * S.desc used to be the whole ame_rp_desc (228 B), of which render.c only
+     * ever read four fields - depth_test (5x), clear (4x), gles (3x), blend
+     * (3x) - and zero reads of cam/width/height/max_quads. 196 of those 228
+     * bytes were an ame_camera copied here AND into S.cam, two answers to
+     * "which camera is installed" that can disagree. The setup-only fields are
+     * consumed once, in rp_init, and the camera lives in S.cam alone. The dead
+     * member itself is now gone (see the note at the head of this struct).
+     *
+     * Shrinking a struct has the SAME failure mode as a designated initializer,
+     * one level down, and S4 hit it: replacing `S.desc = *desc;` with this
+     * per-field copy assigned only .gles, so depth_test/blend/clear read zero
+     * from static state for the whole session - no depth attachment, no
+     * blending, glClearColor(0,0,0,0) in every app. Three CI jobs went red on
+     * tests/test_render.c:416. tools/tier_gate.sh part B now fails the build if
+     * any field declared here is not assigned in rp_init, because reads are not
+     * evidence of a write. */
     struct {
         bool gles, depth_test, blend;
         float clear[4];
