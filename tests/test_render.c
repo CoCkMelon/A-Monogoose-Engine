@@ -2005,6 +2005,127 @@ ame_rp_desc d_restore = {
                    "cull must be 0..2");
     }
 
+    UT_CASE("caps are the app's: settable, refused when impossible");
+    {
+        /* the defaults must be exactly the historical constants, or every app
+         * that never set a cap silently changes behaviour */
+        UT_ASSERTF(rp_caps()->passes == 8 && rp_caps()->textures == 32
+                       && rp_caps()->layers == 256,
+                   "default caps are %d/%d/%d, expected 8/32/256",
+                   rp_caps()->passes, rp_caps()->textures,
+                   rp_caps()->layers);
+
+        /* 40 passes / 64 textures / 16 layers: past ALL THREE old constants.
+         * This is the whole point - nothing is recompiled, only the
+         * descriptor changes. */
+        rp_shutdown();
+        UT_ASSERTF(rp_init(&(ame_rp_desc){
+                       .width = W, .height = H, .max_quads = 4096,
+                       .cam = cam3,
+                       .max_passes = 40, .max_textures = 64, .max_layers = 16,
+                   }) == 0,
+                   "rp_init with raised caps failed: %s", ame_last_error());
+        UT_ASSERTF(rp_caps()->passes == 40 && rp_caps()->textures == 64
+                       && rp_caps()->layers == 16,
+                   "caps not adopted: %d/%d/%d", rp_caps()->passes,
+                   rp_caps()->textures, rp_caps()->layers);
+        int more = 0;
+        while (rp_pass_create(&(ame_rp_pass_desc){
+                   .kind = AME_RP_PASS_TEXTURED }) >= 0)
+            more++;
+        UT_ASSERTF(more == 39,
+                   "%d extra passes fit, expected 39 (cap 40 minus pass 0) - "
+                   "the cap is not being enforced at the value the app asked "
+                   "for (the old compile-time cap was 8)", more);
+
+        /* and the cap is still a CAP: running out reports PASS_LIMIT */
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_PASS_LIMIT,
+                   "running out of passes must report PASS_LIMIT, got %d",
+                   ame_last_error_code());
+
+        /* The workspace is sized from the caps, so a different cap size could
+         * in principle reorder the sort. Same two sprites, same layers, both
+         * cap sets: the pixels must be identical. */
+        {
+            uint32_t h_big;
+            rp_begin_frame();
+            rp_push_sprite(&(ame_rp_sprite){
+                .tex = rp_white_texture(), .x = 100, .y = 70, .w = 40, .h = 40,
+                .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                .tint = { 1, 0, 0, 1 }, .layer = 3 });
+            rp_push_sprite(&(ame_rp_sprite){
+                .tex = rp_white_texture(), .x = 115, .y = 85, .w = 40, .h = 40,
+                .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                .tint = { 0, 0, 1, 1 }, .layer = 2 });
+            rp_end_frame();
+            h_big = hash_frame();
+
+            /* caps back to the defaults, same scene */
+            rp_shutdown();
+            UT_ASSERTF(rp_init(&(ame_rp_desc){
+                           .width = W, .height = H, .max_quads = 4096,
+                           .cam = cam3 }) == 0, "re-init failed");
+            rp_begin_frame();
+            rp_push_sprite(&(ame_rp_sprite){
+                .tex = rp_white_texture(), .x = 100, .y = 70, .w = 40, .h = 40,
+                .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                .tint = { 1, 0, 0, 1 }, .layer = 3 });
+            rp_push_sprite(&(ame_rp_sprite){
+                .tex = rp_white_texture(), .x = 115, .y = 85, .w = 40, .h = 40,
+                .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                .tint = { 0, 0, 1, 1 }, .layer = 2 });
+            rp_end_frame();
+            uint32_t h_def = hash_frame();
+            UT_ASSERTF(h_big == h_def,
+                       "the cap size changed the pixels: %08x with 40/64/16 vs "
+                       "%08x with 8/32/256", h_big, h_def);
+            /* non-vacuity: those two sprites must actually have drawn */
+            int ink = 0;
+            for (int i = 0; i < W * H; i++)
+                if (px[i * 4] > 60 || px[i * 4 + 2] > 60) ink++;
+            UT_ASSERTF(ink > 500, "only %d ink pixels - the comparison above "
+                                  "was identical-but-empty", ink);
+        }
+
+        /* impossible caps are refused at init, not at draw time */
+        rp_shutdown();
+        ame_clear_error();
+        UT_ASSERTF(rp_init(&(ame_rp_desc){
+                       .width = W, .height = H, .max_quads = 1024,
+                       .max_layers = 257 }) == AME_ERR_INVALID_ARGUMENT,
+                   "max_layers 257 (layer is one byte of the sort key) must be "
+                   "refused");
+        UT_ASSERTF(strstr(ame_last_error(), "ONE BYTE") != NULL,
+                   "the refusal must say WHY, not just that it failed: %s",
+                   ame_last_error());
+
+        rp_shutdown();
+        ame_clear_error();
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                                          .max_quads = 1024,
+                                          .max_passes = 1000 })
+                       == AME_ERR_INVALID_ARGUMENT,
+                   "max_passes 1000 must be refused");
+
+        rp_shutdown();
+        ame_clear_error();
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                                          .max_quads = 1024,
+                                          .max_layers = 256,
+                                          .max_textures = 60000 })
+                       == AME_ERR_INVALID_ARGUMENT,
+                   "a cap product that cannot fit the workspace must be "
+                   "refused before allocating");
+
+        /* back to the defaults for the rest of the session */
+        rp_shutdown();
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                                          .max_quads = 16384, .cam = cam3,
+                                          .depth_test = true,
+                                          .blend = true }) == 0,
+                   "rp_init back to defaults failed: %s", ame_last_error());
+    }
+
     rp_shutdown();
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroyContext(dpy, ctx);

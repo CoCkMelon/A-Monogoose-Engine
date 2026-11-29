@@ -260,9 +260,17 @@ static char *shader_compose(const char *src) {
 /* batch state (hot: rewritten in place every frame)                   */
 /* ------------------------------------------------------------------ */
 #define RP_MAX_QUADS_DEFAULT 16384  /* the documented default for .max_quads */
-#define RP_TEX_MAX 32
-#define RP_LAYERS 256
-#define RP_PAGES (RP_TEX_MAX) /* sort key = pass*pages*layers + tex*layers + layer */
+#define RP_PASS_MAX_DEFAULT 8
+/* 64 Mi buckets = 256 MB of sort workspace. Generous on purpose: the default
+ * 8x32x256 is 65 537 buckets, so this is ~1000x the historical need and only
+ * a nonsense cap trips it. */
+#define RP_BUCKET_CAP 67108864LL
+#define RP_TEX_MAX 32       /* the DEFAULT for .max_textures */
+#define RP_LAYERS 256       /* the DEFAULT for .max_layers, and its CEILING:
+                             * a layer is one byte of the sort key */
+/* The sort key is pass*pages*layers + tex*layers + layer, so "pages" is just
+ * tex_cap now. Kept as one name so the key formula reads as the key. */
+#define RP_PAGES(tex_cap) ((tex_cap))
 
 typedef struct {
     float pos[3];
@@ -331,10 +339,13 @@ typedef struct {
      * produced the S.live omission in the first place. */
     ame_camera cam;
     int vw, vh;
-    rp_pass passes[AME_RP_PASS_MAX];
+    rp_pass *passes;          /* heap: desc->max_passes */
+    int pass_cap_now;         /* the pass table's usable size; equal to
+                               * pass_cap, kept separate because pass 0 is
+                               * created before anything else can be */
     int pass_count;
     int cur_pass;
-    int draw_seq[AME_RP_PASS_MAX]; /* handles sorted by (order, seq) */
+    int *draw_seq;            /* heap: handles sorted by (order, seq) */
     int draw_count;
     int shadow_pass; /* -1 = none */
     int post_pass;   /* -1 = none */
@@ -366,9 +377,15 @@ typedef struct {
     float stamp_lit;
     GLuint vao, vbo, ibo;
     rp_batch batch;
-    GLuint tex[RP_TEX_MAX];
-    int tex_w[RP_TEX_MAX], tex_h[RP_TEX_MAX], tex_comps[RP_TEX_MAX];
+    /* heap, sized from desc->max_textures at init: the caps are the app's.
+     * NULL until rp_init allocates them. */
+    GLuint *tex;
+    int *tex_w, *tex_h, *tex_comps;
     int tex_count;
+    int pass_cap;             /* desc->max_passes, resolved */
+    int pages;                /* == tex_cap: the per-pass texture page count */
+    int tex_cap;              /* desc->max_textures, resolved */
+    int layer_cap;            /* desc->max_layers, resolved (<= 256) */
     int draws, quads;
     bool inited;
     bool has_cam;
@@ -627,7 +644,7 @@ static void pass_teardown(int h) {
 
 static int pass_create_inner(int kind, int order, int src, const char *vs,
                              const char *fs) {
-    if (S.pass_count >= AME_RP_PASS_MAX) {
+    if (S.pass_count >= S.pass_cap_now) {
         ame_set_error(AME_ERR_PASS_LIMIT, "maximum render passes reached");
         return -1;
     }
@@ -939,6 +956,55 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
         }
     }
 
+    /* --- the app's caps: validated here, allocated once -----------------
+     * All-zero (the historical descriptor) means the documented defaults, so
+     * an unchanged app allocates exactly what it used to and stays
+     * byte-identical. These checks sit with every other descriptor check, so a
+     * bad cap costs nothing: no GL was loaded, no shader compiled, nothing to
+     * unwind. The arithmetic that follows from them (S.pages, the table
+     * allocations) happens once GL is up, next to the batch buffers. */
+    S.pass_cap  = desc->max_passes   > 0 ? desc->max_passes   : RP_PASS_MAX_DEFAULT;
+    S.tex_cap   = desc->max_textures > 0 ? desc->max_textures : RP_TEX_MAX;
+    S.layer_cap = desc->max_layers   > 0 ? desc->max_layers   : RP_LAYERS;
+    if (S.pass_cap > AME_RP_PASS_MAX_HARD) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rp_init: max_passes %d exceeds the hard limit %d "
+                       "(pass handles are stored in one byte of the draw "
+                       "sequence)", S.pass_cap, AME_RP_PASS_MAX_HARD);
+        return ame_last_error_code();
+    }
+    if (S.layer_cap > RP_LAYERS) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rp_init: max_layers %d exceeds %d - a layer is packed "
+                       "into ONE BYTE of the sort key, and a silently merged "
+                       "layer means sprites in the wrong order with no error "
+                       "anywhere. Raising this needs a wider key.",
+                       S.layer_cap, RP_LAYERS);
+        return ame_last_error_code();
+    }
+    if (S.tex_cap > 65535) {   /* q_tex is uint16_t */
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_init: max_textures must fit in 16 bits");
+        return ame_last_error_code();
+    }
+    /* The sort workspace is passes x pages x layers uint32 buckets, and each
+     * bucket is counted for EVERY quad - so the caps multiply. Refuse the
+     * product before allocating instead of letting a plausible-looking
+     * max_layers turn a 640 KB workspace into 12 GB and an OOM at startup. */
+    {
+        long long buckets = (long long)S.pass_cap * S.tex_cap * S.layer_cap;
+        if (buckets > RP_BUCKET_CAP) {
+            ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                           "rp_init: max_passes %d x max_textures %d x "
+                           "max_layers %d = %lld sort buckets exceeds the "
+                           "budget of %lld (the workspace is 4 bytes per "
+                           "bucket, and it is reset per frame)", S.pass_cap,
+                           S.tex_cap, S.layer_cap, buckets,
+                           (long long)RP_BUCKET_CAP);
+            return ame_last_error_code();
+        }
+    }
+
     if (!load_gl()) {
         if (ame_last_error_code() == AME_ERR_OK)
             ame_set_error(AME_ERR_GL_LOADER, "GL entry points are unavailable");
@@ -984,6 +1050,21 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     S.shadow_pass = -1;
     S.post_pass = -1;
 
+    S.pages = S.tex_cap;
+    S.pass_cap_now = S.pass_cap;
+    S.passes = calloc((size_t)S.pass_cap, sizeof *S.passes);
+    S.draw_seq = calloc((size_t)S.pass_cap, sizeof *S.draw_seq);
+    S.tex = calloc((size_t)S.tex_cap, sizeof *S.tex);
+    S.tex_w = calloc((size_t)S.tex_cap, sizeof *S.tex_w);
+    S.tex_h = calloc((size_t)S.tex_cap, sizeof *S.tex_h);
+    S.tex_comps = calloc((size_t)S.tex_cap, sizeof *S.tex_comps);
+    if (!S.passes || !S.draw_seq || !S.tex || !S.tex_w || !S.tex_h
+        || !S.tex_comps) {
+        ame_set_error(AME_ERR_OUT_OF_MEMORY,
+                      "rp_init: could not allocate the pass/texture tables");
+        return ame_last_error_code();
+    }
+
     /* pass 0: the default branchless textured pass (the UI pass) */
     if (pass_create_inner(AME_RP_PASS_TEXTURED, AME_RP_ORDER_DEFAULT, 0,
                           NULL, NULL) != 0) {
@@ -1001,7 +1082,7 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     S.batch.q_layer = malloc(sizeof(uint8_t) * (size_t)S.batch.quad_cap);
     S.batch.q_key = malloc(sizeof(uint32_t) * (size_t)S.batch.quad_cap);
     S.batch.q_order = malloc(sizeof(uint32_t) * (size_t)S.batch.quad_cap);
-    S.batch.bucket_count = AME_RP_PASS_MAX * RP_PAGES * RP_LAYERS + 1;
+    S.batch.bucket_count = S.pass_cap * S.pages * S.layer_cap + 1;
     S.batch.counts = malloc(sizeof(uint32_t) * (size_t)S.batch.bucket_count);
     S.batch.starts = malloc(sizeof(uint32_t) * (size_t)S.batch.bucket_count);
     S.batch.touched = malloc(sizeof(uint32_t) * (size_t)S.batch.bucket_count);
@@ -1114,6 +1195,14 @@ void rp_shutdown(void) {
     if (S.post_vbo) glDeleteBuffers(1, &S.post_vbo);
     if (S.post_vao) glDeleteVertexArrays(1, &S.post_vao);
     rp_free_batch();
+    /* the app-sized tables (rp_init allocates, rp_shutdown releases; a
+     * rp_shutdown without a matching init frees NULL, which is fine) */
+    free(S.passes);     S.passes = NULL;
+    free(S.draw_seq);   S.draw_seq = NULL;
+    free(S.tex);        S.tex = NULL;
+    free(S.tex_w);      S.tex_w = NULL;
+    free(S.tex_h);      S.tex_h = NULL;
+    free(S.tex_comps);  S.tex_comps = NULL;
     memset(&S, 0, sizeof S);
     g_loader_consumed = false; /* a new loader may be installed for the next
                                 * init: this is the supported restart path */
@@ -1193,7 +1282,7 @@ int rp_load_texture(const uint8_t *pixels, int w, int h, int comps,
                        "texture has unsupported component count %d", comps);
         return -1;
     }
-    if (S.tex_count >= RP_TEX_MAX) {
+    if (S.tex_count >= S.tex_cap) {
         ame_set_error(AME_ERR_TEXTURE_LIMIT, "maximum texture registry size reached");
         return -1;
     }
@@ -1374,8 +1463,8 @@ static bool push_quad_common(int tex,
     S.batch.q_pass[q] = (uint8_t)S.cur_pass;
     S.batch.q_tex[q] = (uint16_t)tex;
     S.batch.q_layer[q] = layer_clamp(layer);
-    S.batch.q_key[q] = (uint32_t)S.cur_pass * (RP_PAGES * RP_LAYERS)
-                     + (uint32_t)tex * RP_LAYERS + S.batch.q_layer[q];
+    S.batch.q_key[q] = (uint32_t)S.cur_pass * (S.pages * S.layer_cap)
+                     + (uint32_t)tex * S.layer_cap + S.batch.q_layer[q];
     return true;
 }
 
@@ -1904,8 +1993,8 @@ int rp_push_mesh(const ame_rp_mesh *m) {
     uint8_t mcb = col_byte(m->tint[2]), mca = col_byte(m->tint[3]);
     uint8_t mlayer = layer_clamp(m->layer);
     int pass = S.cur_pass;
-    uint32_t mkey = (uint32_t)pass * (RP_PAGES * RP_LAYERS)
-                  + (uint32_t)tex * RP_LAYERS + mlayer;
+    uint32_t mkey = (uint32_t)pass * (S.pages * S.layer_cap)
+                  + (uint32_t)tex * S.layer_cap + mlayer;
     int tris = 0;
     for (int i = 0; i + 2 < m->idx_count; i += 3) {
         if (S.batch.quad_count >= S.batch.quad_cap) {
@@ -2034,6 +2123,17 @@ bool rp_read_pixels(uint8_t *rgba_out, int w, int h) {
         }
     }
     return true;
+}
+
+/* the caps this session actually runs with (resolved once, in rp_init).
+ * Read-only: an app that wants different numbers passes them in the
+ * descriptor and inits again. */
+const ame_rp_caps *rp_caps(void) {
+    static ame_rp_caps c;
+    c.passes = S.pass_cap;
+    c.textures = S.tex_cap;
+    c.layers = S.layer_cap;
+    return &c;
 }
 
 int rp_draw_calls_last_frame(void) { return S.draws; }
