@@ -1,26 +1,33 @@
-/* text_pad - a small multi-line text editor on the ame-next public API.
+/* text_pad - a multi-line text editor on the ame-next public API.
  *
- * Uses only text.h (baked FreeType atlas + pure-CPU layout), render.h,
- * camera.h, input.h, fs.h, app.h. No platform types appear in this file.
+ * Uses only text.h (baked FreeType atlas + pure-CPU layout), render.h
+ * (two-pass batch: document pass + UI chrome pass), camera.h, input.h,
+ * fs.h, app.h. No platform types appear in this file.
  *
  * Threads: editing state lives on the fixed-step (logic) thread. The render
  * thread draws from a seqlock snapshot and lays out its own copy of the text,
- * so no pointer is shared. Layout is pure CPU, so caret, selection rectangles
- * and mouse hit-tests use the exact glyph positions the batch draws.
+ * so no pointer is shared. Viewport dimensions cross from main -> logic via
+ * atomics only (strict single-writer ownership). Layout is pure CPU, so caret,
+ * selection rectangles and mouse hit-tests use the exact glyph positions the
+ * batch draws.
  *
  * The engine has no text-input event, so typing maps raw key ids to ASCII.
  *
  *   type, Enter (keeps indent), Backspace, Delete
  *   Tab: 4 spaces; over a multi-line selection (or with Shift) indents or
  *   unindents the selected lines. Shift+Tab unindents.
- *   arrows, Home, End, PgUp, PgDn      move; with Shift they extend the selection
+ *   arrows, Home, End, PgUp, PgDn      move; with Shift they extend selection
  *   Ctrl+Left / Ctrl+Right             move by word; Shift extends
  *   Ctrl+Backspace / Ctrl+Delete       delete word backward / forward
  *   Ctrl+Home / Ctrl+End               start / end of document
  *   Ctrl+A select all   Ctrl+C / X / V copy, cut, paste (in-app clipboard)
- *   Ctrl+Z undo         Ctrl+S save
- *   mouse: click places the caret, drag selects, wheel scrolls
- *   ESC quits; with unsaved changes the first ESC only warns
+ *   Ctrl+Z undo         Ctrl+Y / Ctrl+Shift+Z redo
+ *   Ctrl+D duplicate line or selection
+ *   Ctrl+F find bar (Enter/F3 next, Shift+Enter/Shift+F3 prev, ESC closes)
+ *   Ctrl+S save         F2 toggle pixel / smooth font face
+ *   mouse: click places caret, double-click selects word, triple-click
+ *          selects line, drag selects, wheel scrolls
+ *   ESC closes find bar, or quits (with unsaved changes first ESC only warns)
  *
  * File: $AME_PAD_FILE or "pad.txt". Read from the working directory, else the
  * pref dir. Saved under the pref dir (ame_fs write rule).
@@ -40,6 +47,7 @@
 #include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,13 +58,17 @@
 #define MAX_LINES 512
 #define LINE_MAX_BYTES 400 /* below AME_TXT_MAX_GLYPHS: no line is truncated */
 #define UNDO_DEPTH 32
+#define HIST_CAP (UNDO_DEPTH + 1)
+#define FIND_CAP 128
 #define PAD 24.0f
-#define GUTTER 64.0f         /* line-number column width */
+#define GUTTER 64.0f          /* line-number column width */
 #define TEXT_X (PAD + GUTTER) /* x where text starts */
-#define STATUS_H 32.0f
+#define SCROLLBAR_W 12.0f     /* right-edge vertical scrollbar strip */
 #define TAB_SPACES 4
 #define REPEAT_DELAY 400 /* fixed steps (1 ms each) before auto-repeat */
 #define REPEAT_RATE 35   /* fixed steps between repeats */
+#define DBLCLICK_STEPS 350
+#define DBLCLICK_PX 8.0f
 #define WHEEL_LINES 3.0f
 #define BLINK_PERIOD 1.0 /* seconds for a full caret on/off cycle */
 
@@ -73,12 +85,20 @@ typedef struct {
     int caret;
     int sel_start, sel_end; /* equal = no selection */
     int scroll;             /* first visible line */
+    float scroll_x;         /* horizontal pixel scroll, snapped */
+    int face;               /* AME_FONT_PIXEL or AME_FONT_SMOOTH */
+    bool find_open;
+    int find_match_count;
+    int find_match_idx;     /* 1-based active match, 0 = none */
+    char find_query[FIND_CAP];
     char status[320];
 } pad_snap_t;
 AME_SNAP_DEFINE(pad_snap_t)
 
 static ame_camera CAM;
 static ame_cam_desc CAM_desc;
+static int g_chrome_pass = -1;
+static bool g_hires_ok;
 static pad_snap_t_snap SNAP;
 static _Atomic int g_view_w = VIEW_W;
 static _Atomic int g_view_h = VIEW_H;
@@ -89,14 +109,26 @@ typedef struct {
     int line_of[MAX_LINES]; /* flat BYTE index of each line start */
     int line_count;
     float line_h;
+    int face;
 } pad_geom;
 
-static int g_face = AME_FONT_PIXEL;
+static float bar_height_for(float lh) {
+    return ceilf(lh) + 8.0f;
+}
+
+static int visible_lines_for(float vh, float lh, bool find_bar_open) {
+    float bh = bar_height_for(lh);
+    float reserved = find_bar_open ? 2.0f * bh : bh;
+    float avail = vh - reserved - PAD - 0.5f * PAD;
+    int n = (int)(avail / lh);
+    return n < 1 ? 1 : n;
+}
 
 /* Each line is laid out alone. The buffer is terminated in place at each
  * newline and then restored, so the layout never runs into the next line. */
-static void geom_rebuild(pad_geom *g, char *text, int len) {
-    g->line_h = text_line_h(g_face);
+static void geom_rebuild(pad_geom *g, char *text, int len, int face) {
+    g->face = face;
+    g->line_h = text_line_h(face);
     g->line_count = 0;
     int start = 0;
     for (int i = 0; i <= len && g->line_count < MAX_LINES; i++) {
@@ -105,7 +137,7 @@ static void geom_rebuild(pad_geom *g, char *text, int len) {
             text[i] = '\0';
             g->line_of[g->line_count] = start;
             text_layout_plain(text + start, 0.0f, AME_TEXT_ALIGN_L, 1.0f,
-                              g_face, &g->lay[g->line_count]);
+                              face, &g->lay[g->line_count]);
             text[i] = saved;
             g->line_count++;
             start = i + 1;
@@ -143,17 +175,22 @@ static int byte_at(const pad_geom *g, int line, int col, int len) {
     return (line + 1 < g->line_count) ? g->line_of[line + 1] - 1 : len;
 }
 
+/* byte index on a known line -> x relative to TEXT_X */
+static float line_byte_to_rel_x(const pad_geom *g, int line, int idx) {
+    int col = glyph_col(g, line, idx);
+    const ame_text_layout *lay = &g->lay[line];
+    return col < lay->count ? lay->el[col].x : lay->w;
+}
+
 /* byte index -> pen position, in the same px_y_down space the batch uses.
- * y is absolute (the caller subtracts the scroll). */
+ * x and y are absolute document coordinates (caller subtracts scroll_x/scroll). */
 static void index_to_px(const pad_geom *g, int idx, float *x, float *y) {
     int l = line_of_byte(g, idx);
-    int col = glyph_col(g, l, idx);
-    const ame_text_layout *lay = &g->lay[l];
-    *x = TEXT_X + (col < lay->count ? lay->el[col].x : lay->w);
+    *x = TEXT_X + line_byte_to_rel_x(g, l, idx);
     *y = PAD + (float)l * g->line_h;
 }
 
-/* window px -> byte index (y absolute, same space as index_to_px) */
+/* document px -> byte index (mx, my include scroll_x and vertical scroll) */
 static int mouse_to_index(const pad_geom *g, float mx, float my, int len) {
     int l = (int)((my - PAD) / g->line_h);
     if (l < 0)
@@ -176,6 +213,21 @@ static int mouse_to_index(const pad_geom *g, float mx, float my, int len) {
     return byte_at(g, l, col, len);
 }
 
+static char ascii_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+static bool match_ci(const char *hay, int hay_len, int pos,
+                     const char *needle, int nlen) {
+    if (nlen <= 0 || pos < 0 || pos + nlen > hay_len)
+        return false;
+    for (int i = 0; i < nlen; i++) {
+        if (ascii_lower(hay[pos + i]) != ascii_lower(needle[i]))
+            return false;
+    }
+    return true;
+}
+
 /* --- logic-side editor state (logic thread only) --------------------------- */
 enum { K_NONE, K_TYPE, K_DEL, K_EDIT };
 
@@ -183,11 +235,19 @@ static char buf[BUF_CAP];
 static int buf_len, caret, anchor;
 static int goal_col = -1; /* sticky column for Up/Down, -1 = unset */
 static int scroll;
+static float scroll_x;
+static int logic_face = AME_FONT_PIXEL;
+static int logic_view_w = VIEW_W;
+static int logic_view_h = VIEW_H;
 static bool dirty = true;
 static bool modified;
 static bool quit_armed;
 static int last_kind;
 static uint32_t pub_rev;
+static uint64_t step_count;
+static uint64_t last_click_step;
+static float last_click_x, last_click_y;
+static int click_streak;
 static pad_geom logic_geom;
 static char file_name[256];
 static char msg[160];
@@ -196,15 +256,40 @@ static bool prev_left;
 static float wheel_acc;
 static char clip[BUF_CAP];
 static int clip_len;
-static char scratch_a[BUF_CAP]; /* indent_lines work space */
+static char scratch_a[BUF_CAP]; /* indent_lines and load_file work space */
 static char scratch_b[BUF_CAP];
 
+/* find bar state (logic thread only) */
+static bool find_open;
+static char find_query[FIND_CAP];
+static int find_len;
+static int find_match_count;
+static int find_match_idx;
+
+/* unified fixed-capacity undo/redo timeline */
 typedef struct {
     char text[BUF_CAP];
     int len, caret, anchor;
+    uint64_t epoch;
 } undo_rec;
-static undo_rec undo[UNDO_DEPTH];
-static int undo_n;
+static undo_rec hist[HIST_CAP];
+static int hist_pos;
+static int hist_len = 1;
+static uint64_t next_epoch = 1;
+static uint64_t saved_epoch;
+
+static void hist_reset(void) {
+    memcpy(hist[0].text, buf, (size_t)buf_len);
+    hist[0].len = buf_len;
+    hist[0].caret = caret;
+    hist[0].anchor = anchor;
+    hist[0].epoch = next_epoch++;
+    hist_pos = 0;
+    hist_len = 1;
+    saved_epoch = hist[0].epoch;
+    modified = false;
+    last_kind = K_NONE;
+}
 
 static void set_msg(const char *s) {
     snprintf(msg, sizeof msg, "%s", s);
@@ -215,8 +300,27 @@ static int sel_lo(void) { return anchor < caret ? anchor : caret; }
 static int sel_hi(void) { return anchor < caret ? caret : anchor; }
 static bool is_cont(char c) { return ((unsigned char)c & 0xC0) == 0x80; }
 static bool is_word(char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-           (c >= '0' && c <= '9') || c == '_';
+    unsigned char u = (unsigned char)c;
+    return (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') ||
+           (u >= '0' && u <= '9') || u == '_' || u >= 0x80;
+}
+
+static int prev_cp(int p) {
+    if (p <= 0)
+        return 0;
+    p--;
+    while (p > 0 && is_cont(buf[p]))
+        p--;
+    return p;
+}
+
+static int next_cp(int p) {
+    if (p >= buf_len)
+        return buf_len;
+    p++;
+    while (p < buf_len && is_cont(buf[p]))
+        p++;
+    return p;
 }
 
 static int line_start_of(int idx) {
@@ -231,25 +335,35 @@ static int line_end_of(int idx) {
 }
 
 static int word_left(int p) {
-    while (p > 0 && !is_word(buf[p - 1]))
-        p--;
-    while (p > 0 && is_word(buf[p - 1]))
-        p--;
+    while (p > 0) {
+        int np = prev_cp(p);
+        if (is_word(buf[np]))
+            break;
+        p = np;
+    }
+    while (p > 0) {
+        int np = prev_cp(p);
+        if (!is_word(buf[np]))
+            break;
+        p = np;
+    }
     return p;
 }
 static int word_right(int p) {
     while (p < buf_len && !is_word(buf[p]))
-        p++;
+        p = next_cp(p);
     while (p < buf_len && is_word(buf[p]))
-        p++;
+        p = next_cp(p);
     return p;
 }
 
 static int visible_lines(void) {
-    float h = (float)atomic_load(&g_view_h);
-    float avail = h - STATUS_H - PAD - 0.5f * PAD;
-    int n = (int)(avail / logic_geom.line_h);
-    return n < 1 ? 1 : n;
+    return visible_lines_for((float)logic_view_h, logic_geom.line_h, find_open);
+}
+
+static float visible_text_w(void) {
+    float w = (float)logic_view_w - TEXT_X - SCROLLBAR_W - 12.0f;
+    return w < 40.0f ? 40.0f : w;
 }
 
 static void clamp_scroll(void) {
@@ -260,6 +374,8 @@ static void clamp_scroll(void) {
         scroll = maxs;
     if (scroll < 0)
         scroll = 0;
+    if (scroll_x < 0.0f)
+        scroll_x = 0.0f;
 }
 
 static void reveal_caret(void) {
@@ -269,20 +385,49 @@ static void reveal_caret(void) {
         scroll = l;
     if (l >= scroll + vis)
         scroll = l - vis + 1;
+
+    float cx = line_byte_to_rel_x(&logic_geom, l, caret);
+    float vw = visible_text_w();
+    float margin = 32.0f;
+    if (cx < scroll_x)
+        scroll_x = cx > margin ? cx - margin : 0.0f;
+    else if (cx > scroll_x + vw)
+        scroll_x = cx - vw + margin;
+    if (scroll_x < 0.0f)
+        scroll_x = 0.0f;
+    scroll_x = floorf(scroll_x + 0.5f);
     clamp_scroll();
 }
 
-/* the text changed: relayout, mark modified, drop the quit warning */
-static void edited(void) {
-    modified = true;
+static void find_recount(int active_start) {
+    find_match_count = 0;
+    find_match_idx = 0;
+    if (find_len <= 0)
+        return;
+    for (int i = 0; i + find_len <= buf_len;) {
+        if (match_ci(buf, buf_len, i, find_query, find_len)) {
+            find_match_count++;
+            if (i == active_start)
+                find_match_idx = find_match_count;
+            i += find_len;
+        } else {
+            i++;
+        }
+    }
+}
+
+/* After a text mutation, update geometry, find matches, and dirty state. */
+static void finish_change(void) {
     quit_armed = false;
     msg[0] = '\0';
-    geom_rebuild(&logic_geom, buf, buf_len);
+    geom_rebuild(&logic_geom, buf, buf_len, logic_face);
+    if (find_open)
+        find_recount(has_sel() ? sel_lo() : -1);
     reveal_caret();
     dirty = true;
 }
 
-/* only the caret or selection moved */
+/* Only the caret or selection moved. */
 static void moved(void) {
     reveal_caret();
     dirty = true;
@@ -306,18 +451,7 @@ static void horizontal(int dir, bool extend) {
         move_to(dir < 0 ? sel_lo() : sel_hi(), false);
         return;
     }
-    int p = caret;
-    if (dir < 0) {
-        if (p > 0)
-            p--;
-        while (p > 0 && is_cont(buf[p]))
-            p--;
-    } else {
-        if (p < buf_len)
-            p++;
-        while (p < buf_len && is_cont(buf[p]))
-            p++;
-    }
+    int p = dir < 0 ? prev_cp(caret) : next_cp(caret);
     move_to(p, extend);
 }
 
@@ -339,30 +473,37 @@ static void move_vertical(int dir, bool extend) {
     goal_col = keep;
 }
 
-/* --- undo ------------------------------------------------------------------ */
+/* --- undo / redo ----------------------------------------------------------- */
 /* Typing and repeated backspace group into one undo step each. */
-static void undo_push(int kind) {
+static void undo_prepare(int kind) {
+    if (hist_len > hist_pos + 1)
+        hist_len = hist_pos + 1; /* new edit discards redo branch */
     if (kind == last_kind && (kind == K_TYPE || kind == K_DEL))
         return;
-    if (undo_n == UNDO_DEPTH) {
-        memmove(&undo[0], &undo[1], (UNDO_DEPTH - 1) * sizeof undo[0]);
-        undo_n--;
+    hist[hist_pos].caret = caret;
+    hist[hist_pos].anchor = anchor;
+    if (hist_pos + 1 == HIST_CAP) {
+        memmove(&hist[0], &hist[1], (HIST_CAP - 1) * sizeof hist[0]);
+        hist_pos--;
     }
-    undo_rec *r = &undo[undo_n++];
+    hist_pos++;
+    hist_len = hist_pos + 1;
+    last_kind = kind;
+}
+
+static void undo_commit(void) {
+    undo_rec *r = &hist[hist_pos];
     memcpy(r->text, buf, (size_t)buf_len);
     r->len = buf_len;
     r->caret = caret;
     r->anchor = anchor;
-    last_kind = kind;
+    r->epoch = next_epoch++;
+    modified = (r->epoch != saved_epoch);
+    finish_change();
 }
 
-static void undo_pop(void) {
-    if (undo_n == 0) {
-        set_msg("nothing to undo");
-        dirty = true;
-        return;
-    }
-    undo_rec *r = &undo[--undo_n];
+static void restore_hist(int pos) {
+    undo_rec *r = &hist[pos];
     memcpy(buf, r->text, (size_t)r->len);
     buf_len = r->len;
     buf[buf_len] = '\0';
@@ -370,7 +511,28 @@ static void undo_pop(void) {
     anchor = r->anchor;
     last_kind = K_NONE;
     goal_col = -1;
-    edited();
+    modified = (r->epoch != saved_epoch);
+    finish_change();
+}
+
+static void undo_pop(void) {
+    if (hist_pos == 0) {
+        set_msg("nothing to undo");
+        dirty = true;
+        return;
+    }
+    hist_pos--;
+    restore_hist(hist_pos);
+}
+
+static void redo_pop(void) {
+    if (hist_pos + 1 >= hist_len) {
+        set_msg("nothing to redo");
+        dirty = true;
+        return;
+    }
+    hist_pos++;
+    restore_hist(hist_pos);
 }
 
 /* --- editing --------------------------------------------------------------- */
@@ -414,7 +576,7 @@ static void insert_text(const char *s, int n, int kind) {
     int lo = sel_lo(), hi = sel_hi();
     if (!can_replace(lo, hi, s, n))
         return;
-    undo_push(kind);
+    undo_prepare(kind);
     if (lo != hi)
         delete_range(lo, hi);
     memmove(buf + caret + n, buf + caret, (size_t)(buf_len - caret));
@@ -423,7 +585,7 @@ static void insert_text(const char *s, int n, int kind) {
     caret += n;
     anchor = caret;
     buf[buf_len] = '\0';
-    edited();
+    undo_commit();
 }
 
 /* delete the selection, or one character / one word in the given direction */
@@ -431,9 +593,9 @@ static void delete_op(bool forward, bool word) {
     if (has_sel()) {
         if (!can_replace(sel_lo(), sel_hi(), "", 0))
             return;
-        undo_push(K_EDIT);
+        undo_prepare(K_EDIT);
         delete_range(sel_lo(), sel_hi());
-        edited();
+        undo_commit();
         return;
     }
     int lo = caret, hi = caret;
@@ -445,29 +607,28 @@ static void delete_op(bool forward, bool word) {
     } else if (forward) {
         if (caret >= buf_len)
             return;
-        hi = caret + 1;
-        while (hi < buf_len && is_cont(buf[hi]))
-            hi++;
+        hi = next_cp(caret);
     } else {
         if (caret == 0)
             return;
-        lo = caret - 1;
-        while (lo > 0 && is_cont(buf[lo]))
-            lo--;
+        lo = prev_cp(caret);
     }
     if (lo == hi || !can_replace(lo, hi, "", 0))
         return;
-    undo_push(word ? K_EDIT : (forward ? K_EDIT : K_DEL));
+    undo_prepare(word ? K_EDIT : (forward ? K_EDIT : K_DEL));
     delete_range(lo, hi);
-    edited();
+    undo_commit();
 }
 
 /* Tab / Shift+Tab over whole lines: add or remove up to TAB_SPACES leading
  * spaces on every line the selection touches. The lines stay selected. */
 static void indent_lines(bool dedent) {
     int lo = sel_lo(), hi = sel_hi();
+    /* If a selection ends cleanly at col 0 of a subsequent line, don't touch
+     * that trailing line. */
+    int eff_hi = (hi > lo && hi == line_start_of(hi)) ? hi - 1 : hi;
     int ls = line_start_of(lo);
-    int le = line_end_of(hi);
+    int le = line_end_of(eff_hi);
     int n = 0; /* bytes written to scratch_a */
     int i = ls;
     for (;;) {
@@ -498,14 +659,16 @@ static void indent_lines(bool dedent) {
         scratch_a[n++] = '\n';
         i = e + 1;
     }
+    int delta = n - (le - ls);
+    if (delta == 0)
+        return; /* nothing changed (e.g. Shift+Tab on unindented lines) */
     int new_len = ls + n + (buf_len - le);
     if (new_len >= BUF_CAP - 1) {
         set_msg("buffer is full");
         dirty = true;
         return;
     }
-    int delta = n - (le - ls);
-    undo_push(K_EDIT);
+    undo_prepare(K_EDIT);
     memcpy(scratch_b, buf, (size_t)ls);
     memcpy(scratch_b + ls, scratch_a, (size_t)n);
     memcpy(scratch_b + ls + n, buf + le, (size_t)(buf_len - le));
@@ -519,9 +682,11 @@ static void indent_lines(bool dedent) {
         caret = fwd ? c : a;
     } else {
         caret += delta;
+        if (caret < ls)
+            caret = ls;
         anchor = caret;
     }
-    edited();
+    undo_commit();
 }
 
 static void newline(void) {
@@ -533,6 +698,42 @@ static void newline(void) {
     for (int i = ls; i < caret && buf[i] == ' ' && n < LINE_MAX_BYTES; i++)
         tmp[n++] = ' ';
     insert_text(tmp, n, K_TYPE);
+}
+
+static void duplicate_op(void) {
+    if (has_sel()) {
+        int lo = sel_lo(), hi = sel_hi();
+        int n = hi - lo;
+        if (!can_replace(hi, hi, buf + lo, n))
+            return;
+        memcpy(scratch_a, buf + lo, (size_t)n);
+        undo_prepare(K_EDIT);
+        memmove(buf + hi + n, buf + hi, (size_t)(buf_len - hi));
+        memcpy(buf + hi, scratch_a, (size_t)n);
+        buf_len += n;
+        buf[buf_len] = '\0';
+        anchor = hi;
+        caret = hi + n;
+        undo_commit();
+        return;
+    }
+    int ls = line_start_of(caret);
+    int le = line_end_of(caret);
+    int col_off = caret - ls;
+    int line_n = le - ls;
+    scratch_a[0] = '\n';
+    memcpy(scratch_a + 1, buf + ls, (size_t)line_n);
+    int n = line_n + 1;
+    if (!can_replace(le, le, scratch_a, n))
+        return;
+    undo_prepare(K_EDIT);
+    memmove(buf + le + n, buf + le, (size_t)(buf_len - le));
+    memcpy(buf + le, scratch_a, (size_t)n);
+    buf_len += n;
+    buf[buf_len] = '\0';
+    caret = le + 1 + col_off;
+    anchor = caret;
+    undo_commit();
 }
 
 static void copy_sel(void) {
@@ -550,14 +751,160 @@ static void cut_sel(void) {
     if (!can_replace(sel_lo(), sel_hi(), "", 0))
         return;
     copy_sel();
-    undo_push(K_EDIT);
+    undo_prepare(K_EDIT);
     delete_range(sel_lo(), sel_hi());
-    edited();
+    undo_commit();
 }
 
 static void paste(void) {
     if (clip_len > 0)
         insert_text(clip, clip_len, K_EDIT);
+}
+
+/* --- find bar -------------------------------------------------------------- */
+/* Jump to the next (dir > 0) or previous (dir < 0) match starting from `from`,
+ * wrapping around the buffer. */
+static bool find_jump(int dir, int from) {
+    if (find_len <= 0 || buf_len < find_len) {
+        find_match_count = 0;
+        find_match_idx = 0;
+        dirty = true;
+        return false;
+    }
+    int found = -1;
+    if (dir >= 0) {
+        if (from < 0)
+            from = 0;
+        for (int i = from; i + find_len <= buf_len; i++) {
+            if (match_ci(buf, buf_len, i, find_query, find_len)) {
+                found = i;
+                break;
+            }
+        }
+        if (found < 0) {
+            for (int i = 0; i < from && i + find_len <= buf_len; i++) {
+                if (match_ci(buf, buf_len, i, find_query, find_len)) {
+                    found = i;
+                    break;
+                }
+            }
+        }
+    } else {
+        int start = from;
+        if (start > buf_len - find_len)
+            start = buf_len - find_len;
+        for (int i = start; i >= 0; i--) {
+            if (match_ci(buf, buf_len, i, find_query, find_len)) {
+                found = i;
+                break;
+            }
+        }
+        if (found < 0) {
+            for (int i = buf_len - find_len; i > start && i >= 0; i--) {
+                if (match_ci(buf, buf_len, i, find_query, find_len)) {
+                    found = i;
+                    break;
+                }
+            }
+        }
+    }
+    if (found >= 0) {
+        anchor = found;
+        caret = found + find_len;
+        goal_col = -1;
+        last_kind = K_NONE;
+        find_recount(found);
+        reveal_caret();
+        dirty = true;
+        return true;
+    }
+    find_match_count = 0;
+    find_match_idx = 0;
+    dirty = true;
+    return false;
+}
+
+static void open_find(void) {
+    find_open = true;
+    if (has_sel()) {
+        int lo = sel_lo(), hi = sel_hi();
+        int n = hi - lo;
+        bool single_line = true;
+        for (int i = lo; i < hi; i++) {
+            if (buf[i] == '\n') {
+                single_line = false;
+                break;
+            }
+        }
+        if (single_line && n > 0 && n < FIND_CAP - 1) {
+            memcpy(find_query, buf + lo, (size_t)n);
+            find_len = n;
+            find_query[find_len] = '\0';
+        }
+    }
+    if (find_len > 0)
+        find_jump(1, has_sel() ? sel_lo() : caret);
+    else
+        find_recount(-1);
+    clamp_scroll();
+    dirty = true;
+}
+
+static void close_find(void) {
+    if (!find_open)
+        return;
+    find_open = false;
+    clamp_scroll();
+    dirty = true;
+}
+
+static void toggle_face(void) {
+    if (!g_hires_ok) {
+        set_msg("smooth font unavailable");
+        dirty = true;
+        return;
+    }
+    logic_face = (logic_face == AME_FONT_PIXEL) ? AME_FONT_SMOOTH : AME_FONT_PIXEL;
+    geom_rebuild(&logic_geom, buf, buf_len, logic_face);
+    reveal_caret();
+    set_msg(logic_face == AME_FONT_SMOOTH ? "font: smooth" : "font: pixel");
+    dirty = true;
+}
+
+/* --- word/line click selection --------------------------------------------- */
+static void select_word_at(int idx) {
+    if (buf_len == 0) {
+        move_to(0, false);
+        return;
+    }
+    int p = idx < buf_len ? idx : prev_cp(buf_len);
+    if (is_word(buf[p])) {
+        int lo = p, hi = next_cp(p);
+        while (lo > 0 && is_word(buf[prev_cp(lo)]))
+            lo = prev_cp(lo);
+        while (hi < buf_len && is_word(buf[hi]))
+            hi = next_cp(hi);
+        anchor = lo;
+        move_to(hi, true);
+    } else if (buf[p] == ' ') {
+        int lo = p, hi = p + 1;
+        while (lo > 0 && buf[lo - 1] == ' ')
+            lo--;
+        while (hi < buf_len && buf[hi] == ' ')
+            hi++;
+        anchor = lo;
+        move_to(hi, true);
+    } else {
+        anchor = p;
+        move_to(next_cp(p), true);
+    }
+}
+
+static void select_line_at(int idx) {
+    int ls = line_start_of(idx);
+    int le = line_end_of(idx);
+    anchor = ls;
+    move_to(le, true);
 }
 
 /* --- file I/O -------------------------------------------------------------- */
@@ -568,6 +915,7 @@ static bool load_file(void) {
     FILE *f = ame_fs_fopen(file_name, "rb");
     if (!f) {
         if (errno == ENOENT) {
+            hist_reset();
             set_msg("new file");
             return true;
         }
@@ -591,14 +939,18 @@ static bool load_file(void) {
     if (fclose(f) != 0)
         ok = false;
     if (!ok) {
-        fprintf(stderr, "text_pad: cannot open %s: read error or file exceeds editor limits / contains NUL\n", file_name);
+        fprintf(stderr,
+                "text_pad: cannot open %s: read error or file exceeds editor limits / contains NUL\n",
+                file_name);
         return false;
     }
     memcpy(buf, scratch_a, (size_t)n);
     buf[n] = '\0';
     buf_len = n;
     caret = anchor = 0;
-    modified = false;
+    scroll = 0;
+    scroll_x = 0.0f;
+    hist_reset();
     set_msg("opened");
     return true;
 }
@@ -617,12 +969,14 @@ static void save_file(void) {
         dirty = true;
         return;
     }
+    saved_epoch = hist[hist_pos].epoch;
     modified = false;
     quit_armed = false;
+    last_kind = K_NONE; /* next edit starts a fresh undo step */
     char path[480];
     const char *p = ame_fs_write_path(file_name, path, sizeof path);
     LOGD("text_pad: saved %s (%d bytes)", p ? p : file_name, buf_len);
-    snprintf(msg, sizeof msg, "saved to %.150s", p ? p : file_name);
+    snprintf(msg, sizeof msg, "saved to %.148s", p ? p : file_name);
     dirty = true;
 }
 
@@ -636,11 +990,25 @@ static void publish(void) {
     pub.sel_start = has_sel() ? sel_lo() : caret;
     pub.sel_end = has_sel() ? sel_hi() : caret;
     pub.scroll = scroll;
+    pub.scroll_x = scroll_x;
+    pub.face = logic_face;
+    pub.find_open = find_open;
+    pub.find_match_count = find_match_count;
+    pub.find_match_idx = find_match_idx;
+    memcpy(pub.find_query, find_query, (size_t)find_len + 1);
+
     int l = line_of_byte(&logic_geom, caret);
     int col = glyph_col(&logic_geom, l, caret);
-    snprintf(pub.status, sizeof pub.status, "%.120s%s   Ln %d, Col %d%s%.150s",
-             file_name, modified ? " *" : "", l + 1, col + 1,
-             msg[0] ? "   " : "", msg);
+    char sel_buf[32];
+    if (has_sel())
+        snprintf(sel_buf, sizeof sel_buf, "   Sel %d", sel_hi() - sel_lo());
+    else
+        sel_buf[0] = '\0';
+    snprintf(pub.status, sizeof pub.status,
+             "%.96s%s   Ln %d/%d, Col %d%s%s%.130s",
+             file_name, modified ? " *" : "",
+             l + 1, logic_geom.line_count, col + 1,
+             sel_buf, msg[0] ? "   " : "", msg);
     pad_snap_t_publish(&SNAP, &pub);
     dirty = false;
 }
@@ -670,7 +1038,82 @@ static char map_key(int k, bool shift) {
     }
 }
 
+static bool is_modifier_key(int k) {
+    return k == AME_KEY_LCTRL || k == AME_KEY_RCTRL ||
+           k == AME_KEY_LSHIFT || k == AME_KEY_RSHIFT ||
+           k == AME_KEY_LALT || k == AME_KEY_RALT;
+}
+
+/* Chords that must not auto-repeat when held past REPEAT_DELAY. */
+static bool is_oneshot_key(int k, bool ctrl) {
+    if (k == AME_KEY_F2)
+        return true;
+    if (!ctrl)
+        return false;
+    return k == AME_KEY_S || k == AME_KEY_A || k == AME_KEY_C ||
+           k == AME_KEY_X || k == AME_KEY_F || k == AME_KEY_D;
+}
+
+static void find_key_action(int k, bool ctrl, bool shift) {
+    if (ctrl) {
+        switch (k) {
+        case AME_KEY_S: save_file(); break;
+        case AME_KEY_F: open_find(); break;
+        case AME_KEY_G:
+            find_jump(shift ? -1 : 1,
+                      shift ? (has_sel() ? sel_lo() - 1 : caret - 1)
+                            : (has_sel() ? sel_lo() + 1 : caret));
+            break;
+        case AME_KEY_BACKSPACE:
+            find_len = 0;
+            find_query[0] = '\0';
+            find_recount(-1);
+            dirty = true;
+            break;
+        default: break;
+        }
+        return;
+    }
+    switch (k) {
+    case AME_KEY_F3:
+    case AME_KEY_RETURN:
+    case AME_KEY_KP_ENTER:
+        find_jump(shift ? -1 : 1,
+                  shift ? (has_sel() ? sel_lo() - 1 : caret - 1)
+                        : (has_sel() ? sel_lo() + 1 : caret));
+        break;
+    case AME_KEY_BACKSPACE:
+        if (find_len > 0) {
+            find_query[--find_len] = '\0';
+            if (find_len > 0)
+                find_jump(1, has_sel() ? sel_lo() : caret);
+            else
+                find_recount(-1);
+            dirty = true;
+        }
+        break;
+    default: {
+        char c = map_key(k, shift);
+        if (c && find_len + 1 < FIND_CAP) {
+            find_query[find_len++] = c;
+            find_query[find_len] = '\0';
+            find_jump(1, has_sel() ? sel_lo() : caret);
+            dirty = true;
+        }
+        break;
+    }
+    }
+}
+
 static void key_action(int k, bool ctrl, bool shift) {
+    if (k == AME_KEY_F2 && !ctrl) {
+        toggle_face();
+        return;
+    }
+    if (find_open) {
+        find_key_action(k, ctrl, shift);
+        return;
+    }
     if (ctrl) {
         switch (k) {
         case AME_KEY_A:
@@ -681,7 +1124,15 @@ static void key_action(int k, bool ctrl, bool shift) {
         case AME_KEY_C: copy_sel(); break;
         case AME_KEY_X: cut_sel(); break;
         case AME_KEY_V: paste(); break;
-        case AME_KEY_Z: undo_pop(); break;
+        case AME_KEY_Z:
+            if (shift)
+                redo_pop();
+            else
+                undo_pop();
+            break;
+        case AME_KEY_Y: redo_pop(); break;
+        case AME_KEY_D: duplicate_op(); break;
+        case AME_KEY_F: open_find(); break;
         case AME_KEY_LEFT: move_word(-1, shift); break;
         case AME_KEY_RIGHT: move_word(1, shift); break;
         case AME_KEY_BACKSPACE: delete_op(false, true); break;
@@ -694,6 +1145,12 @@ static void key_action(int k, bool ctrl, bool shift) {
     }
     int vis = visible_lines();
     switch (k) {
+    case AME_KEY_F3:
+        if (find_len > 0)
+            find_jump(shift ? -1 : 1,
+                      shift ? (has_sel() ? sel_lo() - 1 : caret - 1)
+                            : (has_sel() ? sel_lo() + 1 : caret));
+        break;
     case AME_KEY_BACKSPACE: delete_op(false, false); break;
     case KEY_DELETE: delete_op(true, false); break;
     case AME_KEY_RETURN:
@@ -760,8 +1217,21 @@ int app_init(void) {
     };
     if (rp_init(&d))
         return 1;
+
+    /* Pass 0 draws document text/highlights/caret; chrome pass draws gutter,
+     * scrollbar, find bar and status bar on top so scrolled text clips cleanly. */
+    g_chrome_pass = rp_pass_create(&(ame_rp_pass_desc){
+        .kind = AME_RP_PASS_TEXTURED,
+        .order = AME_RP_ORDER_DEFAULT + 10,
+        .blend = AME_RP_BLEND_INHERIT,
+        .depth = AME_RP_DEPTH_INHERIT,
+    });
+    if (g_chrome_pass < 0)
+        return 1;
+
     if (text_init(true) < 0)
         return 1;
+    g_hires_ok = (text_init_hires() >= 0);
 
     const char *env = getenv("AME_PAD_FILE");
     if (snprintf(file_name, sizeof file_name, "%s", (env && *env) ? env : "pad.txt")
@@ -772,7 +1242,7 @@ int app_init(void) {
     if (!load_file())
         return 1;
 
-    geom_rebuild(&logic_geom, buf, buf_len);
+    geom_rebuild(&logic_geom, buf, buf_len, logic_face);
     pad_snap_t_snap_init(&SNAP);
     publish();
     return 0;
@@ -780,42 +1250,83 @@ int app_init(void) {
 
 int app_fixed(float dt) {
     (void)dt;
+    step_count++;
+
+    /* Observe viewport resize on the logic thread (no race on `dirty`). */
+    int vw = atomic_load(&g_view_w);
+    int vh = atomic_load(&g_view_h);
+    if (vw != logic_view_w || vh != logic_view_h) {
+        logic_view_w = vw;
+        logic_view_h = vh;
+        clamp_scroll();
+        reveal_caret();
+        dirty = true;
+    }
+
     bool ctrl = in_key_down_raw(AME_KEY_LCTRL) || in_key_down_raw(AME_KEY_RCTRL);
     bool shift = in_key_down_raw(AME_KEY_LSHIFT) || in_key_down_raw(AME_KEY_RSHIFT);
 
     if (in_pressed(AME_ACT_CANCEL)) {
-        if (!modified || quit_armed)
-            return 1;
-        quit_armed = true;
-        set_msg("unsaved changes: Ctrl+S to save, ESC again to quit");
-        dirty = true;
+        if (find_open) {
+            close_find();
+        } else {
+            if (!modified || quit_armed)
+                return 1;
+            quit_armed = true;
+            set_msg("unsaved changes: Ctrl+S to save, ESC again to quit");
+            dirty = true;
+        }
     }
 
-    /* keys: edge on press, then auto-repeat while held */
+    /* keys: edge on press, then auto-repeat while held (except one-shot chords) */
     for (int k = 1; k < AME_KEYS_MAX; k++) {
         if (!in_key_down_raw(k)) {
             held_steps[k] = 0;
             continue;
         }
         held_steps[k]++;
+        if (is_modifier_key(k))
+            continue;
         uint32_t s = held_steps[k];
-        bool fire = s == 1 || (s > REPEAT_DELAY && (s - REPEAT_DELAY) % REPEAT_RATE == 0);
+        bool fire = s == 1 || (!is_oneshot_key(k, ctrl) && s > REPEAT_DELAY
+                               && (s - REPEAT_DELAY) % REPEAT_RATE == 0);
         if (fire)
             key_action(k, ctrl, shift);
     }
 
-    /* mouse: press places the caret (Shift extends), drag selects */
+    /* mouse: single click places caret (Shift extends), double selects word,
+     * triple selects line, drag selects */
     float mx = -1.0f, my = -1.0f;
     in_mouse_pos(&mx, &my);
     bool left = in_held(AME_ACT_CONFIRM);
-    float bottom = (float)atomic_load(&g_view_h) - STATUS_H;
+    float bh = bar_height_for(logic_geom.line_h);
+    float bottom = (float)logic_view_h - (find_open ? 2.0f * bh : bh);
     if (left && mx >= 0.0f && my < bottom) {
-        int idx = mouse_to_index(&logic_geom, mx,
+        float doc_x = mx < TEXT_X ? mx : mx + scroll_x;
+        int idx = mouse_to_index(&logic_geom, doc_x,
                                  my + (float)scroll * logic_geom.line_h, buf_len);
-        if (!prev_left)
-            move_to(idx, shift);
-        else if (idx != caret)
+        if (!prev_left) {
+            if (find_open)
+                close_find();
+            if (!shift && step_count - last_click_step <= DBLCLICK_STEPS
+                && fabsf(mx - last_click_x) <= DBLCLICK_PX
+                && fabsf(my - last_click_y) <= DBLCLICK_PX) {
+                click_streak = (click_streak % 3) + 1;
+            } else {
+                click_streak = 1;
+            }
+            last_click_step = step_count;
+            last_click_x = mx;
+            last_click_y = my;
+            if (click_streak == 2)
+                select_word_at(idx);
+            else if (click_streak == 3)
+                select_line_at(idx);
+            else
+                move_to(idx, shift);
+        } else if (click_streak == 1 && idx != caret) {
             move_to(idx, true);
+        }
     }
     prev_left = left;
 
@@ -846,7 +1357,6 @@ void app_resize(int w, int h) {
     rp_set_camera(&CAM);
     atomic_store(&g_view_w, w);
     atomic_store(&g_view_h, h);
-    dirty = true;
 }
 
 /* --- render thread --------------------------------------------------------- */
@@ -854,6 +1364,8 @@ static pad_snap_t cur;
 static pad_geom draw_geom;
 static uint32_t draw_rev = 0xFFFFFFFFu;
 static ame_text_layout status_lay;
+static ame_text_layout find_lay;
+static ame_text_layout find_cnt_lay;
 static ame_text_layout num_lay;
 static double blink_t0;
 
@@ -862,7 +1374,7 @@ int app_render(void) {
     if (pad_snap_t_latest_copy(&SNAP, &keep))
         cur = keep;
     if (cur.rev != draw_rev) {
-        geom_rebuild(&draw_geom, cur.text, (int)cur.len);
+        geom_rebuild(&draw_geom, cur.text, (int)cur.len, cur.face);
         draw_rev = cur.rev;
         blink_t0 = ame_time_seconds(); /* a keypress shows the caret at once */
     }
@@ -870,111 +1382,274 @@ int app_render(void) {
     float vw = (float)atomic_load(&g_view_w);
     float vh = (float)atomic_load(&g_view_h);
     float lh = draw_geom.line_h;
+    float bh = bar_height_for(lh);
+    float status_y = vh - bh;
+    float chrome_bottom = cur.find_open ? status_y - bh : status_y;
     float scroll_px = (float)cur.scroll * lh;
-    int vis = (int)((vh - STATUS_H - PAD - 0.5f * PAD) / lh);
+    int vis = visible_lines_for(vh, lh, cur.find_open);
     int cur_line = line_of_byte(&draw_geom, cur.caret);
+    int face = cur.face;
+    double now = ame_time_seconds();
+    bool caret_on = fmod(now - blink_t0, BLINK_PERIOD) < 0.5 * BLINK_PERIOD;
+
+    float bg[4] = { 0.08f, 0.09f, 0.12f, 1.0f };
+    float cur_bg[4] = { 0.13f, 0.14f, 0.19f, 1.0f };
+    float white[4] = { 0.90f, 0.90f, 0.92f, 1.0f };
+    float dim[4] = { 0.42f, 0.45f, 0.52f, 1.0f };
+    float active_num[4] = { 0.78f, 0.81f, 0.90f, 1.0f };
 
     rp_begin_frame();
 
-    /* current-line highlight, full width, behind everything else */
-    if (cur_line >= cur.scroll && cur_line < cur.scroll + vis)
+    /* ---- Pass 0: document canvas (highlights, text, caret) ---------------- */
+    if (cur_line >= cur.scroll && cur_line < cur.scroll + vis) {
+        rp_push_sprite_screen(&(ame_rp_sprite){
+            .tex = rp_white_texture(),
+            .x = TEXT_X - 8.0f, .y = PAD + (float)cur_line * lh - scroll_px,
+            .w = vw - (TEXT_X - 8.0f) - SCROLLBAR_W, .h = lh,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { cur_bg[0], cur_bg[1], cur_bg[2], cur_bg[3] },
+            .layer = 3 });
+    }
+
+    /* find-match highlights across visible lines (behind selection) */
+    if (cur.find_open && cur.find_query[0]) {
+        int qlen = (int)strlen(cur.find_query);
+        for (int l = cur.scroll; l < draw_geom.line_count && l < cur.scroll + vis; l++) {
+            int ls = draw_geom.line_of[l];
+            int le = (l + 1 < draw_geom.line_count)
+                         ? draw_geom.line_of[l + 1] - 1 : (int)cur.len;
+            float ty = PAD + (float)(l - cur.scroll) * lh;
+            for (int p = ls; p + qlen <= le;) {
+                if (match_ci(cur.text, le, p, cur.find_query, qlen)) {
+                    float x0 = TEXT_X + line_byte_to_rel_x(&draw_geom, l, p) - cur.scroll_x;
+                    float x1 = TEXT_X + line_byte_to_rel_x(&draw_geom, l, p + qlen) - cur.scroll_x;
+                    rp_push_sprite_screen(&(ame_rp_sprite){
+                        .tex = rp_white_texture(),
+                        .x = x0, .y = ty + 3.0f,
+                        .w = x1 - x0, .h = lh - 6.0f,
+                        .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                        .tint = { 0.72f, 0.56f, 0.16f, 0.45f },
+                        .layer = 4 });
+                    p += qlen;
+                } else {
+                    p++;
+                }
+            }
+        }
+    }
+
+    /* selection rectangles, behind the text; handles multi-line & empty lines */
+    if (cur.sel_start != cur.sel_end) {
+        float tint[4] = { 0.35f, 0.45f, 0.75f, 0.48f };
+        for (int l = cur.scroll; l < draw_geom.line_count && l < cur.scroll + vis; l++) {
+            int ls = draw_geom.line_of[l];
+            int line_end = (l + 1 < draw_geom.line_count)
+                               ? draw_geom.line_of[l + 1] - 1 : (int)cur.len;
+            int next_ls = (l + 1 < draw_geom.line_count)
+                              ? draw_geom.line_of[l + 1] : (int)cur.len;
+            if (cur.sel_end <= ls || cur.sel_start >= next_ls)
+                continue;
+            int i0 = cur.sel_start > ls ? cur.sel_start : ls;
+            int i1 = cur.sel_end < line_end ? cur.sel_end : line_end;
+            float x0 = TEXT_X + line_byte_to_rel_x(&draw_geom, l, i0) - cur.scroll_x;
+            float x1 = TEXT_X + line_byte_to_rel_x(&draw_geom, l, i1) - cur.scroll_x;
+            if (cur.sel_end > line_end && l + 1 < draw_geom.line_count)
+                x1 += 10.0f; /* visible stub when a line's newline is selected */
+            if (x1 > x0) {
+                float ty = PAD + (float)(l - cur.scroll) * lh;
+                rp_push_sprite_screen(&(ame_rp_sprite){
+                    .tex = rp_white_texture(),
+                    .x = x0, .y = ty + 3.0f,
+                    .w = x1 - x0, .h = lh - 6.0f,
+                    .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                    .tint = { tint[0], tint[1], tint[2], tint[3] },
+                    .layer = 5 });
+            }
+        }
+    }
+
+    /* visible document text lines */
+    for (int l = cur.scroll; l < draw_geom.line_count && l < cur.scroll + vis; l++) {
+        float ty = PAD + (float)(l - cur.scroll) * lh;
+        ame_text_draw(&(ame_text_draw_arg){
+            .layout = &draw_geom.lay[l],
+            .x = TEXT_X - cur.scroll_x,
+            .y = ty,
+            .tint = { white[0], white[1], white[2], white[3] },
+            .layer = 10,
+            .face = face,
+        });
+    }
+
+    /* document caret (hidden while find bar has focus or scrolled out of view) */
+    if (caret_on && !cur.find_open
+        && cur_line >= cur.scroll && cur_line < cur.scroll + vis) {
+        float cx, cy;
+        index_to_px(&draw_geom, cur.caret, &cx, &cy);
+        cx -= cur.scroll_x;
+        cy -= scroll_px;
+        if (cx >= TEXT_X - 2.0f && cx <= vw - SCROLLBAR_W) {
+            rp_push_sprite_screen(&(ame_rp_sprite){
+                .tex = rp_white_texture(),
+                .x = cx, .y = cy + 3.0f, .w = 2.0f, .h = lh - 6.0f,
+                .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                .tint = { white[0], white[1], white[2], white[3] },
+                .layer = 6 });
+        }
+    }
+
+    /* ---- Pass 1: UI chrome (gutter mask, line numbers, scrollbar, bars) --- */
+    rp_pass_begin(&(ame_rp_pass_frame){ .pass = g_chrome_pass });
+
+    /* opaque gutter background masks horizontally scrolled text cleanly */
+    rp_push_sprite_screen(&(ame_rp_sprite){
+        .tex = rp_white_texture(),
+        .x = 0, .y = 0, .w = TEXT_X - 8.0f, .h = chrome_bottom,
+        .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+        .tint = { bg[0], bg[1], bg[2], bg[3] },
+        .layer = 1 });
+
+    /* active-line highlight inside the gutter */
+    if (cur_line >= cur.scroll && cur_line < cur.scroll + vis) {
         rp_push_sprite_screen(&(ame_rp_sprite){
             .tex = rp_white_texture(),
             .x = 0, .y = PAD + (float)cur_line * lh - scroll_px,
-            .w = vw, .h = lh,
+            .w = TEXT_X - 8.0f, .h = lh,
             .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
-            .tint = { 0.13f, 0.14f, 0.19f, 1.0f },
-            .layer = 3 });
+            .tint = { cur_bg[0], cur_bg[1], cur_bg[2], cur_bg[3] },
+            .layer = 2 });
+    }
 
     /* gutter divider */
     rp_push_sprite_screen(&(ame_rp_sprite){
         .tex = rp_white_texture(),
-        .x = PAD + GUTTER - 8.0f, .y = 0, .w = 1.0f, .h = vh - STATUS_H,
+        .x = TEXT_X - 8.0f, .y = 0, .w = 1.0f, .h = chrome_bottom,
         .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
         .tint = { 0.25f, 0.27f, 0.33f, 1.0f },
-        .layer = 4 });
+        .layer = 3 });
 
-    /* selection rectangles, behind the text */
-    if (cur.sel_start != cur.sel_end) {
-        float tint[4] = { 0.35f, 0.45f, 0.75f, 0.45f };
-        for (int l = cur.scroll; l < draw_geom.line_count && l < cur.scroll + vis; l++) {
-            int ls = draw_geom.line_of[l];
-            int le = l + 1 < draw_geom.line_count ? draw_geom.line_of[l + 1]
-                                                  : (int)cur.len;
-            if (cur.sel_start >= le || cur.sel_end <= ls)
-                continue;
-            int i0 = cur.sel_start > ls ? cur.sel_start : ls;
-            int i1 = cur.sel_end < le ? cur.sel_end : le;
-            float x0, y0, x1, y1;
-            index_to_px(&draw_geom, i0, &x0, &y0);
-            index_to_px(&draw_geom, i1, &x1, &y1);
-            rp_push_sprite_screen(&(ame_rp_sprite){
-                .tex = rp_white_texture(),
-                .x = x0, .y = y0 - scroll_px + 3.0f,
-                .w = x1 - x0, .h = lh - 6.0f,
-                .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
-                .tint = { tint[0], tint[1], tint[2], tint[3] },
-                .layer = 5 });
-        }
-    }
-
-    /* visible lines: line numbers in the gutter, text at TEXT_X */
-    float white[4] = { 0.9f, 0.9f, 0.92f, 1.0f };
-    float dim[4] = { 0.42f, 0.45f, 0.52f, 1.0f };
+    /* gutter line numbers */
     for (int l = cur.scroll; l < draw_geom.line_count && l < cur.scroll + vis; l++) {
         float ty = PAD + (float)(l - cur.scroll) * lh;
         char num[16];
         snprintf(num, sizeof num, "%d", l + 1);
-        text_layout_plain(num, 0.0f, AME_TEXT_ALIGN_L, 1.0f, g_face, &num_lay);
+        text_layout_plain(num, 0.0f, AME_TEXT_ALIGN_L, 1.0f, face, &num_lay);
+        const float *c = (l == cur_line) ? active_num : dim;
         ame_text_draw(&(ame_text_draw_arg){
             .layout = &num_lay,
-            .x = PAD + GUTTER - 16.0f - num_lay.w,
+            .x = TEXT_X - 16.0f - num_lay.w,
             .y = ty,
-            .tint = { dim[0], dim[1], dim[2], dim[3] },
+            .tint = { c[0], c[1], c[2], c[3] },
             .layer = 10,
-            .face = g_face,
-        });
-        ame_text_draw(&(ame_text_draw_arg){
-            .layout = &draw_geom.lay[l],
-            .x = TEXT_X,
-            .y = ty,
-            .tint = { white[0], white[1], white[2], white[3] },
-            .layer = 10,
-            .face = g_face,
+            .face = face,
         });
     }
 
-    /* caret: blinks, restarts on every edit or move */
-    double now = ame_time_seconds();
-    bool caret_on = fmod(now - blink_t0, BLINK_PERIOD) < 0.5 * BLINK_PERIOD;
-    if (caret_on) {
-        float cx, cy;
-        index_to_px(&draw_geom, cur.caret, &cx, &cy);
-        cy -= scroll_px;
+    /* right-edge vertical scrollbar track + thumb (also masks right overflow) */
+    rp_push_sprite_screen(&(ame_rp_sprite){
+        .tex = rp_white_texture(),
+        .x = vw - SCROLLBAR_W, .y = 0, .w = SCROLLBAR_W, .h = chrome_bottom,
+        .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+        .tint = { 0.10f, 0.11f, 0.15f, 1.0f },
+        .layer = 2 });
+    if (draw_geom.line_count > vis && chrome_bottom > 24.0f) {
+        float track_h = chrome_bottom - 8.0f;
+        float frac = (float)vis / (float)draw_geom.line_count;
+        float thumb_h = track_h * frac;
+        if (thumb_h < 28.0f)
+            thumb_h = 28.0f;
+        int maxs = draw_geom.line_count - vis;
+        float t = maxs > 0 ? (float)cur.scroll / (float)maxs : 0.0f;
+        float thumb_y = 4.0f + t * (track_h - thumb_h);
         rp_push_sprite_screen(&(ame_rp_sprite){
             .tex = rp_white_texture(),
-            .x = cx, .y = cy + 3.0f, .w = 2.0f, .h = lh - 6.0f,
+            .x = vw - SCROLLBAR_W + 2.0f, .y = thumb_y,
+            .w = SCROLLBAR_W - 4.0f, .h = thumb_h,
             .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
-            .tint = { white[0], white[1], white[2], white[3] },
-            .layer = 6 });
+            .tint = { 0.34f, 0.37f, 0.46f, 1.0f },
+            .layer = 3 });
+    }
+
+    /* find bar (directly above status bar when open) */
+    if (cur.find_open) {
+        float fy = chrome_bottom;
+        rp_push_sprite_screen(&(ame_rp_sprite){
+            .tex = rp_white_texture(),
+            .x = 0, .y = fy, .w = vw, .h = bh,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 0.13f, 0.15f, 0.21f, 1.0f },
+            .layer = 4 });
+        rp_push_sprite_screen(&(ame_rp_sprite){
+            .tex = rp_white_texture(),
+            .x = 0, .y = fy, .w = vw, .h = 1.0f,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 0.28f, 0.32f, 0.42f, 1.0f },
+            .layer = 5 });
+
+        char fbuf[FIND_CAP + 16];
+        snprintf(fbuf, sizeof fbuf, "Find: %s", cur.find_query);
+        text_layout_plain(fbuf, 0.0f, AME_TEXT_ALIGN_L, 1.0f, face, &find_lay);
+        float fty = floorf(fy + 0.5f * (bh - lh));
+        ame_text_draw(&(ame_text_draw_arg){
+            .layout = &find_lay,
+            .x = 0.5f * PAD,
+            .y = fty,
+            .tint = { 0.92f, 0.93f, 0.96f, 1.0f },
+            .layer = 11,
+            .face = face,
+        });
+        if (caret_on) {
+            rp_push_sprite_screen(&(ame_rp_sprite){
+                .tex = rp_white_texture(),
+                .x = 0.5f * PAD + find_lay.w + 1.0f, .y = fty + 3.0f,
+                .w = 2.0f, .h = lh - 6.0f,
+                .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                .tint = { 0.92f, 0.93f, 0.96f, 1.0f },
+                .layer = 6 });
+        }
+        char cnt[48];
+        if (!cur.find_query[0])
+            snprintf(cnt, sizeof cnt, "type to search (ESC closes)");
+        else if (cur.find_match_count == 0)
+            snprintf(cnt, sizeof cnt, "no matches");
+        else
+            snprintf(cnt, sizeof cnt, "%d/%d", cur.find_match_idx, cur.find_match_count);
+        text_layout_plain(cnt, 0.0f, AME_TEXT_ALIGN_L, 1.0f, face, &find_cnt_lay);
+        float cnt_col[4] = { 0.72f, 0.76f, 0.84f, 1.0f };
+        if (cur.find_query[0] && cur.find_match_count == 0) {
+            cnt_col[0] = 0.92f; cnt_col[1] = 0.48f; cnt_col[2] = 0.45f;
+        }
+        ame_text_draw(&(ame_text_draw_arg){
+            .layout = &find_cnt_lay,
+            .x = vw - 0.5f * PAD - find_cnt_lay.w,
+            .y = fty,
+            .tint = { cnt_col[0], cnt_col[1], cnt_col[2], cnt_col[3] },
+            .layer = 11,
+            .face = face,
+        });
     }
 
     /* status bar along the bottom edge */
-    float bar_y = vh - STATUS_H;
     rp_push_sprite_screen(&(ame_rp_sprite){
         .tex = rp_white_texture(),
-        .x = 0, .y = bar_y, .w = vw, .h = STATUS_H,
+        .x = 0, .y = status_y, .w = vw, .h = bh,
         .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
         .tint = { 0.16f, 0.17f, 0.22f, 1.0f },
-        .layer = 20 });
-    text_layout_plain(cur.status, 0.0f, AME_TEXT_ALIGN_L, 1.0f, g_face, &status_lay);
+        .layer = 4 });
+    rp_push_sprite_screen(&(ame_rp_sprite){
+        .tex = rp_white_texture(),
+        .x = 0, .y = status_y, .w = vw, .h = 1.0f,
+        .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+        .tint = { 0.25f, 0.27f, 0.33f, 1.0f },
+        .layer = 5 });
+    text_layout_plain(cur.status, 0.0f, AME_TEXT_ALIGN_L, 1.0f, face, &status_lay);
     ame_text_draw(&(ame_text_draw_arg){
         .layout = &status_lay,
         .x = 0.5f * PAD,
-        .y = bar_y + 0.5f * (STATUS_H - lh),
-        .tint = { 0.85f, 0.87f, 0.9f, 1.0f },
-        .layer = 21,
-        .face = g_face,
+        .y = floorf(status_y + 0.5f * (bh - lh)),
+        .tint = { 0.85f, 0.87f, 0.90f, 1.0f },
+        .layer = 11,
+        .face = face,
     });
 
     rp_end_frame();

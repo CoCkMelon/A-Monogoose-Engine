@@ -1,10 +1,11 @@
 /* text_pad logic tests.
  *
- * Part 1 drives the editor's edit, navigation, indent, undo, limit and file
- * functions directly. Part 2 drives the engine input path: key and mouse
- * state goes in through in_on_key / in_on_mouse_move / in_on_mouse_button,
- * then in_begin_step, then app_fixed, exactly as the SDL bootstrap does each
- * fixed step. No window, no GL, no compositor. */
+ * Part 1 drives the editor's edit, navigation, indent, undo/redo, duplicate,
+ * find, horizontal scroll, UTF-8 word, limit and file functions directly.
+ * Part 2 drives the engine input path: key and mouse state goes in through
+ * in_on_key / in_on_mouse_move / in_on_mouse_button, then in_begin_step, then
+ * app_fixed, matching the desktop bootstrap each fixed step. No window, no GL,
+ * no compositor. */
 #include "pad_app.c"
 
 #include <stdio.h>
@@ -19,17 +20,28 @@ static int failures;
         }                                                                    \
     } while (0)
 
-/* the SDL bootstrap provides the clock; the test has no window */
+/* the platform bootstrap provides the clock; the test has no window */
 double ame_time_seconds(void) { return 0.0; }
+
+static int undo_available(void) { return hist_pos; }
+static int redo_available(void) { return hist_len - 1 - hist_pos; }
 
 static void set_text(const char *s) {
     snprintf(buf, sizeof buf, "%s", s);
     buf_len = (int)strlen(buf);
     caret = anchor = buf_len;
-    undo_n = 0;
-    last_kind = K_NONE;
+    scroll = 0;
+    scroll_x = 0.0f;
+    find_open = false;
+    find_len = 0;
+    find_query[0] = '\0';
+    find_match_count = 0;
+    find_match_idx = 0;
+    click_streak = 0;
+    last_click_step = 0;
     msg[0] = '\0';
-    geom_rebuild(&logic_geom, buf, buf_len);
+    hist_reset();
+    geom_rebuild(&logic_geom, buf, buf_len, logic_face);
 }
 
 static void type_str(const char *s) {
@@ -45,17 +57,18 @@ static bool text_is(const char *s) {
 
 /* --- engine input path helpers ---------------------------------------------- */
 /* one fixed step: the same calls the bootstrap makes before app_fixed */
-static void tick(void) {
+static int tick(void) {
     in_begin_step();
-    app_fixed(0.001f);
+    return app_fixed(0.001f);
 }
 
 /* press and release a key across two steps */
-static void press_key(int k) {
+static int press_key(int k) {
     in_on_key(k, true);
-    tick();
+    int r = tick();
     in_on_key(k, false);
     tick();
+    return r;
 }
 
 /* move the pointer, set the left button, and step once */
@@ -67,7 +80,12 @@ static void pointer(float x, float y, bool down) {
 
 static void input_setup(void) {
     in_reset();
+    in_bind_key(AME_ACT_CANCEL, AME_KEY_ESCAPE);
     in_bind_button(AME_ACT_CONFIRM, AME_BTN_LEFT);
+    atomic_store(&g_view_w, VIEW_W);
+    atomic_store(&g_view_h, VIEW_H);
+    logic_view_w = VIEW_W;
+    logic_view_h = VIEW_H;
 }
 
 int main(void) {
@@ -76,6 +94,7 @@ int main(void) {
     type_str("hello");
     CHECK(text_is("hello"));
     CHECK(caret == 5);
+    CHECK(modified);
 
     /* Enter keeps the leading spaces of the current line */
     set_text("  x");
@@ -95,11 +114,39 @@ int main(void) {
     key_action(KEY_DELETE, true, false); /* Ctrl+Delete */
     CHECK(text_is(" bar baz"));
 
-    /* undo groups typing into one step */
+    /* UTF-8 word movement never splits multi-byte codepoints */
+    set_text("hi caf\xC3\xA9 ok");
+    CHECK(word_left(buf_len) == 9);
+    CHECK(word_left(9) == 3);
+    CHECK(word_right(3) == 8);
+    caret = anchor = 8;
+    key_action(AME_KEY_BACKSPACE, true, false);
+    CHECK(text_is("hi  ok"));
+
+    /* undo groups typing into one step; redo restores it; saved clean state tracks */
     set_text("");
+    CHECK(!modified);
     type_str("abc");
+    CHECK(modified);
+    CHECK(undo_available() == 1 && redo_available() == 0);
     undo_pop();
     CHECK(text_is(""));
+    CHECK(!modified); /* back to initial clean state */
+    CHECK(undo_available() == 0 && redo_available() == 1);
+    key_action(AME_KEY_Y, true, false); /* Ctrl+Y redo */
+    CHECK(text_is("abc"));
+    CHECK(modified);
+    CHECK(undo_available() == 1 && redo_available() == 0);
+    key_action(AME_KEY_Z, true, false); /* Ctrl+Z undo */
+    CHECK(text_is(""));
+    key_action(AME_KEY_Z, true, true); /* Ctrl+Shift+Z redo */
+    CHECK(text_is("abc"));
+    /* a new edit discards the redo branch */
+    undo_pop();
+    type_str("xyz");
+    CHECK(redo_available() == 0);
+    redo_pop();
+    CHECK(text_is("xyz"));
 
     /* undo groups repeated backspace into one step */
     set_text("abcdef");
@@ -119,10 +166,59 @@ int main(void) {
     key_action(AME_KEY_TAB, false, true); /* Shift+Tab */
     CHECK(text_is("a\nb\nc"));
 
+    /* Shift+Tab on unindented text is a true no-op (no undo entry, no modified) */
+    set_text("plain");
+    int u0 = undo_available();
+    key_action(AME_KEY_TAB, false, true);
+    CHECK(text_is("plain"));
+    CHECK(!modified);
+    CHECK(undo_available() == u0);
+
     /* Tab on one line without selection inserts spaces */
     set_text("");
     key_action(AME_KEY_TAB, false, false);
     CHECK(text_is("    "));
+
+    /* Ctrl+D duplicates current line (without sel) or selected text (with sel) */
+    set_text("first\nsecond");
+    caret = anchor = 2; /* middle of "first" */
+    key_action(AME_KEY_D, true, false);
+    CHECK(text_is("first\nfirst\nsecond"));
+    CHECK(caret == 8); /* preserved column offset on duplicated line */
+    anchor = 0; caret = 5;
+    key_action(AME_KEY_D, true, false);
+    CHECK(text_is("firstfirst\nfirst\nsecond"));
+    CHECK(sel_lo() == 5 && sel_hi() == 10);
+
+    /* horizontal scroll reveals caret on long lines and returns on Home */
+    char long_line[220];
+    memset(long_line, 'm', sizeof long_line - 1);
+    long_line[sizeof long_line - 1] = '\0';
+    set_text(long_line);
+    move_to(buf_len, false);
+    CHECK(scroll_x > 0.0f);
+    key_action(AME_KEY_HOME, false, false);
+    CHECK(scroll_x == 0.0f);
+
+    /* find bar: pre-fill from selection, case-insensitive next/prev wrap */
+    set_text("Alpha beta alpha ALPHA");
+    anchor = 0; caret = 5; /* select "Alpha" */
+    key_action(AME_KEY_F, true, false);
+    CHECK(find_open);
+    CHECK(strcmp(find_query, "Alpha") == 0);
+    CHECK(find_match_count == 3);
+    CHECK(find_match_idx == 1);
+    CHECK(sel_lo() == 0 && sel_hi() == 5);
+    key_action(AME_KEY_RETURN, false, false); /* next -> 2/3 */
+    CHECK(find_match_idx == 2 && sel_lo() == 11 && sel_hi() == 16);
+    key_action(AME_KEY_F3, false, false); /* next -> 3/3 */
+    CHECK(find_match_idx == 3 && sel_lo() == 17 && sel_hi() == 22);
+    key_action(AME_KEY_RETURN, false, false); /* wrap -> 1/3 */
+    CHECK(find_match_idx == 1 && sel_lo() == 0 && sel_hi() == 5);
+    key_action(AME_KEY_RETURN, false, true); /* prev wrap -> 3/3 */
+    CHECK(find_match_idx == 3 && sel_lo() == 17 && sel_hi() == 22);
+    close_find();
+    CHECK(!find_open);
 
     /* per-line limit refuses the insert and leaves the text alone */
     set_text("");
@@ -138,10 +234,10 @@ int main(void) {
     for (int i = 0; i < LINE_MAX_BYTES; i++)
         type_str("x");
     caret = 1; anchor = 0;
-    int old_undo_n = undo_n;
+    int old_undo = undo_available();
     insert_text("yy", 2, K_EDIT);
     CHECK(buf_len == LINE_MAX_BYTES && caret == 1 && anchor == 0);
-    CHECK(undo_n == old_undo_n);
+    CHECK(undo_available() == old_undo);
 
     /* Removing a newline cannot create an over-limit line. */
     char long_lines[LINE_MAX_BYTES * 2 + 2];
@@ -177,12 +273,18 @@ int main(void) {
     key_action(AME_KEY_V, true, false);
     CHECK(text_is("hello world"));
 
-    /* save then load: CRLF is normalised to LF. ame_fs writes under the pref
-     * dir, so the fixture and the cleanup go through the same ame_fs path. */
+    /* save then load: CRLF is normalised to LF, and undoing back to saved
+     * state clears modified. */
     snprintf(file_name, sizeof file_name, "%s", "text_pad_logic_tmp.txt");
     set_text("line one\nline two");
     save_file();
     CHECK(!modified);
+    type_str("!");
+    CHECK(modified);
+    undo_pop();
+    CHECK(text_is("line one\nline two"));
+    CHECK(!modified);
+
     FILE *f = ame_fs_fopen(file_name, "wb");
     CHECK(f != NULL);
     if (f) {
@@ -227,6 +329,15 @@ int main(void) {
     tick();
     CHECK(text_is("hiA"));
 
+    /* ESC closes find bar without exiting; ESC on clean doc exits */
+    in_on_key(AME_KEY_LCTRL, true);
+    press_key(AME_KEY_F);
+    in_on_key(AME_KEY_LCTRL, false);
+    tick();
+    CHECK(find_open);
+    CHECK(press_key(AME_KEY_ESCAPE) == 0);
+    CHECK(!find_open);
+
     /* a held key auto-repeats after REPEAT_DELAY steps */
     set_text("");
     in_on_key(AME_KEY_B, true);
@@ -235,6 +346,17 @@ int main(void) {
     in_on_key(AME_KEY_B, false);
     tick();
     CHECK(buf_len == 3); /* first press at step 1, repeats at 435 and 470 */
+
+    /* one-shot Ctrl+D does NOT auto-repeat when held past REPEAT_DELAY */
+    set_text("solo");
+    in_on_key(AME_KEY_LCTRL, true);
+    in_on_key(AME_KEY_D, true);
+    for (int i = 0; i < REPEAT_DELAY + 2 * REPEAT_RATE + 1; i++)
+        tick();
+    in_on_key(AME_KEY_D, false);
+    in_on_key(AME_KEY_LCTRL, false);
+    tick();
+    CHECK(text_is("solo\nsolo"));
 
     /* mouse: click at the end of line 2 puts the caret at the end of the text */
     set_text("hello\nworld");
@@ -258,6 +380,18 @@ int main(void) {
     pointer(xc, y0, false);
     CHECK(caret == 2);
 
+    /* mouse: double-click selects word; triple-click selects line */
+    set_text("alpha beta gamma\nsecond");
+    float xb = TEXT_X + logic_geom.lay[0].el[7].x + 1.0f; /* inside "beta" */
+    pointer(xb, y0, true);
+    pointer(xb, y0, false);
+    pointer(xb, y0, true);
+    pointer(xb, y0, false);
+    CHECK(sel_lo() == 6 && sel_hi() == 10); /* "beta" */
+    pointer(xb, y0, true);
+    pointer(xb, y0, false);
+    CHECK(sel_lo() == 0 && sel_hi() == 16); /* entire first line */
+
     /* mouse: press and drag selects from the press point to the drag point */
     set_text("hello\nworld");
     pointer(TEXT_X - 1.0f, y0, true);
@@ -266,6 +400,14 @@ int main(void) {
     CHECK(sel_lo() == 0 && sel_hi() == buf_len);
     pointer(1200.0f, y1, false);
     CHECK(has_sel());
+
+    /* resize observed atomically by logic thread (no race on dirty) */
+    set_text("a\nb\nc\nd\ne\nf\ng\nh\ni\nj");
+    scroll = 5;
+    atomic_store(&g_view_h, 1200);
+    tick();
+    CHECK(logic_view_h == 1200);
+    CHECK(scroll == 0); /* clamped because all 10 lines now fit */
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

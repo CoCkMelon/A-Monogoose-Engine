@@ -2,7 +2,9 @@
 
 A multiline text editor example using the engine's public camera, rendering,
 text, input and filesystem APIs. The logic and render threads exchange a
-snapshot; text layout is performed independently on each thread.
+seqlock snapshot; text layout is performed independently on each thread, and
+rendering uses two passes on the shared batch (document pass + UI chrome pass)
+so horizontally scrolled text clips cleanly behind the gutter and scrollbar.
 
 ## Build and run
 
@@ -26,13 +28,26 @@ the destination after saving.
 
 ## Controls
 
-Type, Enter, Backspace, Delete; click or drag to select; scroll with the wheel.
-Arrow keys, Home, End, Page Up/Down move the caret; Shift extends selection.
-Ctrl+Left/Right and Ctrl+Backspace/Delete move or delete by word. Ctrl+Home/End
-move to document boundaries. Tab inserts four spaces; Tab/Shift+Tab over lines
-indent/unindent. Ctrl+A selects all, Ctrl+C/X/V use an **in-app** clipboard,
-Ctrl+Z undoes, and Ctrl+S saves. Escape quits; press twice if there are unsaved
-changes.
+Type, Enter (keeps leading indentation), Backspace, Delete; click to place
+caret, double-click to select a word, triple-click to select a line, drag to
+select, scroll with the wheel. Long lines scroll horizontally to keep the caret
+in view.
+
+- Arrow keys, Home, End, Page Up/Down move the caret; Shift extends selection.
+- Ctrl+Left/Right and Ctrl+Backspace/Delete move or delete by word (UTF-8 safe).
+- Ctrl+Home/End move to document boundaries.
+- Tab inserts four spaces; Tab/Shift+Tab over selected lines indent/unindent.
+- Ctrl+A selects all, Ctrl+C/X/V use an **in-app** clipboard, Ctrl+D duplicates
+  the current line or selection.
+- Ctrl+Z undoes, Ctrl+Y / Ctrl+Shift+Z redoes (returning to the last saved
+  state clears the modified indicator).
+- Ctrl+F opens the case-insensitive find bar (pre-filled from a single-line
+  selection): Enter / F3 jumps to the next match, Shift+Enter / Shift+F3 jumps
+  to the previous match, Escape closes the find bar.
+- Ctrl+S saves. F2 toggles between the pixel (Unifont) and smooth (DejaVuSans)
+  baked font faces.
+- Escape closes the find bar if open, otherwise quits; press twice if there are
+  unsaved changes.
 
 The engine input API here maps raw keys to US-layout ASCII, not system text
 input; the clipboard is not shared with other applications. Files are limited
