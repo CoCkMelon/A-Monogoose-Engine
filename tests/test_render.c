@@ -1681,6 +1681,140 @@ ame_rp_desc d_restore = {
         rp_set_camera(&cam3);
     }
 
+    UT_CASE("sprite rot == 0 is byte-identical (the compat guarantee)");
+    {
+        /* The rotation branch is guarded by an EXACT != 0.0f test, so a sprite
+         * that does not rotate never evaluates sinf/cosf and no rounding can
+         * reach an existing frame. This case is the assertion behind that
+         * claim: same sprite, rot left zero, hash compared against a push
+         * that never mentioned the field at all. */
+        float z = 0.0f, r = 0.0f;
+        (void)z; (void)r;
+        rp_begin_frame();
+        rp_push_sprite(&(ame_rp_sprite){
+            .tex = rp_white_texture(), .x = 100, .y = 100, .w = 200, .h = 120,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 5 });
+        rp_end_frame();
+        uint32_t h_unrotated = hash_frame();
+
+        rp_begin_frame();
+        rp_push_sprite(&(ame_rp_sprite){
+            .tex = rp_white_texture(), .x = 100, .y = 100, .w = 200, .h = 120,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 5,
+            .rot = 0.0f, .z = 0.0f });
+        rp_end_frame();
+        UT_ASSERTF(hash_frame() == h_unrotated,
+                   "rot/z == 0 changed the frame (%08x vs %08x)",
+                   h_unrotated, hash_frame());
+    }
+
+    UT_CASE("sprite rot 90deg equals the hand-swapped rect");
+    {
+        /* A 90-degree CCW rotation about the centre maps a w x h rect onto an
+         * h x w rect. Comparing hashes against an explicitly-built swapped
+         * rect tests the rotation maths against something derived by hand,
+         * not against itself. */
+        float cx = 400, cy = 300, w = 200, h = 100;
+        rp_begin_frame();
+        rp_push_sprite(&(ame_rp_sprite){
+            .tex = rp_white_texture(), .x = cx - w * 0.5f, .y = cy - h * 0.5f,
+            .w = w, .h = h, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 5,
+            .rot = 1.5707963267948966f });
+        rp_end_frame();
+        uint32_t h_rot = hash_frame();
+
+        rp_begin_frame();
+        rp_push_sprite(&(ame_rp_sprite){
+            .tex = rp_white_texture(), .x = cx - h * 0.5f, .y = cy - w * 0.5f,
+            .w = h, .h = w, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 5 });
+        rp_end_frame();
+        UT_ASSERTF(hash_frame() == h_rot,
+                   "90deg rotation is not the swapped rect (%08x vs %08x)",
+                   h_rot, hash_frame());
+    }
+
+    UT_CASE("sprite z is a position, layer is a sort key");
+    {
+        /* A sprite at z = -50 must lose the depth test against one at z = 0
+         * when drawn in the SAME order, even though layer says otherwise.
+         * Before the .z field the only depth a sprite had was layer*0.001,
+         * so this arrangement could not be expressed. */
+        rp_begin_frame();
+        rp_push_sprite(&(ame_rp_sprite){
+            .tex = rp_white_texture(), .x = 300, .y = 200, .w = 200, .h = 200,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 0, 0, 1 }, .layer = 9, .z = -50.0f });
+        rp_push_sprite(&(ame_rp_sprite){
+            .tex = rp_white_texture(), .x = 300, .y = 200, .w = 200, .h = 200,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 0, 1, 0, 1 }, .layer = 1, .z = 0.0f });
+        rp_end_frame();
+        uint32_t h_near = hash_frame();
+
+        rp_begin_frame();
+        rp_push_sprite(&(ame_rp_sprite){
+            .tex = rp_white_texture(), .x = 300, .y = 200, .w = 200, .h = 200,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 0, 1, 0, 1 }, .layer = 1 });
+        rp_end_frame();
+        UT_ASSERTF(hash_frame() == h_near,
+                   "the far sprite must be hidden behind the near one "
+                   "(depth test by z), not drawn over it");
+    }
+
+    UT_CASE("a pass with its own view ignores the camera");
+    {
+        /* The HUD case: a TEXTURED pass given its own ortho matrix must draw
+         * px-space content over a PERSP3D scene without the camera entering.
+         * Same push under two different cameras, one pass view: identical
+         * frame. That is the whole point of rp_pass_desc.view. */
+        ame_camera cam_a = cam3;
+        ame_camera cam_b = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_PERSP3D, .pos = { 11, 17, 23 }, .look = { 0, 0, 0 },
+            .up = { 0, 1, 0 }, .fov_deg = 90.0f, .zn = 0.1f, .zf = 100.0f,
+            .zoom = 1, .snap = 0, .vw = W, .vh = H });
+
+        /* px-space ortho: x 0..W left-to-right, y 0..H bottom-up */
+        float hud[16] = {
+            2.0f / (float)W, 0, 0, 0,
+            0, 2.0f / (float)H, 0, 0,
+            0, 0, -1, 0,
+            -1, -1, 0, 1 };
+        int hp = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = -1, .view = hud });
+        UT_ASSERTF(hp >= 0, "HUD pass creation failed");
+
+        uint32_t shots[2];
+        for (int i = 0; i < 2; i++) {
+            rp_set_camera(i == 0 ? &cam_a : &cam_b);
+            rp_begin_frame();
+            rp_pass_begin(&(ame_rp_pass_frame){ .pass = hp });
+            rp_push_sprite(&(ame_rp_sprite){
+                .tex = rp_white_texture(), .x = 40, .y = 40, .w = 100, .h = 60,
+                .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                .tint = { 1, 1, 1, 1 }, .layer = 1 });
+            rp_end_frame();
+            shots[i] = hash_frame();
+        }
+        UT_ASSERTF(shots[0] == shots[1],
+                   "the HUD pass moved with the camera (%08x vs %08x) - the "
+                   "pass view is not being used", shots[0], shots[1]);
+        rp_set_camera(&cam3);
+    }
+
+    UT_CASE("rp_pass_view refuses a pass that draws nothing");
+    {
+        /* Positive control: the refusal is real, and it names the reason. */
+        ame_clear_error();
+        rp_pass_view(999, NULL);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_PASS_KIND,
+                   "unknown pass handle must be refused");
+    }
+
     rp_shutdown();
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroyContext(dpy, ctx);
