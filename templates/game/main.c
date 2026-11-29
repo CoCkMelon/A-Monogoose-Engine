@@ -9,6 +9,7 @@ int app_init(void) {
         .zn = -1000, .zf = 1000, .zoom = 1, .snap = 1 };  /* snap: crisp text */
     camera = camera_make(&cam_desc);
     ame_rp_desc rd = { .width = 800, .height = 600, .max_quads = 16384,
+        .clear = { 0.08f, 0.09f, 0.12f, 1.0f },
         .depth_test = true, .blend = true, .cam = camera };
     if (rp_init(&rd) != 0) {
         ame_log_last_error();

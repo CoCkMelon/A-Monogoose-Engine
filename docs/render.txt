@@ -145,11 +145,19 @@ The pipeline setup is a setup-layer DESCRIPTOR: fill an ame_rp_desc
 builder chain - no rp_desc_begin/size/clear/camera. Two fields are
 REQUIRED and have no seed: .max_quads > 0 (a zeroed descriptor is a
 startup error, not a renderer that silently drops every quad) and
-.width/.height > 0. .depth_test and .blend default to FALSE when a
-descriptor is zeroed, so a site that wants them states them; the old
-rp_desc_begin() seeded true/true inside the descriptor, which is why a
-mechanical migration that only copied explicit overrides silently
-turned depth testing off (caught by CI, not by review).
+.width/.height > 0. THREE more fields have a historical seed and no
+structural one: .depth_test, .blend and .clear all read as ZERO in a
+zeroed descriptor, so a site that wants them states them. The old
+rp_desc_begin() seeded true/true and clear = 0.08, 0.09, 0.12, 1.0
+inside the descriptor, which is why a mechanical migration that copied
+only the explicit overrides silently turned depth testing off AND
+cleared to transparent black instead of the dark blue-grey every
+example had shown until then. Neither CI nor review catches that
+class: ci.yml uploads build/render_golden.png, game_shot.png and
+biscuit_shot.ppm as ARTIFACTS and never compares them to a reference
+(no golden images are committed), and ctest has no pixel assertions.
+The only detector is re-capturing the 9 reference app screenshots
+headlessly and diffing them byte-for-byte against the previous tree.
 
 rp_init returns ame_error_code and validates the whole descriptor
 BEFORE load_gl() and before pass 0 is created, so a malformed

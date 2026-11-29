@@ -8,9 +8,11 @@
 #
 # usage: sh tools/api_counts.sh [repo-root]
 #
-# Baseline at 8a0b7530df is committed beside this script as
-# tools/baseline_8a0b7530df.txt. Acceptance = the diff between that file and a
-# run at the post-S3 sha.
+# Baseline at df5c2eec (the pre-S3 trunk) is committed beside this script as
+# tools/baseline_df5c2eec.txt. Acceptance = the diff between that file and a
+# run at the post-S3 sha. Run it from the repo root: the baseline header
+# records "sha : (no git)" because it was produced in a detached copy, so
+# always state the tree a run was measured at when quoting its numbers.
 
 set -u
 ROOT="${1:-.}"
@@ -167,8 +169,16 @@ echo
 echo "== census (gate the DELTA, never the absolute) ==================="
 echo "  declaration lines ending ');' : $(grep -h ');$' include/ame/*.h | wc -l | tr -d ' ')"
 echo "  distinct names before first '(' : $(grep -h ');$' include/ame/*.h | grep -oE '[A-Za-z_][A-Za-z0-9_]*\(' | tr -d '(' | sort -u | wc -l | tr -d ' ')"
-echo "  NOTE: recipe is prose-sensitive (continuation lines). Expected delta: -19"
-echo "        (20 removed = 11 camera builders + camera_build + 8 rp_desc_*; +1 camera_make)"
+echo "  NOTE: the ');'-scoped recipe above is prose-sensitive, so its delta"
+echo "        understates the migration. Measured name-level truth (comments"
+echo "        stripped, wrapped signatures joined, include/ame only):"
+echo "        279 -> 259 = -20 : 22 removed (12 camera builders + 8 rp_desc_*"
+echo "        + text_draw_screen/world), 2 added (camera_make, ame_text_draw)."
+echo "        The recipe prints -13 (240 -> 227) because it cannot see"
+echo "        camera_ortho2d/camera_zoom (trailing comment) or text_draw_screen/"
+echo "        text_draw_world (wrapped signature), and counts continuation lines."
+echo "        ame_v2_lerp/ame_v3_lerp are static inline DEFINITIONS: +2 API"
+echo "        surface, 0 declaration names - do not mix the two units."
 
 echo
 echo "== reference template ==========================================="
@@ -201,7 +211,9 @@ echo "    (0 today -> 5 after S3; a deletion-only gate is passable by amputation
 echo "    hyphen class matters: $(printf 'a struct-literal x\n' | grep -c 'struct literal') vs $(printf 'a struct-literal x\n' | grep -cE 'struct[ -]literal') (plain vs class)"
 echo -n "  docs/render.txt stale rp_desc_* references : "
 grep -rnoE '\brp_desc_[a-z_]+' --include='*.txt' docs/ 2>/dev/null | grep -v agent-sequence.txt | wc -l
-echo "    (4 today -> 0 after S3; the code gate never sees docs/)"
+echo "    (4 today -> 2 after S3; the 2 survivors are deliberate historical"
+echo "     prose in docs/render.txt explaining WHY .depth_test/.blend/.clear"
+echo "     must be stated - deleting them to reach 0 would be amputation)"
 echo -n "  docs/ stale text_draw multi-arg references : "
 grep -rnoE '\btext_draw_(screen|world)\([^;)]*,' --include='*.txt' docs/ 2>/dev/null | grep -v agent-sequence.txt | wc -l
 echo "    (control: docs/ text_draw mentions that are single-arg or prose: $(grep -rnoE '\btext_draw_(screen|world)' --include='*.txt' docs/ 2>/dev/null | grep -v agent-sequence.txt | wc -l) total)"
@@ -216,5 +228,5 @@ fi
 
 echo
 echo "================================================================"
-echo "done. diff this output against tools/baseline_8a0b7530df.txt"
+echo "done. diff this output against tools/baseline_df5c2eec.txt"
 echo "================================================================"

@@ -26,6 +26,7 @@ int app_init(void) {
     ame_rp_desc d = {
         .width = 64, .height = 64,
         .max_quads = 16384,
+        .clear = { 0.08f, 0.09f, 0.12f, 1.0f },
         .cam = via_desc ? cam : (ame_camera){ 0 },  /* .cam is a VALUE, not a call */
         .depth_test = true,
         .blend = true,

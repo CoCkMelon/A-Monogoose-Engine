@@ -42,6 +42,7 @@ int app_init(void) {
 ame_rp_desc d = {
         .width = 800, .height = 600,
         .max_quads = 16384,
+        .clear = { 0.08f, 0.09f, 0.12f, 1.0f },
         .cam = CAM,
         .depth_test = true,
         .blend = true,

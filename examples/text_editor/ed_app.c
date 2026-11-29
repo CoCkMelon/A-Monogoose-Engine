@@ -271,6 +271,7 @@ int app_init(void) {
 ame_rp_desc d = {
         .width = VIEW_W, .height = VIEW_H,
         .max_quads = 16384,
+        .clear = { 0.08f, 0.09f, 0.12f, 1.0f },
         .cam = CAM,
         .depth_test = false,
         .blend = true,

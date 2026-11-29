@@ -1,7 +1,7 @@
 ================================================================
 AME S3 api_counts v2 — baseline
-root: /tmp/basewt/R
-sha : (no git)
+root: /tmp/basewt
+sha : df5c2eec5df70ac2808c9acac21deaf9e340da74
 ================================================================
 
 == builder surface: occurrences / definitions / call sites ========
@@ -76,8 +76,16 @@ expressions : 9
 == census (gate the DELTA, never the absolute) ===================
   declaration lines ending ');' : 334
   distinct names before first '(' : 240
-  NOTE: recipe is prose-sensitive (continuation lines). Expected delta: -19
-        (20 removed = 11 camera builders + camera_build + 8 rp_desc_*; +1 camera_make)
+  NOTE: the ');'-scoped recipe above is prose-sensitive, so its delta
+        understates the migration. Measured name-level truth (comments
+        stripped, wrapped signatures joined, include/ame only):
+        279 -> 259 = -20 : 22 removed (12 camera builders + 8 rp_desc_*
+        + text_draw_screen/world), 2 added (camera_make, ame_text_draw).
+        The recipe prints -13 (240 -> 227) because it cannot see
+        camera_ortho2d/camera_zoom (trailing comment) or text_draw_screen/
+        text_draw_world (wrapped signature), and counts continuation lines.
+        ame_v2_lerp/ame_v3_lerp are static inline DEFINITIONS: +2 API
+        surface, 0 declaration names - do not mix the two units.
 
 == reference template ===========================================
   templates/game/main.c: 59 total, 44 code lines
@@ -100,7 +108,9 @@ expressions : 9
     (0 today -> 5 after S3; a deletion-only gate is passable by amputation)
     hyphen class matters: 0 vs 1 (plain vs class)
   docs/render.txt stale rp_desc_* references : 4
-    (4 today -> 0 after S3; the code gate never sees docs/)
+    (4 today -> 2 after S3; the 2 survivors are deliberate historical
+     prose in docs/render.txt explaining WHY .depth_test/.blend/.clear
+     must be stated - deleting them to reach 0 would be amputation)
   docs/ stale text_draw multi-arg references : 2
     (control: docs/ text_draw mentions that are single-arg or prose: 10 total)
 
@@ -110,5 +120,5 @@ expressions : 9
   audio_opus present -> 9 goldens with AME_OPUS, 8 without
 
 ================================================================
-done. diff this output against tools/baseline_8a0b7530df.txt
+done. diff this output against tools/baseline_df5c2eec.txt
 ================================================================
