@@ -608,9 +608,7 @@ static void save_file(void) {
     char path[480];
     const char *p = ame_fs_write_path(file_name, path, sizeof path);
     LOGD("text_pad: saved %s (%d bytes)", p ? p : file_name, buf_len);
-    char shown[160];
-    snprintf(shown, sizeof shown, "%s", p ? p : file_name);
-    snprintf(msg, sizeof msg, "saved to %s", shown);
+    snprintf(msg, sizeof msg, "saved to %.150s", p ? p : file_name);
     dirty = true;
 }
 
@@ -626,7 +624,7 @@ static void publish(void) {
     pub.scroll = scroll;
     int l = line_of_byte(&logic_geom, caret);
     int col = glyph_col(&logic_geom, l, caret);
-    snprintf(pub.status, sizeof pub.status, "%s%s   Ln %d, Col %d%s%s",
+    snprintf(pub.status, sizeof pub.status, "%.120s%s   Ln %d, Col %d%s%.150s",
              file_name, modified ? " *" : "", l + 1, col + 1,
              msg[0] ? "   " : "", msg);
     pad_snap_t_publish(&SNAP, &pub);
