@@ -1713,7 +1713,7 @@ ame_rp_desc d_restore = {
         (void)z; (void)r;
         rp_begin_frame();
         rp_push_sprite(&(ame_rp_sprite){
-            .tex = rp_white_texture(), .x = 100, .y = 100, .w = 200, .h = 120,
+            .tex = rp_white_texture(), .x = 64, .y = 40, .w = 128, .h = 80,
             .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
             .tint = { 1, 1, 1, 1 }, .layer = 5 });
         rp_end_frame();
@@ -1722,7 +1722,7 @@ ame_rp_desc d_restore = {
 
         rp_begin_frame();
         rp_push_sprite(&(ame_rp_sprite){
-            .tex = rp_white_texture(), .x = 100, .y = 100, .w = 200, .h = 120,
+            .tex = rp_white_texture(), .x = 64, .y = 40, .w = 128, .h = 80,
             .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
             .tint = { 1, 1, 1, 1 }, .layer = 5,
             .rot = 0.0f, .z = 0.0f });
@@ -1738,7 +1738,7 @@ ame_rp_desc d_restore = {
          * h x w rect. Comparing hashes against an explicitly-built swapped
          * rect tests the rotation maths against something derived by hand,
          * not against itself. */
-        float cx = 400, cy = 300, w = 200, h = 100;
+        float cx = 128, cy = 80, w = 100, h = 50;
         rp_begin_frame();
         rp_push_sprite(&(ame_rp_sprite){
             .tex = rp_white_texture(), .x = cx - w * 0.5f, .y = cy - h * 0.5f,
@@ -1768,11 +1768,11 @@ ame_rp_desc d_restore = {
          * so this arrangement could not be expressed. */
         rp_begin_frame();
         rp_push_sprite(&(ame_rp_sprite){
-            .tex = rp_white_texture(), .x = 300, .y = 200, .w = 200, .h = 200,
+            .tex = rp_white_texture(), .x = 64, .y = 40, .w = 128, .h = 80,
             .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
             .tint = { 1, 0, 0, 1 }, .layer = 9, .z = -50.0f });
         rp_push_sprite(&(ame_rp_sprite){
-            .tex = rp_white_texture(), .x = 300, .y = 200, .w = 200, .h = 200,
+            .tex = rp_white_texture(), .x = 64, .y = 40, .w = 128, .h = 80,
             .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
             .tint = { 0, 1, 0, 1 }, .layer = 1, .z = 0.0f });
         rp_end_frame();
@@ -1781,7 +1781,7 @@ ame_rp_desc d_restore = {
 
         rp_begin_frame();
         rp_push_sprite(&(ame_rp_sprite){
-            .tex = rp_white_texture(), .x = 300, .y = 200, .w = 200, .h = 200,
+            .tex = rp_white_texture(), .x = 64, .y = 40, .w = 128, .h = 80,
             .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
             .tint = { 0, 1, 0, 1 }, .layer = 1 });
         rp_end_frame();
@@ -1863,7 +1863,7 @@ ame_rp_desc d_restore = {
             rp_begin_frame();
             rp_pass_begin(&(ame_rp_pass_frame){ .pass = handles[i] });
             rp_push_sprite(&(ame_rp_sprite){
-                .tex = rp_white_texture(), .x = 200, .y = 150, .w = 260, .h = 180,
+                .tex = rp_white_texture(), .x = 64, .y = 40, .w = 128, .h = 80,
                 .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
                 .tint = { 0.9f, 0.3f, 0.1f, 0.5f }, .layer = 3 });
             rp_end_frame();
@@ -1893,7 +1893,7 @@ ame_rp_desc d_restore = {
             rp_begin_frame();
             rp_pass_begin(&(ame_rp_pass_frame){ .pass = handles[i] });
             rp_push_sprite(&(ame_rp_sprite){
-                .tex = rp_white_texture(), .x = 240, .y = 160, .w = 300, .h = 220,
+                .tex = rp_white_texture(), .x = 64, .y = 40, .w = 128, .h = 80,
                 .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
                 .tint = { 0.6f, 0.6f, 0.6f, 0.7f }, .layer = 3 });
             rp_end_frame();
@@ -1907,6 +1907,16 @@ ame_rp_desc d_restore = {
         UT_ASSERTF(lum[0] > 0,
                    "nothing drew (lum %ld) - the comparison would be 0 > 0",
                    lum[0]);
+        /* the rect must land where the px camera puts it: world (64..192,
+         * 40..120) with y-up maps to screen rows H-120 .. H-40. Assert the
+         * bbox rather than just "something lit", so a mis-scaled projection
+         * fails here instead of quietly shifting every later comparison. */
+        rp_read_pixels(px, W, H);
+        int b0, b1, c0, c1;
+        UT_ASSERTF(bright_bbox(&b0, &b1, &c0, &c1),
+                   "the additive sprite drew no bright pixels");
+        UT_ASSERTF(b0 <= 64 && b1 >= 191,
+                   "sprite bbox x %d..%d does not cover 64..191", b0, b1);
         UT_ASSERTF(lum[1] > lum[0],
                    "additive (lum %ld) must be brighter than alpha (lum %ld)",
                    lum[1], lum[0]);
@@ -1921,7 +1931,7 @@ ame_rp_desc d_restore = {
         rp_begin_frame();
         rp_frame_blend(AME_RP_BLEND_ADD);
         rp_push_sprite(&(ame_rp_sprite){
-            .tex = rp_white_texture(), .x = 100, .y = 100, .w = 200, .h = 200,
+            .tex = rp_white_texture(), .x = 64, .y = 40, .w = 128, .h = 80,
             .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
             .tint = { 0.5f, 0.5f, 0.5f, 0.5f }, .layer = 1 });
         rp_end_frame();
@@ -1929,7 +1939,7 @@ ame_rp_desc d_restore = {
 
         rp_begin_frame();   /* no rp_frame_blend this time */
         rp_push_sprite(&(ame_rp_sprite){
-            .tex = rp_white_texture(), .x = 100, .y = 100, .w = 200, .h = 200,
+            .tex = rp_white_texture(), .x = 64, .y = 40, .w = 128, .h = 80,
             .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
             .tint = { 0.5f, 0.5f, 0.5f, 0.5f }, .layer = 1 });
         rp_end_frame();
