@@ -72,16 +72,21 @@ measured that cost: rp_desc_begin() seeded FOUR fields, and a migration
 that copied only the explicitly-set fields dropped THREE of them -
 .depth_test and .blend at the first commit (CI caught those through a
 lighting assertion), and .clear, which reached merge and changed pixels
-on 6 of 9 goldens. The fourth, .max_quads, was named at all 17 sites
-from the first commit and could not have failed silently in any case: a
-zeroed max_quads is a startup error, not a renderer that quietly drops
-every quad. S4 then repeated the same error one level down while
-shrinking S.desc to S.live - the four fields were enumerated in the
-struct comment and only .gles was copied - so the rule is not "know the
-field list", it is "copy the whole list, and gate it". A setup object is
-NEVER updated per step, and a hot live object is never described by a
-struct-literal descriptor either - it stays a plain array plus plain
-functions.
+on 6 of 9 goldens. The fourth, .max_quads, was named at every site from
+the first commit - 17 of 17 across S3, 18 of 18 at S4 once the
+no-camera test added a site - and could not have failed silently in any
+case: a zeroed max_quads is a startup error, not a renderer that quietly
+drops every quad. Counts of sites move as tests are added, so a rule
+stated as an absolute goes stale the moment someone writes a new app;
+state the RATIO and gate the ratio. S4 then repeated the same error one
+level down while shrinking S.desc to S.live - the four fields were
+enumerated in the struct comment and only .gles was copied - so the rule
+is not "know the field list", it is "copy the whole list, and gate it".
+The gate is tools/tier_gate.sh: deterministic source analysis, no build
+and no rasteriser, and it fails on both of the trees above.
+A setup object is NEVER updated per step, and a hot live object is never
+described by a struct-literal descriptor either - it stays a plain array
+plus plain functions.
 
 THREADING - SPLIT THREADS (the model that worked)
   The engine runs SPLIT THREADS, the way the A-Mongoose engine did
