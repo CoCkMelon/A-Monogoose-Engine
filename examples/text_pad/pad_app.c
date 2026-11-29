@@ -607,8 +607,7 @@ static void save_file(void) {
     quit_armed = false;
     char path[480];
     const char *p = ame_fs_write_path(file_name, path, sizeof path);
-    ame_log(AME_LOG_INFO, "text_pad: saved %s (%d bytes)", p ? p : file_name,
-            buf_len);
+    LOGD("text_pad: saved %s (%d bytes)", p ? p : file_name, buf_len);
     char shown[160];
     snprintf(shown, sizeof shown, "%s", p ? p : file_name);
     snprintf(msg, sizeof msg, "saved to %s", shown);
