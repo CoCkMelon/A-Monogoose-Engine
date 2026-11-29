@@ -133,6 +133,42 @@ int main(void) {
     CHECK(buf_len == LINE_MAX_BYTES);
     CHECK(strcmp(msg, "line is full") == 0);
 
+    /* Failed replacement is atomic: selection, text and undo stay intact. */
+    set_text("");
+    for (int i = 0; i < LINE_MAX_BYTES; i++)
+        type_str("x");
+    caret = 1; anchor = 0;
+    int old_undo_n = undo_n;
+    insert_text("yy", 2, K_EDIT);
+    CHECK(buf_len == LINE_MAX_BYTES && caret == 1 && anchor == 0);
+    CHECK(undo_n == old_undo_n);
+
+    /* Removing a newline cannot create an over-limit line. */
+    char long_lines[LINE_MAX_BYTES * 2 + 2];
+    memset(long_lines, 'a', LINE_MAX_BYTES);
+    long_lines[LINE_MAX_BYTES] = '\n';
+    memset(long_lines + LINE_MAX_BYTES + 1, 'b', LINE_MAX_BYTES);
+    long_lines[sizeof long_lines - 1] = '\0';
+    set_text(long_lines);
+    caret = anchor = LINE_MAX_BYTES;
+    delete_op(true, false);
+    CHECK(text_is(long_lines));
+    CHECK(caret == LINE_MAX_BYTES);
+
+    /* Indenting an almost-full document must not overrun the scratch buffer. */
+    static char many_lines[BUF_CAP];
+    int pos = 0;
+    for (int line = 0; line < MAX_LINES; line++) {
+        for (int j = 0; j < 62; j++) many_lines[pos++] = 'a';
+        if (line + 1 < MAX_LINES) many_lines[pos++] = '\n';
+    }
+    many_lines[pos] = '\0';
+    set_text(many_lines);
+    anchor = 0; caret = buf_len;
+    indent_lines(false);
+    CHECK(text_is(many_lines));
+    CHECK(strcmp(msg, "buffer is full") == 0);
+
     /* select all + cut + paste round-trips through the clipboard */
     set_text("hello world");
     key_action(AME_KEY_A, true, false);
@@ -153,8 +189,26 @@ int main(void) {
         fputs("crlf\r\nfile", f);
         fclose(f);
     }
-    load_file();
+    CHECK(load_file());
     CHECK(text_is("crlf\nfile"));
+
+    /* Oversize and binary files are rejected without replacing the buffer. */
+    f = ame_fs_fopen(file_name, "wb");
+    CHECK(f != NULL);
+    if (f) {
+        for (int i = 0; i < LINE_MAX_BYTES + 1; i++) fputc('x', f);
+        fclose(f);
+        CHECK(!load_file());
+        CHECK(text_is("crlf\nfile"));
+    }
+    f = ame_fs_fopen(file_name, "wb");
+    CHECK(f != NULL);
+    if (f) {
+        fputs("abc", f); fputc(0, f); fputs("def", f);
+        fclose(f);
+        CHECK(!load_file());
+        CHECK(text_is("crlf\nfile"));
+    }
     char wp[1024];
     if (ame_fs_write_path(file_name, wp, sizeof wp))
         remove(wp);

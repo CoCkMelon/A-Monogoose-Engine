@@ -36,6 +36,7 @@
 #include <ame/text.h>
 #include <ame/time.h>
 
+#include <errno.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -228,13 +229,6 @@ static int line_end_of(int idx) {
         idx++;
     return idx;
 }
-static int count_nl(void) {
-    int n = 0;
-    for (int i = 0; i < buf_len; i++)
-        if (buf[i] == '\n')
-            n++;
-    return n;
-}
 
 static int word_left(int p) {
     while (p > 0 && !is_word(buf[p - 1]))
@@ -387,54 +381,42 @@ static void delete_range(int lo, int hi) {
     caret = anchor = lo;
 }
 
-/* would inserting s at the caret keep every line within its limit? */
-static bool fits(const char *s, int n) {
-    int ls = line_start_of(caret), le = line_end_of(caret);
-    int first = 0;
-    while (first < n && s[first] != '\n')
-        first++;
-    if (first == n) /* no newline: one line grows */
-        return (caret - ls) + n + (le - caret) <= LINE_MAX_BYTES;
-    if ((caret - ls) + first > LINE_MAX_BYTES)
+/* Validate the complete replacement before changing the document. In
+ * particular, deleting a newline can join two otherwise legal long lines. */
+static bool can_replace(int lo, int hi, const char *s, int n) {
+    int total = buf_len - (hi - lo) + n;
+    if (total >= BUF_CAP - 1) {
+        set_msg("buffer is full");
+        dirty = true;
         return false;
-    int last = n;
-    while (last > 0 && s[last - 1] != '\n')
-        last--;
-    if ((n - last) + (le - caret) > LINE_MAX_BYTES)
-        return false;
-    int seg = 0;
-    for (int i = first + 1; i < last; i++) {
-        if (s[i] == '\n')
-            seg = 0;
-        else if (++seg > LINE_MAX_BYTES)
+    }
+    int lines = 1, width = 0;
+    for (int i = 0; i < total; i++) {
+        char c = i < lo ? buf[i] :
+                 i < lo + n ? s[i - lo] : buf[hi + i - lo - n];
+        if (c == '\n') {
+            width = 0;
+            if (++lines > MAX_LINES) {
+                set_msg("document is full (512 lines)");
+                dirty = true;
+                return false;
+            }
+        } else if (++width > LINE_MAX_BYTES) {
+            set_msg("line is full");
+            dirty = true;
             return false;
+        }
     }
     return true;
 }
 
 static void insert_text(const char *s, int n, int kind) {
+    int lo = sel_lo(), hi = sel_hi();
+    if (!can_replace(lo, hi, s, n))
+        return;
     undo_push(kind);
-    if (has_sel())
-        delete_range(sel_lo(), sel_hi());
-    int nl = 0;
-    for (int i = 0; i < n; i++)
-        if (s[i] == '\n')
-            nl++;
-    if (nl && count_nl() + nl + 1 > MAX_LINES) {
-        set_msg("document is full (512 lines)");
-        dirty = true;
-        return;
-    }
-    if (buf_len + n >= BUF_CAP - 1) {
-        set_msg("buffer is full");
-        dirty = true;
-        return;
-    }
-    if (!fits(s, n)) {
-        set_msg("line is full");
-        dirty = true;
-        return;
-    }
+    if (lo != hi)
+        delete_range(lo, hi);
     memmove(buf + caret + n, buf + caret, (size_t)(buf_len - caret));
     memcpy(buf + caret, s, (size_t)n);
     buf_len += n;
@@ -447,6 +429,8 @@ static void insert_text(const char *s, int n, int kind) {
 /* delete the selection, or one character / one word in the given direction */
 static void delete_op(bool forward, bool word) {
     if (has_sel()) {
+        if (!can_replace(sel_lo(), sel_hi(), "", 0))
+            return;
         undo_push(K_EDIT);
         delete_range(sel_lo(), sel_hi());
         edited();
@@ -471,7 +455,7 @@ static void delete_op(bool forward, bool word) {
         while (lo > 0 && is_cont(buf[lo]))
             lo--;
     }
-    if (lo == hi)
+    if (lo == hi || !can_replace(lo, hi, "", 0))
         return;
     undo_push(word ? K_EDIT : (forward ? K_EDIT : K_DEL));
     delete_range(lo, hi);
@@ -494,6 +478,12 @@ static void indent_lines(bool dedent) {
                 skip++;
         } else if (e - i + TAB_SPACES > LINE_MAX_BYTES) {
             set_msg("line is full");
+            dirty = true;
+            return;
+        }
+        int chunk = e - i - skip + (dedent ? 0 : TAB_SPACES);
+        if (n + chunk + (e < le ? 1 : 0) >= BUF_CAP) {
+            set_msg("buffer is full");
             dirty = true;
             return;
         }
@@ -557,6 +547,8 @@ static void copy_sel(void) {
 static void cut_sel(void) {
     if (!has_sel())
         return;
+    if (!can_replace(sel_lo(), sel_hi(), "", 0))
+        return;
     copy_sel();
     undo_push(K_EDIT);
     delete_range(sel_lo(), sel_hi());
@@ -569,24 +561,46 @@ static void paste(void) {
 }
 
 /* --- file I/O -------------------------------------------------------------- */
-static void load_file(void) {
+/* Refuse unsupported files instead of opening a truncated or damaged copy
+ * that Ctrl+S could overwrite. Stage the read before touching the document. */
+static bool load_file(void) {
+    errno = 0;
     FILE *f = ame_fs_fopen(file_name, "rb");
     if (!f) {
-        set_msg("new file");
-        return;
+        if (errno == ENOENT) {
+            set_msg("new file");
+            return true;
+        }
+        fprintf(stderr, "text_pad: cannot open %s for reading\n", file_name);
+        return false;
     }
-    int n = 0, c;
-    while ((c = fgetc(f)) != EOF && n < BUF_CAP - 2) {
+    int n = 0, c, lines = 1, width = 0;
+    bool ok = true;
+    while ((c = fgetc(f)) != EOF) {
         if (c == '\r')
-            continue;
-        buf[n++] = (c == '\0') ? ' ' : (char)c;
+            continue; /* existing CRLF normalization */
+        if (c == 0 || n >= BUF_CAP - 2) { ok = false; break; }
+        if (c == '\n') {
+            width = 0;
+            if (++lines > MAX_LINES) { ok = false; break; }
+        } else if (++width > LINE_MAX_BYTES) { ok = false; break; }
+        scratch_a[n++] = (char)c;
     }
-    fclose(f);
+    if (ferror(f))
+        ok = false;
+    if (fclose(f) != 0)
+        ok = false;
+    if (!ok) {
+        fprintf(stderr, "text_pad: cannot open %s: read error or file exceeds editor limits / contains NUL\n", file_name);
+        return false;
+    }
+    memcpy(buf, scratch_a, (size_t)n);
     buf[n] = '\0';
     buf_len = n;
     caret = anchor = 0;
     modified = false;
     set_msg("opened");
+    return true;
 }
 
 static void save_file(void) {
@@ -597,8 +611,8 @@ static void save_file(void) {
         return;
     }
     size_t w = fwrite(buf, 1, (size_t)buf_len, f);
-    fclose(f);
-    if (w != (size_t)buf_len) {
+    int close_result = fclose(f);
+    if (w != (size_t)buf_len || close_result != 0) {
         set_msg("save failed (write error)");
         dirty = true;
         return;
@@ -750,8 +764,13 @@ int app_init(void) {
         return 1;
 
     const char *env = getenv("AME_PAD_FILE");
-    snprintf(file_name, sizeof file_name, "%s", (env && *env) ? env : "pad.txt");
-    load_file();
+    if (snprintf(file_name, sizeof file_name, "%s", (env && *env) ? env : "pad.txt")
+        >= (int)sizeof file_name) {
+        fprintf(stderr, "text_pad: AME_PAD_FILE path is too long\n");
+        return 1;
+    }
+    if (!load_file())
+        return 1;
 
     geom_rebuild(&logic_geom, buf, buf_len);
     pad_snap_t_snap_init(&SNAP);
