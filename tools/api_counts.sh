@@ -142,6 +142,13 @@ grep -rn 'rp_init(&[a-z]*);' --include='*.c' examples templates 2>/dev/null | se
 echo
 echo "== S.desc field reads (why the replacement is 20 B) =============="
 echo "# grep -c 'S.desc.<field>' src/render.c"
+echo "# REPORTS only. The GATE over the same field list is tools/tier_gate.sh:"
+echo "#   it names fields by what a ZERO MEANS (tier 1 = zero is wrong or is"
+echo "#   refused at startup -> 100% of sites; tier 0 = zero IS the default),"
+echo "#   and separately checks that every field declared in rp_state.live is"
+echo "#   ASSIGNED in rp_init. This section counts reads; reads are not evidence"
+echo "#   of a write, and a field read 5 times and written 0 times reads zero"
+echo "#   forever. Run the gate, do not eyeball these numbers."
 for f in gles depth_test blend clear cam width height max_quads; do
   printf '  S.desc.%-11s %s\n' "$f" "$(grep -c "S\.desc\.$f" src/render.c)"
 done
