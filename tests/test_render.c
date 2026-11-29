@@ -1883,12 +1883,12 @@ ame_rp_desc d_restore = {
         rp_set_camera(&cam_px);   /* px coords in, on-screen geometry out */
         int pa = rp_pass_create(&(ame_rp_pass_desc){
             .kind = AME_RP_PASS_TEXTURED, .blend = AME_RP_BLEND_ALPHA });
-        int px = rp_pass_create(&(ame_rp_pass_desc){
+        int pm = rp_pass_create(&(ame_rp_pass_desc){
             .kind = AME_RP_PASS_TEXTURED, .blend = AME_RP_BLEND_ADD });
-        UT_ASSERTF(pa >= 0 && px >= 0, "pass creation failed");
+        UT_ASSERTF(pa >= 0 && pm >= 0, "pass creation failed");
 
         long lum[2];
-        int handles[2] = { pa, px };
+        int handles[2] = { pa, pm };
         for (int i = 0; i < 2; i++) {
             rp_begin_frame();
             rp_pass_begin(&(ame_rp_pass_frame){ .pass = handles[i] });
