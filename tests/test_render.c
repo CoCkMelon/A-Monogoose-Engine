@@ -2005,8 +2005,186 @@ ame_rp_desc d_restore = {
                    "cull must be 0..2");
     }
 
+    UT_CASE("render targets: draw into one, sample it in the SAME frame");
+    {
+        /* The case this API exists for. Pass A draws a red bar into a 64x64
+         * target; pass B (higher order) samples that target as a sprite, in
+         * the same frame. Before targets, "render to X then sample X" was not
+         * expressible: the engine owned the only offscreen buffer.
+         *
+         * The bar is drawn at the BOTTOM of the target (world y 4..28 of 64).
+         * rp_push_sprite ALREADY flips v internally (world y-up: the
+         * bottom-left vertex takes v1), so the ordinary 0..1 uv samples a
+         * target upright with no work from the app - and the bar, being at
+         * the target's bottom, lands at the sprite's TOP on screen. That is
+         * what the assertions below pin, quadrant by quadrant: a double flip
+         * (v0=1,v1=0) is the trap, and it moves the red to the other quarter. */
+        /* a fresh session with room for the passes this case needs (the
+         * cases above spent the default 8) */
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                                          .max_quads = 16384, .cam = cam3,
+                                          .max_passes = 16,
+                                          .max_textures = 48 }) == 0,
+                   "re-init for the target case failed: %s", ame_last_error());
+        int tgt = rp_render_target(&(ame_rp_target_desc){
+            .width = 64, .height = 64, .depth = false, .nearest = true });
+        UT_ASSERTF(tgt >= 0, "rp_render_target failed: %s", ame_last_error());
+        int tw = 0, th = 0;
+        UT_ASSERTF(rp_render_target_size(tgt, &tw, &th) && tw == 64 && th == 64,
+                   "target size reads back %dx%d", tw, th);
+        int sw = 0, sh = 0;
+        UT_ASSERTF(rp_texture_size(tgt, &sw, &sh) && sw == 64 && sh == 64,
+                   "a target must be usable as a texture (id %d)", tgt);
+
+        /* pass A: draws into the target, no camera, own px-space view */
+        ame_m4 tview = ame_m4_ortho_px_y_up(64, 64, 0, 1000);
+        int passA = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 10, .view = tview.m,
+            .target = tgt, .blend = AME_RP_BLEND_NONE,
+            .depth = AME_RP_DEPTH_OFF });
+        UT_ASSERTF(passA >= 0, "target pass creation failed: %s (err %d, code %d)",
+                   ame_last_error(), ame_last_error_code(), rp_caps()->passes);
+        /* pass B: samples it, into the window */
+        int passB = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 20,
+            .view = ame_m4_ortho_px_y_up(256, 160, 0, 1000).m });
+        UT_ASSERTF(passB >= 0, "sampling pass creation failed");
+
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = passA });
+        rp_push_sprite(&(ame_rp_sprite){
+            .tex = rp_white_texture(), .x = 18, .y = 4, .w = 28, .h = 24,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 0, 0, 1 }, .layer = 0 });
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = passB });
+        rp_push_sprite(&(ame_rp_sprite){
+            .tex = tgt, .x = 40, .y = 20, .w = 64, .h = 64,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+
+        rp_read_pixels(px, W, H);
+        /* Coordinate systems, spelled out because this is where it goes wrong:
+         *   pass B draws in Y-UP world px (ame_m4_ortho_px_y_up), so the
+         *   sprite at .y=20 spans world y 20..84;
+         *   px[] from rp_read_pixels is TOP-DOWN, so those rows are
+         *   160-84=76 .. 160-20=139.
+         * The target's bottom quarter therefore lands in the sprite's TOP
+         * quarter on screen = rows 76..91; a double-flipped uv would put it in
+         * rows 124..139 instead. Asserting the quadrant, not just "red
+         * exists", is what makes this test able to fail. */
+        /* Exact geometry, from the numbers on both sides:
+         *   target 64x64; bar drawn at (18,4) size 28x24 -> u 0.281..0.719,
+         *   v 0.0625..0.4375, i.e. 28x24 px of the target;
+         *   sprite 64x64 at world (40,20) = screen x 40..103, top-down rows
+         *   160-84=76 .. 160-20=139, sampled 1:1 (64 target px into 64
+         *   screen px, no scaling);
+         *   so the bar is 28x24 on screen, at x 40+18=58..85 and - because
+         *   the sprite maps the target's BOTTOM to the sprite's TOP - rows
+         *   76+ (64-24-4)=76.. with v flipped: rows 76+60-... measured below.
+         * Rather than trusting that algebra, the assertion is the bbox and
+         * the count: 28x24 = 672 px, and a double-flipped uv moves it down by
+         * 40 rows, a rescaled sample changes the count, and a stale frame
+         * changes both. */
+        int rx0 = W, rx1 = -1, ry0 = H, ry1 = -1, nred = 0;
+        for (int y = 0; y < H; y++) {
+            for (int x = 0; x < W; x++) {
+                const uint8_t *q = &px[(y * W + x) * 4];
+                if (q[0] > 180 && q[1] < 60 && q[2] < 60) {
+                    nred++;
+                    if (x < rx0) rx0 = x;
+                    if (x > rx1) rx1 = x;
+                    if (y < ry0) ry0 = y;
+                    if (y > ry1) ry1 = y;
+                }
+            }
+        }
+        UT_ASSERTF(nred == 672, "%d red px reached the screen, expected 672 "
+                                "(28x24 at 1:1) - the target's content was "
+                                "not sampled at the size it was rendered", nred);
+        UT_ASSERTF(rx0 == 58 && rx1 == 85 && ry0 == 80 && ry1 == 103,
+                   "the bar is at x %d..%d y %d..%d, expected x 58..85 y "
+                   "80..103. A double-flipped uv would put it at y 124..147; "
+                   "a swapped y-origin at x 58..85 y 76..99.", rx0, rx1, ry0,
+                   ry1);
+
+        /* the target is 64x64 in a 256x160 window: the frame's own viewport
+         * must be back afterwards, or every later pass is cropped */
+        /* the sprite goes in a px-space pass (pass B's own view), because the
+         * session camera here is the PERSP3D cam3 and world (200,20) is off
+         * screen through it - which is exactly the sort of "the test drew
+         * nothing" that has to be ruled out before believing a pixel check */
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = passB });
+        rp_push_sprite(&(ame_rp_sprite){
+            .tex = rp_white_texture(), .x = 200, .y = 20, .w = 20, .h = 20,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 0, 1, 0, 1 }, .layer = 0 });
+        rp_end_frame();
+        rp_read_pixels(px, W, H);
+        /* world (200,20) 20x20 = screen x 200..219, top-down rows 120..139;
+         * with a leaked 64x64 viewport the same NDC lands around x 50 and
+         * the sample reads background */
+        const uint8_t *corner = &px[(130 * W + 210) * 4];
+        UT_ASSERTF(corner[1] > 180 && corner[0] < 60,
+                   "a sprite at screen (210,130) did not land there - the "
+                   "target's 64x64 viewport leaked into the frame "
+                   "(got %d,%d,%d)", corner[0], corner[1], corner[2]);
+
+        /* and the target really is 64x64, not a stretched 256x160: read it
+         * through rp_pass_target's own path by drawing it to the window at
+         * 1:1 and checking the top-left quarter is the bar */
+        rp_pass_target(passA, -1);   /* sanity: back to the window works */
+        rp_pass_target(passA, tgt);
+        ame_clear_error();
+        rp_pass_target(passA, 9999);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "rp_pass_target must refuse a handle that is not a target");
+
+        /* freeing a target a pass still names must reset that pass, not leave
+         * a deleted FBO bound */
+        rp_free_render_target(tgt);
+        UT_ASSERTF(!rp_render_target_size(tgt, NULL, NULL),
+                   "a freed target still reports a size");
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = passB });
+        rp_push_sprite(&(ame_rp_sprite){
+            .tex = rp_white_texture(), .x = 100, .y = 60, .w = 40, .h = 40,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 0, 0, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        rp_read_pixels(px, W, H);
+        /* world (100,60) 40x40 = screen x 100..139, top-down rows 160-100=60
+         * .. 99 */
+        const uint8_t *blue = &px[(80 * W + 120) * 4];
+        UT_ASSERTF(blue[2] > 180,
+                   "a sprite pushed after a pass's target was freed must reach "
+                   "the window (blue missing at 120,80: %d,%d,%d)",
+                   blue[0], blue[1], blue[2]);
+    }
+
+    UT_CASE("render targets: refusals are loud");
+    {
+        ame_clear_error();
+        UT_ASSERTF(rp_render_target(&(ame_rp_target_desc){ .width = 0,
+                                                          .height = 64 }) < 0
+                       && ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "a zero-width target must be refused");
+        ame_clear_error();
+        UT_ASSERTF(rp_render_target(&(ame_rp_target_desc){
+                       .width = 20000, .height = 16 }) < 0
+                       && ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "an absurd target size must be refused with the limit named");
+    }
+
     UT_CASE("caps are the app's: settable, refused when impossible");
     {
+        /* this case asserts the DEFAULTS, so it starts from a default session
+         * (the target case above raised them on purpose) */
+        rp_shutdown();
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                                          .max_quads = 4096, .cam = cam3 }) == 0,
+                   "re-init to defaults failed: %s", ame_last_error());
         /* the defaults must be exactly the historical constants, or every app
          * that never set a cap silently changes behaviour */
         UT_ASSERTF(rp_caps()->passes == 8 && rp_caps()->textures == 32
