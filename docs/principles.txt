@@ -68,9 +68,17 @@ There are exactly two kinds of object:
     Style: plain arrays + plain functions.
 The chained-setter shape is NOT the setup style. It hides which fields
 were set and which were inherited from a constructor seed, and S3
-measured that cost: a migration that copied only the explicitly-set
-fields silently dropped four seeded ones (.depth_test, .blend, .clear,
-.max_quads) and changed pixels on 6 of 9 goldens. A setup object is
+measured that cost: rp_desc_begin() seeded FOUR fields, and a migration
+that copied only the explicitly-set fields dropped THREE of them -
+.depth_test and .blend at the first commit (CI caught those through a
+lighting assertion), and .clear, which reached merge and changed pixels
+on 6 of 9 goldens. The fourth, .max_quads, was named at all 17 sites
+from the first commit and could not have failed silently in any case: a
+zeroed max_quads is a startup error, not a renderer that quietly drops
+every quad. S4 then repeated the same error one level down while
+shrinking S.desc to S.live - the four fields were enumerated in the
+struct comment and only .gles was copied - so the rule is not "know the
+field list", it is "copy the whole list, and gate it". A setup object is
 NEVER updated per step, and a hot live object is never described by a
 struct-literal descriptor either - it stays a plain array plus plain
 functions.
