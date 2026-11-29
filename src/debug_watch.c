@@ -198,8 +198,16 @@ int ame_debug_watch_draw(float x, float y, const ame_debug_watch_style *st)
         };
         rp_push_sprite_screen(&sc);
     }
-text_draw_screen(&ln, x, y, st->tint, st->layer, AME_FONT_PIXEL);
-    text_draw_screen(&lv, x + ln.w + WATCH_COL_GAP * st->scale, y, vt,
-                     st->layer, AME_FONT_PIXEL);
+    ame_text_draw(&(ame_text_draw_arg){
+        .layout = &ln, .x = x, .y = y,
+        .tint = { st->tint[0], st->tint[1], st->tint[2], st->tint[3] },
+        .layer = st->layer,
+        /* .face omitted: AME_FONT_PIXEL == 0 is what the HUD wants */
+    });
+    ame_text_draw(&(ame_text_draw_arg){
+        .layout = &lv, .x = x + ln.w + WATCH_COL_GAP * st->scale, .y = y,
+        .tint = { vt[0], vt[1], vt[2], vt[3] },
+        .layer = st->layer,
+    });
     return n;
 }

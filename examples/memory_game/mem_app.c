@@ -63,6 +63,7 @@ AME_SNAP_DEFINE(mem_snap)
 static mem_game G;
 static mem_snap_snap SNAP;
 static ame_camera CAM;
+static ame_cam_desc CAM_desc;   /* setup state: the ONE source of truth */
 static void mem_fit_camera(void); /* defined with the resize hook */
 
 /* Stage 1: online mode (AME_SERVER=host:port). The local hot-seat sim
@@ -170,21 +171,34 @@ int app_init(void) {
     /* device abstraction: the same action answers to gamepad A on any
      * pad the backend registers in slot 0 (input.txt) */
     (void)in_bind_gamepad(AME_ACT_CONFIRM, 0, AME_GP_A);
-    camera_viewport(camera_pos(camera_persp3d(camera_desc(&CAM)),
-                               0, 3.2f, 3.4f),
-                    1280, 720);
-    camera_look(&CAM, 0, 0, 0);
-    camera_fov_deg(&CAM, 50.0f);
-    camera_depth_range(&CAM, 0.1f, 100.0f);
-    camera_build(&CAM);
-    mem_fit_camera();
+    CAM_desc = (ame_cam_desc){
+        .kind = AME_CAM_PERSP3D,
+        .pos = { 0.0f, 3.2f, 3.4f },
+        .look = { 0.0f, 0.0f, 0.0f },
+        .up = { 0.0f, 1.0f, 0.0f },   /* REQUIRED for PERSP3D */
+        .fov_deg = 50.0f,            /* DEGREES - camera_make converts once */
+        .zn = 0.1f, .zf = 100.0f,
+        .zoom = 1,
+        .snap = 0,                   /* 3D: never snap the eye to pixels */
+        .vw = 1280, .vh = 720,
+    };
+    mem_fit_camera();                /* frames the board, then makes the camera */
 
-    ame_rp_desc d;
-    rp_desc_begin(&d);
-    rp_desc_clear(&d, 0.07f, 0.08f, 0.12f, 1.0f);
-    rp_desc_size(&d, 1280, 720);
-    rp_desc_camera(&d, &CAM);
-    rp_init(&d);
+ame_rp_desc d = {
+        .width = 1280, .height = 720,
+        .max_quads = 16384,
+        .cam = CAM,
+        .clear = { 0.07f, 0.08f, 0.12f, 1.0f },
+        .depth_test = true,
+        .blend = true,
+    };
+    /* rp_init returns the code now; this app used to discard it, so a
+     * malformed descriptor fell through to the first frame and the failure
+     * surfaced as a blank screen with no message. */
+    if (rp_init(&d) != AME_ERR_OK) {
+        ame_log_last_error();
+        return 1;
+    }
 
     /* Passes the app needs: LIT for the table/cards, SHADOW for the key
      * light's card shadows, POST for the subtle Stage 2 vignette. */
@@ -326,7 +340,8 @@ int app_init(void) {
 void app_resize(int w, int h) {
     /* engine already did rp_viewport; rebuild projection so the aspect
      * never stretches the scene */
-    camera_viewport(&CAM, w, h);
+    CAM_desc.vw = w;
+    CAM_desc.vh = h;
     mem_fit_camera();
 }
 
@@ -336,10 +351,10 @@ void app_resize(int w, int h) {
 static void mem_fit_camera(void) {
     const float L0 = sqrtf(3.2f * 3.2f + 3.4f * 3.4f);
     float d = L0;
-    if (CAM.vh > 0 && CAM.vw > 0) {
-        float aspect = (float)CAM.vw / (float)CAM.vh;
+    if (CAM_desc.vh > 0 && CAM_desc.vw > 0) {
+        float aspect = (float)CAM_desc.vw / (float)CAM_desc.vh;
         if (aspect < 1280.0f / 720.0f) {
-            float tv = tanf(CAM.fov_y * 0.5f);
+            float tv = tanf(CAM_desc.fov_deg * (float)AME_PI / 360.0f);
             float th = tv * aspect;
             float dw = 3.0f / (th > 1e-4f ? th : 1e-4f);
             float dv = 3.1f / (tv > 1e-4f ? tv : 1e-4f);
@@ -349,9 +364,8 @@ static void mem_fit_camera(void) {
         }
     }
     float k = d / L0;
-    camera_pos(&CAM, 0, 3.2f * k, 3.4f * k);
-    camera_look(&CAM, 0, 0, 0);
-    camera_build(&CAM);
+    CAM_desc.pos = ame_v3_(0.0f, 3.2f * k, 3.4f * k);
+    CAM = camera_make(&CAM_desc);
     rp_set_camera(&CAM);
 }
 
@@ -625,7 +639,7 @@ static void card_label_pose(const mem_snap *s, int i,
      * box: leading/side bearings otherwise shift the print off-centre */
     t = ame_v3_sub(t, ame_v3_scale(right, (l->ink_x0 + ink_w * 0.5f) * gs));
     t = ame_v3_sub(t, ame_v3_scale(ydir, (l->ink_y0 + ink_h * 0.5f) * gs));
-    /* col1 is the pose's +y. text_draw_world negates the layout's y-DOWN
+    /* col1 is the pose's +y. ame_text_draw negates the layout's y-DOWN
      * offsets itself, so +y here is UP the face while the ink hangs below the
      * anchor - the centring above still uses ydir (down) for that reason. */
     pose[0] = right.x * gs; pose[4] = up.x * gs; pose[8] = nrm.x;  pose[12] = t.x;
@@ -636,7 +650,7 @@ static void card_label_pose(const mem_snap *s, int i,
 
 /* camera-facing pose for a text block whose TOP-LEFT anchor is at (wx,wy,wz).
  * layout +x -> camera right; the pose's +y is CAMERA UP (world_y_up), because
- * text_draw_world turns the layout's y-down offsets into -y itself. */
+ * ame_text_draw turns the layout's y-down offsets into -y itself. */
 static void billboard_pose(float pose[16], float wx, float wy, float wz,
                            float scale) {
     ame_v3 f = ame_v3_norm(ame_v3_sub(CAM.look, CAM.pos));
@@ -848,8 +862,13 @@ int app_render(void) {
             const ame_text_layout *l = &pair_layout[s->pair[i]];
             float pose[16];
             card_label_pose(s, i, l, pose);
-            float tint[4] = { 0.12f, 0.12f, 0.16f, 1.0f };
-            text_draw_world(l, pose, tint, 20, AME_FONT_PIXEL);
+            ame_text_draw(&(ame_text_draw_arg){
+                .layout = l,
+                .pose = pose,                    /* .x/.y ignored when set */
+                .tint = { 0.12f, 0.12f, 0.16f, 1.0f },
+                .layer = 20,
+                .face = AME_FONT_PIXEL,
+            });
         }
     }
 
@@ -888,8 +907,11 @@ int app_render(void) {
     text_layout(line, 0, AME_TEXT_ALIGN_C, 0.9f, AME_FONT_PIXEL , &l);
     float pose[16];
     billboard_pose(pose, 0, 0.55f, -td * 0.5f - 0.6f, 0.011f);
-    float white[4] = { 1, 1, 1, 1 };
-    text_draw_world(&l, pose, white, 30, AME_FONT_PIXEL);
+    ame_text_draw(&(ame_text_draw_arg){
+        .layout = &l, .pose = pose,
+        .tint = { 1.0f, 1.0f, 1.0f, 1.0f },
+        .layer = 30, .face = AME_FONT_PIXEL,
+    });
 
     if (s->winner != -2) {
         ame_text_layout l2;
@@ -897,8 +919,11 @@ int app_render(void) {
                     0, AME_TEXT_ALIGN_C, 0.6f, AME_FONT_PIXEL , &l2);
         float pose2[16];
         billboard_pose(pose2, 0, 0.38f, -td * 0.5f - 1.15f, 0.008f);
-        float gray[4] = { 0.7f, 0.7f, 0.75f, 1 };
-        text_draw_world(&l2, pose2, gray, 31, AME_FONT_PIXEL);
+        ame_text_draw(&(ame_text_draw_arg){
+            .layout = &l2, .pose = pose2,
+            .tint = { 0.7f, 0.7f, 0.75f, 1.0f },
+            .layer = 31, .face = AME_FONT_PIXEL,
+        });
     }
 
     /* match bursts + win confetti (unlit single-pass billboards) */

@@ -37,7 +37,7 @@ THE THREE RULES
    frame. Same for any future importer.
 2. SCREEN<->WORLD CONVERSION LIVES IN THE CAMERA/RENDER LAYER ONLY:
    camera_screen_y_down_to_world_y_up, camera_world_y_up_to_screen_y_down,
-   rp_push_sprite_screen, text_draw_screen. Game code never flips by
+   rp_push_sprite_screen, ame_text_draw (with .pose == NULL). Game code never flips by
    hand; one call gets it into world space and the game stays there.
 3. GAME CODE PICKS ONE SPACE AND STAYS IN IT. Simulation is world_y_up.
    HUD/editor/UI math is px_y_down and goes through the _screen entry
@@ -51,13 +51,44 @@ NAMING (mechanical, no exceptions)
   unsuffixed alias, because an unsuffixed name is exactly the ambiguity
   this file removes.
 
+CAMERA SETUP (camera.h)
+  A camera is a VALUE, not a mutable struct: fill an ame_cam_desc
+  (struct-literal) and call camera_make() ONCE. There is no fluent
+  builder chain - camera_desc/ortho2d/persp3d/pos/look/up/fov_deg/
+  depth_range/zoom/snap/viewport/build are all gone, replaced by the
+  descriptor fields of the same names, and camera_make returns the
+  finished ame_camera BY VALUE (vp and vp_inv baked).
+
+  Validation is all-or-nothing and runs BEFORE any arithmetic: kind must
+  be ORTHO2D or PERSP3D, vw/vh > 0, zoom >= 1 for BOTH kinds (the four
+  kind-blind converters divide by zoom), zf > zn, and for PERSP3D
+  fov_deg in (0,180) with look != pos. A rejected descriptor returns a
+  ZEROED camera with kind == AME_CAM_INVALID and sets
+  AME_ERR_INVALID_ARGUMENT, so every query refuses it and rp_init
+  reports it rather than installing a camera that cannot work.
+
+  .kind's zero is AME_CAM_UNSET, deliberately: an omitted .kind in a
+  zeroed descriptor is an ERROR, not a silent 2D camera. Do not
+  renumber the enum.
+
+  .fov_deg is DEGREES; ame_camera.fov_y is RADIANS and camera_make is
+  the only place the conversion happens.
+
+  .up is NOT validated: ame_m4_look_at substitutes a fallback axis for a
+  zero or forward-parallel up, and camera_screen_ray mirrors that rule,
+  so a straight-down camera and an omitted .up both render AND pick.
+  test_camera.c asserts all four configurations.
+
+  Because a camera is a value, app_resize cannot mutate it: keep the
+  ame_cam_desc beside it and re-make after changing .vw/.vh/.pos.
+
 ANCHORS (which corner a rect is given by)
   ame_rp_sprite / rp_push_sprite   LOWER-LEFT, w/h extend +x/+y
                                    (world_y_up: the natural anchor for
                                    y-up placement and growth).
   rp_push_sprite_screen            TOP-LEFT, w/h extend +x/down, in
                                    window px (px_y_down authoring).
-  text layout / text_draw_screen   pen origin, y-DOWN per line; the
+  text layout / ame_text_draw      pen origin, y-DOWN per line; the
                                    texture module converts once.
   ame_rp_quad / rp_push_quad       explicit corners, any order p0..p3
                                    as long as uv0/uv1 pairs with the
@@ -66,8 +97,8 @@ ANCHORS (which corner a rect is given by)
 TEXTURES AND UV
   Atlases stay authored top-down (v grows down the image). The sprite
   push pairs the quad's TOP edge with v0, so a texture renders upright
-  in a y-up world with no texture-side change. Pose text (text_draw_world)
-  negates the layout's y-down offsets and spans the cell DOWNWARD from
+  in a y-up world with no texture-side change. Pose text (ame_text_draw
+  with .pose set, the old text_draw_world path) negates the layout's y-down offsets and spans the cell DOWNWARD from
   the pose origin, so billboards stay upright in 2D and 3D alike.
 
 TILED

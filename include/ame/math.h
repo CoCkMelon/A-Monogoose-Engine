@@ -33,6 +33,12 @@ static inline ame_v2 ame_v2_scale(ame_v2 a, float s) { return ame_v2_(a.x * s, a
 static inline float ame_v2_dot(ame_v2 a, ame_v2 b) { return a.x * b.x + a.y * b.y; }
 static inline float ame_v2_len(ame_v2 a) { return sqrtf(ame_v2_dot(a, a)); }
 static inline float ame_v2_dist(ame_v2 a, ame_v2 b) { return ame_v2_len(ame_v2_sub(a, b)); }
+/* same form as ame_v4_lerp: a + (b - a) * t. At t == 0 the result is exactly
+ * a and at t == 1 exactly b, with no rounding in between, which is what makes
+ * it safe as a step-toward target (bit-identical at both ends). */
+static inline ame_v2 ame_v2_lerp(ame_v2 a, ame_v2 b, float t) {
+    return ame_v2_add(a, ame_v2_scale(ame_v2_sub(b, a), t));
+}
 static inline ame_v2 ame_v2_norm(ame_v2 a) {
     float l = ame_v2_len(a);
     return l > 1e-12f ? ame_v2_scale(a, 1.0f / l) : ame_v2_(0, 0);
@@ -48,6 +54,9 @@ static inline ame_v3 ame_v3_cross(ame_v3 a, ame_v3 b) {
 }
 static inline float ame_v3_len(ame_v3 a) { return sqrtf(ame_v3_dot(a, a)); }
 static inline float ame_v3_dist(ame_v3 a, ame_v3 b) { return ame_v3_len(ame_v3_sub(a, b)); }
+static inline ame_v3 ame_v3_lerp(ame_v3 a, ame_v3 b, float t) {
+    return ame_v3_add(a, ame_v3_scale(ame_v3_sub(b, a), t));
+}
 static inline ame_v3 ame_v3_norm(ame_v3 a) {
     float l = ame_v3_len(a);
     return l > 1e-12f ? ame_v3_scale(a, 1.0f / l) : ame_v3_(0, 0, 0);

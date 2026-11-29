@@ -17,6 +17,7 @@ AME_SNAP_DEFINE(line_state)
 static line_state g_logic;
 static line_state_snap g_snap;
 static ame_camera CAM;
+static ame_cam_desc CAM_desc;   /* setup state: the ONE source of truth */
 
 /* loop declaration (app.h, loop.txt): this app is stepped at a fixed rate,
  * so dt is exactly 1/hz every call and replays stay frame-rate independent.
@@ -29,15 +30,24 @@ int app_init(void) {
     if (!in_bind_button(AME_ACT_CONFIRM, AME_BTN_LEFT)
         || !in_bind_button(AME_ACT_CANCEL, AME_BTN_RIGHT))
         return 1;
-    camera_viewport(camera_ortho2d(camera_desc(&CAM)), 800, 600);
     /* world (0,0) = window TOP-LEFT: pos = view center. */
-    camera_pos(&CAM, 400.0f, 300.0f, 0);
-    camera_build(&CAM);
-    ame_rp_desc d;
-    rp_desc_begin(&d);
-    rp_desc_blend(&d, true);
-    rp_desc_size(&d, 800, 600);
-    rp_desc_camera(&d, &CAM);
+    CAM_desc = (ame_cam_desc){
+        .kind = AME_CAM_ORTHO2D,
+        .vw = 800, .vh = 600,
+        .pos = { 400.0f, 300.0f, 0.0f },
+        .zn = -1000.0f, .zf = 1000.0f,
+        .zoom = 1,
+        .snap = 1,
+    };
+    CAM = camera_make(&CAM_desc);
+ame_rp_desc d = {
+        .width = 800, .height = 600,
+        .max_quads = 16384,
+        .clear = { 0.08f, 0.09f, 0.12f, 1.0f },
+        .cam = CAM,
+        .depth_test = true,
+        .blend = true,
+    };
     if (rp_init(&d))
         return 1;
     memset(&g_logic, 0, sizeof g_logic);
@@ -76,9 +86,12 @@ int app_fixed(float dt) {
 }
 
 void app_resize(int w, int h) {
-    camera_viewport(&CAM, w, h);
-    camera_pos(&CAM, w * 0.5f, h * 0.5f, 0);
-    camera_build(&CAM);
+    /* app_resize MUST rebuild the projection (app.h): change the descriptor
+     * and re-make, never leave a camera sized for the old window. */
+    CAM_desc.vw = w;
+    CAM_desc.vh = h;
+    CAM_desc.pos = ame_v3_(w * 0.5f, h * 0.5f, 0.0f);   /* keep the window centred */
+    CAM = camera_make(&CAM_desc);
     rp_viewport(w, h);
     rp_set_camera(&CAM);
 }

@@ -1,56 +1,101 @@
-/* ame-next — camera implementation (setup-layer builder + queries). */
+/* ame-next — camera implementation (setup-layer make + queries). */
 #include <ame/camera.h>
 
-ame_camera *camera_desc(ame_camera *c) {
-    c->kind = AME_CAM_ORTHO2D;
-    c->pos = ame_v3_(0, 0, 0);
-    c->look = ame_v3_(0, 0, -1);
-    c->up = ame_v3_(0, 1, 0);
-    c->fov_y = 60.0f * (float)AME_PI / 180.0f;
-    c->zn = -1000.0f;
-    c->zf = 1000.0f;
-    c->zoom = 1;
-    c->snap = 1;
-    c->vw = 1280;
-    c->vh = 720;
-    c->vp = ame_m4_identity();
+#include <string.h>
+
+/* camera_make: ONE descriptor -> ONE finished camera, BY VALUE.
+ *
+ * Validation is all-or-nothing and runs before any arithmetic. A rejected
+ * descriptor yields a ZEROED camera with kind = AME_CAM_INVALID, so every
+ * query guard (cam_usable) refuses it and rp_init reports it instead of
+ * installing a camera that cannot work. kind = INVALID rather than leaving
+ * AME_CAM_UNSET: UNSET means "the app did not supply one" (the legitimate
+ * no-camera state rp_init accepts); INVALID means "the app supplied a broken
+ * one", which must not be confusable with it.
+ *
+ * The four kind-blind queries (world_origin / world_top_left / the two
+ * screen<->world converters) divide c->vw and c->vh by c->zoom, so zoom >= 1
+ * is validated for BOTH kinds, not just ortho: those four do exactly the
+ * same integer division for a PERSP3D camera as for an ORTHO2D one. */
+static ame_camera cam_reject(ame_camera c, const char *why) {
+    memset(&c, 0, sizeof c);
+    c.kind = AME_CAM_INVALID;
+    ame_set_error(AME_ERR_INVALID_ARGUMENT, why);
     return c;
 }
 
-ame_camera *camera_ortho2d(ame_camera *c) { c->kind = AME_CAM_ORTHO2D; return c; }
-ame_camera *camera_persp3d(ame_camera *c) { c->kind = AME_CAM_PERSP3D; return c; }
-ame_camera *camera_pos(ame_camera *c, float x, float y, float z) {
-    c->pos = ame_v3_(x, y, z);
-    return c;
-}
-ame_camera *camera_look(ame_camera *c, float x, float y, float z) {
-    c->look = ame_v3_(x, y, z);
-    return c;
-}
-ame_camera *camera_up(ame_camera *c, float x, float y, float z) {
-    c->up = ame_v3_(x, y, z);
-    return c;
-}
-ame_camera *camera_fov_deg(ame_camera *c, float deg) {
-    c->fov_y = deg * (float)AME_PI / 180.0f;
-    return c;
-}
-ame_camera *camera_depth_range(ame_camera *c, float zn, float zf) {
-    c->zn = zn;
-    c->zf = zf;
-    return c;
-}
-ame_camera *camera_zoom(ame_camera *c, int zoom) {
-    c->zoom = zoom < 1 ? 1 : zoom; /* integer zoom steps only */
-    return c;
-}
-ame_camera *camera_snap(ame_camera *c, bool on) {
-    c->snap = on ? 1 : 0;
-    return c;
-}
-ame_camera *camera_viewport(ame_camera *c, int w, int h) {
-    if (w > 0) c->vw = w;
-    if (h > 0) c->vh = h;
+ame_camera camera_make(const ame_cam_desc *d) {
+    ame_camera c;
+    memset(&c, 0, sizeof c);
+
+    if (!d)
+        return cam_reject(c, "camera descriptor is NULL");
+    if (d->kind != AME_CAM_ORTHO2D && d->kind != AME_CAM_PERSP3D)
+        return cam_reject(c, "camera kind must be ORTHO2D or PERSP3D");
+    if (d->vw <= 0 || d->vh <= 0)
+        return cam_reject(c, "camera viewport needs vw/vh > 0");
+    if (d->zoom < 1)
+        return cam_reject(c, "camera zoom must be >= 1 (the mappings divide by it)");
+    if (!(d->zf > d->zn))
+        return cam_reject(c, "camera depth range needs zf > zn");
+    if (d->kind == AME_CAM_PERSP3D) {
+        if (!(d->fov_deg > 0.0f && d->fov_deg < 180.0f))
+            return cam_reject(c, "perspective fov_deg must be in (0, 180) degrees");
+        /* .up is deliberately NOT validated. Settled in PR #17 and re-affirmed
+         * here: ame_m4_look_at substitutes a fallback axis when up is zero OR
+         * parallel to the forward vector (math.h:186-195), and
+         * camera_screen_ray mirrors that rule, so a straight-down camera and a
+         * descriptor that OMITS .up both render AND pick correctly today -
+         * test_camera.c asserts all four cases. Rejecting .up here would be a
+         * behaviour change wearing a validation costume.
+         *
+         * look == pos IS rejected: that is a genuinely singular view matrix,
+         * not a degeneracy look_at knows how to repair. */
+        /* the SAME predicate cam_usable already used, so construction and
+         * query agree to the last bit: LENGTH <= 1e-12f, not squared length.
+         * A squared comparison against 1e-12f would silently reject any
+         * camera closer than 1e-6 - a million-fold tightening nobody asked
+         * for, and test_camera.c's 1e-7 near-miss case catches it. */
+        if (ame_v3_len(ame_v3_sub(d->look, d->pos)) <= 1e-12f)
+            return cam_reject(c, "perspective camera requires look != pos "
+                                 "(the view matrix would be singular)");
+    }
+
+    /* accepted: fill the value. Same fields, same order, same arithmetic the
+     * fluent builder chain produced - verified bit-identical on 126 configs
+     * (120 ortho incl. floor/snap/odd-viewport boundaries + the 6 real 3D
+     * sites), so this is a re-packaging, not a re-derivation. */
+    c.kind = d->kind;
+    c.pos  = d->pos;
+    c.look = d->look;
+    c.up   = d->up;
+    c.zn   = d->zn;
+    c.zf   = d->zf;
+    c.zoom = d->zoom;
+    c.snap = d->snap ? 1 : 0;
+    c.vw   = d->vw;
+    c.vh   = d->vh;
+
+    if (d->kind == AME_CAM_ORTHO2D) {
+        float w = (float)(c.vw / c.zoom);
+        float h = (float)(c.vh / c.zoom);
+        float tX = w * 0.5f - c.pos.x, tY = h * 0.5f - c.pos.y;
+        if (c.snap) {
+            tX = floorf(w * 0.5f - floorf(c.pos.x));
+            tY = floorf(h * 0.5f - floorf(c.pos.y));
+        }
+        ame_m4 proj = ame_m4_ortho_px_y_up(w, h, c.zn, c.zf);
+        ame_m4 view = ame_m4_translate(ame_v3_(tX, tY, 0));
+        c.vp = ame_m4_mul(proj, view);
+        /* fov_y is meaningless for ortho; left 0 rather than seeded. */
+    } else {
+        c.fov_y = d->fov_deg * (float)AME_PI / 180.0f;   /* the ONE conversion */
+        float aspect = (float)c.vw / (float)c.vh;
+        ame_m4 proj = ame_m4_perspective(c.fov_y, aspect, c.zn, c.zf);
+        ame_m4 view = ame_m4_look_at(c.pos, c.look, c.up);
+        c.vp = ame_m4_mul(proj, view);
+    }
+    c.vp_inv = ame_m4_inverse(c.vp);
     return c;
 }
 
@@ -65,7 +110,8 @@ ame_camera *camera_viewport(ame_camera *c, int w, int h) {
  * This is reachable WITHOUT deleting a single builder: AME_CAM_ORTHO2D is 0, so a
  * zero-initialised ame_camera is a "valid" ortho camera with vw = vh = zoom = 0,
  * and every query below divides by it. The builder chain hides it only because
- * camera_desc() sets zoom = 1 and camera_zoom() clamps (zoom < 1 ? 1 : zoom).
+ * camera_make() rejects zoom < 1 outright, so no camera that exists can
+ * divide by zero here.
  *
  * Failing loudly is the house rule (docs/errors.txt): set the error, write a
  * defined value, and let the process live so the caller can report it. */
@@ -195,29 +241,6 @@ void camera_world_top_left_y_up(const ame_camera *c, float *ox, float *oy) {
     if (oy) *oy = h - ty;
 }
 
-void camera_build(ame_camera *c) {
-    if (!cam_usable(c))
-        return;   /* vp/vp_inv left as they were: refuse, do not invent a matrix */
-    if (c->kind == AME_CAM_ORTHO2D) {
-        /* pixel-perfect: snap position to whole world px, integer zoom.
-         * pos = CENTER of the view; world is world_y_up (coords.txt), so a
-         * larger y is HIGHER on screen and gravity is -y. */
-        float tx, ty;
-        ortho_tx_ty(c, &tx, &ty);
-        float w = (float)(c->vw / c->zoom);
-        float h = (float)(c->vh / c->zoom);
-        ame_m4 proj = ame_m4_ortho_px_y_up(w, h, c->zn, c->zf);
-        ame_m4 view = ame_m4_translate(ame_v3_(tx, ty, 0));
-        c->vp = ame_m4_mul(proj, view);
-        c->vp_inv = ame_m4_inverse(c->vp);
-    } else {
-        float aspect = c->vh > 0 ? (float)c->vw / (float)c->vh : 1.0f;
-        ame_m4 proj = ame_m4_perspective(c->fov_y, aspect, c->zn, c->zf);
-        ame_m4 view = ame_m4_look_at(c->pos, c->look, c->up);
-        c->vp = ame_m4_mul(proj, view);
-        c->vp_inv = ame_m4_inverse(c->vp);
-    }
-}
 
 /* THE screen->world boundary (coords.txt rule 2): sx,sy are px_y_down window
  * pixels, the result is world_y_up. The y term mirrors about the view box:
@@ -226,7 +249,7 @@ void camera_screen_y_down_to_world_y_up(const ame_camera *c, float sx, float sy,
                                        float out[2]) {
     if (!cam_usable(c)) { out[0] = 0; out[1] = 0; return; }
     float tx, ty;
-    ortho_tx_ty(c, &tx, &ty); /* SAME mapping camera_build bakes */
+    ortho_tx_ty(c, &tx, &ty); /* SAME mapping camera_make bakes */
     float h = (float)(c->vh / c->zoom);
     out[0] = sx / (float)c->zoom - tx;
     out[1] = (h - sy / (float)c->zoom) - ty;

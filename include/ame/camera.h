@@ -1,10 +1,13 @@
 /* ame-next — ONE camera module for 2D and 3D (loop.txt NAMING, render.txt).
  *
- * A camera is a SETUP-layer descriptor (principles two-layer rule): build it
- * once at init with the fluent builder (take pointer, mutate, return same
- * pointer — convenience only), camera_build() once, then treat as read-only
- * every frame. AME_2D builds the pixel-perfect ortho camera; AME_3D the
- * perspective camera. There are no camera2d/camera3d files.
+ * A camera is a SETUP-layer value (principles two-layer rule): fill an
+ * ame_cam_desc once at init, call camera_make() ONCE to get a finished
+ * ame_camera by value, then treat it as read-only every frame. There is no
+ * separate build step and no fluent setter chain: a descriptor you can name
+ * in a literal is a descriptor a reviewer can check in one place, and a
+ * field you omit is visible rather than inherited from a constructor's seed.
+ * AME_2D builds the pixel-perfect ortho camera; AME_3D the perspective one.
+ * There are no camera2d/camera3d files.
  *
  * 2D: integer-snapped position, INTEGER zoom steps only (render.txt rule 4);
  * the 2D world is world_y_up, screens are px_y_down (coords.txt).
@@ -20,7 +23,11 @@
 extern "C" {
 #endif
 
-typedef enum { AME_CAM_ORTHO2D = 0, AME_CAM_PERSP3D } ame_cam_kind;
+typedef enum { AME_CAM_UNSET = 0, AME_CAM_ORTHO2D, AME_CAM_PERSP3D,
+               AME_CAM_INVALID } ame_cam_kind;
+
+/* ORDER: the enum's zero is AME_CAM_UNSET, so an omitted .kind in a zeroed
+ * descriptor is an ERROR rather than a silent 2D camera. Do not renumber. */
 
 typedef struct {
     /* descriptor (setup layer) */
@@ -33,27 +40,46 @@ typedef struct {
     int   zoom;        /* 2D: integer zoom steps (1,2,3..) */
     int   snap;        /* 2D: snap camera position to whole pixels */
     int   vw, vh;      /* viewport px */
-    /* computed (read-only after camera_build) */
+    /* computed by camera_make (read-only afterwards) */
     ame_m4 vp;         /* view-projection */
     ame_m4 vp_inv;
 } ame_camera;
 
-/* --- fluent setup builder (setup objects ONLY — never hot state) ---------- */
+/* --- setup: ONE descriptor in, ONE finished camera out --------------------
+ * Fill the descriptor and call camera_make. Every field the camera needs is
+ * named here, so an omission is visible in the literal rather than inherited
+ * from a seed. Field tiers (principles.txt): vw/vh/zn/zf/zoom/snap are
+ * REQUIRED for both kinds. .up is REQUIRED in the sense that a 3D author
+ * should always state it, but a ZERO .up is not rejected: look_at substitutes
+ * a fallback axis and camera_screen_ray mirrors that rule, so an omitted .up
+ * renders and picks correctly (settled in PR #17, asserted in test_camera.c).
+ *
+ * Validation is all-or-nothing and happens before any arithmetic: kind must
+ * be ORTHO2D or PERSP3D, vw/vh > 0, zoom >= 1, zf > zn, and for PERSP3D
+ * fov_deg in (0, 180) with look != pos. A zero .up is NOT rejected (see
+ * above); up parallel to the view direction is likewise accepted. A rejected descriptor returns a
+ * zeroed camera with kind = AME_CAM_INVALID and sets AME_ERR_INVALID_ARGUMENT
+ * (rp_init then reports it: a camera that cannot work is never silently
+ * installed). "impossible descriptor" is a caller bug, not a camera mode.
+ *
+ * fov_deg is DEGREES. The stored ame_camera.fov_y is radians; camera_make is
+ * the only place the conversion happens, so a caller never writes a radian
+ * value into a field named _deg (which was a 61x zoom-in trap). */
+typedef struct {
+    ame_cam_kind kind;   /* ORTHO2D or PERSP3D (UNSET/INVALID are rejected) */
+    ame_v3 pos;          /* 2D: view CENTRE in world px; 3D: eye */
+    ame_v3 look;         /* 3D only: the point looked at (must differ from pos) */
+    ame_v3 up;           /* 3D only: e.g. (0,1,0); zero is tolerated */
+    float  fov_deg;      /* 3D only: vertical FOV in DEGREES, (0,180) */
+    float  zn, zf;       /* depth range; zf > zn */
+    int    zoom;         /* 2D: integer zoom steps, >= 1 */
+    int    snap;         /* 2D: snap the view to whole pixels */
+    int    vw, vh;       /* viewport px, both > 0 */
+} ame_cam_desc;
 
-ame_camera *camera_desc(ame_camera *c);
-ame_camera *camera_ortho2d(ame_camera *c);          /* pixel-perfect 2D */
-ame_camera *camera_persp3d(ame_camera *c);
-ame_camera *camera_pos(ame_camera *c, float x, float y, float z);
-ame_camera *camera_look(ame_camera *c, float x, float y, float z);
-ame_camera *camera_up(ame_camera *c, float x, float y, float z);
-ame_camera *camera_fov_deg(ame_camera *c, float deg);
-ame_camera *camera_depth_range(ame_camera *c, float zn, float zf);
-ame_camera *camera_zoom(ame_camera *c, int zoom);   /* integer steps */
-ame_camera *camera_snap(ame_camera *c, bool on);
-ame_camera *camera_viewport(ame_camera *c, int w, int h);
-
-/* finalize: compute vp/vp_inv. Call after any descriptor change. */
-void camera_build(ame_camera *c);
+/* Build a finished camera. Returns BY VALUE (196 B: the descriptor plus
+ * vp/vp_inv). Never fails silently - see the validation note above. */
+ame_camera camera_make(const ame_cam_desc *d);
 
 /* --- queries (pure) -------------------------------------------------------- */
 

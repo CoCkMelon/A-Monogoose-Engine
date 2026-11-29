@@ -1,17 +1,17 @@
 #include <ame/ame_all.h>
 
 static ame_camera camera;
+static ame_cam_desc cam_desc;   /* setup state: the ONE source of truth */
 
 int app_init(void) {
-    camera_viewport(camera_ortho2d(camera_desc(&camera)), 800, 600);
-    camera_pos(&camera, 400.0f, 300.0f, 0.0f);
-    camera_build(&camera);
-
-    ame_rp_desc render;
-    rp_desc_begin(&render);
-    rp_desc_size(&render, 800, 600);
-    rp_desc_camera(&render, &camera);
-    if (rp_init(&render) != 0) {
+    cam_desc = (ame_cam_desc){ .kind = AME_CAM_ORTHO2D, .vw = 800, .vh = 600,
+        .pos = { 400, 300, 0 },     /* view centre = window centre */
+        .zn = -1000, .zf = 1000, .zoom = 1, .snap = 1 };  /* snap: crisp text */
+    camera = camera_make(&cam_desc);
+    ame_rp_desc rd = { .width = 800, .height = 600, .max_quads = 16384,
+        .clear = { 0.08f, 0.09f, 0.12f, 1.0f },
+        .depth_test = true, .blend = true, .cam = camera };
+    if (rp_init(&rd) != 0) {
         ame_log_last_error();
         return 1;
     }
@@ -41,11 +41,12 @@ int app_step(float dt) {
 }
 
 void app_resize(int w, int h) {
-    camera_viewport(&camera, w, h);
-    camera_pos(&camera, w * 0.5f, h * 0.5f, 0.0f);
-    camera_build(&camera);
-    rp_viewport(w, h);
-    rp_set_camera(&camera);
+    /* app_resize MUST rebuild the projection (app.h). A camera is a VALUE now,
+     * so re-make it from the descriptor instead of mutating it in place. */
+    cam_desc.vw = w; cam_desc.vh = h;
+    cam_desc.pos = ame_v3_(w * 0.5f, h * 0.5f, 0);
+    camera = camera_make(&cam_desc);
+    rp_viewport(w, h); rp_set_camera(&camera);
 }
 
 int app_render(void) {

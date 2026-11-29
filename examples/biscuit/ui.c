@@ -15,7 +15,12 @@ static void draw(const char *txt, float x, float y, float scale,
         x -= l.w * 0.5f;
     else if (align == AME_TEXT_ALIGN_R)
         x = vw - x - l.w;
-    text_draw_screen(&l, x, y, tint, layer, AME_FONT_PIXEL);
+    ame_text_draw(&(ame_text_draw_arg){
+        .layout = &l, .x = x, .y = y,
+        .tint = { tint[0], tint[1], tint[2], tint[3] },
+        .layer = layer,
+        .face = AME_FONT_PIXEL,
+    });
 }
 
 void ui_render_hud(const BfSnap *s, int vw, int vh)

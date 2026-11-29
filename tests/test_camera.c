@@ -23,7 +23,7 @@ static float ray_miss(const ame_camera *c, ame_v3 world, float sx, float sy) {
 }
 
 /* ORACLE for camera_screen_ray's analytic path: unproject the SAME pixel through
- * the c->vp_inv that camera_build baked and take the direction from the eye. If
+ * the c->vp_inv that camera_make baked and take the direction from the eye. If
  * the analytic basis and the baked matrix ever disagree, this says so - which is
  * exactly how the degenerate-up collapse was found. There is no m4*v4 in the
  * public math API (the engine uploads the matrix and lets the shader transform),
@@ -52,12 +52,16 @@ int main(void) {
         mats[1] = ame_m4_mul(ame_m4_rot_y(0.7f), ame_m4_scale(ame_v3_(2, 2, 2)));
         mats[2] = ame_m4_perspective(0.9f, 16.0f / 9.0f, 0.1f, 100.0f);
         ame_camera c;
-        camera_viewport(camera_pos(camera_persp3d(camera_desc(&c)), 0, 3.2f, 3.4f),
-                        1280, 720);
-        camera_look(&c, 0, 0, 0);
-        camera_fov_deg(&c, 50);
-        camera_depth_range(&c, 0.1f, 100);
-        camera_build(&c);
+        c = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_PERSP3D,
+            .pos = { 0, 3.2f, 3.4f },
+            .look = { 0, 0, 0 },
+            .up = { 0.0f, 1.0f, 0.0f },
+            .fov_deg = 50,
+            .zn = 0.1f, .zf = 100,
+            .zoom = 1, .snap = 0,
+            .vw = 1280, .vh = 720,
+        });
         mats[3] = c.vp;
         mats[4] = ame_m4_look_at(ame_v3_(1, 2, 3), ame_v3_(-2, 0, 4),
                                  ame_v3_(0, 1, 0));
@@ -74,12 +78,16 @@ int main(void) {
     UT_CASE("picking round-trip: px ray passes through the world point");
     {
         ame_camera c;
-        camera_viewport(camera_pos(camera_persp3d(camera_desc(&c)), 0, 3.2f, 3.4f),
-                        1280, 720);
-        camera_look(&c, 0, 0, 0);
-        camera_fov_deg(&c, 50);
-        camera_depth_range(&c, 0.1f, 100);
-        camera_build(&c);
+        c = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_PERSP3D,
+            .pos = { 0, 3.2f, 3.4f },
+            .look = { 0, 0, 0 },
+            .up = { 0.0f, 1.0f, 0.0f },
+            .fov_deg = 50,
+            .zn = 0.1f, .zf = 100,
+            .zoom = 1, .snap = 0,
+            .vw = 1280, .vh = 720,
+        });
         /* the game's 4x4 board spots + midpoints */
         for (int gy = 0; gy < 4; gy++)
             for (int gx = 0; gx < 4; gx++) {
@@ -106,9 +114,13 @@ int main(void) {
          * view centred at (400,300) covers world x 0..800, y 0..600, so the
          * screen's TOP-left pixel is world (0, 600), not (0,0). */
         ame_camera c;
-        camera_viewport(camera_pos(camera_ortho2d(camera_desc(&c)), 400, 300, 0),
-                        800, 600);
-        camera_build(&c);
+        c = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D,
+            .pos = { 400, 300, 0 },
+            .zn = -1000.0f, .zf = 1000.0f,
+            .zoom = 1, .snap = 1,
+            .vw = 800, .vh = 600,
+        });
         float w2[2];
         camera_screen_y_down_to_world_y_up(&c, 0, 0, w2);
         UT_ASSERT_NEAR(w2[0], 0.0f, 1e-4);   /* screen x 0 = world x 0 */
@@ -145,12 +157,13 @@ int main(void) {
         int ws[] = { 1280, 1281, 1365, 1023, 641 };
         int hs[] = { 720, 721, 767, 767, 641 };
         for (int k = 0; k < 5; k++) {
-            ame_camera c2;
-            camera_viewport(
-                camera_ortho2d(camera_snap(camera_desc(&c2), true)),
-                ws[k], hs[k]);
-            camera_pos(&c2, (float)ws[k] * 0.5f, (float)hs[k] * 0.5f, 0);
-            camera_build(&c2);
+            ame_camera c2 = camera_make(&(ame_cam_desc){
+                .kind = AME_CAM_ORTHO2D,
+                .vw = ws[k], .vh = hs[k],
+                .pos = { (float)ws[k] * 0.5f, (float)hs[k] * 0.5f, 0.0f },
+                .zn = -1000.0f, .zf = 1000.0f,
+                .zoom = 1, .snap = 1,
+            });
             float ox, oy, tx2, ty2;
             camera_world_origin_y_up(&c2, &ox, &oy);      /* lower-left */
             camera_world_top_left_y_up(&c2, &tx2, &ty2);  /* top-left */
@@ -224,21 +237,41 @@ int main(void) {
                    (double)o[0], (double)o[1], (double)o[2],
                    (double)d[0], (double)d[1], (double)d[2]);
 
+        /* camera_build is GONE (S3): zoom = 0 is now refused at CONSTRUCTION.
+         * The old test proved that build() would not bake a matrix from a
+         * zoom = 0 camera; the equivalent claim today is that camera_make
+         * refuses to produce such a camera at all. */
         ame_clear_error();
-        camera_build(&z);   /* the ortho branch divided by zoom twice as well */
+        ame_camera z0 = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = 800, .vh = 600,
+            .zn = -1000.0f, .zf = 1000.0f, .zoom = 0, .snap = 1,
+        });
         UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        UT_ASSERTF(z0.kind == AME_CAM_INVALID,
+                   "zoom = 0 descriptor produced kind %d, not INVALID",
+                   (int)z0.kind);
+        /* and the INVALID camera it produced is refused by every query, so a
+         * caller that ignores the error still cannot divide by zero */
+        ame_clear_error();
+        camera_world_origin_y_up(&z0, &ox, &oy);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        UT_ASSERTF(ox == 0 && oy == 0, "INVALID camera was not refused: (%.2f,%.2f)",
+                   (double)ox, (double)oy);
     }
 
     /* The guard must not change anything a real camera does: same vp bytes,
-     * no error, and zoom = 0 reached by bypassing camera_zoom()'s clamp is
-     * still refused. */
-    UT_CASE("guard is inert for a valid camera and refuses zoom = 0 set directly");
+     * no error, and re-making from the same descriptor reproduces it. */
+    UT_CASE("camera_make is reproducible and refuses zoom = 0 at construction");
     {
-        ame_camera c;
-        camera_viewport(camera_ortho2d(camera_desc(&c)), 800, 600);
-        camera_pos(&c, 400.0f, 300.0f, 0.0f);
+        /* camera_make does not CLEAR a stale error on success (the engine-wide
+         * convention: only an explicit clear resets it), so clear first - the
+         * previous case deliberately left one behind. */
         ame_clear_error();
-        camera_build(&c);
+        ame_camera c = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = 800, .vh = 600,
+            .pos = { 400.0f, 300.0f, 0.0f },
+            .zn = -1000.0f, .zf = 1000.0f, .zoom = 1, .snap = 1,
+        });
         UT_ASSERT(ame_last_error_code() == AME_ERR_OK);
         ame_m4 good_vp = c.vp, good_inv = c.vp_inv;
 
@@ -257,19 +290,24 @@ int main(void) {
                    "snapped centred camera should origin at (0,0), got (%.2f,%.2f)",
                    (double)ox, (double)oy);
 
-        c.zoom = 0;   /* camera_zoom() would clamp this; a direct write does not */
-        ame_clear_error();
-        camera_world_origin_y_up(&c, &ox, &oy);
-        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
-        UT_ASSERTF(ox == 0 && oy == 0, "zoom = 0 not refused: (%.2f,%.2f)",
-                   (double)ox, (double)oy);
-
-        c.zoom = 1;
-        ame_clear_error();
-        camera_build(&c);
+        /* camera_make refuses zoom = 0, so a camera that EXISTS cannot have it.
+         * The remaining hazard is a descriptor that REUSES a field: re-making
+         * from an unchanged descriptor must reproduce the same bytes, which is
+         * the property that lets app_resize re-make freely. */
+        ame_cam_desc d;
+        d.kind = AME_CAM_ORTHO2D; d.vw = 800; d.vh = 600;
+        d.pos = ame_v3_(400.0f, 300.0f, 0.0f);
+        d.zn = -1000.0f; d.zf = 1000.0f; d.zoom = 1; d.snap = 1;
+        ame_camera again = camera_make(&d);
         UT_ASSERT(ame_last_error_code() == AME_ERR_OK);
-        UT_ASSERT(memcmp(&c.vp, &good_vp, sizeof c.vp) == 0
-                  && memcmp(&c.vp_inv, &good_inv, sizeof c.vp_inv) == 0);
+        UT_ASSERT(memcmp(&again.vp, &good_vp, sizeof again.vp) == 0
+                  && memcmp(&again.vp_inv, &good_inv, sizeof again.vp_inv) == 0);
+
+        d.zoom = 0;
+        ame_clear_error();
+        ame_camera bad = camera_make(&d);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        UT_ASSERT(bad.kind == AME_CAM_INVALID);
     }
 
     /* ame_m4_perspective computes 1.0f / tanf(fov_y * 0.5f) with no guard, so
@@ -279,58 +317,76 @@ int main(void) {
      * projection's handedness rather than merely degenerating it - and a
      * degrees/radians mixup (50.0f where 0.872665f was meant) lands at 50 rad,
      * which the old `fov_y > 0` reading accepts. */
-    UT_CASE("perspective fov_y outside (0, pi) is refused, not baked into vp");
+    UT_CASE("perspective fov_deg outside (0, 180) is refused at construction");
     {
-        ame_camera c;
-        camera_desc(&c);
-        camera_persp3d(&c);
-        camera_viewport(&c, 1280, 720);
-        camera_pos(&c, 0.0f, 3.2f, 3.4f);
-        camera_look(&c, 0.0f, 0.0f, 0.0f);
-        camera_depth_range(&c, 0.1f, 100.0f);
+        /* ame_m4_perspective computes 1.0f / tanf(fov_y * 0.5f) with no guard,
+         * so fov_y == 0 baked inf into vp and NaN into vp_inv; the analytic ray
+         * path multiplied by tanf(0) == 0 and silently collapsed every pick
+         * onto the view axis. tanf(fov/2) is also 0 at pi and NEGATIVE past
+         * it, which flips the projection's handedness rather than merely
+         * degenerating it - and a degrees/radians mixup (50.0f where 0.872665f
+         * was meant) lands at 50 rad, which an `fov_y > 0` reading ACCEPTS.
+         *
+         * S3 moved the check to the DESCRIPTOR, where the field is named
+         * fov_deg and is therefore in degrees: the 50.0f mixup is no longer an
+         * error at all (50 degrees is legal), and the (0,180) bound is read in
+         * the same units the caller wrote. */
+        ame_cam_desc d = {
+            .kind = AME_CAM_PERSP3D,
+            .pos = { 0.0f, 3.2f, 3.4f },
+            .look = { 0.0f, 0.0f, 0.0f },
+            .up = { 0.0f, 1.0f, 0.0f },
+            .zn = 0.1f, .zf = 100.0f,
+            .zoom = 1, .snap = 0,
+            .vw = 1280, .vh = 720,
+        };
 
         /* the sane case first: 50 degrees, as examples/memory_game uses */
-        camera_fov_deg(&c, 50.0f);
+        d.fov_deg = 50.0f;
         ame_clear_error();
-        camera_build(&c);
+        ame_camera c = camera_make(&d);
         UT_ASSERT(ame_last_error_code() == AME_ERR_OK);
         UT_ASSERTF(isfinite(c.vp.m[0]) && isfinite(c.vp.m[5]) && isfinite(c.vp.m[10]),
                    "valid fov produced a non-finite vp");
         ame_m4 good_vp = c.vp;
-        float o[3], d[3];
-        camera_screen_ray(&c, 640.0f, 360.0f, o, d);
-        UT_ASSERTF(isfinite(d[0]) && isfinite(d[1]) && isfinite(d[2]),
+        float o[3], d_ray[3];
+        camera_screen_ray(&c, 640.0f, 360.0f, o, d_ray);
+        UT_ASSERTF(isfinite(d_ray[0]) && isfinite(d_ray[1]) && isfinite(d_ray[2]),
                    "valid fov produced a non-finite ray");
 
-        float bad[] = { 0.0f, -1.0f, (float)AME_PI, 50.0f, 6.2831853f };
-        const char *why[] = { "0 (inf through 1/tan)", "negative", "exactly pi",
-                              "50 RADIANS (degrees mixup)", "2 pi" };
+        float bad[] = { 0.0f, -1.0f, 180.0f, 181.0f, 360.0f };
+        const char *why[] = { "0 degrees (inf through 1/tan)", "negative degrees",
+                              "exactly 180 (tan half-angle is inf)",
+                              "past 180 (handedness flips)", "360 degrees" };
         for (int i = 0; i < 5; i++) {
-            c.vp = good_vp;             /* so a refused build cannot leave a stale pass */
-            c.fov_y = bad[i];
+            d.fov_deg = bad[i];
             ame_clear_error();
-            camera_build(&c);
+            ame_camera r = camera_make(&d);
             UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
-                       "fov_y %g (%s) was not refused", (double)bad[i], why[i]);
-            UT_ASSERTF(memcmp(&c.vp, &good_vp, sizeof c.vp) == 0,
-                       "fov_y %g (%s) overwrote vp despite being refused",
+                       "fov_deg %g (%s) was not refused", (double)bad[i], why[i]);
+            UT_ASSERTF(r.kind == AME_CAM_INVALID,
+                       "fov_deg %g (%s) produced kind %d, not INVALID",
+                       (double)bad[i], why[i], (int)r.kind);
+            /* the rejected camera carries NO vp: nothing stale, nothing baked */
+            UT_ASSERTF(memcmp(&r.vp, &good_vp, sizeof r.vp) != 0,
+                       "fov_deg %g (%s) left the accepted vp bytes behind",
                        (double)bad[i], why[i]);
             ame_clear_error();
-            camera_screen_ray(&c, 640.0f, 360.0f, o, d);
+            camera_screen_ray(&r, 640.0f, 360.0f, o, d_ray);
             UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
-                       "screen_ray accepted fov_y %g (%s)", (double)bad[i], why[i]);
-            UT_ASSERTF(d[0] == 0 && d[1] == 0 && d[2] == 0,
-                       "screen_ray left a non-zero direction for fov_y %g (%s)",
+                       "screen_ray accepted fov_deg %g (%s)", (double)bad[i], why[i]);
+            UT_ASSERTF(d_ray[0] == 0 && d_ray[1] == 0 && d_ray[2] == 0,
+                       "screen_ray left a non-zero direction for fov_deg %g (%s)",
                        (double)bad[i], why[i]);
         }
 
         /* the bound must not reject a legitimate wide fov: 179 degrees is legal */
-        camera_fov_deg(&c, 179.0f);
+        d.fov_deg = 179.0f;
         ame_clear_error();
-        camera_build(&c);
+        ame_camera w = camera_make(&d);
         UT_ASSERTF(ame_last_error_code() == AME_ERR_OK,
-                   "179 deg is inside (0, pi) and must build");
-        UT_ASSERTF(isfinite(c.vp.m[5]), "179 deg produced a non-finite vp");
+                   "179 deg is inside (0, 180) and must be accepted");
+        UT_ASSERTF(isfinite(w.vp.m[5]), "179 deg produced a non-finite vp");
     }
 
     UT_CASE("degenerate up: the analytic ray still matches the baked vp");
@@ -355,17 +411,19 @@ int main(void) {
         pos[2] = ame_v3_(0, 0, 0);   look[2] = ame_v3_(0, 0, -1); up[2] = ame_v3_(0, 0, 0);
         pos[3] = ame_v3_(0, 10, 0);  look[3] = ame_v3_(0, 0, 0);  up[3] = ame_v3_(0, -1, 0);
         for (int i = 0; i < 4; i++) {
-            ame_camera c;
-            camera_desc(&c);
-            camera_persp3d(&c);
-            camera_viewport(&c, 960, 540);
-            camera_pos(&c, pos[i].x, pos[i].y, pos[i].z);
-            camera_look(&c, look[i].x, look[i].y, look[i].z);
-            camera_up(&c, up[i].x, up[i].y, up[i].z);
             ame_clear_error();
-            camera_build(&c);
+            ame_camera c = camera_make(&(ame_cam_desc){
+                .kind = AME_CAM_PERSP3D,
+                .pos = pos[i], .look = look[i], .up = up[i],
+                /* zn is NEGATIVE: this case inherited the seeded range and
+                 * never called camera_depth_range. unproj_dir's sign
+                 * convention depends on it (see the oracle's comment). */
+                .fov_deg = 60.0f, .zn = -1000.0f, .zf = 1000.0f,
+                .zoom = 1, .snap = 0, .vw = 960, .vh = 540,
+            });
             UT_ASSERTF(ame_last_error_code() == AME_ERR_OK,
-                       "%s: a degenerate up must still BUILD (look_at substitutes)",
+                       "%s: a degenerate up must still be ACCEPTED "
+                       "(look_at substitutes; camera_make must not reject it)",
                        why[i]);
             UT_ASSERTF(isfinite(c.vp.m[0]) && isfinite(c.vp.m[5])
                        && isfinite(c.vp_inv.m[5]),
@@ -405,35 +463,39 @@ int main(void) {
          * (ame_m4_inverse of a singular matrix, no diagnostic), dir=(0,0,0) from
          * camera_screen_ray, and ame_last_error_code() == AME_ERR_OK throughout.
          * The whole world projects to a point and nothing reports it. */
-        ame_camera c;
-        camera_desc(&c);
-        camera_persp3d(&c);
-        camera_viewport(&c, 960, 540);
-        camera_pos(&c, 1.0f, 2.0f, 3.0f);
-        camera_look(&c, 0.0f, 0.0f, -1.0f);
-        camera_fov_deg(&c, 50.0f);
+        ame_cam_desc base = {
+            .kind = AME_CAM_PERSP3D,
+            .pos = { 1.0f, 2.0f, 3.0f },
+            .look = { 0.0f, 0.0f, -1.0f },
+            .up = { 0.0f, 1.0f, 0.0f },
+            .fov_deg = 50.0f, .zn = -1000.0f, .zf = 1000.0f,  /* seeded, as before */
+            .zoom = 1, .snap = 0, .vw = 960, .vh = 540,
+        };
         ame_clear_error();
-        camera_build(&c);
-        UT_ASSERTF(ame_last_error_code() == AME_ERR_OK, "the sane baseline must build");
+        ame_camera c = camera_make(&base);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_OK, "the sane baseline must be accepted");
         UT_ASSERTF(isfinite(c.vp.m[0]) && c.vp.m[0] != 0.0f, "baseline vp collapsed");
         ame_m4 good_vp = c.vp;
 
         const float pp[2][3] = { { 0, 0, 0 }, { 1.0f, 2.0f, 3.0f } };
         for (int i = 0; i < 2; i++) {
-            c.vp = good_vp;         /* a refused build must not pass on a stale vp */
-            camera_pos(&c, pp[i][0], pp[i][1], pp[i][2]);
-            camera_look(&c, pp[i][0], pp[i][1], pp[i][2]);
+            ame_cam_desc bad = base;
+            bad.pos  = ame_v3_(pp[i][0], pp[i][1], pp[i][2]);
+            bad.look = ame_v3_(pp[i][0], pp[i][1], pp[i][2]);
             ame_clear_error();
-            camera_build(&c);
+            ame_camera r = camera_make(&bad);
             UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
-                       "look == pos at (%g,%g,%g) was not refused",
+                       "look == pos at (%g,%g,%g) was not refused at construction",
                        (double)pp[i][0], (double)pp[i][1], (double)pp[i][2]);
-            UT_ASSERTF(memcmp(&c.vp, &good_vp, sizeof c.vp) == 0,
-                       "look == pos at (%g,%g,%g) overwrote vp despite being refused",
+            UT_ASSERTF(r.kind == AME_CAM_INVALID,
+                       "look == pos produced kind %d, not INVALID", (int)r.kind);
+            /* the INVALID camera carries no vp, so nothing stale can be used */
+            UT_ASSERTF(memcmp(&r.vp, &good_vp, sizeof r.vp) != 0,
+                       "look == pos at (%g,%g,%g) left the accepted vp behind",
                        (double)pp[i][0], (double)pp[i][1], (double)pp[i][2]);
             float o[3], d[3];
             ame_clear_error();
-            camera_screen_ray(&c, 480.0f, 270.0f, o, d);
+            camera_screen_ray(&r, 480.0f, 270.0f, o, d);
             UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
                        "screen_ray accepted look == pos at (%g,%g,%g)",
                        (double)pp[i][0], (double)pp[i][1], (double)pp[i][2]);
@@ -444,31 +506,33 @@ int main(void) {
         /* the threshold mirrors ame_v3_norm (l > 1e-12f) because that IS the
          * mechanism, so near-coincident cameras stay legitimate: measured fine at
          * 1e-1, 1e-3, 1e-5, 1e-7 and 1e-9, collapsing only at exact equality */
-        camera_look(&c, 0, 0, 0);
         const float eps[3] = { 1e-5f, 1e-7f, 1e-9f };
         for (int i = 0; i < 3; i++) {
-            camera_pos(&c, 0, 0, eps[i]);
+            ame_cam_desc near = base;
+            near.look = ame_v3_(0, 0, 0);
+            near.pos  = ame_v3_(0, 0, eps[i]);
             ame_clear_error();
-            camera_build(&c);
+            ame_camera n = camera_make(&near);
             UT_ASSERTF(ame_last_error_code() == AME_ERR_OK,
-                       "|look-pos| = %g is above ame_v3_norm's 1e-12f and must build",
+                       "|look-pos| = %g is above ame_v3_norm's 1e-12f and must be accepted",
                        (double)eps[i]);
-            UT_ASSERTF(isfinite(c.vp.m[0]) && c.vp.m[0] != 0.0f,
+            UT_ASSERTF(isfinite(n.vp.m[0]) && n.vp.m[0] != 0.0f,
                        "|look-pos| = %g produced a collapsed vp", (double)eps[i]);
         }
 
-        /* ortho is out of scope: camera_build's 2D branch never calls look_at, so
-         * look and up are unused and look == pos must keep building as before */
-        camera_desc(&c);
-        camera_ortho2d(&c);
-        camera_viewport(&c, 960, 540);
-        camera_pos(&c, 0, 0, 0);
-        camera_look(&c, 0, 0, 0);
+        /* ortho is out of scope: the 2D branch never calls look_at, so look and
+         * up are unused and look == pos must keep being accepted */
+        ame_cam_desc o2 = {
+            .kind = AME_CAM_ORTHO2D,
+            .pos = { 0, 0, 0 }, .look = { 0, 0, 0 },
+            .zn = -1000.0f, .zf = 1000.0f,
+            .zoom = 1, .snap = 1, .vw = 960, .vh = 540,
+        };
         ame_clear_error();
-        camera_build(&c);
+        ame_camera oc = camera_make(&o2);
         UT_ASSERTF(ame_last_error_code() == AME_ERR_OK,
                    "ORTHO2D must not be refused for look == pos (unused in 2D)");
-        UT_ASSERTF(isfinite(c.vp.m[0]) && c.vp.m[0] != 0.0f, "ORTHO2D vp collapsed");
+        UT_ASSERTF(isfinite(oc.vp.m[0]) && oc.vp.m[0] != 0.0f, "ORTHO2D vp collapsed");
     }
 
     UT_OK();

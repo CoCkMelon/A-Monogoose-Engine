@@ -18,6 +18,7 @@
 
 typedef struct bf_view {
     ame_camera cam;
+    ame_cam_desc cam_desc;   /* retained setup state; camera_make reads it */
     ame_mesh level; /* static ribbon, built ONCE per load/reload */
     int level_from_obj;
     int vw, vh;

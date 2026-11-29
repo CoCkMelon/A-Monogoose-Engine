@@ -12,7 +12,7 @@
  * nothing) - no multi-argument lists. Push, light, shadow and post
  * parameters are all structs; zero-init gives the defaults.
  *
- * Setup layer: ame_rp_desc fluent builder (pointer in, same pointer out).
+ * Setup layer: fill an ame_rp_desc and pass it once to rp_init.
  * Hot layer: the per-frame vertex buffer is ONE owned buffer rewritten in
  * place each frame — never reallocated, never wrapped in objects.
  *
@@ -34,7 +34,7 @@
 extern "C" {
 #endif
 
-/* --- setup: fluent descriptor (rp_init's ONE argument) -------------------- */
+/* --- setup: the descriptor (rp_init's ONE argument) ----------------------- */
 typedef struct {
     bool  depth_test;
     bool  blend;
@@ -45,14 +45,25 @@ typedef struct {
     ame_camera cam;      /* initial camera (rp_set_camera updates later) */
 } ame_rp_desc;
 
-ame_rp_desc *rp_desc_begin(ame_rp_desc *d);
-ame_rp_desc *rp_desc_depth(ame_rp_desc *d, bool on);
-ame_rp_desc *rp_desc_blend(ame_rp_desc *d, bool on);
-ame_rp_desc *rp_desc_gles(ame_rp_desc *d, bool on);
-ame_rp_desc *rp_desc_clear(ame_rp_desc *d, float r, float g, float b, float a);
-ame_rp_desc *rp_desc_max_quads(ame_rp_desc *d, int n);
-ame_rp_desc *rp_desc_size(ame_rp_desc *d, int w, int h);
-ame_rp_desc *rp_desc_camera(ame_rp_desc *d, const ame_camera *cam);
+/* NO builder functions. Fill the struct - designated initialisers make the
+ * same statement the builder chain did, in one place, and a field you omit
+ * keeps a documented default instead of the seed a constructor happened to
+ * write:
+ *
+ *     ame_rp_desc d = {
+ *         .width = 1280, .height = 720,   // REQUIRED, both > 0
+ *         .max_quads = 8192,              // REQUIRED, > 0
+ *         .cam = cam,                     // optional; all-zero = no camera
+ *         .clear = { 0.07f, 0.08f, 0.12f, 1.0f },
+ *     };
+ *     if (rp_init(&d) != AME_ERR_OK) { ame_log_last_error(); ... }
+ *
+ * Zeroed .depth_test/.blend/.gles mean OFF/FALSE, which is what a zeroed
+ * descriptor has always meant; apps that want them on set them explicitly.
+ * The one default that CANNOT be inferred from zero is a clear colour, so an
+ * all-zero .clear is treated as opaque black by the caller, not by rp_init:
+ * rp_init never rewrites the descriptor you gave it.
+ */
 
 typedef void *(*ame_gl_getproc_fn)(const char *name);
 /* call before rp_init. rp_init resolves every GL entry point through this
@@ -61,8 +72,10 @@ typedef void *(*ame_gl_getproc_fn)(const char *name);
  * installs the new one between rp_shutdown and the next rp_init). */
 void rp_set_gl_loader(ame_gl_getproc_fn get_proc);
 
-/* returns 0 on success. Creates the default textured pass (handle 0). */
-int  rp_init(const ame_rp_desc *desc);
+/* Returns AME_ERR_OK on success (the default textured pass is handle 0).
+ * A rejected descriptor is refused BEFORE any GL work, so a malformed
+ * ame_rp_desc costs no pass, no shader and no loader latch. */
+ame_error_code rp_init(const ame_rp_desc *desc);
 void rp_shutdown(void);
 void rp_viewport(int w, int h);
 void rp_set_camera(const ame_camera *cam);

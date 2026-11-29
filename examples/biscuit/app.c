@@ -52,18 +52,21 @@ int app_init(void)
     if (!bf_view_init(&VIEW, APP_DEFAULT_WIDTH, APP_DEFAULT_HEIGHT))
         return 1;
 
-    ame_rp_desc d;
-    rp_desc_begin(&d);
-    rp_desc_clear(&d, 0.10f, 0.13f, 0.20f, 1.0f);
     /* 2D painter order: `layer` is the draw order; a depth test would clip
      * the layer values (and the ribbon's extruded z) against the ortho
-     * depth range */
-    rp_desc_depth(&d, false);
-    rp_desc_size(&d, VIEW.vw, VIEW.vh);
-    /* the level ribbon is ~2.4k tris on its own; the default batch cap
-     * would silently drop it plus everything pushed after it */
-    rp_desc_max_quads(&d, 32768);
-    rp_desc_camera(&d, &VIEW.cam);
+     * depth range. */
+    /* The level ribbon is ~2.4k tris on its own; the DEFAULT cap of 16384
+     * would silently drop it plus everything pushed after it, so this app
+     * states 32768 explicitly. blend stays at the default (on) - alpha-cutout
+     * sprites need it. */
+    ame_rp_desc d = {
+        .width = VIEW.vw, .height = VIEW.vh,
+        .max_quads = 32768,
+        .clear = { 0.10f, 0.13f, 0.20f, 1.0f },
+        .depth_test = false,
+        .cam = VIEW.cam,
+        .blend = true,
+    };
     if (rp_init(&d) != 0)
         return 1;
     if (text_init(true) < 0)

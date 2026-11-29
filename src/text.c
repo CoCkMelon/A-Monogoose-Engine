@@ -746,31 +746,42 @@ static void draw_glyph(const ame_txt_el *e, float x, float y, float scale,
                 u0, v0, u1, v1, col, layer);
 }
 
-void text_draw_screen(const ame_text_layout *l, float x, float y,
-                      const float tint[4], float layer, int face) {
-    if (!l)
-        return;
-    face = face_resolve(face); /* one decision for metrics and texture */
-    /* x,y are px_y_down WINDOW px (that is what _screen means): translate to
-     * world_y_up by the view's TOP-LEFT corner, and step DOWN in y for every
-     * layout row, which is why oy subtracts. The ortho camera centers on
-     * pos, so world 0,0 is the screen CENTER otherwise. */
-    float ox, oy;
-    rp_screen_origin_y_up(&ox, &oy);
-    /* one snap for the whole call: glyph quads AND any caret/selection
-     * the caller derives from the same el[]/origin stay on one grid */
-    ox = pen_snap(ox + x);
-    oy = pen_snap(oy - y);
-    float sc = l->scale > 0.0f ? l->scale : 1.0f;
-    for (int i = 0; i < l->count; i++)
-        draw_glyph(&l->el[i], ox, oy, sc, tint, layer, face);
-}
+void ame_text_draw(const ame_text_draw_arg *a) {
+    if (!a || !a->layout)
+        return;                      /* nothing to draw: no layout */
+    const ame_text_layout *l = a->layout;
+    /* tint is REQUIRED, but a zeroed descriptor still reaches here: treat a
+     * fully-zero tint as the identity rather than as "invisible". A caller
+     * that genuinely wants no text can skip the call; one that forgot the
+     * field gets readable text instead of a silent blank frame. */
+    float tint[4];
+    if (a->tint[0] == 0.0f && a->tint[1] == 0.0f && a->tint[2] == 0.0f
+        && a->tint[3] == 0.0f) {
+        tint[0] = tint[1] = tint[2] = tint[3] = 1.0f;
+    } else {
+        for (int t = 0; t < 4; t++) tint[t] = a->tint[t];
+    }
+    int face = face_resolve(a->face); /* one decision for metrics and texture */
 
-void text_draw_world(const ame_text_layout *l, const float pose[16],
-                     const float tint[4], float layer, int face) {
-    if (!l || !pose)
+    if (!a->pose) {
+        /* SCREEN path: x,y are px_y_down WINDOW px. Translate to world_y_up by
+         * the view's TOP-LEFT corner and step DOWN in y for each layout row,
+         * which is why oy subtracts. The ortho camera centres on pos, so world
+         * 0,0 is the screen CENTRE otherwise. */
+        float ox, oy;
+        rp_screen_origin_y_up(&ox, &oy);
+        /* one snap for the whole call: glyph quads AND any caret/selection the
+         * caller derives from the same el[]/origin stay on one grid */
+        ox = pen_snap(ox + a->x);
+        oy = pen_snap(oy - a->y);
+        float sc = l->scale > 0.0f ? l->scale : 1.0f;
+        for (int i = 0; i < l->count; i++)
+            draw_glyph(&l->el[i], ox, oy, sc, tint, a->layer, face);
         return;
-    face = face_resolve(face); /* one decision for metrics and texture */
+    }
+
+    /* WORLD path: transform each glyph quad by the pose. */
+    const float *pose = a->pose;
     ame_m4 m;
     memcpy(m.m, pose, sizeof m.m);
     /* layout scale: el[] pens are already scaled at layout time, but the
@@ -855,7 +866,7 @@ void text_draw_world(const ame_text_layout *l, const float pose[16],
         q.u0 = u0; q.v0 = v0; q.u1 = u1; q.v1 = v1;
         q.tint[0] = col[0]; q.tint[1] = col[1];
         q.tint[2] = col[2]; q.tint[3] = col[3];
-        q.layer = layer;
+        q.layer = a->layer;
         if (marked)
             rp_push_text_quad(&q);
         else

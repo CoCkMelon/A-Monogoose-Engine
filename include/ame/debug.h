@@ -6,7 +6,7 @@
  * no ECS, no per-frame allocation; the registry is a flat static table.
  *
  * C-callable, SDL/GL-free. Drawing submits glyph quads to the render batch
- * in SCREEN space (same contract as text_draw_screen: x right, y down).
+ * in SCREEN space (same contract as ame_text_draw: x right, y down).
  */
 #ifndef AME_DEBUG_H
 #define AME_DEBUG_H

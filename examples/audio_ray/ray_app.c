@@ -13,6 +13,7 @@
 #include <stdio.h>
 
 static ame_camera CAM;
+static ame_cam_desc CAM_desc;
 static int g_voice = -1;
 static ame_synth_cfg g_cfg;
 static float g_l, g_r;
@@ -27,17 +28,26 @@ ame_loop_desc app_loop(void) {
 }
 
 int app_init(void) {
-    camera_viewport(camera_ortho2d(camera_desc(&CAM)), 800, 450);
+    CAM_desc = (ame_cam_desc){
+        .kind = AME_CAM_ORTHO2D,
+        .vw = 800, .vh = 450,
+        .pos = { (float)800 * 0.5f, (float)450 * 0.5f, 0 },
+        .zn = -1000.0f, .zf = 1000.0f,
+        .zoom = 1,
+        .snap = 1,
+    };
+    CAM = camera_make(&CAM_desc);
     /* world (0,0) = window TOP-LEFT: pos = view center. Without
      * this the view centers on world origin and every sprite
      * pushed in window-px coordinates lands half a window off. */
-    camera_pos(&CAM, (float)800 * 0.5f, (float)450 * 0.5f, 0);
-    camera_build(&CAM);
-    ame_rp_desc d;
-    rp_desc_begin(&d);
-    rp_desc_blend(&d, true);
-    rp_desc_size(&d, 800, 450);
-    rp_desc_camera(&d, &CAM);
+ame_rp_desc d = {
+        .width = 800, .height = 450,
+        .max_quads = 16384,
+        .clear = { 0.08f, 0.09f, 0.12f, 1.0f },
+        .cam = CAM,
+        .depth_test = true,
+        .blend = true,
+    };
     if (rp_init(&d))
         return 1;
     audio_init(48000, 2);
@@ -76,9 +86,10 @@ int app_fixed(float dt) {
     return 0;
 }
 void app_resize(int w, int h) {
-    camera_viewport(&CAM, w, h);
-    camera_pos(&CAM, w * 0.5f, h * 0.5f, 0);
-    camera_build(&CAM);
+    CAM_desc.vw = w;
+    CAM_desc.vh = h;
+    CAM_desc.pos = ame_v3_(w * 0.5f, h * 0.5f, 0.0f);
+    CAM = camera_make(&CAM_desc);
     rp_viewport(w, h);
     rp_set_camera(&CAM);
 }
