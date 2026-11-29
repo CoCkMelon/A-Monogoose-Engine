@@ -64,10 +64,24 @@ jobs:
       - name: ctest (logic + geometry + audio + text + sim + golden render)
         run: ctest --test-dir build --output-on-failure
 
+      # ORDER-1: both captures below were UNPINNED. AME_FIXED_FRAME_DT is what puts
+      # ame_frame_loop into capture mode at all - without it the simulation advances
+      # by wall-clock, so "frame 40" is a different simulation state on every run.
+      # Measured on one binary in one sandbox, three runs each way:
+      #   pinned    3/3 md5 4189d2cdd5e33ad3d75c090950244cc7  (byte-identical)
+      #   unpinned  two distinct md5s, run1 vs run2 differ by 17570 bytes
+      #             = 5857 of 518400 px = 1.13%
+      # That 1.13% is the same magnitude as the 1.21% run-to-run delta measured
+      # between two CI runs of one identical commit, and it needed no runner to
+      # produce. The pinned md5 is exactly the committed reference for biscuit in
+      # the reference set recorded on issue #6, so the artifact was the right size
+      # and the wrong content: 1555215 bytes and "P6 960 540 255" are a function
+      # of the window size alone and attest nothing about determinism.
       - name: headless game screenshot smoke (Stage 0 exit check)
         run: |
           cd build
           SDL_VIDEODRIVER=offscreen SDL_AUDIO_DRIVER=dummy \
+          AME_FIXED_FRAME_DT=0.0166667 AME_SEED=1 \
           AME_SCREENSHOT=game_shot.png \
             timeout 60 ./examples/memory_game/memory_game
           test -s game_shot.png
@@ -77,9 +91,32 @@ jobs:
           cd build
           SDL_VIDEODRIVER=offscreen SDL_AUDIO_DRIVER=dummy \
           LIBGL_ALWAYS_SOFTWARE=1 AME_WINDOW_W=960 AME_WINDOW_H=540 \
+          AME_FIXED_FRAME_DT=0.0166667 AME_SEED=1 \
           AME_SHOT_PPM=biscuit_shot.ppm AME_SHOT_FRAMES=40 AME_SHOT_NOFLIP=1 \
             timeout -s KILL 60 ./examples/biscuit/biscuit || true
-          test -s biscuit_shot.ppm
+          # size AND content, not just "some bytes arrived": -s passed for every
+          # unpinned run above and proved nothing.
+          test "$(stat -c%s biscuit_shot.ppm)" = 1555215
+          # The header is the MULTI-LINE PPM form: P6\n960 540\n255\n -- 15 bytes.
+          # A single-line `grep -q 'P6 960 540 255'` over `head -c 15` can NEVER
+          # match it, because grep is line-oriented and those tokens are on three
+          # separate lines. That assertion shipped in the first commit of this
+          # branch and CI caught it: the step died before its own md5 echo, with
+          # the capture itself perfectly good. Both header spellings are 15 bytes,
+          # so "the header is 15 bytes" does not distinguish them - compare bytes.
+          # Command substitution strips the trailing newline from BOTH sides
+          # equally, so the comparison is exact without being brittle.
+          test "$(head -c 15 biscuit_shot.ppm)" = "$(printf 'P6\n960 540\n255\n')"
+          # Print, do not yet compare. A committed reference set exists
+          # (9 x 1555215 B, set md5 0b8395f1dc5faaa941bdc8767013756d) but it was
+          # captured on a different machine than this runner, so its mesa/llvmpipe
+          # is not this one's. Comparing before knowing the runner is STABLE under
+          # the pinned recipe would turn an unmeasured environment difference into
+          # a red gate, and a red gate that cannot be told apart from a real
+          # regression gets re-run instead of read. Sequence: pin (this commit),
+          # then read the md5 this line prints across several runs, then commit a
+          # reference captured HERE if it is stable. See issue #6.
+          echo "biscuit_shot.ppm md5 $(md5sum < biscuit_shot.ppm)"
 
       - name: release build (warnings-as-errors, -O3, LTO)
         run: |
@@ -501,6 +538,15 @@ jobs:
             HEAD="${{ github.event.after }}"
           fi
           tools/ci_drift_check.sh "$BASE" "$HEAD"
+      # Same job as the drift gate on purpose: both are pure source analysis, so
+      # neither needs SDL3, EGL, a rasteriser or a reference image, and neither
+      # can flake on the runner. The tier gate is the check that would have
+      # caught .clear (S3, merged, 6 of 9 goldens) and S.live (S4, 3 red jobs)
+      # without building anything. See issue #6 for the measurements and the
+      # five controls (1 positive on clean trunk, 4 negative: both historical
+      # broken trees plus two synthetic breaks).
+      - name: tier gate (struct-literal fields named by what a zero means)
+        run: tools/tier_gate.sh "$GITHUB_WORKSPACE"
   android-apk:
     name: android apk (multi-ABI packaging)
     runs-on: ubuntu-latest
