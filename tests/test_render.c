@@ -1815,6 +1815,113 @@ ame_rp_desc d_restore = {
                    "unknown pass handle must be refused");
     }
 
+    UT_CASE("per-pass blend/depth/cull: INHERIT is byte-identical");
+    {
+        /* The compat guarantee for the whole feature: a pass that names NONE
+         * of the new fields must render exactly like one that did not exist.
+         * Compared against an explicit all-inherit descriptor, then against
+         * the same push with no descriptor fields named at all. */
+        int p0 = rp_pass_create(&(ame_rp_pass_desc){ .kind = AME_RP_PASS_TEXTURED });
+        int p1 = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED,
+            .blend = AME_RP_BLEND_INHERIT, .depth = AME_RP_DEPTH_INHERIT, .cull = 0 });
+        UT_ASSERTF(p0 >= 0 && p1 >= 0, "pass creation failed");
+
+        uint32_t h[2];
+        int handles[2] = { p0, p1 };
+        for (int i = 0; i < 2; i++) {
+            rp_begin_frame();
+            rp_pass_begin(&(ame_rp_pass_frame){ .pass = handles[i] });
+            rp_push_sprite(&(ame_rp_sprite){
+                .tex = rp_white_texture(), .x = 200, .y = 150, .w = 260, .h = 180,
+                .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                .tint = { 0.9f, 0.3f, 0.1f, 0.5f }, .layer = 3 });
+            rp_end_frame();
+            h[i] = hash_frame();
+        }
+        UT_ASSERTF(h[0] == h[1], "INHERIT changed the frame (%08x vs %08x)",
+                   h[0], h[1]);
+    }
+
+    UT_CASE("additive pass differs from an alpha pass (state is applied)");
+    {
+        /* The other half: the fields must DO something. An additive blend over
+         * a dark background is strictly brighter than an alpha blend of the
+         * same sprite, so comparing the two frames by luminance pixel sum is a
+         * check with a direction rather than "the hashes differ". */
+        int pa = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .blend = AME_RP_BLEND_ALPHA });
+        int px = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .blend = AME_RP_BLEND_ADD });
+        UT_ASSERTF(pa >= 0 && px >= 0, "pass creation failed");
+
+        long lum[2];
+        int handles[2] = { pa, px };
+        for (int i = 0; i < 2; i++) {
+            rp_begin_frame();
+            rp_pass_begin(&(ame_rp_pass_frame){ .pass = handles[i] });
+            rp_push_sprite(&(ame_rp_sprite){
+                .tex = rp_white_texture(), .x = 240, .y = 160, .w = 300, .h = 220,
+                .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                .tint = { 0.6f, 0.6f, 0.6f, 0.7f }, .layer = 3 });
+            rp_end_frame();
+            static uint8_t buf[W * H * 4];
+            rp_read_pixels(buf, W, H);
+            long sum = 0;
+            for (int k = 0; k < W * H * 4; k += 4)
+                sum += buf[k] + buf[k + 1] + buf[k + 2];
+            lum[i] = sum;
+        }
+        UT_ASSERTF(lum[1] > lum[0],
+                   "additive (lum %ld) must be brighter than alpha (lum %ld)",
+                   lum[1], lum[0]);
+    }
+
+    UT_CASE("rp_frame_blend flips mid-frame and resets next frame");
+    {
+        /* A frame-blend override must not survive its frame: the engine's own
+         * rule (a frame is reproducible from its own calls). Frame 2 is pushed
+         * identically to frame 1 with no override, so the two must match. */
+        rp_begin_frame();
+        rp_frame_blend(AME_RP_BLEND_ADD);
+        rp_push_sprite(&(ame_rp_sprite){
+            .tex = rp_white_texture(), .x = 100, .y = 100, .w = 200, .h = 200,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 0.5f, 0.5f, 0.5f, 0.5f }, .layer = 1 });
+        rp_end_frame();
+        uint32_t with_override = hash_frame();
+
+        rp_begin_frame();   /* no rp_frame_blend this time */
+        rp_push_sprite(&(ame_rp_sprite){
+            .tex = rp_white_texture(), .x = 100, .y = 100, .w = 200, .h = 200,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 0.5f, 0.5f, 0.5f, 0.5f }, .layer = 1 });
+        rp_end_frame();
+        UT_ASSERTF(hash_frame() != with_override,
+                   "the blend override LEAKED into the next frame - both frames "
+                   "hash %08x", with_override);
+    }
+
+    UT_CASE("rp_pass_state and bad descriptors are refused loudly");
+    {
+        ame_clear_error();
+        rp_pass_state(999, AME_RP_BLEND_ADD, -1, -1);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_PASS_KIND,
+                   "unknown pass handle must be refused");
+
+        ame_clear_error();
+        int bad = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .blend = (ame_rp_blend)99 });
+        UT_ASSERTF(bad < 0 && ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "an out-of-range blend must fail at CREATION, not at draw");
+
+        ame_clear_error();
+        int badc = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .cull = 7 });
+        UT_ASSERTF(badc < 0 && ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "cull must be 0..2");
+    }
+
     rp_shutdown();
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroyContext(dpy, ctx);

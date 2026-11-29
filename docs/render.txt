@@ -31,6 +31,28 @@ ARCHITECTURE - PASSES (v1: multipass, decided - see note after rule 5)
   it to pass 0, so a frame that ends inside a custom pass does not make
   the next frame draw there. Select the pass INSIDE the frame, after
   rp_begin_frame - that is the only ordering that means anything.
+  A PASS MAY SET ITS OWN GL STATE (blend / depth / cull).
+  Every field defaults to INHERIT (0), which is the behaviour every pass
+  had before these fields existed: the app-wide ame_rp_desc.blend and
+  .depth_test, applied once at init. What their absence cost: rp_end_frame
+  called pass_arm() and draw_span() with NO per-pass state, so an ADDITIVE
+  glow pass - the most common "compose it yourself" case - could not be
+  expressed at all, nor could the transparent pass that reads depth without
+  writing it. Both are now descriptor fields:
+
+    .blend  INHERIT / NONE / ALPHA / ADD / MULT
+    .depth  INHERIT / OFF / TEST / READ (test, do not write)
+    .cull   0 inherit / 1 back / 2 front
+    rp_pass_state(pass, blend, depth, cull) changes them at runtime;
+    -1 leaves a field alone.
+
+  State is applied around the pass's draw and RESTORED afterwards to the
+  engine's own notion of the frame (S.live.blend / S.live.depth_test), so
+  a pass cannot leak an additive blend into the pass drawn after it.
+  Out-of-range values are refused at CREATION, not at draw: a blend that
+  misbehaves mid-frame is a debugging session, and the descriptor is the
+  last point where the caller's intent is visible.
+
   A PASS MAY HAVE ITS OWN VIEW MATRIX (rp_pass_desc.view, rp_pass_view).
   Default NULL means "project with the camera", which is what every pass
   did before the field and what every pass without it still does. The
