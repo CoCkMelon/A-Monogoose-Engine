@@ -174,7 +174,14 @@ if(UNIX AND NOT APPLE)
         add_test(NAME render_2d COMMAND test_render_2d)
 
         add_test(NAME render COMMAND test_render)
+        # WORKING_DIRECTORY is load-bearing, not tidiness: test_render.c writes
+        # render_golden.png to its cwd, and ci.yml uploads build/render_golden.png.
+        # With the default cwd (build/tests) the file was written somewhere the
+        # upload step never looks, so upload-artifact's if-no-files-found: warn
+        # swallowed it and the artifact shipped without the one render it claims
+        # to capture. Verified absent from run 46296331621's screenshots artifact.
         set_tests_properties(render PROPERTIES
+            WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
             ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1")
 
         # S1: optional weak app_event/app_quit/app_resize + loud missing-resize
