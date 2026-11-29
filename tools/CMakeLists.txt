@@ -146,6 +146,14 @@ find_package(assimp QUIET)
 if(assimp_FOUND)
     add_executable(assimp2c assimp2c.c)
     target_link_libraries(assimp2c PRIVATE assimp::assimp)
+    # S5 fidelity probe: the throwaway reader behind the WP1a measurement. It
+    # is built ONLY when Assimp is present, exactly like assimp2c, so a build
+    # without libassimp is unchanged. Built rather than left to rot: it is
+    # 200 lines of Assimp C API that would otherwise never see a compiler
+    # again after the spike, and the S6 baker is going to be written against
+    # the same API surface.
+    add_executable(fidelity_probe fidelity/fidelity_probe.c)
+    target_link_libraries(fidelity_probe PRIVATE assimp::assimp)
     message(STATUS "ame: assimp2c tool available (assimp ${assimp_VERSION})")
 else()
     message(STATUS "ame: assimp not found - assimp2c tool skipped "
