@@ -257,7 +257,7 @@ S3  B  #6  leanness 2: value constructors (camera 101, desc 70,
 S4  V  #6  verify S3: no-camera draw guards, PERSP3D refusal,
                      S.desc 228->20 B + the tier gate          STATUS done(0c8eed9)
 S5  M  #4  WP1a fidelity spike: scripted Blender fixture + Assimp
-                     skin/anim probe                           STATUS todo
+                     skin/anim probe                           STATUS done(2cb30c7)
 S6  B  #4  WP1b baker: nodes, meshes, materials, skeleton, skin,
                      clips, colliders, markers + CI re-bake gate
                                                                STATUS todo
