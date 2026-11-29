@@ -10,8 +10,12 @@
  *
  * The engine has no text-input event, so typing maps raw key ids to ASCII.
  *
- *   type, Enter (keeps indent), Tab (4 spaces), Backspace, Delete
+ *   type, Enter (keeps indent), Backspace, Delete
+ *   Tab: 4 spaces; over a multi-line selection (or with Shift) indents or
+ *   unindents the selected lines. Shift+Tab unindents.
  *   arrows, Home, End, PgUp, PgDn      move; with Shift they extend the selection
+ *   Ctrl+Left / Ctrl+Right             move by word; Shift extends
+ *   Ctrl+Backspace / Ctrl+Delete       delete word backward / forward
  *   Ctrl+Home / Ctrl+End               start / end of document
  *   Ctrl+A select all   Ctrl+C / X / V copy, cut, paste (in-app clipboard)
  *   Ctrl+Z undo         Ctrl+S save
@@ -30,7 +34,9 @@
 #include <ame/input.h>
 #include <ame/render.h>
 #include <ame/text.h>
+#include <ame/time.h>
 
+#include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -44,11 +50,14 @@
 #define LINE_MAX_BYTES 400 /* below AME_TXT_MAX_GLYPHS: no line is truncated */
 #define UNDO_DEPTH 32
 #define PAD 24.0f
+#define GUTTER 64.0f         /* line-number column width */
+#define TEXT_X (PAD + GUTTER) /* x where text starts */
 #define STATUS_H 32.0f
 #define TAB_SPACES 4
 #define REPEAT_DELAY 400 /* fixed steps (1 ms each) before auto-repeat */
 #define REPEAT_RATE 35   /* fixed steps between repeats */
 #define WHEEL_LINES 3.0f
+#define BLINK_PERIOD 1.0 /* seconds for a full caret on/off cycle */
 
 /* USB HID ids that the engine's key enum does not name */
 #define KEY_PAGEUP 75
@@ -63,7 +72,7 @@ typedef struct {
     int caret;
     int sel_start, sel_end; /* equal = no selection */
     int scroll;             /* first visible line */
-    char status[256];
+    char status[320];
 } pad_snap_t;
 AME_SNAP_DEFINE(pad_snap_t)
 
@@ -133,13 +142,13 @@ static int byte_at(const pad_geom *g, int line, int col, int len) {
     return (line + 1 < g->line_count) ? g->line_of[line + 1] - 1 : len;
 }
 
-/* byte index -> pen position, in the same PAD-relative px_y_down space the
- * batch uses. y is absolute (the caller subtracts the scroll). */
+/* byte index -> pen position, in the same px_y_down space the batch uses.
+ * y is absolute (the caller subtracts the scroll). */
 static void index_to_px(const pad_geom *g, int idx, float *x, float *y) {
     int l = line_of_byte(g, idx);
     int col = glyph_col(g, l, idx);
     const ame_text_layout *lay = &g->lay[l];
-    *x = PAD + (col < lay->count ? lay->el[col].x : lay->w);
+    *x = TEXT_X + (col < lay->count ? lay->el[col].x : lay->w);
     *y = PAD + (float)l * g->line_h;
 }
 
@@ -151,7 +160,7 @@ static int mouse_to_index(const pad_geom *g, float mx, float my, int len) {
     if (l >= g->line_count)
         l = g->line_count - 1;
     const ame_text_layout *lay = &g->lay[l];
-    float lx = mx - PAD;
+    float lx = mx - TEXT_X;
     if (lx <= 0.0f || lay->count == 0)
         return g->line_of[l];
     int col = lay->count;
@@ -180,12 +189,14 @@ static int last_kind;
 static uint32_t pub_rev;
 static pad_geom logic_geom;
 static char file_name[256];
-static char msg[96];
+static char msg[160];
 static uint32_t held_steps[AME_KEYS_MAX];
 static bool prev_left;
 static float wheel_acc;
 static char clip[BUF_CAP];
 static int clip_len;
+static char scratch_a[BUF_CAP]; /* indent_lines work space */
+static char scratch_b[BUF_CAP];
 
 typedef struct {
     char text[BUF_CAP];
@@ -202,6 +213,10 @@ static bool has_sel(void) { return anchor != caret; }
 static int sel_lo(void) { return anchor < caret ? anchor : caret; }
 static int sel_hi(void) { return anchor < caret ? caret : anchor; }
 static bool is_cont(char c) { return ((unsigned char)c & 0xC0) == 0x80; }
+static bool is_word(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
 
 static int line_start_of(int idx) {
     while (idx > 0 && buf[idx - 1] != '\n')
@@ -219,6 +234,21 @@ static int count_nl(void) {
         if (buf[i] == '\n')
             n++;
     return n;
+}
+
+static int word_left(int p) {
+    while (p > 0 && !is_word(buf[p - 1]))
+        p--;
+    while (p > 0 && is_word(buf[p - 1]))
+        p--;
+    return p;
+}
+static int word_right(int p) {
+    while (p < buf_len && !is_word(buf[p]))
+        p++;
+    while (p < buf_len && is_word(buf[p]))
+        p++;
+    return p;
 }
 
 static int visible_lines(void) {
@@ -295,6 +325,10 @@ static void horizontal(int dir, bool extend) {
             p++;
     }
     move_to(p, extend);
+}
+
+static void move_word(int dir, bool extend) {
+    move_to(dir < 0 ? word_left(caret) : word_right(caret), extend);
 }
 
 static void move_vertical(int dir, bool extend) {
@@ -410,29 +444,92 @@ static void insert_text(const char *s, int n, int kind) {
     edited();
 }
 
-static void delete_op(bool forward) {
+/* delete the selection, or one character / one word in the given direction */
+static void delete_op(bool forward, bool word) {
     if (has_sel()) {
         undo_push(K_EDIT);
         delete_range(sel_lo(), sel_hi());
         edited();
         return;
     }
-    if (forward) {
+    int lo = caret, hi = caret;
+    if (word) {
+        if (forward)
+            hi = word_right(caret);
+        else
+            lo = word_left(caret);
+    } else if (forward) {
         if (caret >= buf_len)
             return;
-        int e = caret + 1;
-        while (e < buf_len && is_cont(buf[e]))
-            e++;
-        undo_push(K_DEL);
-        delete_range(caret, e);
+        hi = caret + 1;
+        while (hi < buf_len && is_cont(buf[hi]))
+            hi++;
     } else {
         if (caret == 0)
             return;
-        int s = caret - 1;
-        while (s > 0 && is_cont(buf[s]))
-            s--;
-        undo_push(K_DEL);
-        delete_range(s, caret);
+        lo = caret - 1;
+        while (lo > 0 && is_cont(buf[lo]))
+            lo--;
+    }
+    if (lo == hi)
+        return;
+    undo_push(word ? K_EDIT : (forward ? K_EDIT : K_DEL));
+    delete_range(lo, hi);
+    edited();
+}
+
+/* Tab / Shift+Tab over whole lines: add or remove up to TAB_SPACES leading
+ * spaces on every line the selection touches. The lines stay selected. */
+static void indent_lines(bool dedent) {
+    int lo = sel_lo(), hi = sel_hi();
+    int ls = line_start_of(lo);
+    int le = line_end_of(hi);
+    int n = 0; /* bytes written to scratch_a */
+    int i = ls;
+    for (;;) {
+        int e = line_end_of(i);
+        int skip = 0;
+        if (dedent) {
+            while (skip < TAB_SPACES && i + skip < e && buf[i + skip] == ' ')
+                skip++;
+        } else if (e - i + TAB_SPACES > LINE_MAX_BYTES) {
+            set_msg("line is full");
+            dirty = true;
+            return;
+        }
+        if (!dedent) {
+            memset(scratch_a + n, ' ', TAB_SPACES);
+            n += TAB_SPACES;
+        }
+        memcpy(scratch_a + n, buf + i + skip, (size_t)(e - i - skip));
+        n += e - i - skip;
+        if (e >= le)
+            break;
+        scratch_a[n++] = '\n';
+        i = e + 1;
+    }
+    int new_len = ls + n + (buf_len - le);
+    if (new_len >= BUF_CAP - 1) {
+        set_msg("buffer is full");
+        dirty = true;
+        return;
+    }
+    int delta = n - (le - ls);
+    undo_push(K_EDIT);
+    memcpy(scratch_b, buf, (size_t)ls);
+    memcpy(scratch_b + ls, scratch_a, (size_t)n);
+    memcpy(scratch_b + ls + n, buf + le, (size_t)(buf_len - le));
+    memcpy(buf, scratch_b, (size_t)new_len);
+    buf_len = new_len;
+    buf[buf_len] = '\0';
+    if (has_sel()) {
+        bool fwd = anchor < caret;
+        int a = ls, c = ls + n;
+        anchor = fwd ? a : c;
+        caret = fwd ? c : a;
+    } else {
+        caret += delta;
+        anchor = caret;
     }
     edited();
 }
@@ -508,11 +605,13 @@ static void save_file(void) {
     }
     modified = false;
     quit_armed = false;
-    set_msg("saved");
-    char path[512];
+    char path[480];
     const char *p = ame_fs_write_path(file_name, path, sizeof path);
     ame_log(AME_LOG_INFO, "text_pad: saved %s (%d bytes)", p ? p : file_name,
             buf_len);
+    char shown[160];
+    snprintf(shown, sizeof shown, "%s", p ? p : file_name);
+    snprintf(msg, sizeof msg, "saved to %s", shown);
     dirty = true;
 }
 
@@ -572,6 +671,10 @@ static void key_action(int k, bool ctrl, bool shift) {
         case AME_KEY_X: cut_sel(); break;
         case AME_KEY_V: paste(); break;
         case AME_KEY_Z: undo_pop(); break;
+        case AME_KEY_LEFT: move_word(-1, shift); break;
+        case AME_KEY_RIGHT: move_word(1, shift); break;
+        case AME_KEY_BACKSPACE: delete_op(false, true); break;
+        case KEY_DELETE: delete_op(true, true); break;
         case AME_KEY_HOME: move_to(0, shift); break;
         case AME_KEY_END: move_to(buf_len, shift); break;
         default: break; /* other Ctrl chords do nothing */
@@ -580,11 +683,19 @@ static void key_action(int k, bool ctrl, bool shift) {
     }
     int vis = visible_lines();
     switch (k) {
-    case AME_KEY_BACKSPACE: delete_op(false); break;
-    case KEY_DELETE: delete_op(true); break;
+    case AME_KEY_BACKSPACE: delete_op(false, false); break;
+    case KEY_DELETE: delete_op(true, false); break;
     case AME_KEY_RETURN:
     case AME_KEY_KP_ENTER: newline(); break;
-    case AME_KEY_TAB: insert_text("    ", TAB_SPACES, K_TYPE); break;
+    case AME_KEY_TAB:
+        if (shift)
+            indent_lines(true);
+        else if (has_sel() && line_of_byte(&logic_geom, sel_lo())
+                                  != line_of_byte(&logic_geom, sel_hi()))
+            indent_lines(false);
+        else
+            insert_text("    ", TAB_SPACES, K_TYPE);
+        break;
     case AME_KEY_LEFT: horizontal(-1, shift); break;
     case AME_KEY_RIGHT: horizontal(1, shift); break;
     case AME_KEY_UP: move_vertical(-1, shift); break;
@@ -727,6 +838,8 @@ static pad_snap_t cur;
 static pad_geom draw_geom;
 static uint32_t draw_rev = 0xFFFFFFFFu;
 static ame_text_layout status_lay;
+static ame_text_layout num_lay;
+static double blink_t0;
 
 int app_render(void) {
     static pad_snap_t keep; /* survives a failed copy attempt */
@@ -735,14 +848,35 @@ int app_render(void) {
     if (cur.rev != draw_rev) {
         geom_rebuild(&draw_geom, cur.text, (int)cur.len);
         draw_rev = cur.rev;
+        blink_t0 = ame_time_seconds(); /* a keypress shows the caret at once */
     }
 
     float vw = (float)atomic_load(&g_view_w);
     float vh = (float)atomic_load(&g_view_h);
-    float scroll_px = (float)cur.scroll * draw_geom.line_h;
-    int vis = (int)((vh - STATUS_H - PAD - 0.5f * PAD) / draw_geom.line_h);
+    float lh = draw_geom.line_h;
+    float scroll_px = (float)cur.scroll * lh;
+    int vis = (int)((vh - STATUS_H - PAD - 0.5f * PAD) / lh);
+    int cur_line = line_of_byte(&draw_geom, cur.caret);
 
     rp_begin_frame();
+
+    /* current-line highlight, full width, behind everything else */
+    if (cur_line >= cur.scroll && cur_line < cur.scroll + vis)
+        rp_push_sprite_screen(&(ame_rp_sprite){
+            .tex = rp_white_texture(),
+            .x = 0, .y = PAD + (float)cur_line * lh - scroll_px,
+            .w = vw, .h = lh,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 0.13f, 0.14f, 0.19f, 1.0f },
+            .layer = 3 });
+
+    /* gutter divider */
+    rp_push_sprite_screen(&(ame_rp_sprite){
+        .tex = rp_white_texture(),
+        .x = PAD + GUTTER - 8.0f, .y = 0, .w = 1.0f, .h = vh - STATUS_H,
+        .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+        .tint = { 0.25f, 0.27f, 0.33f, 1.0f },
+        .layer = 4 });
 
     /* selection rectangles, behind the text */
     if (cur.sel_start != cur.sel_end) {
@@ -761,35 +895,53 @@ int app_render(void) {
             rp_push_sprite_screen(&(ame_rp_sprite){
                 .tex = rp_white_texture(),
                 .x = x0, .y = y0 - scroll_px + 3.0f,
-                .w = x1 - x0, .h = draw_geom.line_h - 6.0f,
+                .w = x1 - x0, .h = lh - 6.0f,
                 .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
                 .tint = { tint[0], tint[1], tint[2], tint[3] },
                 .layer = 5 });
         }
     }
 
-    /* visible text lines only */
+    /* visible lines: line numbers in the gutter, text at TEXT_X */
     float white[4] = { 0.9f, 0.9f, 0.92f, 1.0f };
-    for (int l = cur.scroll; l < draw_geom.line_count && l < cur.scroll + vis; l++)
+    float dim[4] = { 0.42f, 0.45f, 0.52f, 1.0f };
+    for (int l = cur.scroll; l < draw_geom.line_count && l < cur.scroll + vis; l++) {
+        float ty = PAD + (float)(l - cur.scroll) * lh;
+        char num[16];
+        snprintf(num, sizeof num, "%d", l + 1);
+        text_layout_plain(num, 0.0f, AME_TEXT_ALIGN_L, 1.0f, g_face, &num_lay);
+        ame_text_draw(&(ame_text_draw_arg){
+            .layout = &num_lay,
+            .x = PAD + GUTTER - 16.0f - num_lay.w,
+            .y = ty,
+            .tint = { dim[0], dim[1], dim[2], dim[3] },
+            .layer = 10,
+            .face = g_face,
+        });
         ame_text_draw(&(ame_text_draw_arg){
             .layout = &draw_geom.lay[l],
-            .x = PAD,
-            .y = PAD + (float)(l - cur.scroll) * draw_geom.line_h,
+            .x = TEXT_X,
+            .y = ty,
             .tint = { white[0], white[1], white[2], white[3] },
             .layer = 10,
             .face = g_face,
         });
+    }
 
-    /* caret: steady (the render thread has no clock for blinking) */
-    float cx, cy;
-    index_to_px(&draw_geom, cur.caret, &cx, &cy);
-    cy -= scroll_px;
-    rp_push_sprite_screen(&(ame_rp_sprite){
-        .tex = rp_white_texture(),
-        .x = cx, .y = cy + 3.0f, .w = 2.0f, .h = draw_geom.line_h - 6.0f,
-        .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
-        .tint = { white[0], white[1], white[2], white[3] },
-        .layer = 6 });
+    /* caret: blinks, restarts on every edit or move */
+    double now = ame_time_seconds();
+    bool caret_on = fmod(now - blink_t0, BLINK_PERIOD) < 0.5 * BLINK_PERIOD;
+    if (caret_on) {
+        float cx, cy;
+        index_to_px(&draw_geom, cur.caret, &cx, &cy);
+        cy -= scroll_px;
+        rp_push_sprite_screen(&(ame_rp_sprite){
+            .tex = rp_white_texture(),
+            .x = cx, .y = cy + 3.0f, .w = 2.0f, .h = lh - 6.0f,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { white[0], white[1], white[2], white[3] },
+            .layer = 6 });
+    }
 
     /* status bar along the bottom edge */
     float bar_y = vh - STATUS_H;
@@ -803,7 +955,7 @@ int app_render(void) {
     ame_text_draw(&(ame_text_draw_arg){
         .layout = &status_lay,
         .x = 0.5f * PAD,
-        .y = bar_y + 0.5f * (STATUS_H - draw_geom.line_h),
+        .y = bar_y + 0.5f * (STATUS_H - lh),
         .tint = { 0.85f, 0.87f, 0.9f, 1.0f },
         .layer = 21,
         .face = g_face,
