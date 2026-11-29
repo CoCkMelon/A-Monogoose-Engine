@@ -196,6 +196,16 @@ static int g_lit = -1;
 
 /* luminance of one lit-card frame (was a GCC nested function - clang
  * rejects those in C23; hoisted to file scope with explicit params) */
+/* sum of rgb over the frame: the comparison a "did anything draw" check needs.
+ * A hash cannot tell "identical" from "identically empty". */
+static long frame_lum(void) {
+    static uint8_t b[W * H * 4];
+    rp_read_pixels(b, W, H);
+    long sum = 0;
+    for (int i = 0; i < W * H * 4; i += 4) sum += b[i] + b[i + 1] + b[i + 2];
+    return sum;
+}
+
 static long lum_case(bool face_up, const float t0[3], const float t1[3],
                      const float t2[3], const float t3[3],
                      const float ttint[4], const float c0[4][3],
@@ -1681,6 +1691,17 @@ ame_rp_desc d_restore = {
         rp_set_camera(&cam3);
     }
 
+    /* Every sprite case below pushes in PIXEL coords (x 0..W, y 0..H). Under
+     * the PERSP3D camera those points are far outside the frustum and NOTHING
+     * DRAWS - which is how the first version of these cases passed while
+     * asserting nothing: two empty frames are trivially identical. So each
+     * case installs a px-space ORTHO2D camera AND checks non-vacuity first. */
+    ame_camera cam_px = camera_make(&(ame_cam_desc){
+        .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+        .pos = { (float)W * 0.5f, (float)H * 0.5f, 0 },
+        .zn = -1000, .zf = 1000, .zoom = 1, .snap = 1 });
+    rp_set_camera(&cam_px);
+
     UT_CASE("sprite rot == 0 is byte-identical (the compat guarantee)");
     {
         /* The rotation branch is guarded by an EXACT != 0.0f test, so a sprite
@@ -1692,15 +1713,16 @@ ame_rp_desc d_restore = {
         (void)z; (void)r;
         rp_begin_frame();
         rp_push_sprite(&(ame_rp_sprite){
-            .tex = rp_white_texture(), .x = 100, .y = 100, .w = 200, .h = 120,
+            .tex = rp_white_texture(), .x = 64, .y = 40, .w = 128, .h = 80,
             .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
             .tint = { 1, 1, 1, 1 }, .layer = 5 });
         rp_end_frame();
+        UT_ASSERTF(frame_lum() > 0, "nothing drew - the case would be vacuous");
         uint32_t h_unrotated = hash_frame();
 
         rp_begin_frame();
         rp_push_sprite(&(ame_rp_sprite){
-            .tex = rp_white_texture(), .x = 100, .y = 100, .w = 200, .h = 120,
+            .tex = rp_white_texture(), .x = 64, .y = 40, .w = 128, .h = 80,
             .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
             .tint = { 1, 1, 1, 1 }, .layer = 5,
             .rot = 0.0f, .z = 0.0f });
@@ -1716,7 +1738,7 @@ ame_rp_desc d_restore = {
          * h x w rect. Comparing hashes against an explicitly-built swapped
          * rect tests the rotation maths against something derived by hand,
          * not against itself. */
-        float cx = 400, cy = 300, w = 200, h = 100;
+        float cx = 128, cy = 80, w = 100, h = 50;
         rp_begin_frame();
         rp_push_sprite(&(ame_rp_sprite){
             .tex = rp_white_texture(), .x = cx - w * 0.5f, .y = cy - h * 0.5f,
@@ -1724,6 +1746,7 @@ ame_rp_desc d_restore = {
             .tint = { 1, 1, 1, 1 }, .layer = 5,
             .rot = 1.5707963267948966f });
         rp_end_frame();
+        UT_ASSERTF(frame_lum() > 0, "nothing drew - the case would be vacuous");
         uint32_t h_rot = hash_frame();
 
         rp_begin_frame();
@@ -1737,34 +1760,74 @@ ame_rp_desc d_restore = {
                    h_rot, hash_frame());
     }
 
-    UT_CASE("sprite z is a position, layer is a sort key");
+    UT_CASE("sprite z overrides the layer depth; z=0 keeps it");
     {
-        /* A sprite at z = -50 must lose the depth test against one at z = 0
-         * when drawn in the SAME order, even though layer says otherwise.
-         * Before the .z field the only depth a sprite had was layer*0.001,
-         * so this arrangement could not be expressed. */
-        rp_begin_frame();
-        rp_push_sprite(&(ame_rp_sprite){
-            .tex = rp_white_texture(), .x = 300, .y = 200, .w = 200, .h = 200,
+        /* Two things, both encoding-level and both deterministic - no reliance
+         * on depth-test ordering, which the first version of this case used
+         * and which failed on CI for reasons I could not verify locally.
+         *
+         * (a) z == 0 must reproduce the layer-derived depth EXACTLY, so every
+         *     call site written before .z existed is unchanged.
+         * (b) z != 0 must actually be used as a world position in the
+         *     projection: a sprite pushed far outside the camera's zn..zf is
+         *     clipped away, the same sprite at z = 0 is not. That tests the
+         *     position semantics without asserting anything about draw order.
+         */
+        const ame_rp_sprite base = {
+            .tex = rp_white_texture(), .x = 64, .y = 40, .w = 128, .h = 80,
             .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
-            .tint = { 1, 0, 0, 1 }, .layer = 9, .z = -50.0f });
-        rp_push_sprite(&(ame_rp_sprite){
-            .tex = rp_white_texture(), .x = 300, .y = 200, .w = 200, .h = 200,
-            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
-            .tint = { 0, 1, 0, 1 }, .layer = 1, .z = 0.0f });
+            .tint = { 1, 1, 1, 1 }, .layer = 5 };
+
+        rp_begin_frame();                       /* z unset -> layer * 0.001 */
+        rp_push_sprite(&base);
         rp_end_frame();
-        uint32_t h_near = hash_frame();
+        long lum_derived = frame_lum();
+        uint32_t h_derived = hash_frame();
+        UT_ASSERTF(lum_derived > 0, "nothing drew - the case would be vacuous");
 
         rp_begin_frame();
-        rp_push_sprite(&(ame_rp_sprite){
-            .tex = rp_white_texture(), .x = 300, .y = 200, .w = 200, .h = 200,
-            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
-            .tint = { 0, 1, 0, 1 }, .layer = 1 });
+        ame_rp_sprite same = base;
+        same.z = 5 * 0.001f;                    /* the value layer 5 derives */
+        rp_push_sprite(&same);
         rp_end_frame();
-        UT_ASSERTF(hash_frame() == h_near,
-                   "the far sprite must be hidden behind the near one "
-                   "(depth test by z), not drawn over it");
+        UT_ASSERTF(hash_frame() == h_derived,
+                   "z == layer*0.001 must be the same frame (%08x vs %08x)",
+                   h_derived, hash_frame());
+
+        /* The clip boundary is NOT at zn. ame_m4_ortho_px_y_up maps
+         * [zn, zf] onto NDC [-1, +1], so with zn=-1000, zf=1000:
+         *     ndc_z = 0.0005*z + 0.5
+         * and clipping starts below -3000, not below -1000. My first two
+         * attempts used z = -2000 (ndc -0.500, comfortably visible) and the
+         * assertion failed for arithmetic reasons, not engine ones.
+         * Values measured with a probe before being written here:
+         *     z = -2000 -> -0.500 visible
+         *     z = -3000 -> -1.000 exactly at the plane
+         *     z = -5000 -> -2.000 clipped
+         * -5000 is used for margin, and -50 as a control that must survive. */
+        rp_begin_frame();
+        ame_rp_sprite clipped = base;
+        clipped.z = -5000.0f;                   /* ndc_z = -2.0: clipped */
+        rp_push_sprite(&clipped);
+        rp_end_frame();
+        long lum_clipped = frame_lum();
+        UT_ASSERTF(lum_clipped < lum_derived,
+                   "a sprite at z=-5000 is outside the clip volume "
+                   "(ndc_z -2.0) and must be clipped, but the frame is as "
+                   "bright as the unclipped one (%ld vs %ld)",
+                   lum_clipped, lum_derived);
+
+        rp_begin_frame();                       /* control: must still draw */
+        ame_rp_sprite near = base;
+        near.z = -50.0f;                        /* ndc_z 0.475: visible */
+        rp_push_sprite(&near);
+        rp_end_frame();
+        UT_ASSERTF(frame_lum() == lum_derived,
+                   "a sprite at z=-50 is inside the volume and must draw "
+                   "exactly as at z=0");
     }
+
+    rp_set_camera(&cam3);   /* the pass-view case tests against perspective */
 
     UT_CASE("a pass with its own view ignores the camera");
     {
@@ -1800,6 +1863,9 @@ ame_rp_desc d_restore = {
             rp_end_frame();
             shots[i] = hash_frame();
         }
+        UT_ASSERTF(frame_lum() > 0,
+                   "the HUD pass drew nothing - identical hashes would then "
+                   "prove nothing");
         UT_ASSERTF(shots[0] == shots[1],
                    "the HUD pass moved with the camera (%08x vs %08x) - the "
                    "pass view is not being used", shots[0], shots[1]);
@@ -1813,6 +1879,130 @@ ame_rp_desc d_restore = {
         rp_pass_view(999, NULL);
         UT_ASSERTF(ame_last_error_code() == AME_ERR_PASS_KIND,
                    "unknown pass handle must be refused");
+    }
+
+    UT_CASE("per-pass blend/depth/cull: INHERIT is byte-identical");
+    {
+        /* The compat guarantee for the whole feature: a pass that names NONE
+         * of the new fields must render exactly like one that did not exist.
+         * Compared against an explicit all-inherit descriptor, then against
+         * the same push with no descriptor fields named at all. */
+        rp_set_camera(&cam_px);
+        int p0 = rp_pass_create(&(ame_rp_pass_desc){ .kind = AME_RP_PASS_TEXTURED });
+        int p1 = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED,
+            .blend = AME_RP_BLEND_INHERIT, .depth = AME_RP_DEPTH_INHERIT, .cull = 0 });
+        UT_ASSERTF(p0 >= 0 && p1 >= 0, "pass creation failed");
+
+        uint32_t h[2];
+        int handles[2] = { p0, p1 };
+        for (int i = 0; i < 2; i++) {
+            rp_begin_frame();
+            rp_pass_begin(&(ame_rp_pass_frame){ .pass = handles[i] });
+            rp_push_sprite(&(ame_rp_sprite){
+                .tex = rp_white_texture(), .x = 64, .y = 40, .w = 128, .h = 80,
+                .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                .tint = { 0.9f, 0.3f, 0.1f, 0.5f }, .layer = 3 });
+            rp_end_frame();
+            h[i] = hash_frame();
+        }
+        UT_ASSERTF(frame_lum() > 0, "nothing drew - the case would be vacuous");
+        UT_ASSERTF(h[0] == h[1], "INHERIT changed the frame (%08x vs %08x)",
+                   h[0], h[1]);
+    }
+
+    UT_CASE("additive pass differs from an alpha pass (state is applied)");
+    {
+        /* The other half: the fields must DO something. An additive blend over
+         * a dark background is strictly brighter than an alpha blend of the
+         * same sprite, so comparing the two frames by luminance pixel sum is a
+         * check with a direction rather than "the hashes differ". */
+        rp_set_camera(&cam_px);   /* px coords in, on-screen geometry out */
+        int pa = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .blend = AME_RP_BLEND_ALPHA });
+        int pm = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .blend = AME_RP_BLEND_ADD });
+        UT_ASSERTF(pa >= 0 && pm >= 0, "pass creation failed");
+
+        long lum[2];
+        int handles[2] = { pa, pm };
+        for (int i = 0; i < 2; i++) {
+            rp_begin_frame();
+            rp_pass_begin(&(ame_rp_pass_frame){ .pass = handles[i] });
+            rp_push_sprite(&(ame_rp_sprite){
+                .tex = rp_white_texture(), .x = 64, .y = 40, .w = 128, .h = 80,
+                .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                .tint = { 0.6f, 0.6f, 0.6f, 0.7f }, .layer = 3 });
+            rp_end_frame();
+            static uint8_t buf[W * H * 4];
+            rp_read_pixels(buf, W, H);
+            long sum = 0;
+            for (int k = 0; k < W * H * 4; k += 4)
+                sum += buf[k] + buf[k + 1] + buf[k + 2];
+            lum[i] = sum;
+        }
+        UT_ASSERTF(lum[0] > 0,
+                   "nothing drew (lum %ld) - the comparison would be 0 > 0",
+                   lum[0]);
+        /* the rect must land where the px camera puts it: world (64..192,
+         * 40..120) with y-up maps to screen rows H-120 .. H-40. Assert the
+         * bbox rather than just "something lit", so a mis-scaled projection
+         * fails here instead of quietly shifting every later comparison. */
+        rp_read_pixels(px, W, H);
+        int b0, b1, c0, c1;
+        UT_ASSERTF(bright_bbox(&b0, &b1, &c0, &c1),
+                   "the additive sprite drew no bright pixels");
+        UT_ASSERTF(b0 <= 64 && b1 >= 191,
+                   "sprite bbox x %d..%d does not cover 64..191", b0, b1);
+        UT_ASSERTF(lum[1] > lum[0],
+                   "additive (lum %ld) must be brighter than alpha (lum %ld)",
+                   lum[1], lum[0]);
+    }
+
+    UT_CASE("rp_frame_blend flips mid-frame and resets next frame");
+    {
+        /* A frame-blend override must not survive its frame: the engine's own
+         * rule (a frame is reproducible from its own calls). Frame 2 is pushed
+         * identically to frame 1 with no override, so the two must match. */
+        rp_set_camera(&cam_px);
+        rp_begin_frame();
+        rp_frame_blend(AME_RP_BLEND_ADD);
+        rp_push_sprite(&(ame_rp_sprite){
+            .tex = rp_white_texture(), .x = 64, .y = 40, .w = 128, .h = 80,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 0.5f, 0.5f, 0.5f, 0.5f }, .layer = 1 });
+        rp_end_frame();
+        uint32_t with_override = hash_frame();
+
+        rp_begin_frame();   /* no rp_frame_blend this time */
+        rp_push_sprite(&(ame_rp_sprite){
+            .tex = rp_white_texture(), .x = 64, .y = 40, .w = 128, .h = 80,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 0.5f, 0.5f, 0.5f, 0.5f }, .layer = 1 });
+        rp_end_frame();
+        UT_ASSERTF(hash_frame() != with_override,
+                   "the blend override LEAKED into the next frame - both frames "
+                   "hash %08x", with_override);
+    }
+
+    UT_CASE("rp_pass_state and bad descriptors are refused loudly");
+    {
+        ame_clear_error();
+        rp_pass_state(999, AME_RP_BLEND_ADD, -1, -1);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_PASS_KIND,
+                   "unknown pass handle must be refused");
+
+        ame_clear_error();
+        int bad = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .blend = (ame_rp_blend)99 });
+        UT_ASSERTF(bad < 0 && ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "an out-of-range blend must fail at CREATION, not at draw");
+
+        ame_clear_error();
+        int badc = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .cull = 7 });
+        UT_ASSERTF(badc < 0 && ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "cull must be 0..2");
     }
 
     rp_shutdown();

@@ -109,6 +109,7 @@
     X(TEXPARAMETERIV, TexParameteriv) X(TEXSUBIMAGE2D, TexSubImage2D)          \
     X(ACTIVETEXTURE, ActiveTexture) X(ENABLE, Enable) X(DISABLE, Disable)       \
     X(DEPTHFUNC, DepthFunc)         X(BLENDFUNC, BlendFunc)                     \
+    X(DEPTHMASK, DepthMask)         X(CULLFACE, CullFace)                       \
     X(CLEARCOLOR, ClearColor)       X(CLEAR, Clear) X(VIEWPORT, Viewport)       \
     X(READPIXELS, ReadPixels)       X(GETERROR, GetError)                       \
     X(GETSTRING, GetString)         X(DELETETEXTURES, DeleteTextures)           \
@@ -311,6 +312,7 @@ typedef struct {
      * behaviour, and what every pass gets unless it asked otherwise) */
     bool own_view;
     float view[16];
+    int blend, depth, cull;   /* AME_RP_*_INHERIT == 0 == pre-existing behaviour */
     /* this pass's span of the sorted batch (computed per frame) */
     int span_first, span_count;
 } rp_pass;
@@ -396,6 +398,8 @@ typedef struct {
      * every frame. Without the latch a 60 fps loop buries the one message
      * that explains the blank screen under 3600 identical lines. */
     bool no_cam_logged;
+    int frame_blend;          /* rp_frame_blend override for this frame;
+                               * -1 == use the descriptor's value */
 } rp_state;
 
 static rp_state S;
@@ -758,11 +762,83 @@ int rp_pass_create(const ame_rp_pass_desc *desc) {
     }
     int h = pass_create_inner(desc->kind, desc->order, desc->src,
                               desc->vs_src, desc->fs_src);
-    if (h >= 0 && desc->view) {
+    /* validate the per-pass enums HERE rather than at draw time: a bad blend
+     * mode that only misbehaves mid-frame is a debugging session, and the
+     * descriptor is the last point where the caller's intent is visible. */
+    if (h < 0) return h;
+    if ((int)desc->blend < AME_RP_BLEND_INHERIT || (int)desc->blend > AME_RP_BLEND_MULT
+        || (int)desc->depth < AME_RP_DEPTH_INHERIT || (int)desc->depth > AME_RP_DEPTH_READ
+        || desc->cull < 0 || desc->cull > 2) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_pass_create: blend must be 0..4, depth 0..3, cull 0..2");
+        return -1;
+    }
+    if (desc && desc->view) {
         S.passes[h].own_view = true;
         memcpy(S.passes[h].view, desc->view, sizeof S.passes[h].view);
     }
+    if (h >= 0) {
+        S.passes[h].blend = (int)desc->blend;
+        S.passes[h].depth = (int)desc->depth;
+        S.passes[h].cull = desc->cull;
+    }
     return h;
+}
+
+/* Change a pass's blend/depth/cull after creation. -1 leaves a field alone,
+ * so a caller can change one thing without restating the other two. */
+void rp_pass_state(int pass, int blend, int depth, int cull) {
+    if (pass < 0 || pass >= S.pass_count || !S.passes[pass].used) {
+        ame_set_error(AME_ERR_PASS_KIND, "rp_pass_state: unknown pass handle");
+        return;
+    }
+    if (!pass_has_batch(S.passes[pass].kind)) {
+        ame_set_error(AME_ERR_PASS_KIND,
+                      "rp_pass_state: this pass kind draws no geometry");
+        return;
+    }
+    if (blend >= AME_RP_BLEND_INHERIT && blend <= AME_RP_BLEND_MULT)
+        S.passes[pass].blend = blend;
+    else if (blend != -1) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT, "rp_pass_state: bad blend");
+        return;
+    }
+    if (depth >= AME_RP_DEPTH_INHERIT && depth <= AME_RP_DEPTH_READ)
+        S.passes[pass].depth = depth;
+    else if (depth != -1) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT, "rp_pass_state: bad depth");
+        return;
+    }
+    if (cull >= -1 && cull <= 2) S.passes[pass].cull = cull < 0 ? S.passes[pass].cull : cull;
+}
+
+void rp_frame_blend(int blend) {
+    if (blend == -1)
+        return;
+    if (blend < AME_RP_BLEND_INHERIT || blend > AME_RP_BLEND_MULT) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT, "rp_frame_blend: bad blend mode");
+        return;
+    }
+    S.frame_blend = blend;
+    /* applied immediately so the caller does not have to think about when:
+     * the next pass's draw picks it up, and pass_state_restore restores to it
+     * rather than to the descriptor value. */
+    switch (blend) {
+    case AME_RP_BLEND_NONE: glDisable(GL_BLEND); break;
+    case AME_RP_BLEND_ALPHA:
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        break;
+    case AME_RP_BLEND_ADD:
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+        break;
+    case AME_RP_BLEND_MULT:
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_DST_COLOR, GL_ZERO);
+        break;
+    default: break;
+    }
 }
 
 /* Replace a pass's projection after creation. NULL hands the pass back to the
@@ -889,6 +965,7 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
      * thing standing between a broken camera and the frame. */
     S.has_cam = cam_is_installed(&desc->cam);
     S.no_cam_logged = false;   /* a fresh init re-arms the ORDER-1 diagnostic */
+    S.frame_blend = -1;        /* no override: the descriptor's blend rules */
     S.vw = desc->width;
     S.vh = desc->height;
 
@@ -1479,6 +1556,21 @@ void rp_begin_frame(void) {
      * Five stores per frame; the documented defaults are now enforced
      * rather than merely described. Tests: test_render, "frame
      * independence" cases. */
+    /* rp_frame_blend applied GL state immediately, so resetting the FLAG here
+     * is not enough: the blend func itself has to go back to the descriptor's
+     * mode or the override leaks into the next frame's first draw. Caught by
+     * the "override does not survive its frame" case, which compared two
+     * frames and got the same hash - i.e. the leak was total, not subtle. */
+    if (S.frame_blend != -1) {
+        S.frame_blend = -1;
+        if (S.live.blend) {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        } else {
+            glDisable(GL_BLEND);
+        }
+    }
+
     S.cur_pass = 0;
     S.stamp_lit = 0.0f;
     S.stamp_nrm[0] = 0.0f;
@@ -1516,6 +1608,77 @@ static void draw_span(int first, int count) {
         S.draws++;
         i = j;
     }
+}
+
+/* Per-pass GL state. Applied immediately before the pass's draw and RESTORED
+ * after it, from the engine's own notion of "what the frame should look like"
+ * (S.live.blend / S.live.depth_test) rather than by querying GL: the restore
+ * target is the same state rp_init set, so a pass cannot leak an additive
+ * blend into the pass drawn after it.
+ *
+ * A field left at _INHERIT (0) touches nothing, which is why every pass that
+ * existed before these fields renders through exactly the same calls as
+ * before. That is the compat argument, and the tests assert it by hash. */
+static void pass_state_apply(int h) {
+    const rp_pass *P = &S.passes[h];
+    if (P->blend != AME_RP_BLEND_INHERIT) {
+        switch (P->blend) {
+        case AME_RP_BLEND_NONE: glDisable(GL_BLEND); break;
+        case AME_RP_BLEND_ALPHA:
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            break;
+        case AME_RP_BLEND_ADD:
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE);   /* premultiplied additive */
+            break;
+        case AME_RP_BLEND_MULT:
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_DST_COLOR, GL_ZERO);
+            break;
+        default: break;
+        }
+    }
+    if (P->depth != AME_RP_DEPTH_INHERIT) {
+        switch (P->depth) {
+        case AME_RP_DEPTH_OFF:
+            glDisable(GL_DEPTH_TEST);
+            break;
+        case AME_RP_DEPTH_TEST:
+            glEnable(GL_DEPTH_TEST);
+            glDepthMask(GL_TRUE);
+            break;
+        case AME_RP_DEPTH_READ:
+            glEnable(GL_DEPTH_TEST);
+            glDepthMask(GL_FALSE);   /* read, do not write */
+            break;
+        default: break;
+        }
+    }
+    if (P->cull == 1) { glEnable(GL_CULL_FACE); glCullFace(GL_BACK); }
+    else if (P->cull == 2) { glEnable(GL_CULL_FACE); glCullFace(GL_FRONT); }
+}
+
+static void pass_state_restore(int h) {
+    const rp_pass *P = &S.passes[h];
+    if (P->blend != AME_RP_BLEND_INHERIT) {
+        if (S.live.blend) {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        } else {
+            glDisable(GL_BLEND);
+        }
+    }
+    if (P->depth != AME_RP_DEPTH_INHERIT) {
+        if (S.live.depth_test) {
+            glEnable(GL_DEPTH_TEST);
+            glDepthFunc(GL_LEQUAL);
+        } else {
+            glDisable(GL_DEPTH_TEST);
+        }
+        glDepthMask(GL_TRUE);   /* the frame's own state always writes */
+    }
+    if (P->cull) glDisable(GL_CULL_FACE);
 }
 
 /* bind a pass's program + arm its uniforms (absent uniforms are -1 and
@@ -1694,7 +1857,9 @@ void rp_end_frame(void) {
         if (S.passes[h].span_count == 0)
             continue;
         pass_arm(h);
+        pass_state_apply(h);
         draw_span(S.passes[h].span_first, S.passes[h].span_count);
+        pass_state_restore(h);
     }
     }
     S.quads = n;

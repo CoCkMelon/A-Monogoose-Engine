@@ -110,6 +110,25 @@ enum {
 #define AME_RP_PASS_MAX 8
 #define AME_RP_ORDER_DEFAULT 1000 /* draw order of pass 0 (the UI pass) */
 
+/* blend modes an app can ask a pass for. ADDITIVE and MULTIPLY are the two
+ * that make an app-authored pass possible at all without a custom shader. */
+typedef enum {
+    AME_RP_BLEND_INHERIT = 0,   /* use ame_rp_desc.blend (the pre-existing path) */
+    AME_RP_BLEND_NONE    = 1,   /* no blending: overwrite */
+    AME_RP_BLEND_ALPHA   = 2,   /* src*a + dst*(1-a) - the default look */
+    AME_RP_BLEND_ADD     = 3,   /* src*src_a + dst: glows, sparks, light shafts */
+    AME_RP_BLEND_MULT    = 4,   /* src*dst: shadows, tint layers */
+} ame_rp_blend;
+
+/* depth behaviour, per pass. INHERIT keeps ame_rp_desc.depth_test. */
+typedef enum {
+    AME_RP_DEPTH_INHERIT = 0,
+    AME_RP_DEPTH_OFF     = 1,   /* no depth test: UI, overlays, transparent */
+    AME_RP_DEPTH_TEST    = 2,   /* test, and WRITE depth */
+    AME_RP_DEPTH_READ    = 3,   /* test, but do NOT write: the transparent pass,
+                                 * so a sorted blend layer stops occluding itself */
+} ame_rp_depth;
+
 typedef struct {
     int kind;            /* AME_RP_PASS_* (required) */
     int order;           /* draw order, ascending (default 0) */
@@ -130,7 +149,31 @@ typedef struct {
      * Column-major, 16 floats, COPIED at create time so the caller's array
      * need not outlive the call. Re-set it with rp_pass_view on resize. */
     const float *view;
+    /* Per-pass GL state. All three default to INHERIT (== 0), which is the
+     * behaviour every pass had before these fields: the app-wide
+     * ame_rp_desc.blend/depth_test, applied once at init.
+     *
+     * The reason they exist: rp_end_frame called pass_arm(h) and draw_span()
+     * with NO per-pass state at all, so blending and depth were global. An
+     * ADDITIVE glow pass - the single most common "compose it yourself" case
+     * - was not expressible, and neither was the transparent pass that reads
+     * depth without writing it. Both now are, and neither needs a custom
+     * shader: they are fields on the pass descriptor.
+     *
+     * State is applied around the pass's draw and RESTORED afterwards, so a
+     * pass cannot leak blending into its neighbours. */
+    ame_rp_blend blend;      /* AME_RP_BLEND_*   (0 == inherit) */
+    ame_rp_depth depth;      /* AME_RP_DEPTH_*   (0 == inherit) */
+    /* cull: 0 == inherit (the engine never culls today, so inherit is "off"),
+     * 1 == cull back faces, 2 == cull front faces. Mirrored geometry and
+     * single-sided decals both need it. */
+    int     cull;
 } ame_rp_pass_desc;
+
+/* change a pass's blend/depth/cull after creation (a fade to additive at
+ * runtime, a UI that turns depth off when a panel opens). Each -1 leaves
+ * that field unchanged; see ame_rp_pass_desc for the values. */
+void rp_pass_state(int pass, int blend, int depth, int cull);
 
 /* returns the pass handle (>= 0) or -1 (bad kind, second SHADOW/POST,
  * CUSTOM without sources, SHADOW with no/invalid src, shader failure). */
@@ -160,6 +203,17 @@ void rp_pass_begin(const ame_rp_pass_frame *sel);
  */
 void rp_begin_frame(void);
 void rp_end_frame(void);
+
+/* Set the frame-wide blending while a frame is being built. rp_init owns the
+ * starting value (ame_rp_desc.blend); this lets an app flip to additive for
+ * the particle burst and back for the sprites, INSIDE one frame, without a
+ * second pass. -1 leaves it unchanged. Takes effect for the rest of the
+ * frame's passes that inherit, so a pass with its own .blend is unaffected.
+ *
+ * Reset to the descriptor's value by rp_begin_frame, because a frame has to
+ * be reproducible from its own calls (state-audit.txt #1): a blend left set
+ * by one frame must not silently change the next. */
+void rp_frame_blend(int blend); /* AME_RP_BLEND_* ; -1 == no change */
 
 /* A rect in WORLD space. WORLD IS world_y_up (coords.txt): x,y is the
  * rect's LOWER-LEFT corner and w,h extend +x/+y. UVs stay in the image's own
