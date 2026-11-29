@@ -25,6 +25,28 @@ caller and no unit test. Decisions per function:
                      by ame_v4_lerp; planned consumer S15/S15B 4-weight
                      skinning/RGBA accumulation.
 
+AME_V2_LERP / AME_V3_LERP (added with the text_draw descriptor, S3)
+Two new public entries, and the only ones in this file with an
+explicit exactness contract rather than just a formula:
+
+  ame_v2_lerp(a, b, t)   a + (b - a) * t, componentwise
+  ame_v3_lerp(a, b, t)   same form over xyz
+
+  a + (b - a) * t is used deliberately, NOT a * (1 - t) + b * t. At
+  t == 0 the first form returns exactly a and at t == 1 exactly b, with
+  no rounding in between, so a step-toward-target lands ON the target
+  instead of asymptotically near it. The second form is algebraically
+  equal and bit-wise different. At t == 0 it computes a * 1 + b * 0,
+  which is exact only if a * 1 is - and it is for normals, but the
+  guarantee needed here is at BOTH ends and for arbitrary t, so the
+  first form is the one that holds without a proof about the values.
+
+  Neither function clamps t. t < 0 and t > 1 extrapolate; a caller that
+  wants clamping clamps the parameter, because a 2D/3D lerp that
+  silently clamps cannot express overshoot (the ease-out and spring
+  cases both need it). There is no ame_lerp(float, float, float): the
+  scalar case is one line at the call site and did not earn an entry.
+
 CENSUS (S1, tests-only surface)
   Intended consumers for the math.h functions currently called only in
   tests/: S15 skeleton/animation (ame_quat_*, ame_m3_*, ame_m4_*),
