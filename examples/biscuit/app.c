@@ -65,6 +65,7 @@ int app_init(void)
         .clear = { 0.10f, 0.13f, 0.20f, 1.0f },
         .depth_test = false,
         .cam = VIEW.cam,
+        .blend = true,
     };
     if (rp_init(&d) != 0)
         return 1;

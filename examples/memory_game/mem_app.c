@@ -189,6 +189,8 @@ ame_rp_desc d = {
         .max_quads = 16384,
         .cam = CAM,
         .clear = { 0.07f, 0.08f, 0.12f, 1.0f },
+        .depth_test = true,
+        .blend = true,
     };
     /* rp_init returns the code now; this app used to discard it, so a
      * malformed descriptor fell through to the first frame and the failure

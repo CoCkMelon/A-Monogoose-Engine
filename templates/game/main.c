@@ -8,8 +8,8 @@ int app_init(void) {
         .pos = { 400, 300, 0 },     /* view centre = window centre */
         .zn = -1000, .zf = 1000, .zoom = 1, .snap = 1 };  /* snap: crisp text */
     camera = camera_make(&cam_desc);
-    ame_rp_desc rd = { .width = 800, .height = 600,
-        .max_quads = 16384, .cam = camera };
+    ame_rp_desc rd = { .width = 800, .height = 600, .max_quads = 16384,
+        .depth_test = true, .blend = true, .cam = camera };
     if (rp_init(&rd) != 0) {
         ame_log_last_error();
         return 1;

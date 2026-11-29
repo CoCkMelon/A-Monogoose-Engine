@@ -64,7 +64,8 @@ DECISIONS (from the requirements)
 FACES (an ARGUMENT on layout, measure and draw - never a mode)
   The face is passed at every call: text_layout(..., face, out),
   text_layout_plain(..., face, out), text_measure(..., face, w, h),
-  text_draw_screen(..., face), text_draw_world(..., face), and the
+  ame_text_draw(arg) with .face = FACE (one entry point since S3 -
+  it replaced text_draw_screen/_world; .pose selects the path), and the
   metric accessors text_line_h(face) / text_cap_h(face) /
   text_ascent_h(face). One call can therefore never restyle another:
   two draws in one frame with different faces each get their own, and
@@ -203,9 +204,9 @@ CHECK
 
 COORDINATE SPACES (coords.txt)
   LAYOUT is px_y_down: el[].y grows DOWN from the pen origin, matching
-  the baked atlas rows. SCREEN drawing (text_draw_screen) converts the
-  call's window px to the 2D world (world_y_up) once, per call, and
-  negates the layout's y offsets. POSE drawing (text_draw_world) keeps
+  the baked atlas rows. SCREEN drawing (ame_text_draw with .pose NULL)
+  converts the call's window px to the 2D world (world_y_up) once, per
+  call, and negates the layout's y offsets. POSE drawing (.pose set) keeps
   the layout y-down locally and maps local y to -y before the pose, so
   a pose's +y column is world/camera UP and the ink hangs BELOW the
   pose origin - billboards stay upright in 2D and 3D. Tests pin both

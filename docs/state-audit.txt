@@ -52,8 +52,9 @@ THE INVENTORY
 2. [SEV 1] FIXED - TEXT FACE IS PROCESS-GLOBAL
    STATUS: fixed in "text: the face is an argument, never a mode".
    text_set_font / text_font_mode / g_font_mode are GONE. Every entry point
-   (text_layout, text_layout_plain, text_measure, text_draw_screen,
-   text_draw_world) takes `int face`, and the metric accessors take it too
+   (text_layout, text_layout_plain, text_measure, ame_text_draw - the single
+   draw entry point that replaced text_draw_screen/_world) takes `int face`,
+   and the metric accessors take it too
    (text_line_h/cap_h/ascent_h). Each entry point resolves the face ONCE
    through face_resolve() and threads the resolved value to both layout
    metrics and quads, so they cannot disagree. text_face_resolve(face) is

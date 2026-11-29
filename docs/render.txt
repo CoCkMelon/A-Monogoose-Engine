@@ -139,10 +139,28 @@ VERTEX FORMAT
   frame (never reallocated). The batch and pipeline code is shared;
   only the vertex layout + camera + shader are chosen by dimension.
 
-BUILDERS
-The pipeline/camera/pass setup is a setup-layer builder (see
-principles). The per-frame vertex buffer is hot state: one owned
-buffer, updated in place, not wrapped in per-draw objects.
+SETUP: DESCRIPTORS, NOT BUILDERS
+The pipeline setup is a setup-layer DESCRIPTOR: fill an ame_rp_desc
+(struct-literal) and pass it once to rp_init. There is no fluent
+builder chain - no rp_desc_begin/size/clear/camera. Two fields are
+REQUIRED and have no seed: .max_quads > 0 (a zeroed descriptor is a
+startup error, not a renderer that silently drops every quad) and
+.width/.height > 0. .depth_test and .blend default to FALSE when a
+descriptor is zeroed, so a site that wants them states them; the old
+rp_desc_begin() seeded true/true inside the descriptor, which is why a
+mechanical migration that only copied explicit overrides silently
+turned depth testing off (caught by CI, not by review).
+
+rp_init returns ame_error_code and validates the whole descriptor
+BEFORE load_gl() and before pass 0 is created, so a malformed
+descriptor costs no loader latch and no shader. AME_ERR_OK == 0.
+
+rp_init's camera field is OPTIONAL: an all-zero ame_camera means "no
+camera yet"; a camera that camera_make REJECTED (kind ==
+AME_CAM_INVALID) is refused here rather than installed.
+
+The per-frame vertex buffer is hot state: one owned buffer, updated in
+place, not wrapped in per-draw objects.
 
 TEXTURES
 Small integer ids into a static texture registry loaded once.
@@ -151,9 +169,10 @@ COVERAGE (white RGB + coverage alpha, CPU-expanded); comps 3/4 are
 RGB/RGBA.
 
 EXAMPLE API (render.h, extern "C")
-  ame_rp_desc d;
-  rp_desc_begin(&d); rp_desc_clear(&d, ...); rp_desc_size(&d, w, h);
-  rp_desc_camera(&d, &cam); rp_init(&d)   // pass 0 only
+  ame_rp_desc d = { .width = w, .height = h, .max_quads = 16384,
+                    .depth_test = true, .blend = true,
+                    .clear = { r, g, b, a }, .cam = cam };
+  if (rp_init(&d) != AME_ERR_OK) ame_log_last_error();  // pass 0 only
   ame_rp_pass_desc litd = { .kind = AME_RP_PASS_LIT };
   int lit = rp_pass_create(&litd);
   ame_rp_pass_frame lf = { lit }; rp_pass_begin(&lf);

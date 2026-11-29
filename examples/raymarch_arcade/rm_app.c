@@ -105,6 +105,8 @@ ame_rp_desc d = {
         .max_quads = 16384,
         .cam = CAM,
         .clear = { 0.02f, 0.02f, 0.03f, 1.0f },
+        .depth_test = true,
+        .blend = true,
     };
     if (rp_init(&d))
         return 1;

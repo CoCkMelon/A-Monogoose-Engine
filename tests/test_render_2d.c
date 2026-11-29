@@ -156,6 +156,8 @@ ame_rp_desc d = {
         .max_quads = 16384,
         .cam = cam2,
         .clear = { 0.05f, 0.06f, 0.09f, 1.0f },
+        .depth_test = true,
+        .blend = true,
     };
         int rc = rp_init(&d);
         UT_ASSERTF(rc == 0, "rp_init rc=%d (%s)", rc, rp_gl_renderer());

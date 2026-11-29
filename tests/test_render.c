@@ -284,6 +284,8 @@ ame_rp_desc d = {
         .max_quads = 16384,
         .cam = cam3,
         .clear = { 0.10f, 0.12f, 0.16f, 1.0f },
+        .depth_test = true,
+        .blend = true,
     };
     int rc = rp_init(&d);
     UT_ASSERTF(rc == 0, "rp_init rc=%d (renderer=%s)", rc, rp_gl_renderer());
@@ -812,6 +814,8 @@ ame_rp_desc d = {
         .max_quads = 16384,
         .cam = cam3,
         .clear = { 0, 0, 0, 1 },
+        .depth_test = true,
+        .blend = true,
     };
         UT_ASSERT(rp_init(&d) == 0);
         text_init(true);
@@ -828,6 +832,8 @@ ame_rp_desc d = {
         .max_quads = 16384,
         .cam = cam3,
         .clear = { 0.10f, 0.12f, 0.16f, 1.0f },
+        .depth_test = true,
+        .blend = true,
     };
         int rc = rp_init(&d);
         UT_ASSERTF(rc == 0, "post rp_init rc=%d", rc);
@@ -937,6 +943,8 @@ ame_rp_desc d_restore = {
             .max_quads = 16384,
             .cam = cam3,
             .clear = { 0.10f, 0.12f, 0.16f, 1.0f },
+            .depth_test = true,
+            .blend = true,
         };
         rc = rp_init(&d_restore);
         UT_ASSERTF(rc == 0, "restore direct rp_init rc=%d", rc);

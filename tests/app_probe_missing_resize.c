@@ -27,6 +27,8 @@ int app_init(void) {
         .width = 64, .height = 64,
         .max_quads = 16384,
         .cam = via_desc ? cam : (ame_camera){ 0 },  /* .cam is a VALUE, not a call */
+        .depth_test = true,
+        .blend = true,
     };
     if (rp_init(&d) != 0)
         return 1;

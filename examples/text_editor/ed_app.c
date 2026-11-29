@@ -273,6 +273,7 @@ ame_rp_desc d = {
         .max_quads = 16384,
         .cam = CAM,
         .depth_test = false,
+        .blend = true,
     };
     if (rp_init(&d))
         return 1;

@@ -10,6 +10,8 @@ int app_init(void) {
 ame_rp_desc d = {
         .width = 64, .height = 64,
         .max_quads = 16384,
+        .depth_test = true,
+        .blend = true,
     };
     if (rp_init(&d) != 0)
         return 1;
