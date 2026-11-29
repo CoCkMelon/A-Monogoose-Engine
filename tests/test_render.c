@@ -196,6 +196,16 @@ static int g_lit = -1;
 
 /* luminance of one lit-card frame (was a GCC nested function - clang
  * rejects those in C23; hoisted to file scope with explicit params) */
+/* sum of rgb over the frame: the comparison a "did anything draw" check needs.
+ * A hash cannot tell "identical" from "identically empty". */
+static long frame_lum(void) {
+    static uint8_t b[W * H * 4];
+    rp_read_pixels(b, W, H);
+    long sum = 0;
+    for (int i = 0; i < W * H * 4; i += 4) sum += b[i] + b[i + 1] + b[i + 2];
+    return sum;
+}
+
 static long lum_case(bool face_up, const float t0[3], const float t1[3],
                      const float t2[3], const float t3[3],
                      const float ttint[4], const float c0[4][3],
@@ -1681,6 +1691,17 @@ ame_rp_desc d_restore = {
         rp_set_camera(&cam3);
     }
 
+    /* Every sprite case below pushes in PIXEL coords (x 0..W, y 0..H). Under
+     * the PERSP3D camera those points are far outside the frustum and NOTHING
+     * DRAWS - which is how the first version of these cases passed while
+     * asserting nothing: two empty frames are trivially identical. So each
+     * case installs a px-space ORTHO2D camera AND checks non-vacuity first. */
+    ame_camera cam_px = camera_make(&(ame_cam_desc){
+        .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+        .pos = { (float)W * 0.5f, (float)H * 0.5f, 0 },
+        .zn = -1000, .zf = 1000, .zoom = 1, .snap = 1 });
+    rp_set_camera(&cam_px);
+
     UT_CASE("sprite rot == 0 is byte-identical (the compat guarantee)");
     {
         /* The rotation branch is guarded by an EXACT != 0.0f test, so a sprite
@@ -1696,6 +1717,7 @@ ame_rp_desc d_restore = {
             .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
             .tint = { 1, 1, 1, 1 }, .layer = 5 });
         rp_end_frame();
+        UT_ASSERTF(frame_lum() > 0, "nothing drew - the case would be vacuous");
         uint32_t h_unrotated = hash_frame();
 
         rp_begin_frame();
@@ -1724,6 +1746,7 @@ ame_rp_desc d_restore = {
             .tint = { 1, 1, 1, 1 }, .layer = 5,
             .rot = 1.5707963267948966f });
         rp_end_frame();
+        UT_ASSERTF(frame_lum() > 0, "nothing drew - the case would be vacuous");
         uint32_t h_rot = hash_frame();
 
         rp_begin_frame();
@@ -1753,6 +1776,7 @@ ame_rp_desc d_restore = {
             .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
             .tint = { 0, 1, 0, 1 }, .layer = 1, .z = 0.0f });
         rp_end_frame();
+        UT_ASSERTF(frame_lum() > 0, "nothing drew - the case would be vacuous");
         uint32_t h_near = hash_frame();
 
         rp_begin_frame();
@@ -1765,6 +1789,8 @@ ame_rp_desc d_restore = {
                    "the far sprite must be hidden behind the near one "
                    "(depth test by z), not drawn over it");
     }
+
+    rp_set_camera(&cam3);   /* the pass-view case tests against perspective */
 
     UT_CASE("a pass with its own view ignores the camera");
     {
@@ -1800,6 +1826,9 @@ ame_rp_desc d_restore = {
             rp_end_frame();
             shots[i] = hash_frame();
         }
+        UT_ASSERTF(frame_lum() > 0,
+                   "the HUD pass drew nothing - identical hashes would then "
+                   "prove nothing");
         UT_ASSERTF(shots[0] == shots[1],
                    "the HUD pass moved with the camera (%08x vs %08x) - the "
                    "pass view is not being used", shots[0], shots[1]);
@@ -1821,6 +1850,7 @@ ame_rp_desc d_restore = {
          * of the new fields must render exactly like one that did not exist.
          * Compared against an explicit all-inherit descriptor, then against
          * the same push with no descriptor fields named at all. */
+        rp_set_camera(&cam_px);
         int p0 = rp_pass_create(&(ame_rp_pass_desc){ .kind = AME_RP_PASS_TEXTURED });
         int p1 = rp_pass_create(&(ame_rp_pass_desc){
             .kind = AME_RP_PASS_TEXTURED,
@@ -1839,6 +1869,7 @@ ame_rp_desc d_restore = {
             rp_end_frame();
             h[i] = hash_frame();
         }
+        UT_ASSERTF(frame_lum() > 0, "nothing drew - the case would be vacuous");
         UT_ASSERTF(h[0] == h[1], "INHERIT changed the frame (%08x vs %08x)",
                    h[0], h[1]);
     }
@@ -1849,6 +1880,7 @@ ame_rp_desc d_restore = {
          * a dark background is strictly brighter than an alpha blend of the
          * same sprite, so comparing the two frames by luminance pixel sum is a
          * check with a direction rather than "the hashes differ". */
+        rp_set_camera(&cam_px);   /* px coords in, on-screen geometry out */
         int pa = rp_pass_create(&(ame_rp_pass_desc){
             .kind = AME_RP_PASS_TEXTURED, .blend = AME_RP_BLEND_ALPHA });
         int px = rp_pass_create(&(ame_rp_pass_desc){
@@ -1872,6 +1904,9 @@ ame_rp_desc d_restore = {
                 sum += buf[k] + buf[k + 1] + buf[k + 2];
             lum[i] = sum;
         }
+        UT_ASSERTF(lum[0] > 0,
+                   "nothing drew (lum %ld) - the comparison would be 0 > 0",
+                   lum[0]);
         UT_ASSERTF(lum[1] > lum[0],
                    "additive (lum %ld) must be brighter than alpha (lum %ld)",
                    lum[1], lum[0]);
@@ -1882,6 +1917,7 @@ ame_rp_desc d_restore = {
         /* A frame-blend override must not survive its frame: the engine's own
          * rule (a frame is reproducible from its own calls). Frame 2 is pushed
          * identically to frame 1 with no override, so the two must match. */
+        rp_set_camera(&cam_px);
         rp_begin_frame();
         rp_frame_blend(AME_RP_BLEND_ADD);
         rp_push_sprite(&(ame_rp_sprite){
