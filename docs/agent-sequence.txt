@@ -254,7 +254,8 @@ S1D B  #15 CI coverage gap: 3 of the 33 suites had never run in
 S2  V  #6  verify S1                                           STATUS todo
 S3  B  #6  leanness 2: value constructors (camera 101, desc 70,
                      text 29) + goldens                        STATUS done(738b2d0)
-S4  V  #6  verify S3                                           STATUS todo
+S4  V  #6  verify S3: no-camera draw guards, PERSP3D refusal,
+                     S.desc 228->20 B + the tier gate          STATUS done(0c8eed9)
 S5  M  #4  WP1a fidelity spike: scripted Blender fixture + Assimp
                      skin/anim probe                           STATUS todo
 S6  B  #4  WP1b baker: nodes, meshes, materials, skeleton, skin,
