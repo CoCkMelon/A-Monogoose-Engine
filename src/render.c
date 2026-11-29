@@ -980,21 +980,6 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     S.p_range = 0;
     S.dsdf_range = 8.0f; /* sane defaults until an atlas binds */
     S.dsdf_tsize[0] = 1.0f; S.dsdf_tsize[1] = 1.0f;
-    /* rp_frame_blend applied GL state immediately, so resetting the FLAG here
-     * is not enough: the blend func itself has to go back to the descriptor's
-     * mode or the override leaks into the next frame's first draw. Caught by
-     * the "override does not survive its frame" case, which compared two
-     * frames and got the same hash - i.e. the leak was total, not subtle. */
-    if (S.frame_blend != -1) {
-        S.frame_blend = -1;
-        if (S.live.blend) {
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        } else {
-            glDisable(GL_BLEND);
-        }
-    }
-
     S.cur_pass = 0;
     S.shadow_pass = -1;
     S.post_pass = -1;
@@ -1571,6 +1556,21 @@ void rp_begin_frame(void) {
      * Five stores per frame; the documented defaults are now enforced
      * rather than merely described. Tests: test_render, "frame
      * independence" cases. */
+    /* rp_frame_blend applied GL state immediately, so resetting the FLAG here
+     * is not enough: the blend func itself has to go back to the descriptor's
+     * mode or the override leaks into the next frame's first draw. Caught by
+     * the "override does not survive its frame" case, which compared two
+     * frames and got the same hash - i.e. the leak was total, not subtle. */
+    if (S.frame_blend != -1) {
+        S.frame_blend = -1;
+        if (S.live.blend) {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        } else {
+            glDisable(GL_BLEND);
+        }
+    }
+
     S.cur_pass = 0;
     S.stamp_lit = 0.0f;
     S.stamp_nrm[0] = 0.0f;
