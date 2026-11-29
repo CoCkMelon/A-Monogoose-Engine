@@ -31,6 +31,14 @@ ARCHITECTURE - PASSES (v1: multipass, decided - see note after rule 5)
   it to pass 0, so a frame that ends inside a custom pass does not make
   the next frame draw there. Select the pass INSIDE the frame, after
   rp_begin_frame - that is the only ordering that means anything.
+  A PASS MAY HAVE ITS OWN VIEW MATRIX (rp_pass_desc.view, rp_pass_view).
+  Default NULL means "project with the camera", which is what every pass
+  did before the field and what every pass without it still does. The
+  reason it exists: pass_arm armed u_vp from the camera for every pass
+  kind unconditionally, so a HUD that must not move with a perspective
+  world camera was not expressible. Supplying a view makes px-space UI
+  over a 3D scene a one-field setup case instead of a second renderer.
+
   Passes are a setup-layer choice (principles): the app creates the
   passes it needs at init, then selects per frame and draws.
 
@@ -131,6 +139,21 @@ RULES
    - UI and text are in-scene geometry in both modes (ui.txt,
      text.txt). Billboards/planar text and the UI layer are pose
      features of the same mesh path, not a second renderer.
+   - A SPRITE IS NOT A 2D TYPE. rp_push_sprite emits a world-space
+     quad, which is what a 3D camera projects: the only 2D-specific
+     things in the path are the ortho camera and the px_y_down flip
+     in rp_push_sprite_screen. Mixed 2D/3D is the normal case - 2D
+     content ignores z, or uses .z as a real depth so it can sit
+     inside 3D geometry (ui.txt "UI in a 3D scene").
+   - .z is a POSITION and .layer is a SORT KEY, and they are now
+     separate fields. Before .z existed a sprite's only depth was
+     layer*0.001, which made "this sprite belongs at world z = -50"
+     inexpressible. A zero .z keeps the old layer-derived depth, so
+     every existing call site is unchanged.
+   - .rot rotates a sprite about its own centre, counter-clockwise,
+     and .angle does the same for text per glyph. Both are guarded
+     by an exact == 0 test, so an unrotated push performs no
+     sinf/cosf and existing frames stay bit-identical.
 
 VERTEX FORMAT
   2D: position x,y / uv u,v / color rgba / layer

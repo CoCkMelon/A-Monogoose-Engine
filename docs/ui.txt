@@ -6,6 +6,35 @@ This is a SCOPE and ROADMAP decision for UI, not yet a full
 implementation spec. Read it, decide direction, then fill in the
 detail when UI is actually built.
 
+WHAT UI NEEDS FROM THE RENDERER, AND NOW HAS
+  A UI layer is px-space content: it must not move, scale or skew when
+  the world camera does. Three things make that expressible, all landed
+  together because none of them is useful alone:
+
+  1. A pass with its OWN view matrix (rp_pass_desc.view / rp_pass_view).
+     The UI pass supplies ortho px space once, and every sprite and glyph
+     pushed into it is camera-independent. Re-set it on resize. Default
+     NULL keeps "use the camera", so nothing existing changes.
+  2. SPRITE ROTATION (.rot, radians CCW about the sprite's centre) and TEXT
+     ROTATION (.angle, per glyph about its own centre). A tilted panel, a
+     knob, a rotated label, a spinning icon - all become one field instead
+     of a custom shader. Per-glyph for text, not per-block, so a rotated
+     line keeps its letter spacing.
+  3. SPRITE .z AS A REAL DEPTH, separate from .layer. This is what lets a
+     UI element sit IN a 3D scene rather than floating over it, and lets a
+     world-space sprite be depth-tested against geometry.
+
+  The pieces compose: a world-space sprite can be rotated and given a z and
+  is drawn inside the 3D scene; the same sprite pushed into a UI pass with
+  its own ortho view ignores the camera entirely. There is no separate 2D
+  renderer and no second vertex format - "2D" is an ortho camera plus a
+  screen-space flip, which is why mixing is not a special case.
+
+  NOT YET THERE, deliberately: no sprite atlas packing, no nine-slice, no
+  widget layer (buttons/layout) - those are Stage A work that sits ON these
+  primitives, and building them before rotation existed would have meant
+  building them twice.
+
 THE STAGED ROADMAP WE IMAGINED (and what we kept)
   Stage A: UI as in-scene meshes/models, driven responsively by C
            code (no heavy runtime automation).  KEEP (this engine).

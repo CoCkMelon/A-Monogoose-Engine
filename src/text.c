@@ -649,6 +649,14 @@ static void col4(uint32_t c, const float tint[4], float out[4]) {
  * world_y_up lower-left. This wrapper is the ONE place the two meet: a cell
  * given as (x, y_top, w, h) becomes (x, y_top - h, w, h). Every face - pixel,
  * hires, fallback - goes through it, so a new face cannot forget the flip. */
+/* g_rot: the current text block's rotation, set once per ame_text_draw call
+ * and read here. A file-scope value rather than a parameter because draw_glyph
+ * has three glyph paths (pixel, hires, dsdf) and threading an angle through
+ * all three invites exactly the "five of six got it" defect the render guards
+ * were added for. Reset by every ame_text_draw entry, so a rotated block can
+ * never leak its angle into the next one. */
+static float g_rot;
+
 static void push_sprite(int tex, float x, float y, float w, float h,
                         float u0, float v0, float u1, float v1,
                         const float col[4], float layer) {
@@ -659,6 +667,8 @@ static void push_sprite(int tex, float x, float y, float w, float h,
     sp.tint[0] = col[0]; sp.tint[1] = col[1];
     sp.tint[2] = col[2]; sp.tint[3] = col[3];
     sp.layer = layer;
+    sp.z = 0.0f;          /* layer-driven, as before */
+    sp.rot = g_rot;       /* 0 for every unrotated call: same bytes as before */
     rp_push_sprite(&sp);
 }
 
@@ -762,6 +772,12 @@ void ame_text_draw(const ame_text_draw_arg *a) {
         for (int t = 0; t < 4; t++) tint[t] = a->tint[t];
     }
     int face = face_resolve(a->face); /* one decision for metrics and texture */
+    /* Rotation is per BLOCK: one angle for the whole call, about each glyph's
+     * own centre, so a rotated line keeps its spacing instead of fanning out.
+     * Rotating about the block origin would also need the layout box, which
+     * the screen path does not compute (the pen advances per glyph). Set here
+     * and cleared at the end of the call - see the comment on g_rot. */
+    g_rot = a->angle;
 
     if (!a->pose) {
         /* SCREEN path: x,y are px_y_down WINDOW px. Translate to world_y_up by
@@ -777,6 +793,7 @@ void ame_text_draw(const ame_text_draw_arg *a) {
         float sc = l->scale > 0.0f ? l->scale : 1.0f;
         for (int i = 0; i < l->count; i++)
             draw_glyph(&l->el[i], ox, oy, sc, tint, a->layer, face);
+        g_rot = 0.0f;
         return;
     }
 
@@ -872,4 +889,5 @@ void ame_text_draw(const ame_text_draw_arg *a) {
         else
             rp_push_quad(&q);
     }
+    g_rot = 0.0f;
 }

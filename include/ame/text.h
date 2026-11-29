@@ -151,6 +151,16 @@ typedef struct {
     float  tint[4];                 /* REQUIRED rgba; tint[3] = 0 is invisible */
     float  layer;                   /* batch draw order within a texture page */
     int    face;                    /* AME_FONT_* ; 0 == PIXEL */
+    /* .angle radians counter-clockwise, applied to EACH GLYPH about its own
+     * centre; 0 == upright, and the 0 path emits exactly the bytes it did
+     * before the field existed. Per-glyph rather than per-block because a
+     * rotated line has to keep its letter spacing, and per-block rotation
+     * needs the layout box, which the screen path never computes.
+     *
+     * .angle and .pose COMPOSE: with a pose set, the glyph is rotated in the
+     * layout plane and then transformed by the pose, so a billboard can be
+     * rotated within itself (a tilted sign) without touching the pose. */
+    float  angle;
 } ame_text_draw_arg;
 
 void ame_text_draw(const ame_text_draw_arg *a);

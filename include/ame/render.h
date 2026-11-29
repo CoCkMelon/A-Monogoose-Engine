@@ -116,11 +116,29 @@ typedef struct {
     int src;             /* SHADOW: source pass handle (the lit pass) */
     const char *vs_src;  /* CUSTOM: app vertex shader (version added) */
     const char *fs_src;  /* CUSTOM: app fragment shader (version added) */
+    /* .view : the matrix this pass projects world space with. NULL - the
+     * default, and what every pass created before this field gets - means
+     * "use the camera", which is what rp_end_frame has always armed.
+     *
+     * The field exists because pass_arm armed u_vp from the CAMERA for every
+     * pass kind, unconditionally. A HUD that must not move with the world
+     * camera was therefore not expressible at all: "passes are assembled by
+     * apps" was true of the batch and false of the projection. A UI pass that
+     * supplies its own ortho matrix now draws px-space content over a
+     * perspective scene without the camera entering into it.
+     *
+     * Column-major, 16 floats, COPIED at create time so the caller's array
+     * need not outlive the call. Re-set it with rp_pass_view on resize. */
+    const float *view;
 } ame_rp_pass_desc;
 
 /* returns the pass handle (>= 0) or -1 (bad kind, second SHADOW/POST,
  * CUSTOM without sources, SHADOW with no/invalid src, shader failure). */
 int rp_pass_create(const ame_rp_pass_desc *desc);
+
+/* replace a pass's view matrix after creation (window resize, a HUD whose
+ * px-space changes with the backbuffer). NULL restores "use the camera". */
+void rp_pass_view(int pass, const float *view);
 
 /* select the pass subsequent pushes target (default: pass 0). Pushes to
  * SHADOW/POST or invalid handles are ignored (current pass kept). */
@@ -143,17 +161,42 @@ void rp_pass_begin(const ame_rp_pass_frame *sel);
 void rp_begin_frame(void);
 void rp_end_frame(void);
 
-/* 2D sugar: axis-aligned rect in WORLD space (camera must be ortho2d).
- * WORLD IS world_y_up (coords.txt): x,y is the rect's LOWER-LEFT corner and
- * w,h extend +x/+y. UVs stay in the image's own (top-down) order - the
- * sprite push maps them so textures render upright.
- * Screen-space (px_y_down) drawing uses rp_push_sprite_screen instead. */
+/* A rect in WORLD space. WORLD IS world_y_up (coords.txt): x,y is the
+ * rect's LOWER-LEFT corner and w,h extend +x/+y. UVs stay in the image's own
+ * (top-down) order - the sprite push maps them so textures render upright.
+ * Screen-space (px_y_down) drawing uses rp_push_sprite_screen instead.
+ *
+ * THIS IS NOT A 2D-ONLY TYPE. It emits a world-space quad, which is exactly
+ * what a 3D camera projects - the only 2D-specific things in the path are the
+ * ortho camera and the px_y_down flip in rp_push_sprite_screen. Mixed 2D/3D
+ * is therefore the normal case, not a special one: 2D content ignores z (or
+ * uses it as depth), and 3D content can push sprites as billboards.
+ *
+ * .z depth in world units. Default 0 == "use layer only". A non-zero z is
+ * how a sprite belongs to 3D geometry instead of floating in front of it: the
+ * quad is placed at that depth and depth-tested against the world. Keeping it
+ * separate from .layer matters because layer is a SORT KEY (0.001 world units
+ * per layer, used to make draw order stable) and z is a POSITION - conflating
+ * them means a UI sprite at layer 30 sits 3 cm from the camera and clips
+ * through anything closer.
+ *
+ * .rot radians, counter-clockwise, about the rect's CENTRE. 0 == the
+ * axis-aligned rect above, bit for bit: the sin/cos path is not taken at all,
+ * so every existing call site renders exactly as before. Rotation exists
+ * because a game needs spinning sprites, and because rotated UI (a tilted
+ * panel, a knob) is a UI requirement, not a game one - text has it too, via
+ * ame_text_draw_arg.angle.
+ *
+ * .w may be NEGATIVE (or .h), which mirrors the rect: this is the sprite-flip
+ * without a second texture, and it works with rotation. */
 typedef struct {
     int tex;
     float x, y, w, h;
     float u0, v0, u1, v1;
     float tint[4];
     float layer;
+    float z;            /* world depth; 0 == layer-driven (unchanged) */
+    float rot;          /* radians CCW about the centre; 0 == axis-aligned */
 } ame_rp_sprite;
 void rp_push_sprite(const ame_rp_sprite *s);
 /* Same struct, but x,y is the px_y_down TOP-LEFT in WINDOW pixels (the

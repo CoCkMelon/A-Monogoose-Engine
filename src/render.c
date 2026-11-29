@@ -307,6 +307,10 @@ typedef struct {
     GLint u_ldir, u_lcol, u_lamb, u_ppos, u_pcol, u_prange;
     GLint u_svp, u_stex, u_shadow_amt, u_stexel;
     GLint u_dsdf_tsize, u_dsdf_range;
+    /* own projection: false == arm u_vp from S.cam (the pre-existing
+     * behaviour, and what every pass gets unless it asked otherwise) */
+    bool own_view;
+    float view[16];
     /* this pass's span of the sorted batch (computed per frame) */
     int span_first, span_count;
 } rp_pass;
@@ -737,8 +741,36 @@ int rp_pass_create(const ame_rp_pass_desc *desc) {
         ame_set_error(AME_ERR_NOT_INITIALIZED, "call rp_init before creating passes");
         return -1;
     }
-    return pass_create_inner(desc->kind, desc->order, desc->src,
-                             desc->vs_src, desc->fs_src);
+    int h = pass_create_inner(desc->kind, desc->order, desc->src,
+                              desc->vs_src, desc->fs_src);
+    if (h >= 0 && desc->view) {
+        S.passes[h].own_view = true;
+        memcpy(S.passes[h].view, desc->view, sizeof S.passes[h].view);
+    }
+    return h;
+}
+
+/* Replace a pass's projection after creation. NULL hands the pass back to the
+ * camera. Refused for handles that cannot receive geometry, because a pass
+ * whose view nobody reads is a silent no-op - the same reasoning as the
+ * rp_set_camera guard. */
+void rp_pass_view(int pass, const float *view) {
+    if (pass < 0 || pass >= S.pass_count || !S.passes[pass].used) {
+        ame_set_error(AME_ERR_PASS_KIND, "rp_pass_view: unknown pass handle");
+        return;
+    }
+    if (!pass_has_batch(S.passes[pass].kind)) {
+        ame_set_error(AME_ERR_PASS_KIND,
+                      "rp_pass_view: this pass kind draws no geometry, so it "
+                      "has no projection to set");
+        return;
+    }
+    if (!view) {
+        S.passes[pass].own_view = false;
+        return;
+    }
+    S.passes[pass].own_view = true;
+    memcpy(S.passes[pass].view, view, sizeof S.passes[pass].view);
 }
 
 void rp_pass_begin(const ame_rp_pass_frame *sel) {
@@ -1288,11 +1320,31 @@ void rp_push_text_quad(const ame_rp_quad *q) {
 void rp_push_sprite(const ame_rp_sprite *s) {
     if (!s)
         return;
-    float z = s->layer * 0.001f; /* slight z so depth-test ordering is stable */
-    float p0[3] = { s->x, s->y, z };              /* bottom-left  */
-    float p1[3] = { s->x + s->w, s->y, z };       /* bottom-right */
-    float p2[3] = { s->x + s->w, s->y + s->h, z };/* top-right    */
-    float p3[3] = { s->x, s->y + s->h, z };       /* top-left     */
+    /* z: an explicit world depth wins; 0 keeps the old layer-derived nudge.
+     * The distinction is in the header - z is a POSITION, layer is a SORT
+     * KEY, and a caller that sets both gets the position it asked for. */
+    float z = (s->z != 0.0f) ? s->z : s->layer * 0.001f;
+    float p0[3], p1[3], p2[3], p3[3];
+    p0[0] = s->x;         p0[1] = s->y;         p0[2] = z; /* bottom-left  */
+    p1[0] = s->x + s->w;  p1[1] = s->y;         p1[2] = z; /* bottom-right */
+    p2[0] = s->x + s->w;  p2[1] = s->y + s->h;  p2[2] = z; /* top-right    */
+    p3[0] = s->x;         p3[1] = s->y + s->h;  p3[2] = z; /* top-left     */
+    if (s->rot != 0.0f) {
+        /* Rotate the four corners about the rect's CENTRE. The == 0 test above
+         * is exact and is what keeps every existing call site bit-identical:
+         * a sprite that does not rotate never enters this branch, so no
+         * sinf/cosf rounding can reach an existing frame. */
+        float cx = s->x + s->w * 0.5f;
+        float cy = s->y + s->h * 0.5f;
+        float c = cosf(s->rot), sn = sinf(s->rot);
+        float *pts[4] = { p0, p1, p2, p3 };
+        for (int i = 0; i < 4; i++) {
+            float dx = pts[i][0] - cx;
+            float dy = pts[i][1] - cy;
+            pts[i][0] = cx + dx * c - dy * sn;
+            pts[i][1] = cy + dx * sn + dy * c;
+        }
+    }
     push_quad_common(s->tex, p0, p1, p2, p3, s->u0, s->v1, s->u1, s->v0,
                      s->tint, s->layer, false);
 }
@@ -1456,7 +1508,11 @@ static void draw_span(int first, int count) {
 static void pass_arm(int h) {
     rp_pass *P = &S.passes[h];
     glUseProgram(P->prog);
-    glUniformMatrix4fv(P->u_vp, 1, GL_FALSE, S.cam.vp.m);
+    /* one line, and the whole "UI that does not move with the world" case:
+     * a pass with its own view projects with it, everything else keeps using
+     * the camera exactly as before. */
+    glUniformMatrix4fv(P->u_vp, 1, GL_FALSE,
+                       P->own_view ? P->view : S.cam.vp.m);
     glUniform1i(P->u_tex, 0);
     if (P->kind == AME_RP_PASS_LIT) {
         glUniform3fv(P->u_ldir, 1, S.l_dir);
