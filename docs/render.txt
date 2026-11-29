@@ -141,8 +141,8 @@ VERTEX FORMAT
 
 SETUP: DESCRIPTORS, NOT BUILDERS
 The pipeline setup is a setup-layer DESCRIPTOR: fill an ame_rp_desc
-(struct-literal) and pass it once to rp_init. There is no fluent
-builder chain - no rp_desc_begin/size/clear/camera. Two fields are
+(struct-literal) and pass it once to rp_init. There are no chained
+setters - no rp_desc_begin/size/clear/camera. Two fields are
 REQUIRED and have no seed: .max_quads > 0 (a zeroed descriptor is a
 startup error, not a renderer that silently drops every quad) and
 .width/.height > 0. THREE more fields have a historical seed and no

@@ -53,8 +53,8 @@ NAMING (mechanical, no exceptions)
 
 CAMERA SETUP (camera.h)
   A camera is a VALUE, not a mutable struct: fill an ame_cam_desc
-  (struct-literal) and call camera_make() ONCE. There is no fluent
-  builder chain - camera_desc/ortho2d/persp3d/pos/look/up/fov_deg/
+  (struct-literal) and call camera_make() ONCE. There are no chained
+  setters - camera_desc/ortho2d/persp3d/pos/look/up/fov_deg/
   depth_range/zoom/snap/viewport/build are all gone, replaced by the
   descriptor fields of the same names, and camera_make returns the
   finished ame_camera BY VALUE (vp and vp_inv baked).

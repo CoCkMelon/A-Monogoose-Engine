@@ -12,7 +12,8 @@
  * nothing) - no multi-argument lists. Push, light, shadow and post
  * parameters are all structs; zero-init gives the defaults.
  *
- * Setup layer: fill an ame_rp_desc and pass it once to rp_init.
+ * Setup layer: fill an ame_rp_desc (struct-literal) and pass it once to
+ * rp_init. It is the only thing rp_init takes, and it is consumed there.
  * Hot layer: the per-frame vertex buffer is ONE owned buffer rewritten in
  * place each frame — never reallocated, never wrapped in objects.
  *

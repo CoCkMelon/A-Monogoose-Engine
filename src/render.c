@@ -361,9 +361,51 @@ typedef struct {
     int draws, quads;
     bool inited;
     bool has_cam;
+    /* ORDER-1 (S4): the LIVE set, not a copy of the setup descriptor.
+     *
+     * S.desc used to be the whole ame_rp_desc (228 B), of which render.c ever
+     * reads four fields - depth_test (5x), clear (4x), gles (3x), blend (3x) -
+     * and zero reads of cam/width/height/max_quads. 196 of those 228 bytes
+     * were an ame_camera copied here AND into S.cam, two answers to "which
+     * camera is installed" that can disagree. The setup-only fields are
+     * consumed once, in rp_init, and the camera lives in S.cam alone. */
+    struct {
+        bool gles, depth_test, blend;
+        float clear[4];
+    } live;
+    /* ORDER-1: a missing camera is a CALLER BUG, reported once rather than
+     * every frame. Without the latch a 60 fps loop buries the one message
+     * that explains the blank screen under 3600 identical lines. */
+    bool no_cam_logged;
 } rp_state;
 
 static rp_state S;
+
+/* ORDER-1: is there a camera a draw could actually use?
+ *
+ * rp_has_camera() answers "was one installed", which is a different question:
+ * rp_set_camera used to accept an AME_CAM_INVALID camera (a descriptor
+ * camera_make rejected) and set has_cam = true, so the renderer believed it
+ * had a camera whose vp is all zeros and drew every quad to a point. The
+ * check here is on the VALUE, so a bad camera cannot become a drawable one by
+ * being installed.
+ *
+ * Returns false and sets AME_ERR_INVALID_ARGUMENT (once - see the latch) when
+ * there is nothing to draw with. */
+static bool cam_ok_for_draw(const char *who) {
+    if (S.has_cam
+        && (S.cam.kind == AME_CAM_ORTHO2D || S.cam.kind == AME_CAM_PERSP3D)
+        && S.cam.vw > 0 && S.cam.vh > 0 && S.cam.zoom >= 1)
+        return true;
+    ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                   "%s: no usable camera installed (install one with rp_init's "
+                   ".cam or rp_set_camera; app_resize keeps it current)", who);
+    if (!S.no_cam_logged) {
+        S.no_cam_logged = true;
+        ame_log_last_error();
+    }
+    return false;
+}
 
 /* forward: shadow/post target lifecycle (defined with the passes) */
 static bool shadow_target_ensure(void);
@@ -381,12 +423,12 @@ static bool gl_is_es(void) {
 }
 
 static const char *vs_head(void) {
-    return S.desc.gles ? "#version 300 es\nprecision highp float;\n"
+    return S.live.gles ? "#version 300 es\nprecision highp float;\n"
                        : "#version 330 core\n";
 }
 
 static const char *fs_head(bool mediump) {
-    if (!S.desc.gles)
+    if (!S.live.gles)
         return "#version 330 core\n";
     /* highp: shadow depth compare needs the mantissa (desktop GL
      * ignores precision qualifiers - goldens unaffected) */
@@ -502,7 +544,7 @@ static bool scene_target_ensure(int w, int h) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA,
                  GL_UNSIGNED_BYTE, NULL);
-    if (S.desc.depth_test) {
+    if (S.live.depth_test) {
         glGenRenderbuffers(1, &S.scene_depth_rb);
         glBindRenderbuffer(GL_RENDERBUFFER, S.scene_depth_rb);
         glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
@@ -510,7 +552,7 @@ static bool scene_target_ensure(int w, int h) {
     glBindFramebuffer(GL_FRAMEBUFFER, S.scene_fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                            GL_TEXTURE_2D, S.scene_tex, 0);
-    if (S.desc.depth_test)
+    if (S.live.depth_test)
         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
                                   GL_RENDERBUFFER, S.scene_depth_rb);
     GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
@@ -782,8 +824,16 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     g_loader_consumed = true; /* the loader has done its job: late calls are
                                * no longer meaningful until a shutdown */
 
-    S.desc = *desc;
-    S.desc.gles = desc->gles || gl_is_es();
+    /* ORDER-1 defect found by CI on this very change: dropping `S.desc = *desc`
+     * also dropped these three, because that one statement was doing double
+     * duty as BOTH "copy the four live fields" and "copy everything else".
+     * depth_test/blend silently became false and the Stage-2 lighting case went
+     * flat (7307718 vs 7307718). A 20-byte live set must be filled field by
+     * field, visibly, or the omission is exactly as invisible as the S3 one. */
+    S.live.gles = desc->gles || gl_is_es();
+    S.live.depth_test = desc->depth_test;
+    S.live.blend = desc->blend;
+    for (int i = 0; i < 4; i++) S.live.clear[i] = desc->clear[i];
     S.cam = desc->cam;
     /* rp_init already refused AME_CAM_INVALID above, so this only has to
      * distinguish "a camera was supplied" (kind set, vw/vh > 0) from "no
@@ -791,6 +841,7 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
      * for cameras handed in from other code paths; it is no longer the only
      * thing standing between a broken camera and the frame. */
     S.has_cam = cam_is_installed(&desc->cam);
+    S.no_cam_logged = false;   /* a fresh init re-arms the ORDER-1 diagnostic */
     S.vw = desc->width;
     S.vh = desc->height;
 
@@ -879,13 +930,13 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
                           (void *)offsetof(rp_vertex, col));
 
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    if (S.desc.depth_test) {
+    if (S.live.depth_test) {
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(GL_LEQUAL);
     } else {
         glDisable(GL_DEPTH_TEST);
     }
-    if (S.desc.blend) {
+    if (S.live.blend) {
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     } else {
@@ -952,12 +1003,31 @@ void rp_viewport(int w, int h) {
     }
 }
 
-/* stored only: rp_end_frame arms u_vp on every pass it draws */
+/* stored only: rp_end_frame arms u_vp on every pass it draws.
+ *
+ * A camera that camera_make REJECTED carries kind == AME_CAM_INVALID and a
+ * zeroed vp. Installing it would make rp_has_camera() true over a camera that
+ * cannot project anything, which is the worst of both answers. Refuse it and
+ * say so; the previous camera (if any) stays installed. */
 void rp_set_camera(const ame_camera *cam) {
-    if (!cam)
+    if (!cam) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT, "rp_set_camera: camera is NULL");
         return;
+    }
+    if (cam->kind == AME_CAM_INVALID) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_set_camera: refusing a camera camera_make rejected "
+                      "(kind == AME_CAM_INVALID); the installed camera is kept");
+        return;
+    }
+    if (cam->kind != AME_CAM_ORTHO2D && cam->kind != AME_CAM_PERSP3D) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_set_camera: camera kind must be ORTHO2D or PERSP3D");
+        return;
+    }
     S.cam = *cam;
     S.has_cam = true;
+    S.no_cam_logged = false;   /* a good install re-arms the diagnostic */
 }
 
 bool rp_has_camera(void) {
@@ -1122,6 +1192,17 @@ static bool push_quad_common(int tex,
                              float u0, float v0, float u1, float v1,
                              const float tint[4], float layer,
                              bool dsdf_text) {
+    /* ORDER-1: no camera, no draw. Refusing HERE covers rp_push_quad,
+     * rp_push_tri, rp_push_sprite, rp_push_sprite_screen, rp_push_mesh and
+     * ame_text_draw in one place instead of six that can drift apart - the
+     * module's own history is that five of six get the guard and the sixth
+     * is found by a screenshot that is simply blank.
+     *
+     * Refusing BEFORE the capacity check matters: a no-camera frame would
+     * otherwise fill the batch and report AME_ERR_BATCH_FULL, which points
+     * the caller at the wrong defect entirely. */
+    if (!cam_ok_for_draw("render"))
+        return false;
     if (S.batch.quad_count >= S.batch.quad_cap) {
         ame_set_error(AME_ERR_BATCH_FULL, "render quad capacity was exceeded");
         return false;
@@ -1348,8 +1429,8 @@ void rp_begin_frame(void) {
         scene_target_ensure(S.vw, S.vh);
         glBindFramebuffer(GL_FRAMEBUFFER, S.scene_fbo);
     }
-    glClearColor(S.desc.clear[0], S.desc.clear[1], S.desc.clear[2],
-                 S.desc.clear[3]);
+    glClearColor(S.live.clear[0], S.live.clear[1], S.live.clear[2],
+                 S.live.clear[3]);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 }
 
@@ -1523,9 +1604,9 @@ void rp_end_frame(void) {
             glUniformMatrix4fv(DP->u_svp, 1, GL_FALSE, S.svp.m);
             draw_span(S.passes[src].span_first, S.passes[src].span_count);
             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-            if (S.desc.blend)
+            if (S.live.blend)
                 glEnable(GL_BLEND);
-            if (!S.desc.depth_test)
+            if (!S.live.depth_test)
                 glDisable(GL_DEPTH_TEST);
             /* re-arm the shadow sampler for the main passes below */
             glActiveTexture(GL_TEXTURE1);
@@ -1565,9 +1646,9 @@ void rp_end_frame(void) {
         glBindVertexArray(0);
         /* restore pipeline state for the next begin_frame */
         glUseProgram(S.passes[0].prog);
-        if (S.desc.depth_test)
+        if (S.live.depth_test)
             glEnable(GL_DEPTH_TEST);
-        if (S.desc.blend)
+        if (S.live.blend)
             glEnable(GL_BLEND);
     }
 }
@@ -1672,6 +1753,30 @@ void rp_post(const ame_rp_post *p) {
  * px_y_down caller means by "the window's (0,0)"). Lower-left lives in
  * camera_world_origin_y_up. */
 void rp_screen_origin_y_up(float *ox, float *oy) {
+    /* The canonical mapping is the ORTHO2D one: world_y_up px of the view's
+     * top-left corner. On a PERSP3D camera there is no such corner - the view
+     * is a frustum, and what "the window's (0,0)" means depends on the depth
+     * you mean it at. camera_world_top_left_y_up does not test kind and would
+     * happily return an ortho box derived from perspective fields:
+     *
+     *     measured, pos (0,3.2,3.4) look (0,0,0) fov 50 @ 800x600:
+     *       camera_world_top_left_y_up -> (x  -400.0, y   303.2)
+     *       true view height at the look depth  -> ~4.354
+     *
+     * That is a factor of ~70, and six call sites (text, sprite_screen, the
+     * editor's caret, raymarch, a test) were silently given it. Rather than
+     * invent a meaning, refuse: a 2D anchor does not exist under perspective.
+     * The zeroed out-params are the documented failure shape for every other
+     * query in camera.h. */
+    if (S.has_cam && S.cam.kind == AME_CAM_PERSP3D) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_screen_origin_y_up: a px_y_down screen anchor is an "
+                      "ORTHO2D concept; this camera is PERSP3D (use "
+                      "camera_screen_ray for picking)");
+        if (ox) *ox = 0.0f;
+        if (oy) *oy = 0.0f;
+        return;
+    }
     /* delegates to the camera's canonical mapping: build/origin/pick
      * can never disagree (they once did, by half a pixel) */
     camera_world_top_left_y_up(&S.cam, ox, oy);

@@ -16,8 +16,9 @@ THREE CARDINAL RULES (breaking any of these recreates the old mess)
    the same C. A TS or hand-written WASM twin is wrong.
 2. Never add an ECS or Unity-style facade on top of the C API.
    The C API is the interface.
-3. Hot-path state lives in fixed static pools. Builder/fluent style
-   is setup-time only (see principles.txt two-layer rule).
+3. Hot-path state lives in fixed static pools. Setup objects are
+   struct-literal descriptors + one constructor call; hot state is plain
+   arrays + plain functions (see principles.txt two-layer rule).
 
 LOGGING
 Non-essential logs go behind a debug-only macro and print nothing

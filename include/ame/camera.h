@@ -3,7 +3,7 @@
  * A camera is a SETUP-layer value (principles two-layer rule): fill an
  * ame_cam_desc once at init, call camera_make() ONCE to get a finished
  * ame_camera by value, then treat it as read-only every frame. There is no
- * separate build step and no fluent setter chain: a descriptor you can name
+ * separate build step and no chained setters: a struct-literal descriptor you can name
  * in a literal is a descriptor a reviewer can check in one place, and a
  * field you omit is visible rather than inherited from a constructor's seed.
  * AME_2D builds the pixel-perfect ortho camera; AME_3D the perspective one.
