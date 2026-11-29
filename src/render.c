@@ -824,7 +824,16 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     g_loader_consumed = true; /* the loader has done its job: late calls are
                                * no longer meaningful until a shutdown */
 
+    /* ORDER-1 defect found by CI on this very change: dropping `S.desc = *desc`
+     * also dropped these three, because that one statement was doing double
+     * duty as BOTH "copy the four live fields" and "copy everything else".
+     * depth_test/blend silently became false and the Stage-2 lighting case went
+     * flat (7307718 vs 7307718). A 20-byte live set must be filled field by
+     * field, visibly, or the omission is exactly as invisible as the S3 one. */
     S.live.gles = desc->gles || gl_is_es();
+    S.live.depth_test = desc->depth_test;
+    S.live.blend = desc->blend;
+    for (int i = 0; i < 4; i++) S.live.clear[i] = desc->clear[i];
     S.cam = desc->cam;
     /* rp_init already refused AME_CAM_INVALID above, so this only has to
      * distinguish "a camera was supplied" (kind set, vw/vh > 0) from "no
