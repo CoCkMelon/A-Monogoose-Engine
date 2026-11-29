@@ -182,14 +182,19 @@ static int utest_devices_tail(void) {
     /* shorter name over a longer one: no bytes of the old name may remain
      * past the new terminator */
     in_on_device_add(AME_DEV_GAMEPAD, 1, "x");
+    /* seen/exact are RESET before every loop. Left over from the previous loop
+     * they latch true, so a row that vanished entirely - the one regression
+     * this case exists to catch - would still pass the assertion. */
+    seen = false; exact = false;
     for (int i = 0; i < in_device_count(); i++) {
         ame_input_device r;
         if (!in_device_info(i, &r) || r.kind != AME_DEV_GAMEPAD
             || r.slot != 1)
             continue;
+        seen = true;
         exact = strcmp(r.name, "x") == 0;
     }
-    UT_ASSERT(exact);
+    UT_ASSERT(seen && exact);
     /* remove-then-add churn, the third reachable path: the slot is reused and
      * the device count stays put across many cycles */
     for (int i = 0; i < 64; i++) {
@@ -205,15 +210,17 @@ static int utest_devices_tail(void) {
     memset(long_name, 'z', sizeof long_name - 1);
     long_name[sizeof long_name - 1] = '\0';
     in_on_device_add(AME_DEV_GAMEPAD, 1, long_name);
+    seen = false; exact = false;
     for (int i = 0; i < in_device_count(); i++) {
         ame_input_device r;
         if (!in_device_info(i, &r) || r.kind != AME_DEV_GAMEPAD
             || r.slot != 1)
             continue;
+        seen = true;
         exact = strlen(r.name) == AME_DEV_NAME_MAX - 1
                 && r.name[AME_DEV_NAME_MAX - 1] == '\0';
     }
-    UT_ASSERT(exact);
+    UT_ASSERT(seen && exact);
     in_on_device_remove(AME_DEV_GAMEPAD, 1);
 
     UT_CASE("gamepad button binds into the action system");
