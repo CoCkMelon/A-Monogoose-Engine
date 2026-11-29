@@ -208,6 +208,36 @@ rp_init returns ame_error_code and validates the whole descriptor
 BEFORE load_gl() and before pass 0 is created, so a malformed
 descriptor costs no loader latch and no shader. AME_ERR_OK == 0.
 
+THE CAPS ARE THE APP'S, NOT THE ENGINE'S
+.max_passes, .max_textures and .max_layers are the three capacity
+numbers an app used to have to recompile to change; they are fields
+now. ZERO means "the documented default", which is the historical
+constant - 8 passes, 32 textures, 256 layers - so an app that never
+sets a cap allocates exactly what it always did and renders
+byte-identically (test_render asserts both the default values and the
+pixels).
+
+  .max_passes    default 8,  HARD MAX 64 (a pass handle occupies one
+                 byte of the draw sequence)
+  .max_textures  default 32, hard max 65535 (the quad's texture index
+                 is uint16_t)
+  .max_layers    default 256, hard max 256 (a layer is ONE BYTE of the
+                 sort key - raising it needs a wider key, not a bigger
+                 number)
+
+The three MULTIPLY into the sort workspace: pass x tex x layer uint32
+buckets, three arrays, reset every frame. 8x32x256 is ~660 KB; 64 x
+65535 x 256 is 1.1e9 buckets, which is why rp_init refuses a bucket
+count above RP_BUCKET_CAP (2^26 = 64 Mi buckets = 256 MB) instead of
+attempting the allocation. A refused cap is an AME_ERR_INVALID_ARGUMENT
+returned from rp_init, with the arithmetic in the message.
+
+Setting a cap does NOT grow anything later: the tables are sized once,
+in rp_init, and a pass past the cap still fails with
+AME_ERR_PASS_LIMIT (so does a texture past .max_textures, with
+AME_ERR_TEXTURE_LIMIT). rp_caps() reports the resolved values, which
+only change at rp_init.
+
 rp_init's camera field is OPTIONAL: an all-zero ame_camera means "no
 camera yet"; a camera that camera_make REJECTED (kind ==
 AME_CAM_INVALID) is refused here rather than installed.

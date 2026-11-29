@@ -42,6 +42,27 @@ typedef struct {
     bool  gles;          /* GLSL 300 es vs 330 core (context flavor) */
     float clear[4];
     int   max_quads;     /* batch capacity */
+    /* CAPS THE APP OWNS. Zero means "use the documented default", so an
+     * all-zero descriptor allocates exactly what it always did.
+     *
+     * These were compile-time constants (AME_RP_PASS_MAX 8, RP_TEX_MAX 32,
+     * RP_LAYERS 256) and an app that needed a 9th pass had to recompile the
+     * engine. They are setup-time numbers, not correctness invariants: the
+     * batch workspace is sized from them once, in rp_init, and never grows.
+     *
+     * Costs are paid at init and are linear in the value:
+     *   .max_passes   RP_PASS_MAX * pages * layers * 3 uint32  (sort workspace)
+     *   .max_textures .max_textures * 4 ints                   (the registry)
+     *   .max_layers   RP_PASS_MAX * pages * layers * 3 uint32  (same workspace
+     *                 as .max_passes - they multiply, so raising both is not
+     *                 free: 8 passes x 32 tex x 256 layers is ~660 KB today)
+     * .max_layers is additionally limited to 256 because a layer is packed
+     * into a byte of the sort key; asking for more is refused at rp_init
+     * rather than silently truncated, because a silently merged layer means
+     * sprites drawn in the wrong order with no error anywhere. */
+    int   max_passes;    /* passes creatable at once; default 8, max 64 */
+    int   max_textures;  /* texture registry size; default 32 */
+    int   max_layers;    /* distinct sort layers; default 256, max 256 */
     int   width, height; /* viewport px (required: rp_init fails on <= 0) */
     ame_camera cam;      /* initial camera (rp_set_camera updates later) */
 } ame_rp_desc;
@@ -107,7 +128,9 @@ enum {
     AME_RP_PASS_POST     = 4,
     AME_RP_PASS_CUSTOM   = 5,
 };
-#define AME_RP_PASS_MAX 8
+#define AME_RP_PASS_MAX 8        /* the DEFAULT; desc.max_passes overrides it */
+#define AME_RP_PASS_MAX_HARD 64  /* an absolute ceiling: pass handles are
+                                  * indexed in one byte of the draw sequence */
 #define AME_RP_ORDER_DEFAULT 1000 /* draw order of pass 0 (the UI pass) */
 
 /* blend modes an app can ask a pass for. ADDITIVE and MULTIPLY are the two
@@ -394,6 +417,16 @@ void rp_post(const ame_rp_post *p);
 bool rp_read_pixels(uint8_t *rgba_out, int w, int h);
 
 /* diagnostics */
+/* The caps this session actually runs with - resolved once by rp_init, never
+ * changing afterwards. Zero fields before the first rp_init. Useful for an app
+ * that lets the user pick quality at startup and wants to report what it got. */
+typedef struct {
+    int passes;     /* usable pass slots (desc.max_passes, or 8) */
+    int textures;   /* texture registry size (desc.max_textures, or 32) */
+    int layers;     /* distinct sort layers (desc.max_layers, or 256) */
+} ame_rp_caps;
+const ame_rp_caps *rp_caps(void);
+
 int  rp_draw_calls_last_frame(void);
 int  rp_quads_last_frame(void);
 
