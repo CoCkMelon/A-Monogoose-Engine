@@ -57,12 +57,23 @@ CORE IDEAS
 THE TWO-LAYER RULE
 There are exactly two kinds of object:
   - SETUP / DESCRIPTOR: built once (render pass, camera config,
-    audio source config). Style: take a pointer, mutate in place,
-    return the same pointer for chaining. Convenience only.
+    audio source config). Style: a struct-literal descriptor and ONE
+    constructor call - `ame_rp_desc d = { .width = w, ... }; rp_init(&d)`,
+    `camera_make(&(ame_cam_desc){ ... })`. The descriptor is named field
+    by field at the call site, so an omission is visible rather than
+    inherited from a seed; the constructor owns validation and returns
+    the finished value or an error code. Convenience only.
   - HOT / LIVE: updated every step (entities, bullets, positions,
     velocities, hp, live audio). Live in fixed static pools.
     Style: plain arrays + plain functions.
-The builder style must NEVER be used for hot live state.
+The chained-setter shape is NOT the setup style. It hides which fields
+were set and which were inherited from a constructor seed, and S3
+measured that cost: a migration that copied only the explicitly-set
+fields silently dropped four seeded ones (.depth_test, .blend, .clear,
+.max_quads) and changed pixels on 6 of 9 goldens. A setup object is
+NEVER updated per step, and a hot live object is never described by a
+struct-literal descriptor either - it stays a plain array plus plain
+functions.
 
 THREADING - SPLIT THREADS (the model that worked)
   The engine runs SPLIT THREADS, the way the A-Mongoose engine did

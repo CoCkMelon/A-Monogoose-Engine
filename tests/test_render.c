@@ -1561,6 +1561,126 @@ ame_rp_desc d_restore = {
         UT_OK();
     }
 
+    /* ---- ORDER-1: no usable camera means no draw, loudly and once -------- */
+    UT_CASE("drawing with no camera is refused, not drawn into a blank frame");
+    {
+        /* rp_init above installed cam3. Take it away the way a bootstrap
+         * without app_resize would: re-init with no .cam at all. */
+        ame_rp_desc d = {
+            .width = W, .height = H, .max_quads = 16384,
+            .depth_test = true, .blend = true,
+            .clear = { 0.10f, 0.12f, 0.16f, 1.0f },
+        };
+        UT_ASSERT(rp_init(&d) == AME_ERR_OK);
+        UT_ASSERTF(!rp_has_camera(), "a camera-less rp_init reported a camera");
+
+        ame_clear_error();
+        rp_begin_frame();
+        rp_push_quad(&(ame_rp_quad){ .tex = rp_white_texture(),
+            .p0 = { 0, 0, 0 }, .p1 = { 1, 0, 0 }, .p2 = { 1, 1, 0 },
+            .p3 = { 0, 1, 0 }, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "a camera-less push must report INVALID_ARGUMENT, got %d",
+                   (int)ame_last_error_code());
+        UT_ASSERTF(rp_quads_last_frame() == 0,
+                   "a camera-less push reached the batch (%d quads)",
+                   rp_quads_last_frame());
+
+        /* the same for text, which reaches the batch through the same gate */
+        ame_clear_error();
+        rp_begin_frame();
+        ame_text_draw(&(ame_text_draw_arg){
+            .layout = &hello, .x = 10, .y = 10,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "a camera-less text draw must report INVALID_ARGUMENT");
+        UT_ASSERTF(rp_quads_last_frame() == 0,
+                   "camera-less text reached the batch (%d quads)",
+                   rp_quads_last_frame());
+
+        /* and the refusal is not a latch that kills the renderer: install a
+         * camera and the same call draws again */
+        rp_set_camera(&cam3);
+        ame_clear_error();
+        rp_begin_frame();
+        rp_push_quad(&(ame_rp_quad){ .tex = rp_white_texture(),
+            .p0 = { 0, 0, 0 }, .p1 = { 1, 0, 0 }, .p2 = { 1, 1, 0 },
+            .p3 = { 0, 1, 0 }, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_OK,
+                   "installing a camera must clear the refusal, got %d",
+                   (int)ame_last_error_code());
+        UT_ASSERTF(rp_quads_last_frame() == 1,
+                   "expected 1 quad after installing a camera, got %d",
+                   rp_quads_last_frame());
+    }
+
+    UT_CASE("rp_set_camera refuses an AME_CAM_INVALID camera and keeps the old one");
+    {
+        /* camera_make REJECTS this (zoom 0), so kind == AME_CAM_INVALID */
+        ame_camera bad = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = 800, .vh = 600,
+            .zn = -1000, .zf = 1000, .zoom = 0, .snap = 1 });
+        UT_ASSERTF(bad.kind == AME_CAM_INVALID, "expected a rejected camera");
+        UT_ASSERTF(rp_has_camera(), "cam3 should still be installed");
+
+        ame_clear_error();
+        rp_set_camera(&bad);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "installing a rejected camera must be refused, got %d",
+                   (int)ame_last_error_code());
+
+        /* the refusal must not have replaced the working camera */
+        ame_clear_error();
+        rp_begin_frame();
+        rp_push_quad(&(ame_rp_quad){ .tex = rp_white_texture(),
+            .p0 = { 0, 0, 0 }, .p1 = { 1, 0, 0 }, .p2 = { 1, 1, 0 },
+            .p3 = { 0, 1, 0 }, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_OK,
+                   "the previous camera was lost to a refused install");
+        UT_ASSERTF(rp_quads_last_frame() == 1, "expected 1 quad, got %d",
+                   rp_quads_last_frame());
+        rp_set_camera(&cam3);
+    }
+
+    UT_CASE("rp_screen_origin_y_up refuses a PERSP3D camera (S4 defect)");
+    {
+        /* cam3 IS perspective. Before this guard the function returned an
+         * ortho box derived from perspective fields - measured (0,3.2,3.4),
+         * look (0,0,0), fov 50 @ WxH: y = 303.2 where the true view height
+         * at the look depth is ~4.354, a factor of ~70 - and six call sites
+         * were silently given it. */
+        float ox = -1, oy = -1;
+        ame_clear_error();
+        rp_screen_origin_y_up(&ox, &oy);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "PERSP3D must be refused, not answered with an ortho box");
+        UT_ASSERTF(ox == 0.0f && oy == 0.0f,
+                   "refused origin must zero its outs, got (%.3f,%.3f)",
+                   (double)ox, (double)oy);
+
+        /* and an ORTHO2D camera still answers, unchanged */
+        ame_camera o = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { (float)W * 0.5f, (float)H * 0.5f, 0 },
+            .zn = -1000, .zf = 1000, .zoom = 1, .snap = 1 });
+        rp_set_camera(&o);
+        ame_clear_error();
+        rp_screen_origin_y_up(&ox, &oy);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_OK,
+                   "ORTHO2D must still answer");
+        UT_ASSERTF(oy == (float)H,
+                   "centred ortho view should anchor at world y = %d, got %.3f",
+                   H, (double)oy);
+        rp_set_camera(&cam3);
+    }
+
     rp_shutdown();
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroyContext(dpy, ctx);

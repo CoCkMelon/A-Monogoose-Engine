@@ -199,9 +199,10 @@ IMPLEMENTATION STAGES (roadmap; later stages add advanced features)
 THE ONE RULE (remember this above all)
 Two kinds of object exist, and they follow different rules:
   1. SETUP objects - built once at startup (a render pass, a camera,
-     an audio source config). Use a builder that takes a pointer,
-     mutates in place, and returns the same pointer. Cheap to chain,
-     no copies, fine to use.
+     an audio source config). Use a struct-literal descriptor and one
+     constructor call: the fields are named at the call site, so an
+     omission is visible, and the constructor validates and returns the
+     finished value (or an error code). No chaining, no seed state.
   2. HOT state - entities, bullets, positions, live audio, updated
      every step. These live in fixed static pools. NEVER wrap them
      in builders/objects/classes. Just arrays and plain functions.
