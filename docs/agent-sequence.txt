@@ -249,11 +249,11 @@ S1B B  #3  CI repair: the 5 inherited job failures, TSan coverage,
 S1C B  #12 the src/input.c device-name race (registry_add's
                      update-in-place path)                     STATUS done(d6a5806)
 S1D B  #15 CI coverage gap: 3 of the 33 suites had never run in
-                     CI at all (dialogue, audio_opus, math_cglm)  STATUS done
+                     CI at all (dialogue, audio_opus, math_cglm)  STATUS done(7aaa72e)
 
 S2  V  #6  verify S1                                           STATUS todo
 S3  B  #6  leanness 2: value constructors (camera 101, desc 70,
-                     text 29) + goldens                        STATUS todo
+                     text 29) + goldens                        STATUS done(738b2d0)
 S4  V  #6  verify S3                                           STATUS todo
 S5  M  #4  WP1a fidelity spike: scripted Blender fixture + Assimp
                      skin/anim probe                           STATUS todo
