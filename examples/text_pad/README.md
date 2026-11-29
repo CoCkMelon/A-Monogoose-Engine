@@ -30,8 +30,9 @@ the destination after saving.
 
 Type, Enter (keeps leading indentation), Backspace, Delete; click to place
 caret, double-click to select a word, triple-click to select a line, drag to
-select, scroll with the wheel. Long lines scroll horizontally to keep the caret
-in view.
+select, drag the vertical scrollbar or scroll with the wheel (Shift+wheel
+scrolls horizontally). Long lines scroll horizontally to keep the caret in
+view, and matching brackets (`()`, `[]`, `{}`) highlight next to the caret.
 
 - Arrow keys, Home, End, Page Up/Down move the caret; Shift extends selection.
 - Ctrl+Left/Right and Ctrl+Backspace/Delete move or delete by word (UTF-8 safe).

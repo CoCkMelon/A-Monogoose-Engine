@@ -39,6 +39,7 @@ static void set_text(const char *s) {
     find_match_idx = 0;
     click_streak = 0;
     last_click_step = 0;
+    drag_scrollbar = false;
     msg[0] = '\0';
     hist_reset();
     geom_rebuild(&logic_geom, buf, buf_len, logic_face);
@@ -190,11 +191,16 @@ int main(void) {
     CHECK(text_is("firstfirst\nfirst\nsecond"));
     CHECK(sel_lo() == 5 && sel_hi() == 10);
 
-    /* horizontal scroll reveals caret on long lines and returns on Home */
-    char long_line[220];
-    memset(long_line, 'm', sizeof long_line - 1);
+    /* horizontal scroll reveals caret on long lines and resets on short lines */
+    char long_line[230];
+    memcpy(long_line, "short line\n", 11);
+    memset(long_line + 11, 'm', sizeof long_line - 12);
     long_line[sizeof long_line - 1] = '\0';
     set_text(long_line);
+    move_to(buf_len, false);
+    CHECK(scroll_x > 0.0f);
+    move_to(5, false); /* jump back to short line -> scroll_x resets to 0 */
+    CHECK(scroll_x == 0.0f);
     move_to(buf_len, false);
     CHECK(scroll_x > 0.0f);
     key_action(AME_KEY_HOME, false, false);
@@ -217,8 +223,42 @@ int main(void) {
     CHECK(find_match_idx == 1 && sel_lo() == 0 && sel_hi() == 5);
     key_action(AME_KEY_RETURN, false, true); /* prev wrap -> 3/3 */
     CHECK(find_match_idx == 3 && sel_lo() == 17 && sel_hi() == 22);
+    /* typing a non-matching char clears stale selection */
+    key_action(AME_KEY_Z, false, false);
+    CHECK(find_match_count == 0 && !has_sel());
     close_find();
     CHECK(!find_open);
+
+    /* find bar Ctrl+V pastes first line of clipboard and searches */
+    set_text("hello world");
+    anchor = 6; caret = 11; /* "world" */
+    copy_sel();
+    caret = anchor = 0;
+    open_find();
+    find_len = 0;
+    find_query[0] = '\0';
+    key_action(AME_KEY_V, true, false);
+    CHECK(strcmp(find_query, "world") == 0);
+    CHECK(find_match_count == 1 && sel_lo() == 6 && sel_hi() == 11);
+    close_find();
+
+    /* matching brackets: nested pairs, before/after caret, unmatched -> -1 */
+    {
+        const char *code = "f(a[0], {1, (2)})";
+        int clen = (int)strlen(code), a = -1, b = -1;
+        find_matching_bracket(code, clen, 1, &a, &b); /* at '(' */
+        CHECK(a == 1 && b == 16);
+        find_matching_bracket(code, clen, 17, &a, &b); /* just after ')' */
+        CHECK(a == 16 && b == 1);
+        find_matching_bracket(code, clen, 8, &a, &b); /* at '{' */
+        CHECK(a == 8 && b == 15);
+        find_matching_bracket(code, clen, 3, &a, &b); /* at '[' */
+        CHECK(a == 3 && b == 5);
+        find_matching_bracket("([)", 3, 0, &a, &b); /* cross-nested */
+        CHECK(a == -1 && b == -1);
+        find_matching_bracket("((a)", 4, 0, &a, &b); /* unclosed '(' */
+        CHECK(a == -1 && b == -1);
+    }
 
     /* per-line limit refuses the insert and leaves the text alone */
     set_text("");
@@ -408,6 +448,49 @@ int main(void) {
     tick();
     CHECK(logic_view_h == 1200);
     CHECK(scroll == 0); /* clamped because all 10 lines now fit */
+    atomic_store(&g_view_h, VIEW_H);
+    tick();
+
+    /* vertical scrollbar click/drag scrolls without moving the caret */
+    {
+        char lines40[256];
+        int p = 0;
+        for (int i = 0; i < 40; i++) {
+            lines40[p++] = 'a';
+            if (i + 1 < 40)
+                lines40[p++] = '\n';
+        }
+        lines40[p] = '\0';
+        set_text(lines40);
+        caret = anchor = 0;
+        scroll = 0;
+        float sb_x = (float)VIEW_W - 4.0f;
+        pointer(sb_x, 500.0f, true);
+        CHECK(scroll > 0);
+        CHECK(caret == 0); /* caret untouched by scrollbar click */
+        pointer(sb_x, 10.0f, true);
+        CHECK(scroll == 0);
+        pointer(sb_x, 10.0f, false);
+    }
+
+    /* Shift+wheel scrolls horizontally on a long line */
+    {
+        char wide[220];
+        memset(wide, 'w', sizeof wide - 1);
+        wide[sizeof wide - 1] = '\0';
+        set_text(wide);
+        caret = anchor = 0;
+        scroll_x = 0.0f;
+        in_on_key(AME_KEY_LSHIFT, true);
+        in_on_wheel(-2.0f);
+        tick();
+        CHECK(scroll_x > 0.0f);
+        in_on_wheel(4.0f);
+        tick();
+        CHECK(scroll_x == 0.0f);
+        in_on_key(AME_KEY_LSHIFT, false);
+        tick();
+    }
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

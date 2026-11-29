@@ -84,6 +84,7 @@ typedef struct {
     char text[BUF_CAP];
     int caret;
     int sel_start, sel_end; /* equal = no selection */
+    int bracket_a, bracket_b; /* matching bracket byte indices, -1 = none */
     int scroll;             /* first visible line */
     float scroll_x;         /* horizontal pixel scroll, snapped */
     int face;               /* AME_FONT_PIXEL or AME_FONT_SMOOTH */
@@ -122,6 +123,77 @@ static int visible_lines_for(float vh, float lh, bool find_bar_open) {
     float avail = vh - reserved - PAD - 0.5f * PAD;
     int n = (int)(avail / lh);
     return n < 1 ? 1 : n;
+}
+
+static bool scrollbar_metrics(float chrome_bottom, int line_count, int vis,
+                              int cur_scroll, float *thumb_y, float *thumb_h) {
+    if (line_count <= vis || chrome_bottom <= 24.0f)
+        return false;
+    float track_h = chrome_bottom - 8.0f;
+    float th = track_h * ((float)vis / (float)line_count);
+    if (th < 28.0f)
+        th = 28.0f;
+    if (th > track_h)
+        th = track_h;
+    int maxs = line_count - vis;
+    float t = maxs > 0 ? (float)cur_scroll / (float)maxs : 0.0f;
+    if (t < 0.0f)
+        t = 0.0f;
+    if (t > 1.0f)
+        t = 1.0f;
+    *thumb_h = th;
+    *thumb_y = 4.0f + t * (track_h - th);
+    return true;
+}
+
+static char bracket_partner(char c, int *dir) {
+    switch (c) {
+    case '(': *dir = 1;  return ')';
+    case '[': *dir = 1;  return ']';
+    case '{': *dir = 1;  return '}';
+    case ')': *dir = -1; return '(';
+    case ']': *dir = -1; return '[';
+    case '}': *dir = -1; return '{';
+    default:  *dir = 0;  return 0;
+    }
+}
+
+static void find_matching_bracket(const char *s, int len, int pos,
+                                  int *out_a, int *out_b) {
+    *out_a = -1;
+    *out_b = -1;
+    int cand[2] = { pos, pos - 1 };
+    for (int ci = 0; ci < 2; ci++) {
+        int p = cand[ci];
+        if (p < 0 || p >= len)
+            continue;
+        int dir = 0;
+        char want = bracket_partner(s[p], &dir);
+        if (!want)
+            continue;
+        char stk[256];
+        int top = 0;
+        stk[top++] = want;
+        for (int i = p + dir; i >= 0 && i < len; i += dir) {
+            int d2 = 0;
+            char p2 = bracket_partner(s[i], &d2);
+            if (!p2)
+                continue;
+            if (d2 == dir) {
+                if (top >= (int)sizeof stk)
+                    break;
+                stk[top++] = p2;
+            } else {
+                if (top == 0 || stk[top - 1] != s[i])
+                    break;
+                if (--top == 0) {
+                    *out_a = p;
+                    *out_b = i;
+                    return;
+                }
+            }
+        }
+    }
 }
 
 /* Each line is laid out alone. The buffer is terminated in place at each
@@ -253,6 +325,8 @@ static char file_name[256];
 static char msg[160];
 static uint32_t held_steps[AME_KEYS_MAX];
 static bool prev_left;
+static bool drag_scrollbar;
+static float drag_sb_grab;
 static float wheel_acc;
 static char clip[BUF_CAP];
 static int clip_len;
@@ -389,7 +463,9 @@ static void reveal_caret(void) {
     float cx = line_byte_to_rel_x(&logic_geom, l, caret);
     float vw = visible_text_w();
     float margin = 32.0f;
-    if (cx < scroll_x)
+    if (cx <= vw - margin)
+        scroll_x = 0.0f;
+    else if (cx < scroll_x)
         scroll_x = cx > margin ? cx - margin : 0.0f;
     else if (cx > scroll_x + vw)
         scroll_x = cx - vw + margin;
@@ -820,6 +896,8 @@ static bool find_jump(int dir, int from) {
     }
     find_match_count = 0;
     find_match_idx = 0;
+    if (has_sel())
+        anchor = caret = sel_lo();
     dirty = true;
     return false;
 }
@@ -989,6 +1067,7 @@ static void publish(void) {
     pub.caret = caret;
     pub.sel_start = has_sel() ? sel_lo() : caret;
     pub.sel_end = has_sel() ? sel_hi() : caret;
+    find_matching_bracket(buf, buf_len, caret, &pub.bracket_a, &pub.bracket_b);
     pub.scroll = scroll;
     pub.scroll_x = scroll_x;
     pub.face = logic_face;
@@ -1059,6 +1138,17 @@ static void find_key_action(int k, bool ctrl, bool shift) {
         switch (k) {
         case AME_KEY_S: save_file(); break;
         case AME_KEY_F: open_find(); break;
+        case AME_KEY_V:
+            if (clip_len > 0) {
+                for (int i = 0; i < clip_len && clip[i] != '\n'
+                                && find_len + 1 < FIND_CAP; i++)
+                    find_query[find_len++] = clip[i];
+                find_query[find_len] = '\0';
+                if (find_len > 0)
+                    find_jump(1, has_sel() ? sel_lo() : caret);
+                dirty = true;
+            }
+            break;
         case AME_KEY_G:
             find_jump(shift ? -1 : 1,
                       shift ? (has_sel() ? sel_lo() - 1 : caret - 1)
@@ -1294,52 +1384,106 @@ int app_fixed(float dt) {
             key_action(k, ctrl, shift);
     }
 
-    /* mouse: single click places caret (Shift extends), double selects word,
-     * triple selects line, drag selects */
+    /* mouse: scrollbar click/drag, or document click/double/triple/drag */
     float mx = -1.0f, my = -1.0f;
     in_mouse_pos(&mx, &my);
     bool left = in_held(AME_ACT_CONFIRM);
     float bh = bar_height_for(logic_geom.line_h);
     float bottom = (float)logic_view_h - (find_open ? 2.0f * bh : bh);
-    if (left && mx >= 0.0f && my < bottom) {
-        float doc_x = mx < TEXT_X ? mx : mx + scroll_x;
-        int idx = mouse_to_index(&logic_geom, doc_x,
-                                 my + (float)scroll * logic_geom.line_h, buf_len);
-        if (!prev_left) {
-            if (find_open)
-                close_find();
-            if (!shift && step_count - last_click_step <= DBLCLICK_STEPS
-                && fabsf(mx - last_click_x) <= DBLCLICK_PX
-                && fabsf(my - last_click_y) <= DBLCLICK_PX) {
-                click_streak = (click_streak % 3) + 1;
-            } else {
-                click_streak = 1;
+    if (!left)
+        drag_scrollbar = false;
+    if (left && mx >= 0.0f) {
+        if (!prev_left && my < bottom && mx >= (float)logic_view_w - SCROLLBAR_W) {
+            float ty, th;
+            int vis = visible_lines();
+            if (scrollbar_metrics(bottom, logic_geom.line_count, vis, scroll, &ty, &th)) {
+                drag_scrollbar = true;
+                if (my >= ty && my <= ty + th)
+                    drag_sb_grab = my - ty;
+                else
+                    drag_sb_grab = 0.5f * th;
             }
-            last_click_step = step_count;
-            last_click_x = mx;
-            last_click_y = my;
-            if (click_streak == 2)
-                select_word_at(idx);
-            else if (click_streak == 3)
-                select_line_at(idx);
-            else
-                move_to(idx, shift);
-        } else if (click_streak == 1 && idx != caret) {
-            move_to(idx, true);
+        }
+        if (drag_scrollbar) {
+            float ty, th;
+            int vis = visible_lines();
+            if (scrollbar_metrics(bottom, logic_geom.line_count, vis, scroll, &ty, &th)) {
+                float track_span = (bottom - 8.0f) - th;
+                int maxs = logic_geom.line_count - vis;
+                if (track_span > 0.0f && maxs > 0) {
+                    float t = (my - drag_sb_grab - 4.0f) / track_span;
+                    if (t < 0.0f)
+                        t = 0.0f;
+                    if (t > 1.0f)
+                        t = 1.0f;
+                    int ns = (int)floorf(t * (float)maxs + 0.5f);
+                    if (ns != scroll) {
+                        scroll = ns;
+                        clamp_scroll();
+                        dirty = true;
+                    }
+                }
+            }
+        } else if (my < bottom) {
+            float doc_x = mx < TEXT_X ? mx : mx + scroll_x;
+            int idx = mouse_to_index(&logic_geom, doc_x,
+                                     my + (float)scroll * logic_geom.line_h, buf_len);
+            if (!prev_left) {
+                if (find_open)
+                    close_find();
+                if (!shift && step_count - last_click_step <= DBLCLICK_STEPS
+                    && fabsf(mx - last_click_x) <= DBLCLICK_PX
+                    && fabsf(my - last_click_y) <= DBLCLICK_PX) {
+                    click_streak = (click_streak % 3) + 1;
+                } else {
+                    click_streak = 1;
+                }
+                last_click_step = step_count;
+                last_click_x = mx;
+                last_click_y = my;
+                if (click_streak == 2)
+                    select_word_at(idx);
+                else if (click_streak == 3)
+                    select_line_at(idx);
+                else
+                    move_to(idx, shift);
+            } else if (click_streak == 1 && idx != caret) {
+                move_to(idx, true);
+            }
         }
     }
     prev_left = left;
 
-    /* wheel: whole lines, accumulated so fractional notches are not lost */
+    /* wheel: vertical lines (or horizontal px with Shift held) */
     float w = in_axis(AME_AXIS_WHEEL);
     if (w != 0.0f) {
-        wheel_acc -= w * WHEEL_LINES;
-        int n = (int)wheel_acc;
-        wheel_acc -= (float)n;
-        if (n != 0) {
-            scroll += n;
-            clamp_scroll();
-            dirty = true;
+        if (shift) {
+            float max_w = 0.0f;
+            for (int l = 0; l < logic_geom.line_count; l++) {
+                if (logic_geom.lay[l].w > max_w)
+                    max_w = logic_geom.lay[l].w;
+            }
+            float max_sx = max_w - visible_text_w() + 32.0f;
+            if (max_sx < 0.0f)
+                max_sx = 0.0f;
+            float nsx = floorf(scroll_x - w * 64.0f + 0.5f);
+            if (nsx < 0.0f)
+                nsx = 0.0f;
+            if (nsx > max_sx)
+                nsx = floorf(max_sx + 0.5f);
+            if (nsx != scroll_x) {
+                scroll_x = nsx;
+                dirty = true;
+            }
+        } else {
+            wheel_acc -= w * WHEEL_LINES;
+            int n = (int)wheel_acc;
+            wheel_acc -= (float)n;
+            if (n != 0) {
+                scroll += n;
+                clamp_scroll();
+                dirty = true;
+            }
         }
     }
 
@@ -1409,6 +1553,29 @@ int app_render(void) {
             .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
             .tint = { cur_bg[0], cur_bg[1], cur_bg[2], cur_bg[3] },
             .layer = 3 });
+    }
+
+    /* matching bracket highlights (behind selection, subtle teal) */
+    if (cur.bracket_a >= 0 && cur.bracket_b >= 0) {
+        int pair[2] = { cur.bracket_a, cur.bracket_b };
+        for (int pi = 0; pi < 2; pi++) {
+            int idx = pair[pi];
+            int l = line_of_byte(&draw_geom, idx);
+            if (l < cur.scroll || l >= cur.scroll + vis)
+                continue;
+            float x0 = TEXT_X + line_byte_to_rel_x(&draw_geom, l, idx) - cur.scroll_x;
+            float x1 = TEXT_X + line_byte_to_rel_x(&draw_geom, l, idx + 1) - cur.scroll_x;
+            if (x1 > x0) {
+                float ty = PAD + (float)(l - cur.scroll) * lh;
+                rp_push_sprite_screen(&(ame_rp_sprite){
+                    .tex = rp_white_texture(),
+                    .x = x0, .y = ty + 3.0f,
+                    .w = x1 - x0, .h = lh - 6.0f,
+                    .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                    .tint = { 0.24f, 0.56f, 0.54f, 0.42f },
+                    .layer = 4 });
+            }
+        }
     }
 
     /* find-match highlights across visible lines (behind selection) */
@@ -1552,15 +1719,9 @@ int app_render(void) {
         .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
         .tint = { 0.10f, 0.11f, 0.15f, 1.0f },
         .layer = 2 });
-    if (draw_geom.line_count > vis && chrome_bottom > 24.0f) {
-        float track_h = chrome_bottom - 8.0f;
-        float frac = (float)vis / (float)draw_geom.line_count;
-        float thumb_h = track_h * frac;
-        if (thumb_h < 28.0f)
-            thumb_h = 28.0f;
-        int maxs = draw_geom.line_count - vis;
-        float t = maxs > 0 ? (float)cur.scroll / (float)maxs : 0.0f;
-        float thumb_y = 4.0f + t * (track_h - thumb_h);
+    float thumb_y, thumb_h;
+    if (scrollbar_metrics(chrome_bottom, draw_geom.line_count, vis, cur.scroll,
+                          &thumb_y, &thumb_h)) {
         rp_push_sprite_screen(&(ame_rp_sprite){
             .tex = rp_white_texture(),
             .x = vw - SCROLLBAR_W + 2.0f, .y = thumb_y,
