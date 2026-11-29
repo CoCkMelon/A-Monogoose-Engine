@@ -183,11 +183,18 @@ figure, NOT as a gate.
   grep -h ');$' include/ame/*.h | sed -E 's/\(.*//' \
     | grep -oE '[A-Za-z_][A-Za-z0-9_]*$' | sort -u | wc -l    -> 229
 Do not gate a stage on an absolute census number. The method is prose,
-125 of those 334 lines are indented continuation lines (where "the
-identifier before the first '('" is a PARAMETER, not the function), and
-four defensible readings of it give 228 / 229 / 237 / 248 / 256. Gate
+and four defensible readings of it give 228 / 229 / 237 / 248 / 256. Gate
 the DELTA produced by one committed command run before and after the
 stage; that is recipe-robust, and the diff is the acceptance evidence.
+  Of those 334 declaration lines, 125 are indented continuation lines, where
+  "the identifier before the first '('" is a PARAMETER and not the function:
+    grep -h ');$' include/ame/*.h | grep -cE '^[[:space:]]+[A-Za-z_]'  -> 125
+  That figure has to carry its recipe, because the obvious reading of the same
+  sentence gives a different number: counting ANY leading whitespace gives 136,
+  the extra 11 being indented lines that do not start with an identifier. Both
+  are true of 8a0b7530df and neither is wrong; only the recipe says which
+  question was asked. This line was published without one, which is the exact
+  failure mode the per-tree rule two paragraphs above exists to prevent.
 Render facts a draw-target change rests on: the batch sort key is
   pass*8192 + tex*256 + layer (src/render.c:223,243); tex and layer
   come from the push struct, pass comes from ambient S.cur_pass
