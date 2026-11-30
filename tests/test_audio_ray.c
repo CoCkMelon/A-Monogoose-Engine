@@ -263,6 +263,45 @@ int main(void) {
         free(pcm);
     }
 
+    UT_CASE("issue #32: insertion order with multi-cell shape preserves occlusion");
+    {
+        ame_audio_ray_cfg c = { { 0, 0 }, { 4, 0 }, 1, 20, 0.0f, 0.0f };
+        float l1, r1, l2, r2, bl, br;
+
+        ame_geo_reset();
+        ame_audio_ray_reset();
+        ame_geo_rebuild_broadphase();
+        ame_audio_ray_compute(&c, &bl, &br);
+
+        /* order A: wall first, then a large multi-cell box sharing y=[1,2]
+         * cells with the wall while staying clear of the ray at y=0 */
+        ame_geo_reset();
+        ame_audio_ray_reset();
+        int wall = ame_geo_add_aabb(((ame_aabb){ .c = { 2, 0 },
+                                                 .h = { 0.1f, 2 } }), 0);
+        ame_geo_add_aabb(((ame_aabb){ .c = { 0, 26 },
+                                      .h = { 50, 25 } }), 0);
+        ame_geo_rebuild_broadphase();
+        ame_audio_ray_material(wall, &((ame_acoustic_material){ 8, 0 }));
+        ame_audio_ray_compute(&c, &l1, &r1);
+
+        /* order B: large multi-cell box first, wall second */
+        ame_geo_reset();
+        ame_audio_ray_reset();
+        ame_geo_add_aabb(((ame_aabb){ .c = { 0, 26 },
+                                      .h = { 50, 25 } }), 0);
+        wall = ame_geo_add_aabb(((ame_aabb){ .c = { 2, 0 },
+                                             .h = { 0.1f, 2 } }), 0);
+        ame_geo_rebuild_broadphase();
+        ame_audio_ray_material(wall, &((ame_acoustic_material){ 8, 0 }));
+        ame_audio_ray_compute(&c, &l2, &r2);
+
+        float loss1 = db(bl + br) - db(l1 + r1);
+        UT_ASSERT_NEAR(loss1, 8.0f, 0.2f);
+        UT_ASSERT_NEAR(l1, l2, 1e-6f);
+        UT_ASSERT_NEAR(r1, r2, 1e-6f);
+    }
+
     UT_OK();
     return ut_done("test_audio_ray");
 }
