@@ -389,6 +389,55 @@ shader - the engine sets the unit number on that name, which is the only way
 to reach a sampler the engine did not declare. rp_pass_sampler(pass, -1, ...)
 clears all of them, and rp_pass_sampler_ref reports what is bound (for tests).
 
+THE DESCRIPTOR vs THE PASS: WHICH ONE OWNS A DECISION (audit #9)
+The audit put the fork plainly: either ame_rp_desc becomes a LIST of things, or
+it shrinks to "what must exist before pass 0" and the frame becomes
+configurable like a pass.
+
+THIS ENGINE TOOK THE SECOND. The code had already voted: since #26/#27/#31/
+#34/#38/#39 a pass owns its view, target, clear, blend, depth, cull and depth
+compare, and the descriptor had been reduced to exactly what a pass cannot
+express. A LIST would have meant two mechanisms for the same decision - a
+per-frame entry AND a per-pass field - with a precedence rule that nothing else
+in this renderer has.
+
+What the frame keeps: .width/.height, .max_quads, .gles, and the caps
+(.max_passes/.max_textures/.max_layers), all of which must exist BEFORE pass 0
+because the batch and the sort workspace are sized from them once and never
+grow. Plus the frame's STARTING state - .blend/.depth_test/.clear - which is
+what a pass falls back to through _INHERIT.
+
+What the frame gained, so "one frame, one clear, one depth configuration" is no
+longer true:
+  rp_frame_clear(rgba)      the clear colour, for ONE frame
+  rp_frame_clear_mode(m)    AME_RP_CLEAR_*: what rp_begin_frame clears. The
+                            default is ALL (colour + depth), which is what
+                            rp_begin_frame has always done; NONE is what makes
+                            "accumulate across frames" expressible at all
+                            (a paint surface, a tracer, a decal layer) instead
+                            of needing an app-owned target that never sees a
+                            frame clear
+  rp_frame_depth_clear(on)  compose with whatever mode is in force
+  rp_frame_depth(on)        the frame's depth test, which used to be fixed at
+                            rp_init
+
+TWO RULES make this safe, and they are the whole design:
+  - A PASS ALWAYS WINS. .blend/.depth/.clear/.depthfunc on a pass override the
+    frame for that pass, unchanged from before. The frame is the fallback, not
+    a competitor.
+  - THE FRAME'S SETTINGS ARE FRAME-SCOPED. rp_frame_clear is explicitly ONE
+    FRAME and then the descriptor's value comes back; rp_frame_clear_mode and
+    rp_frame_depth are session state like rp_set_camera, because they describe
+    how this session draws rather than what this frame looks like. The split is
+    not arbitrary: a stale clear colour is the "frame depends on the frame
+    before it" defect docs/state-audit.txt #1 is about, while a clear MODE that
+    reset every frame would make "never clear" impossible to express.
+
+One GL detail, handled: glClear respects the depth mask, so a frame that turned
+depth writing off would have "cleared" a depth buffer it did not touch. The
+mask is forced writable around the clear and restored after, exactly as the
+per-pass clear does.
+
 WHERE THE FRAME GOES: PRESENTING FROM AN APP TARGET
 rp_present_target(target, mode) says "the frame's own pixels live in a target I
 own; put them on the drawable". mode is AME_RP_PRESENT_DIRECT (0),

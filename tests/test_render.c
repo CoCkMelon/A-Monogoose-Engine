@@ -3199,6 +3199,159 @@ ame_rp_desc d_restore = {
                    back[bqi + 2]);
     }
 
+    UT_CASE("the frame's own clear/depth are settable per frame (audit #9)");
+    {
+        /* A frame used to have exactly one clear colour, one depth mode and
+         * one blend mode, fixed at rp_init for the life of the process. These
+         * assert the two properties that make moving them per frame safe:
+         * they TAKE EFFECT (a setting that is stored and ignored would pass a
+         * "did it stick" check but not these), and they do NOT SURVIVE the
+         * frame (otherwise a capture is not reproducible from its own code). */
+        rp_shutdown();
+        ame_camera c4 = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
+            .zoom = 1, .snap = 0 });
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                                          .max_quads = 4096, .cam = c4,
+                                          .max_passes = 8, .depth_test = true,
+                                          .blend = false,
+                                          .clear = { 0.25f, 0.5f, 0.75f, 1 } }) == 0,
+                   "init: %s", ame_last_error());
+        static uint8_t fp[W * H * 4];
+        int c0 = (H / 2 * W + W / 2) * 4;   /* a px nothing ever draws on */
+
+        /* baseline: the descriptor's colour, cleared */
+        rp_begin_frame();
+        rp_end_frame();
+        rp_read_pixels(fp, W, H);
+        UT_ASSERTF(fp[c0] == 64 && fp[c0 + 1] == 128 && fp[c0 + 2] == 191,
+                   "the descriptor's clear colour did not reach the frame: "
+                   "%d,%d,%d", fp[c0], fp[c0 + 1], fp[c0 + 2]);
+
+        /* rp_frame_clear takes effect on the NEXT frame */
+        const float green[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
+        rp_frame_clear(green);
+        rp_begin_frame();
+        rp_end_frame();
+        rp_read_pixels(fp, W, H);
+        UT_ASSERTF(fp[c0 + 1] > 250 && fp[c0] < 5,
+                   "rp_frame_clear was stored but did not clear the frame "
+                   "green: %d,%d,%d", fp[c0], fp[c0 + 1], fp[c0 + 2]);
+
+        /* and it does not survive the frame: rp_begin_frame puts the
+         * descriptor's colour back, so a capture is reproducible */
+        rp_begin_frame();
+        rp_end_frame();
+        rp_read_pixels(fp, W, H);
+        UT_ASSERTF(fp[c0] == 64 && fp[c0 + 1] == 128,
+                   "the frame clear colour LEAKED into the next frame "
+                   "(%d,%d,%d): a frame must not depend on the one before it",
+                   fp[c0], fp[c0 + 1], fp[c0 + 2]);
+
+        /* CLEAR_NONE: nothing is cleared, so the previous frame's content
+         * stays. Proven by drawing a bar, then a frame that clears nothing
+         * and draws nothing. */
+        rp_begin_frame();
+        rp_push_quad(&(ame_rp_quad){ .tex = 0,
+            .p0 = { 10, 10, 0 }, .p1 = { 110, 10, 0 },
+            .p2 = { 110, 110, 0 }, .p3 = { 10, 110, 0 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1.0f, 0.0f, 0.0f, 1 }, .layer = 0 });
+        rp_end_frame();
+        rp_read_pixels(fp, W, H);
+        int bi = ((H - 60) * W + 60) * 4;
+        UT_ASSERTF(fp[bi] > 250 && fp[bi + 1] < 5,
+                   "the bar did not draw (%d,%d,%d)", fp[bi], fp[bi + 1],
+                   fp[bi + 2]);
+        rp_frame_clear_mode(AME_RP_CLEAR_NONE);
+        rp_begin_frame();
+        rp_end_frame();                      /* clears nothing, draws nothing */
+        rp_read_pixels(fp, W, H);
+        fprintf(stderr, "\n  frame CLEAR_NONE: bar px still %d,%d,%d\n",
+                fp[bi], fp[bi + 1], fp[bi + 2]);
+        UT_ASSERTF(fp[bi] > 250 && fp[bi + 1] < 5,
+                   "CLEAR_NONE erased the previous frame's content: the frame "
+                   "cleared anyway (%d,%d,%d)", fp[bi], fp[bi + 1], fp[bi + 2]);
+
+        /* ...and CLEAR_COLOR alone wipes the colour but the mode is honoured
+         * separately: with colour cleared the bar is gone. */
+        rp_frame_clear_mode(AME_RP_CLEAR_COLOR);
+        rp_begin_frame();
+        rp_end_frame();
+        rp_read_pixels(fp, W, H);
+        UT_ASSERTF(fp[bi] == 64 && fp[bi + 1] == 128,
+                   "CLEAR_COLOR did not clear the colour buffer (%d,%d,%d)",
+                   fp[bi], fp[bi + 1], fp[bi + 2]);
+
+        /* rp_frame_depth_clear composes with the mode it finds */
+        rp_frame_clear_mode(AME_RP_CLEAR_COLOR);
+        rp_frame_depth_clear(true);
+        rp_begin_frame();
+        rp_end_frame();
+        rp_read_pixels(fp, W, H);
+        UT_ASSERTF(fp[bi] == 64, "CLEAR_ALL after adding depth did not clear "
+                   "colour (%d)", fp[bi]);
+        rp_frame_depth_clear(false);
+        rp_begin_frame();
+        rp_end_frame();
+        rp_read_pixels(fp, W, H);
+        UT_ASSERTF(fp[bi] == 64, "turning the depth clear off must not turn "
+                   "the colour clear off (%d)", fp[bi]);
+
+        /* refusals */
+        ame_clear_error();
+        rp_frame_clear(NULL);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "a NULL colour must be refused");
+        ame_clear_error();
+        rp_frame_clear_mode(77);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "an out-of-range clear mode must be refused");
+        ame_clear_error();
+        rp_frame_clear_mode(AME_RP_CLEAR_ALL);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_OK,
+                   "a valid clear mode must be accepted: %s", ame_last_error());
+
+        /* rp_frame_depth really moves the depth test: with depth OFF a far
+         * quad draws OVER a near one, which it cannot do while testing. */
+        rp_frame_depth(false);
+        rp_begin_frame();
+        rp_push_quad(&(ame_rp_quad){ .tex = 0, .p0 = { 0, 0, 2 },
+            .p1 = { W, 0, 2 }, .p2 = { W, H, 2 }, .p3 = { 0, H, 2 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1.0f, 0.0f, 0.0f, 1 }, .layer = 0 });
+        rp_push_quad(&(ame_rp_quad){ .tex = 0, .p0 = { 0, 0, 9 },
+            .p1 = { W, 0, 9 }, .p2 = { W, H, 9 }, .p3 = { 0, H, 9 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 0.0f, 0.0f, 1.0f, 1 }, .layer = 1 });
+        rp_end_frame();
+        rp_read_pixels(fp, W, H);
+        fprintf(stderr, "  frame depth OFF: %d,%d,%d (want blue over red)\n",
+                fp[c0], fp[c0 + 1], fp[c0 + 2]);
+        UT_ASSERTF(fp[c0 + 2] > 200 && fp[c0] < 60,
+                   "rp_frame_depth(false) did not turn the depth test off: the "
+                   "far blue quad did not draw over the near red one "
+                   "(%d,%d,%d)", fp[c0], fp[c0 + 1], fp[c0 + 2]);
+        /* and back on: the near quad wins again */
+        rp_frame_depth(true);
+        rp_begin_frame();
+        rp_push_quad(&(ame_rp_quad){ .tex = 0, .p0 = { 0, 0, 2 },
+            .p1 = { W, 0, 2 }, .p2 = { W, H, 2 }, .p3 = { 0, H, 2 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1.0f, 0.0f, 0.0f, 1 }, .layer = 0 });
+        rp_push_quad(&(ame_rp_quad){ .tex = 0, .p0 = { 0, 0, 9 },
+            .p1 = { W, 0, 9 }, .p2 = { W, H, 9 }, .p3 = { 0, H, 9 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 0.0f, 0.0f, 1.0f, 1 }, .layer = 1 });
+        rp_end_frame();
+        rp_read_pixels(fp, W, H);
+        UT_ASSERTF(fp[c0] > 200 && fp[c0 + 2] < 60,
+                   "rp_frame_depth(true) did not turn the depth test back on: "
+                   "the far quad still overwrote the near one (%d,%d,%d)",
+                   fp[c0], fp[c0 + 1], fp[c0 + 2]);
+    }
+
     rp_shutdown();
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroyContext(dpy, ctx);

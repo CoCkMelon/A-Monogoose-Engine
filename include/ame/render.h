@@ -274,6 +274,60 @@ typedef struct {
     ame_rp_depthfunc depthfunc;
 } ame_rp_pass_desc;
 
+/* --- THE FRAME'S OWN SETTINGS, SETTABLE PER FRAME (audit #9) ---------------
+ * ame_rp_desc used to be the ONLY place a frame's clear colour, depth mode and
+ * blend mode could be chosen: one frame, one clear, one depth configuration,
+ * fixed for the life of the process. Passes have disagreed about
+ * blend/depth/cull/view/target/clear/depthfunc since #26/#27/#31/#34/#38; the
+ * frame could not. The audit put the fork plainly - make the descriptor a LIST
+ * of things, or shrink it to "what must exist before pass 0" and let the frame
+ * be configured like a pass.
+ *
+ * This is the second answer, and the code had already voted for it: the fields
+ * below are exactly the ones the descriptor still owned that a pass cannot
+ * express, and every one of them is already live state the engine applies the
+ * same way a pass field is applied. A LIST would have meant two mechanisms for
+ * the same decision - a per-frame entry AND a per-pass field - with a
+ * precedence rule nothing else in this renderer has.
+ *
+ * SETTINGS ARE FRAME-INDEPENDENT. rp_begin_frame resets them to the
+ * descriptor's values, so a frame is reproducible from its own code (the same
+ * rule as pass selection and the lit/normal stamps, docs/state-audit.txt #1).
+ * An app that wants a different clear every frame calls it every frame; an app
+ * that wants one calls it once per frame or not at all.
+ *
+ * Everything here is applied to the FRAME, not to a pass: a pass's own
+ * .blend/.depth/.clear field still wins inside that pass, unchanged.
+ */
+
+/* The frame's clear colour, RGBA 0..1, used by the NEXT rp_begin_frame and
+ * then put back to the descriptor's value. ONE FRAME, deliberately: a fade to
+ * black changes it every frame anyway, and a value that silently persisted
+ * would make a frame depend on the frames before it - the exact defect
+ * docs/state-audit.txt #1 was about. What was missing was the ability to move
+ * it at all: it used to be fixed at rp_init for the life of the process, and
+ * changing it meant re-initing the renderer and losing every pass, target and
+ * texture. */
+void rp_frame_clear(const float rgba[4]);
+
+/* Does the FRAME clear its depth buffer? Default: yes (rp_begin_frame has
+ * always cleared colour+depth). Turning it off is what makes "accumulate
+ * across frames" expressible - a paint surface, a tracer, a decal layer that
+ * survives frames - which previously needed the app to keep its own target and
+ * never call rp_begin_frame's clear. The colour clear is separate: rp_clear
+ * below. */
+void rp_frame_depth_clear(bool on);
+
+/* Which buffers the FRAME clears at rp_begin_frame. Default COLOR|DEPTH, i.e.
+ * unchanged behaviour. Provided as one call for the "clear nothing, I am
+ * accumulating" and "clear colour only, keep the depth I just built" cases;
+ * AME_RP_CLEAR_NONE clears neither. */
+void rp_frame_clear_mode(int clear);
+
+/* The frame's depth test (on/off) - what ame_rp_desc.depth_test chose at init.
+ * A pass's .depth field overrides it for that pass, exactly as before. */
+void rp_frame_depth(bool on);
+
 /* --- WHERE THE FRAME GOES -------------------------------------------------
  * By default a frame lands wherever the host had bound when rp_begin_frame
  * ran: the swapchain's default framebuffer with the SDL runner, an embedding
