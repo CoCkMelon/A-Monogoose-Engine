@@ -44,7 +44,28 @@ TIER = {
     'depth_test': 1, 'blend': 1, 'clear': 1,   # zero -> silently wrong frame
     'gles': 0,                                 # zero IS the default (GL 330 core)
     'cam': 0,                                  # camera-less boot is supported
+    # PR #28 made the caps settable, and they need a THIRD class. Splitting by
+    # what a zero means:
+    #   tier  1: zero is wrong or refused and can be SILENTLY wrong -> must be
+    #            named at every site.
+    #   tier  0: zero is a default, but omitting it is a visible CHOICE about
+    #            how the app boots (gles, cam) -> an inconsistent omission
+    #            needs a reason in a comment above.
+    #   tier -1: zero is the DOCUMENTED HISTORICAL DEFAULT and cannot change a
+    #            frame at all -> report the ratio, never fail.
+    # The caps are tier -1, measured not assumed: all nine goldens are
+    # byte-identical with every cap omitted at all 18 pre-#28 sites. Demanding
+    # a comment at the 23 sites that legitimately omit them (tier 0's
+    # inconsistent-omission rule) is noise, and tier 1 would forbid the default
+    # they exist to keep.
+    'max_passes': -1, 'max_textures': -1, 'max_layers': -1,
 }
+# TIER is a hand-written judgement, but the FIELD LIST is not: it is derived
+# from ame_rp_desc in include/ame/render.h and every member must be classified
+# here. Without that check this gate silently stopped covering the struct: #28
+# added three members and the table still named eight, so the gate printed the
+# same six-plus-two and returned rc=0 while ame_rp_desc had grown by three.
+# A gate cannot outlive the struct it gates.
 # a tier-0 omission must be explained; these are the words that count as an
 # explanation, matched in a comment within REASON_LINES above the literal
 REASON = {
@@ -57,8 +78,84 @@ REASON_LINES = 8
 #   \{[^}]*\.clear
 # UNDER-COUNTS, because `.clear = { 0.08f, ... }` and `.pos = { ... }` nest
 # braces and [^}]* stops at the first one. This was measured, not guessed.
-LIT = re.compile(r'ame_rp_desc\b[^;{]*=\s*\{(.*?)\};', re.S)
+# WAS: re.compile(r'ame_rp_desc\b[^;{]*=\s*\{(.*?)\};', re.S)
+# That pattern requires `= { ... };`, so it saw a DECLARATION with an
+# initialiser and nothing else. PR #28 added rp_init calls of the shape
+#   rp_init(&(ame_rp_desc){ .width = W, ... })
+# and the gate reported `literals found: 18` and PASS while eight live
+# descriptor sites were invisible to it (cairn, #6 comment 7263421099).
+# Measured cost: four of those sites omit tier-1 .clear/.depth_test/.blend,
+# and one of them is the raised-caps-vs-default A/B pixel comparison.
+# So: find the type name, then walk brace DEPTH from the `{` that follows.
+LIT_HEAD = re.compile(
+    r'\(\s*ame_rp_desc\s*\)\s*\{'
+    r'|\bame_rp_desc\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:\[[^\]]*\])?\s*=\s*\{')
 FIELD = re.compile(r'\.([a-z_][a-z0-9_]*)\s*=')
+
+def comment_spans(text):
+    """Byte ranges of comments and strings, so a match inside prose is not a
+    site. strip_comments() cannot be used for this: it collapses /*...*/ to one
+    space, which moves every line number after it."""
+    spans, i, n = [], 0, len(text)
+    while i < n - 1:
+        if text[i] == '/' and text[i + 1] == '*':
+            j = text.find('*/', i + 2); j = n if j < 0 else j + 2
+            spans.append((i, j)); i = j
+        elif text[i] == '/' and text[i + 1] == '/':
+            j = text.find('\n', i); j = n if j < 0 else j
+            spans.append((i, j)); i = j
+        elif text[i] == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == '\\' else 1
+            i = j + 1
+        else:
+            i += 1
+    return spans
+
+def brace_match(text, open_pos):
+    """Index just past the `}` matching the `{` at open_pos, or -1."""
+    depth, k, n = 0, open_pos, len(text)
+    while k < n:
+        if text[k] == '{':
+            depth += 1
+        elif text[k] == '}':
+            depth -= 1
+            if depth == 0:
+                return k + 1
+        k += 1
+    return -1
+
+def desc_members():
+    """Every member of ame_rp_desc, read from the header, so the gate's field
+    list is DERIVED: adding a member without classifying it is a failure
+    rather than a silent loss of coverage."""
+    try:
+        h = read('include/ame/render.h')
+    except OSError:
+        return None, 'include/ame/render.h not readable'
+    i = h.find('} ame_rp_desc;')
+    if i < 0:
+        return None, 'ame_rp_desc not found'
+    j = h.rfind('typedef struct', 0, i)
+    if j < 0:
+        return None, 'no `typedef struct` opener'
+    body = strip_comments(h[h.find('{', j):i])
+    names = []
+    for decl in body.split(';'):
+        parts = decl.replace('{', ' ').replace('}', ' ').split()
+        if len(parts) < 2:
+            continue
+        for name in parts[1:]:
+            name = re.sub(r'\[.*?\]', '', name).strip().rstrip(',')
+            if not re.fullmatch(r'[a-z_][a-z0-9_]*', name or ''):
+                continue
+            if name in ('int', 'unsigned', 'signed', 'short', 'long', 'const',
+                        'struct', 'enum', 'float', 'double', 'char', 'bool'):
+                continue
+            if name not in names:
+                names.append(name)
+    return names, None
 
 def read(path):
     return open(path, encoding='utf-8', errors='replace').read()
@@ -83,13 +180,22 @@ def literal_sites():
         except OSError:
             continue
         lines = text.split('\n')
-        for m in LIT.finditer(text):
-            start_line = text.count('\n', 0, m.start())
+        spans = comment_spans(text)
+        for m in LIT_HEAD.finditer(text):
+            if any(a <= m.start() < b for a, b in spans):
+                continue                        # prose or a string, not a site
+            head = m.start()
+            open_pos = m.end() - 1              # LIT_HEAD ends at the '{'
+            end_pos = brace_match(text, open_pos)
+            if end_pos < 0:
+                continue
+            inner = text[open_pos + 1:end_pos - 1]
+            start_line = text.count('\n', 0, head)
             above = '\n'.join(lines[max(0, start_line - REASON_LINES):start_line + 1])
             comments = '\n'.join(l for l in above.split('\n')
                                  if '/*' in l or '*' in l or '//' in l)
             out.append({'path': path, 'line': start_line + 1,
-                        'fields': set(FIELD.findall(m.group(1))),
+                        'fields': set(FIELD.findall(inner)),
                         'reason': comments.lower()})
     return out
 
@@ -196,8 +302,15 @@ else:
             print('  %-11s tier 1  %2d/%-2d  %s' % (f, c, n, 'ok' if ok else 'FAIL'))
             if not ok:
                 fails.append('%s %d/%d' % (f, c, n))
-                for s in missing[f][:4]:
+                for s in missing[f]:            # print ALL of them: a truncated
+                                       # failure list is how sites stay invisible
                     print('        omitted at %s:%d' % (s['path'], s['line']))
+        elif TIER[f] == -1:
+            print('  %-11s tier -1 %2d/%-2d  report-only (zero is the documented'
+                  ' default and cannot change a frame), %d omission(s)'
+                  % (f, c, n, n - c))
+            for site in [x for x in ss if f in x['fields']]:
+                print('        named at %s:%d' % (site['path'], site['line']))
         else:
             # A tier-0 field omitted at EVERY site needs no per-site comment:
             # that is the "zero is the default" case, and demanding 18 identical
@@ -216,12 +329,33 @@ else:
             print('  %-11s tier 0  %2d/%-2d  %s, %d omission(s)' % (f, c, n, note, n - c))
             if unexplained:
                 fails.append('%s omitted with no reason at %d site(s)' % (f, len(unexplained)))
-                for s in unexplained[:4]:
+                for s in unexplained:
                     print('        UNEXPLAINED omission at %s:%d (needs a comment above'
                           ' naming %s)' % (s['path'], s['line'], f))
             elif inconsistent:
-                for s in missing[f][:4]:
+                for s in missing[f]:            # print ALL of them: a truncated
+                                       # failure list is how sites stay invisible
                     print('        explained omission at %s:%d' % (s['path'], s['line']))
+        members, mem_err = desc_members()
+    if members is None:
+        print('  NOTE: could not derive ame_rp_desc members (%s) - the derived'
+              ' check is skipped; the hand-written table is unvalidated' % mem_err)
+    else:
+        print('  ame_rp_desc members in include/ame/render.h: %d; classified'
+              ' here: %d' % (len(members), len(set(members) & set(TIER))))
+        unclassified = sorted(set(members) - set(TIER))
+        if unclassified:
+            fails.append('ame_rp_desc member(s) with no tier: '
+                         + ','.join(unclassified))
+            print('  UNCLASSIFIED MEMBER(S): %s' % ', '.join(unclassified))
+            print('        a member nobody names yet is invisible to the counts'
+                  ' above - this is why the list is derived from the header')
+        stale = sorted(set(TIER) - set(members))
+        if stale:
+            fails.append('tier table names field(s) ame_rp_desc does not have: '
+                         + ','.join(stale))
+            print('  STALE TIER ENTRIES (renamed or removed in the header): %s'
+                  % ', '.join(stale))
     unknown = sorted(set(counts) - set(TIER))
     if unknown:
         fails.append('unclassified fields: ' + ','.join(unknown))
