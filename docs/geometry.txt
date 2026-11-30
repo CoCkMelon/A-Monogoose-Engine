@@ -1,0 +1,36 @@
+STATIC WORLD CAPACITY: THE APP'S (caps ruling)
+  AME_GEO_MAX_STATIC (1024) is the DEFAULT, not a limit. The world is not only
+  shapes: the uniform-grid broadphase keeps a per-cell candidate BITSET of
+  AME_GEO_HEAD_N cells x (shapes/64) words, which is 4096 x 16 x 8 = 512 KB in
+  2D at the default. This is the cap that actually hurt - a level with 8000
+  colliders could not have them, and the old answer was "recompile the engine".
+
+      ame_geo_init(n)      size the world (0 = default 1024); clears it
+      ame_geo_capacity()   the size in force
+      ame_geo_shutdown()   release the heap
+
+  Engine-owned state, so this is the #28/#50 shape (an init call), not the
+  caller-allocated shape used for text and particle pools. Everything is
+  allocated at init because a static world is LEVEL DATA.
+
+  THE CELL COUNT DOES NOT FOLLOW n. It stays AME_GEO_GRID_CELLS^DIM at every
+  size: the grid picks a cell from the world extent, so a fixed cell count
+  prunes identically whatever n is. More shapes means more per cell, not a
+  finer grid. That is what keeps the only n-dependent thing the bitset width,
+  and it is why the rebuild was contained.
+
+  TWO PLACES THAT MUST USE THE LIVE WIDTH, both of which compiled fine while
+  being wrong:
+    - the bitset index: cell * words(cap) + word. cell_bits[cell][word] was a
+      2-D array with a COMPILE-TIME row stride; flattened, the old constant
+      still compiles and still returns candidates - for the wrong cells.
+    - the candidate set: cand[] must be sized from the world, not from
+      AME_GEO_WORDS. A fixed stack array overflows silently past 1024 shapes.
+  The broadphase is verified against a brute-force scan in a 4000-shape world
+  (tests/test_geometry.c); the pre-existing #32 case only builds small worlds
+  and cannot see either bug.
+
+  ame_geo_add_*() returns -1 when the world is full - visible, never a silent
+  drop - at every size, and ame_geo_overlap_world() returns the count it wrote,
+  so an app can size its own output buffer instead of trusting
+  AME_GEO_MAX_HITS.

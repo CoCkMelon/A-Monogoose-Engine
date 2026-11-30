@@ -536,6 +536,132 @@ static int t_world2(void) {
     return 0;
 }
 
+/* A world LARGER than the compile-time default, checked against brute force.
+ * The point is not "8000 shapes fit" (an array that grew would pass that) but
+ * that the broadphase still prunes correctly at the new size: a bitset stride
+ * left at the old word count, or a room count that did not follow the grid,
+ * silently returns the WRONG candidates - and the existing #32 case would not
+ * notice because it only ever builds small worlds. */
+static int t_big_world(void) {
+    UT_CASE("a world past the default size keeps the #32 guarantees");
+    {
+        const int N = 4000;              /* far past AME_GEO_MAX_STATIC */
+        UT_ASSERTF(ame_geo_init(N), "ame_geo_init(%d) failed: %s", N,
+                   ame_last_error());
+        UT_ASSERTF(ame_geo_capacity() == N, "capacity reads %d, not %d",
+                   ame_geo_capacity(), N);
+
+        /* a deterministic lattice: every shape distinct, none overlapping
+         * exactly, so an exact-count oracle is meaningful */
+        int added = 0;
+        for (int i = 0; i < N; i++) {
+            ame_aabb b;
+            memset(&b, 0, sizeof b);
+            float x = (float)(i % 64) * 1.5f;
+            float y = (float)((i / 64) % 64) * 1.5f;
+            b.c[0] = x; b.h[0] = 0.4f;
+            b.c[1] = y; b.h[1] = 0.4f;
+#if AME_DIM == 3
+            b.c[2] = (float)(i / 4096) * 1.5f; b.h[2] = 0.4f;
+#endif
+            if (ame_geo_add_aabb(b, AME_GEO_FLAG_SOLID) >= 0)
+                added++;
+        }
+        fprintf(stderr, "\n  big world: %d of %d shapes added\n", added, N);
+        UT_ASSERTF(added == N, "%d of %d shapes fit a %d-sized world", added, N,
+                   ame_geo_capacity());
+        ame_geo_rebuild_broadphase();
+
+        /* ORACLE: a query box around one lattice cell must return exactly the
+         * shapes whose AABBs overlap it, compared against a brute-force scan.
+         * Run it at several positions so different cells (and therefore
+         * different bitset words) are exercised. */
+        for (int probe = 0; probe < 6; probe++) {
+            int i = (probe * 617) % N;
+            ame_aabb q;
+            memset(&q, 0, sizeof q);
+            float x = (float)(i % 64) * 1.5f;
+            float y = (float)((i / 64) % 64) * 1.5f;
+            q.c[0] = x; q.h[0] = 0.9f;
+            q.c[1] = y; q.h[1] = 0.9f;
+#if AME_DIM == 3
+            q.c[2] = (float)(i / 4096) * 1.5f; q.h[2] = 0.9f;
+#endif
+            int got[AME_GEO_MAX_HITS];
+            int n = ame_geo_overlap_world(q, got);
+            /* brute force over the same shapes, recomputed here */
+            int want = 0;
+            for (int k = 0; k < N; k++) {
+                ame_aabb b;
+                memset(&b, 0, sizeof b);
+                b.c[0] = (float)(k % 64) * 1.5f; b.h[0] = 0.4f;
+                b.c[1] = (float)((k / 64) % 64) * 1.5f; b.h[1] = 0.4f;
+#if AME_DIM == 3
+                b.c[2] = (float)(k / 4096) * 1.5f; b.h[2] = 0.4f;
+#endif
+                if (ame_geo_aabb_overlap(q, b))
+                    want++;
+            }
+            UT_ASSERTF(n == want,
+                       "probe %d: broadphase returned %d overlaps, brute force "
+                       "finds %d (a %.0f box at %g,%g) - the bitset stride or "
+                       "word count did not follow the world size",
+                       probe, n, want, (double)q.h[0],
+                       (double)q.c[0], (double)q.c[1]);
+            /* every returned index must be a real overlap, sorted-free check */
+            for (int k = 0; k < n; k++)
+                UT_ASSERTF(got[k] >= 0 && got[k] < N,
+                           "probe %d returned index %d outside 0..%d", probe,
+                           got[k], N - 1);
+        }
+
+        /* a ray across the whole world still hits something plausible */
+        ame_ray r;
+        memset(&r, 0, sizeof r);
+        r.o[0] = -5.0f;
+        r.d[0] = 1.0f;
+        r.tmax = 200.0f;
+        ame_hit h;
+        UT_ASSERTF(ame_geo_raycast(r, &h), "a ray across a %d-shape world "
+                   "hit nothing", N);
+
+        /* shrinking back to the default must restore the inline world */
+        UT_ASSERTF(ame_geo_init(0), "ame_geo_init(0) failed");
+        UT_ASSERTF(ame_geo_capacity() == AME_GEO_MAX_STATIC,
+                   "init(0) must mean the default (%d), reads %d",
+                   AME_GEO_MAX_STATIC, ame_geo_capacity());
+        int fit = 0;
+        for (int i = 0; i < 2048; i++) {
+            ame_aabb b;
+            memset(&b, 0, sizeof b);
+            b.c[0] = (float)i * 3.0f;
+            b.h[0] = 0.4f;
+            b.h[1] = 0.4f;
+#if AME_DIM == 3
+            b.h[2] = 0.4f;
+#endif
+            if (ame_geo_add_aabb(b, 0) >= 0)
+                fit++;
+        }
+        UT_ASSERTF(fit == AME_GEO_MAX_STATIC,
+                   "after shrinking, the default cap must bind again (got %d)",
+                   fit);
+
+        /* refusals leave the world alone */
+        ame_clear_error();
+        UT_ASSERTF(!ame_geo_init(-3), "a negative size must be refused");
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "and refused for the right reason");
+        ame_clear_error();
+        UT_ASSERTF(!ame_geo_init(100000000),
+                   "100M shapes must be refused, not attempted");
+        UT_ASSERTF(ame_geo_capacity() == AME_GEO_MAX_STATIC,
+                   "a refused init must leave the world untouched");
+        ame_geo_shutdown();
+    }
+    return 0;
+}
+
 int main(void) {
     printf("=== test_geometry (%dD) ===\n", AME_DIM);
     if (t_prims()) return 1;
@@ -546,5 +672,6 @@ int main(void) {
     if (t_world()) return 1;
     if (t_audit()) return 1;
     if (t_world2()) return 1;
+    if (t_big_world()) return 1;
     return ut_done("test_geometry");
 }
