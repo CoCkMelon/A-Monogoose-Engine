@@ -52,3 +52,24 @@ HIT BUFFERS: THE RETURN IS THE TOTAL, NOT WHAT FIT
   world, which is level data and never mutated during play. If that malloc
   fails the pass keeps the truncated set and LOGS a warning - a missing
   occluder makes a wall permeable, which is a wrong answer, not a slow one.
+
+CAPACITY IS THE SIZE THE CALLER ASKED FOR, INCLUDING SMALL ONES
+  ame_geo_init(n) sizes the world. n = 0 means the default (AME_GEO_MAX_STATIC);
+  any other accepted n is the capacity in force, and ame_geo_capacity() reports
+  it. A world SMALLER than the default stays on the inline arrays (no
+  allocation) but is still that size - it is not silently promoted to 1024.
+  (It was, until this rule was written down: init(10) kept the inline arrays but
+  reported 1024, so a caller sizing a level DOWN got a world 100x larger than
+  it asked for and the refusal at capacity never fired. The inline array's
+  EXTENT is a storage decision; the capacity is a contract.)
+  A refused init (negative, or past AME_GEO_MAX_STATIC_CAP) leaves the previous
+  world exactly as it was. After ame_geo_shutdown() the capacity reads the
+  documented default.
+
+MESH PROXIES ARE ALL OR NOTHING
+  ame_geo_add_mesh_proxies() either adds every occupied-cell proxy or adds
+  NOTHING and returns 0 with AME_ERR_OUT_OF_MEMORY naming the ame_geo_init()
+  size that would fit. A partial proxy set is collision that silently is not
+  there - you walk through part of the machine - and the old truncated return
+  ("added=37" for a 64-cell mesh) was indistinguishable from a mesh that only
+  occupied 37 cells.

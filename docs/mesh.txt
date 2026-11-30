@@ -1,0 +1,13 @@
+
+GROUP NAMES ARE IDENTIFIERS, NOT LABELS
+  A mesh group name (OBJ `o` / `g`) is what levels strcmp against to find
+  markers, spawn points and collision proxies (ame_mesh_group_find). It is
+  therefore NOT negotiable in length: a name of AME_MESH_NAME_MAX-1 characters
+  or more is REFUSED by the loader with AME_ERR_MESH_FORMAT naming the limit
+  and the line, rather than clipped.
+
+  Why refusal and not truncation: two names that differ only past the limit
+  ("..._player_01" / "..._player_02") become the SAME 63-character string, so
+  the level silently gets the wrong spawn; and a name that never fit cannot be
+  looked up at all. A label can be shortened. An identifier cannot - if it
+  changes, the thing it names is no longer the thing the level asks for.

@@ -665,6 +665,110 @@ static int t_big_world(void) {
     return 0;
 }
 
+/* THE SMALL-REQUEST BUG (regression guard): ame_geo_init(n) for n <= the
+ * default used to keep the inline arrays but report AME_GEO_MAX_STATIC, so
+ * init(10) silently gave a 1024-shape world and ame_geo_capacity() described
+ * a world that was not in force. A caller sizing its world DOWN - to prove an
+ * overflow path, or to keep a level's budget tight - got a world 100x bigger
+ * than it asked for, and the refusal at capacity never fired. */
+static int t_small_world_request(void) {
+    UT_CASE("ame_geo_init(n) honours n even when n is below the default");
+    {
+        const int SMALL = 10;
+        UT_ASSERT(ame_geo_init(SMALL));
+        UT_ASSERTF(ame_geo_capacity() == SMALL,
+                   "init(%d) must be the capacity in force, got %d", SMALL,
+                   ame_geo_capacity());
+
+        /* add exactly SMALL shapes, then the next one must be refused */
+        for (int i = 0; i < SMALL; i++)
+            UT_ASSERT(ame_geo_add_aabb(box_at((float)i, 0, 0, 0.4f),
+                                       AME_GEO_FLAG_SOLID) == i);
+        UT_ASSERTF(ame_geo_add_aabb(box_at(99, 0, 0, 0.4f),
+                                    AME_GEO_FLAG_SOLID) == -1,
+                   "the %dth shape must be refused, not stored", SMALL + 1);
+        ame_geo_rebuild_broadphase();
+        {
+            int hits[AME_GEO_MAX_HITS];
+            ame_aabb all = box_at(0, 0, 0, 1e4f);
+            UT_ASSERT(ame_geo_overlap_world(all, hits, AME_GEO_MAX_HITS)
+                      == SMALL);
+        }
+
+        /* n == default is explicit, and 0 means the default */
+        UT_ASSERT(ame_geo_init(AME_GEO_MAX_STATIC));
+        UT_ASSERT(ame_geo_capacity() == AME_GEO_MAX_STATIC);
+        UT_ASSERT(ame_geo_init(0));
+        UT_ASSERT(ame_geo_capacity() == AME_GEO_MAX_STATIC);
+
+        /* a refused init leaves the size alone */
+        UT_ASSERT(ame_geo_init(SMALL));
+        UT_ASSERT(!ame_geo_init(-1));
+        UT_ASSERT(ame_geo_capacity() == SMALL);
+        ame_geo_shutdown();
+        /* after shutdown: the documented default, not 0 */
+        UT_ASSERT(ame_geo_capacity() == AME_GEO_MAX_STATIC);
+    }
+    return 0;
+}
+
+/* a mesh proxy set that does not fit must be REFUSED, leaving the world
+ * exactly as it was. The old loop stopped at capacity and returned the smaller
+ * count, so "added=37" for a 64-cell mesh looked like a mesh that occupied 37
+ * cells - and the missing proxies are collision you walk straight through. */
+static int t_mesh_proxy_refusal(void) {
+    UT_CASE("mesh proxies: too big for the world is refused, not truncated");
+    {
+        /* 4x4 cells in 2D, each occupied by one distinct vertex spread over a
+         * box, so the proxy count is deterministic */
+        enum { SIDE = 4, CELLS = SIDE * SIDE };
+        float v[CELLS * AME_DIM];
+        for (int k = 0; k < CELLS; k++) {
+            for (int i = 0; i < AME_DIM; i++)
+                v[k * AME_DIM + i] = (float)((k + 1) * 10 + i) * 0.5f;
+        }
+
+        /* (a) MEASURE the proxy count in a world with room to spare. The
+         * exact number depends on how the grid buckets the vertices, which is
+         * not what this test is about - the contract is below. */
+        UT_ASSERT(ame_geo_init(4096));
+        int need = ame_geo_add_mesh_proxies(v, CELLS, AME_DIM * sizeof(float),
+                                            SIDE);
+        UT_ASSERTF(need > 1, "the fixture must occupy more than one cell "
+                             "(got %d)", need);
+
+        /* (b) a world with room for all but one refuses the WHOLE set and
+         * adds nothing - no partial proxy field */
+        UT_ASSERT(ame_geo_init(need - 1)); /* also clears it */
+        int added = ame_geo_add_mesh_proxies(v, CELLS, AME_DIM * sizeof(float),
+                                             SIDE);
+        UT_ASSERTF(added == 0,
+                   "a mesh that does not fit must add NOTHING, added %d",
+                   added);
+        /* nothing was added: a follow-up query sees an empty world */
+        {
+            int hits[AME_GEO_MAX_HITS];
+            ame_aabb all = box_at(0, 0, 0, 1e4f);
+            ame_geo_rebuild_broadphase();
+            UT_ASSERT(ame_geo_overlap_world(all, hits, AME_GEO_MAX_HITS) == 0);
+        }
+        UT_ASSERT(ame_last_error_code() == AME_ERR_OUT_OF_MEMORY);
+        /* the diagnostic must say how much room to make */
+        UT_ASSERT(strstr(ame_last_error_detail(), "ame_geo_init") != NULL);
+
+        /* (c) the same mesh STILL fits once the world is big enough - the
+         * refusal left no half-state behind, and the count is identical */
+        UT_ASSERT(ame_geo_init(need));
+        UT_ASSERT(ame_geo_add_mesh_proxies(v, CELLS, AME_DIM * sizeof(float),
+                                           SIDE) == need);
+        /* and EXACTLY at the limit, a second identical mesh cannot fit */
+        UT_ASSERT(ame_geo_add_mesh_proxies(v, CELLS, AME_DIM * sizeof(float),
+                                           SIDE) == 0);
+        ame_geo_shutdown();
+    }
+    return 0;
+}
+
 /* the hit buffer belongs to the CALLER: the return is the TOTAL found, not
  * the number stored. The old signature was int out[AME_GEO_MAX_HITS] and
  * returned min(total, 64) - so a buffer that was too small looked exactly like
@@ -758,6 +862,8 @@ int main(void) {
     if (t_audit()) return 1;
     if (t_world2()) return 1;
     if (t_big_world()) return 1;
+    if (t_small_world_request()) return 1;
+    if (t_mesh_proxy_refusal()) return 1;
     if (t_hit_buffer()) return 1;
     return ut_done("test_geometry");
 }

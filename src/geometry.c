@@ -495,8 +495,17 @@ static ame_gshape *geo_shapes(void) {
 static uint64_t *geo_bits(void) {
     return W.tag == W_TAG && W.heap_bits ? W.heap_bits : &W.cell_bits[0][0];
 }
+/* The capacity in force. `W.cap` is authoritative for ANY explicit
+ * ame_geo_init(n) - including n <= AME_GEO_MAX_STATIC, which stays on the
+ * inline arrays but is still a size the caller asked for. It used to answer
+ * AME_GEO_MAX_STATIC for every small request, so init(10) silently gave 1024
+ * and ame_geo_capacity() disagreed with the world that was actually in force.
+ * W.tag == 0 (nothing initialised yet, or after shutdown) is the only case
+ * that means "the inline default". */
 static int geo_cap(void) {
-    return W.tag == W_TAG && W.cap > 0 ? W.cap : AME_GEO_MAX_STATIC;
+    if (W.tag == W_TAG && W.cap > 0)
+        return W.cap;
+    return AME_GEO_MAX_STATIC; /* never initialised: the documented default */
 }
 /* bytes of the bitset for a given size: cells x words x 8 */
 static size_t geo_bits_bytes(int n) {
@@ -559,8 +568,12 @@ bool ame_geo_init(int max_static) {
     }
     W.heap_shapes = sh;
     W.heap_bits = bits;
-    W.cap = sh ? want : 0;
-    W.tag = sh ? W_TAG : 0;
+    /* `want` for EVERY accepted size: a world of 10 shapes is still the size
+     * the caller asked for, not the 1024 default that happens to be the
+     * inline array's extent. tag is set even when nothing was allocated -
+     * it means "init ran", which is what makes cap authoritative. */
+    W.cap = want;
+    W.tag = W_TAG;
     ame_geo_reset();          /* clears count, bounds and the live bitset */
     return true;
 }
@@ -691,8 +704,28 @@ int ame_geo_add_mesh_proxies(const float *verts, int vert_count,
             }
         }
     }
+    /* The loop used to stop at `W.count < geo_cap()` and just return the
+     * smaller count, so a world too small for the mesh produced "added=37"
+     * for a 64-cell mesh - indistinguishable from a mesh that only occupied
+     * 37 cells. A partial collision proxy is geometry that silently is not
+     * there: you walk through part of the machine. The handler cannot widen
+     * the world (it is level data sized by the CALLER via ame_geo_init), so
+     * refuse LOUDLY and clean up the proxies this call already added, leaving
+     * the world exactly as it was. */
+    int needed = 0;
+    for (int cell = 0; cell < total; cell++)
+        if (cell_used[cell])
+            needed++;
+    if (W.count + needed > geo_cap()) {
+        ame_set_errorf(AME_ERR_OUT_OF_MEMORY,
+                       "ame_geo: mesh needs %d proxies but the world holds "
+                       "%d more of %d - call ame_geo_init(%d) at level load",
+                       needed, geo_cap() - W.count, geo_cap(),
+                       W.count + needed);
+        return 0;
+    }
     int added = 0;
-    for (int cell = 0; cell < total && W.count < geo_cap(); cell++) {
+    for (int cell = 0; cell < total; cell++) {
         if (!cell_used[cell])
             continue;
         ame_aabb b;
