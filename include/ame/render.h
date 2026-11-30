@@ -290,11 +290,12 @@ typedef struct {
  * the same decision - a per-frame entry AND a per-pass field - with a
  * precedence rule nothing else in this renderer has.
  *
- * SETTINGS ARE FRAME-INDEPENDENT. rp_begin_frame resets them to the
- * descriptor's values, so a frame is reproducible from its own code (the same
- * rule as pass selection and the lit/normal stamps, docs/state-audit.txt #1).
- * An app that wants a different clear every frame calls it every frame; an app
- * that wants one calls it once per frame or not at all.
+ * LIFETIME: rp_frame_clear is ONE FRAME ONLY — rp_begin_frame resets the clear
+ * colour to the descriptor's value after using it, so a frame never inherits a
+ * stale clear colour (docs/state-audit.txt #1). By contrast,
+ * rp_frame_clear_mode, rp_frame_depth_clear and rp_frame_depth are session
+ * state like rp_set_camera, because resetting the clear mode every frame would
+ * make "never clear" impossible to express (see docs/render.txt).
  *
  * Everything here is applied to the FRAME, not to a pass: a pass's own
  * .blend/.depth/.clear field still wins inside that pass, unchanged.
@@ -314,14 +315,15 @@ void rp_frame_clear(const float rgba[4]);
  * always cleared colour+depth). Turning it off is what makes "accumulate
  * across frames" expressible - a paint surface, a tracer, a decal layer that
  * survives frames - which previously needed the app to keep its own target and
- * never call rp_begin_frame's clear. The colour clear is separate: rp_clear
- * below. */
+ * never call rp_begin_frame's clear. The clear mode as a whole is set by
+ * rp_frame_clear_mode below (and the clear colour by rp_frame_clear above). */
 void rp_frame_depth_clear(bool on);
 
-/* Which buffers the FRAME clears at rp_begin_frame. Default COLOR|DEPTH, i.e.
- * unchanged behaviour. Provided as one call for the "clear nothing, I am
- * accumulating" and "clear colour only, keep the depth I just built" cases;
- * AME_RP_CLEAR_NONE clears neither. */
+/* Which buffers the FRAME clears at rp_begin_frame. Default AME_RP_CLEAR_ALL
+ * (colour + depth), i.e. unchanged behaviour. Accepts AME_RP_CLEAR_NONE,
+ * AME_RP_CLEAR_COLOR, AME_RP_CLEAR_DEPTH, or AME_RP_CLEAR_ALL; refuses
+ * AME_RP_CLEAR_INHERIT with AME_ERR_INVALID_ARGUMENT because the frame has no
+ * outer state to inherit from. */
 void rp_frame_clear_mode(int clear);
 
 /* The frame's depth test (on/off) - what ame_rp_desc.depth_test chose at init.
