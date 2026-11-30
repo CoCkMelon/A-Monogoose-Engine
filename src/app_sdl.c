@@ -574,6 +574,13 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event) {
             present_frame(); /* damage/restore: fresh frame NOW */
         return SDL_APP_CONTINUE;
     }
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+    case SDL_EVENT_WINDOW_MINIMIZED:
+    case SDL_EVENT_WINDOW_HIDDEN:
+        /* Alt-Tab / minimize / hide drops key-up / button-up events from the
+         * OS, so clear all down state instead of leaving stuck movement (#29). */
+        in_clear_down();
+        return SDL_APP_CONTINUE;
     default:
         break;
     }

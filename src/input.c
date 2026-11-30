@@ -7,6 +7,47 @@
 #define IN_CLICK_CAP 32u
 #define IN_CLICK_MASK (IN_CLICK_CAP - 1u)
 
+/* Bit packing inside each key/button/gamepad atomic byte (issue #29):
+ * backends set IN_BIT_DOWN and latch IN_BIT_PRESSED / IN_BIT_RELEASED on
+ * transitions; in_begin_step() atomically consumes the edge bits while leaving
+ * IN_BIT_DOWN intact, so sub-step taps (down + up between two steps) still
+ * deliver both pressed and released edges. */
+enum {
+    IN_BIT_DOWN     = 1u << 0,
+    IN_BIT_PRESSED  = 1u << 1,
+    IN_BIT_RELEASED = 1u << 2,
+};
+
+static inline void in_atomic_edge(_Atomic uint8_t *slot, bool down) {
+    uint8_t cur = atomic_load_explicit(slot, memory_order_relaxed);
+    for (;;) {
+        uint8_t next;
+        if (down)
+            next = (uint8_t)(cur | IN_BIT_DOWN
+                             | (!(cur & IN_BIT_DOWN) ? IN_BIT_PRESSED : 0u));
+        else
+            next = (uint8_t)((cur & (uint8_t)~IN_BIT_DOWN)
+                             | ((cur & IN_BIT_DOWN) ? IN_BIT_RELEASED : 0u));
+        if (atomic_compare_exchange_weak_explicit(
+                slot, &cur, next,
+                memory_order_acq_rel, memory_order_relaxed))
+            break;
+    }
+}
+
+static inline uint8_t in_consume_atomic(_Atomic uint8_t *slot) {
+    uint8_t cur = atomic_load_explicit(slot, memory_order_acquire);
+    if ((cur & (IN_BIT_PRESSED | IN_BIT_RELEASED)) == 0)
+        return cur;
+    for (;;) {
+        uint8_t next = (uint8_t)(cur & IN_BIT_DOWN);
+        if (atomic_compare_exchange_weak_explicit(
+                slot, &cur, next,
+                memory_order_acq_rel, memory_order_acquire))
+            return cur;
+    }
+}
+
 /* One device-registry row, published through the project's existing seqlock
  * (AME_SNAP_DEFINE / AME_SNAP_FENCE in ame/ame.h, the same idiom
  * tests/test_snap.c exercises).
@@ -132,9 +173,9 @@ void in_reset(void) {
 
 void in_clear_down(void) {
     for (int i = 0; i < AME_KEYS_MAX; i++)
-        atomic_store_explicit(&S.key_down[i], 0, memory_order_relaxed);
+        atomic_store_explicit(&S.key_down[i], 0, memory_order_release);
     for (int i = 0; i < AME_BUTTON_MAX; i++)
-        atomic_store_explicit(&S.btn_down[i], 0, memory_order_relaxed);
+        atomic_store_explicit(&S.btn_down[i], 0, memory_order_release);
     atomic_store_explicit(&S.click_tail,
                           atomic_load_explicit(&S.click_head,
                                                memory_order_acquire),
@@ -144,10 +185,10 @@ void in_clear_down(void) {
      * ghosts (bug found in the 2026-11-14 hunt) */
     for (int g = 0; g < AME_GAMEPAD_MAX; g++)
         for (int b = 0; b < AME_GP_BTN_COUNT; b++)
-            atomic_store_explicit(&S.gp_btn[g][b], 0, memory_order_relaxed);
+            atomic_store_explicit(&S.gp_btn[g][b], 0, memory_order_release);
     for (int i = 0; i < AME_TOUCH_MAX; i++) {
-        atomic_store_explicit(&S.t_down[i], 0, memory_order_relaxed);
-        atomic_store_explicit(&S.t_id[i], -1, memory_order_relaxed);
+        atomic_store_explicit(&S.t_down[i], 0, memory_order_release);
+        atomic_store_explicit(&S.t_id[i], -1, memory_order_release);
     }
     atomic_store_explicit(&S.tap_tail,
                           atomic_load_explicit(&S.tap_head,
@@ -179,7 +220,8 @@ bool in_bind_key(int action, int key) {
     for (int i = 0; i < S.bound_count; i++)
         if (S.bound_keys[i] == key)
             return true;
-    uint8_t live = atomic_load_explicit(&S.key_down[key], memory_order_acquire);
+    uint8_t live = atomic_load_explicit(&S.key_down[key], memory_order_acquire)
+                 & IN_BIT_DOWN;
     S.keys[key] = live;
     S.prev_keys[key] = live;
     S.bound_keys[S.bound_count++] = key;
@@ -207,7 +249,8 @@ bool in_bind_button(int action, int button) {
     S.bind_total[action]++;
     /* Match in_bind_key: rebinding a held button must not invent a
      * pressed edge on the next fixed step. */
-    uint8_t live = atomic_load_explicit(&S.btn_down[button], memory_order_acquire);
+    uint8_t live = atomic_load_explicit(&S.btn_down[button],
+                                        memory_order_acquire) & IN_BIT_DOWN;
     S.btns[button] = live;
     S.prev_btn[button] = live;
     return true;
@@ -216,7 +259,7 @@ bool in_bind_button(int action, int button) {
 void in_on_key(int key, bool down) {
     if (key < 0 || key >= AME_KEYS_MAX)
         return;
-    atomic_store_explicit(&S.key_down[key], down ? 1 : 0, memory_order_release);
+    in_atomic_edge(&S.key_down[key], down);
 }
 
 void in_on_mouse_move(float x, float y) {
@@ -248,7 +291,7 @@ void in_on_mouse_button_at(int button, bool down, float x, float y) {
     /* SDL's button event carries the most accurate point; publish it even
      * when no motion event preceded the click. */
     in_on_mouse_move(x, y);
-    atomic_store_explicit(&S.btn_down[button], down ? 1 : 0, memory_order_release);
+    in_atomic_edge(&S.btn_down[button], down);
     if (down && button == AME_BTN_LEFT)
         queue_click(x, y);
 }
@@ -284,7 +327,8 @@ bool in_click_consumed(float *x, float *y) {
 bool in_key_down_raw(int key) {
     if (key < 0 || key >= AME_KEYS_MAX)
         return false;
-    return atomic_load_explicit(&S.key_down[key], memory_order_acquire) != 0;
+    return (atomic_load_explicit(&S.key_down[key], memory_order_acquire)
+            & IN_BIT_DOWN) != 0;
 }
 
 void in_mouse_pos(float *x, float *y) {
@@ -297,18 +341,19 @@ void in_mouse_pos(float *x, float *y) {
 bool in_mouse_button_raw(int button) {
     if (button < 0 || button >= AME_BUTTON_MAX)
         return false;
-    return atomic_load_explicit(&S.btn_down[button], memory_order_acquire) != 0;
+    return (atomic_load_explicit(&S.btn_down[button], memory_order_acquire)
+            & IN_BIT_DOWN) != 0;
 }
 
 void in_begin_step(void) {
     for (int i = 0; i < S.bound_count; i++) {
         int k = S.bound_keys[i];
         S.prev_keys[k] = S.keys[k];
-        S.keys[k] = atomic_load_explicit(&S.key_down[k], memory_order_acquire);
+        S.keys[k] = in_consume_atomic(&S.key_down[k]);
     }
     memcpy(S.prev_btn, S.btns, sizeof S.btns);
     for (int i = 0; i < AME_BUTTON_MAX; i++)
-        S.btns[i] = atomic_load_explicit(&S.btn_down[i], memory_order_acquire);
+        S.btns[i] = in_consume_atomic(&S.btn_down[i]);
     int32_t w = atomic_load_explicit(&S.wheel_accum, memory_order_acquire);
     S.wheel_step = (float)(w - S.last_wheel_read) / 16.0f;
     S.last_wheel_read = w;
@@ -317,8 +362,7 @@ void in_begin_step(void) {
         memcpy(S.gp_btn_prev[g], S.gp_btn_s[g], sizeof S.gp_btn_s[g]);
         memcpy(S.gp_axis_prev[g], S.gp_axis_s[g], sizeof S.gp_axis_s[g]);
         for (int b = 0; b < AME_GP_BTN_COUNT; b++)
-            S.gp_btn_s[g][b] =
-                atomic_load_explicit(&S.gp_btn[g][b], memory_order_acquire);
+            S.gp_btn_s[g][b] = in_consume_atomic(&S.gp_btn[g][b]);
         for (int a = 0; a < AME_GP_AXIS_COUNT; a++)
             S.gp_axis_s[g][a] = (float)atomic_load_explicit(&S.gp_axis[g][a],
                                     memory_order_acquire) / 1024.0f;
@@ -330,7 +374,7 @@ static bool any_key_down(int action, const uint8_t *table) {
         return false;
     for (int i = 0; i < S.key_bind_count[action]; i++) {
         int k = S.key_binds[action][i];
-        if (table[k])
+        if (table[k] & IN_BIT_DOWN)
             return true;
     }
     return false;
@@ -341,7 +385,7 @@ static bool any_button_down(int action, const uint8_t *table) {
         return false;
     for (int i = 0; i < S.button_bind_count[action]; i++) {
         int b = S.button_binds[action][i];
-        if (table[b])
+        if (table[b] & IN_BIT_DOWN)
             return true;
     }
     return false;
@@ -351,14 +395,23 @@ static bool any_transition(int action, const uint8_t *now,
                            const uint8_t *prev, bool wanted) {
     if (action < 0 || action >= AME_ACTION_MAX)
         return false;
+    uint8_t edge_bit = wanted ? IN_BIT_PRESSED : IN_BIT_RELEASED;
     for (int i = 0; i < S.key_bind_count[action]; i++) {
         int k = S.key_binds[action][i];
-        if (now[k] == wanted && prev[k] != wanted)
+        if (now[k] & edge_bit)
+            return true;
+        bool n = (now[k] & IN_BIT_DOWN) != 0;
+        bool p = (prev[k] & IN_BIT_DOWN) != 0;
+        if (n == wanted && p != wanted)
             return true;
     }
     for (int i = 0; i < S.button_bind_count[action]; i++) {
         int b = S.button_binds[action][i];
-        if (now[b] == wanted && prev[b] != wanted)
+        if (now[b] & edge_bit)
+            return true;
+        bool n = (now[b] & IN_BIT_DOWN) != 0;
+        bool p = (prev[b] & IN_BIT_DOWN) != 0;
+        if (n == wanted && p != wanted)
             return true;
     }
     return false;
@@ -383,7 +436,7 @@ static bool any_gp_down(int action) {
         return false;
     for (int i = 0; i < S.gp_bind_count[action]; i++)
         if (S.gp_btn_s[S.gp_binds[action][i].slot]
-                      [S.gp_binds[action][i].btn])
+                      [S.gp_binds[action][i].btn] & IN_BIT_DOWN)
             return true;
     return gp_axis_held(action, S.gp_axis_s);
 }
@@ -391,10 +444,13 @@ static bool any_gp_down(int action) {
 static bool any_gp_transition(int action, bool wanted) {
     if (action < 0 || action >= AME_ACTION_MAX)
         return false;
+    uint8_t edge_bit = wanted ? IN_BIT_PRESSED : IN_BIT_RELEASED;
     for (int i = 0; i < S.gp_bind_count[action]; i++) {
         int g = S.gp_binds[action][i].slot, b = S.gp_binds[action][i].btn;
-        if ((S.gp_btn_s[g][b] != 0) == wanted
-            && (S.gp_btn_prev[g][b] != 0) != wanted)
+        if (S.gp_btn_s[g][b] & edge_bit)
+            return true;
+        if (((S.gp_btn_s[g][b] & IN_BIT_DOWN) != 0) == wanted
+            && ((S.gp_btn_prev[g][b] & IN_BIT_DOWN) != 0) != wanted)
             return true;
     }
     bool now = gp_axis_held(action, S.gp_axis_s);
@@ -407,7 +463,8 @@ bool in_held(int action) {
         || any_gp_down(action);
 }
 bool in_btn_held(int button) {
-    return button >= 0 && button < AME_BUTTON_MAX && S.btns[button] != 0;
+    return button >= 0 && button < AME_BUTTON_MAX
+        && (S.btns[button] & IN_BIT_DOWN) != 0;
 }
 bool in_pressed(int action) {
     return any_transition(action, S.keys, S.prev_keys, true)
@@ -634,8 +691,7 @@ bool in_tap_consumed(float *x, float *y) {
 void in_on_gamepad_button(int slot, int btn, bool down) {
     if (slot < 0 || slot >= AME_GAMEPAD_MAX || btn < 0 || btn >= AME_GP_BTN_COUNT)
         return;
-    atomic_store_explicit(&S.gp_btn[slot][btn], down ? 1 : 0,
-                          memory_order_release);
+    in_atomic_edge(&S.gp_btn[slot][btn], down);
 }
 
 void in_on_gamepad_axis(int slot, int axis, float value) {
@@ -649,7 +705,7 @@ void in_on_gamepad_axis(int slot, int axis, float value) {
 bool in_gamepad_button(int slot, int btn) {
     if (slot < 0 || slot >= AME_GAMEPAD_MAX || btn < 0 || btn >= AME_GP_BTN_COUNT)
         return false;
-    return S.gp_btn_s[slot][btn] != 0;
+    return (S.gp_btn_s[slot][btn] & IN_BIT_DOWN) != 0;
 }
 
 float in_gamepad_axis(int slot, int axis) {
@@ -687,7 +743,7 @@ bool in_bind_gamepad(int action, int slot, int btn) {
     S.bind_total[action]++;
     /* no invented pressed edge on the next step (matches in_bind_button) */
     uint8_t live = atomic_load_explicit(&S.gp_btn[slot][btn],
-                                        memory_order_acquire);
+                                        memory_order_acquire) & IN_BIT_DOWN;
     S.gp_btn_s[slot][btn] = live;
     S.gp_btn_prev[slot][btn] = live;
     return true;
