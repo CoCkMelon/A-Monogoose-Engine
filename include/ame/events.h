@@ -70,7 +70,12 @@ bool events_init_cap(int n);
 void events_clear(void);
 
 /* subscribe handler for a kind (fixed table; up to AME_EV_MAX_SUBS per kind).
- * returns true when registered, false when the table for that kind is full. */
+ *
+ * Returns true when registered, false when refused. EVERY refusal sets a
+ * diagnostic naming the reason - a bad kind, a null handler, or the per-kind
+ * table being full. Check ame_last_error_detail() rather than guessing: a
+ * handler that did not register never fires, which downstream reads as "the
+ * feature does not work", so a silent false is the expensive outcome here. */
 bool events_subscribe(ame_ev_kind kind, ame_ev_fn fn, void *user);
 
 /* push an event (logic thread only). Bounded ring, drop-oldest on overflow;
