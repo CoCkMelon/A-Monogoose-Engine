@@ -42,8 +42,17 @@ typedef struct {
     int       channels;
     au_voice  v[AME_AUDIO_VOICES];
     float     master;
-    /* SPSC command ring: producer = logic, consumer = audio */
+    /* SPSC command ring: producer = logic, consumer = audio.
+     * Inline default + an optional grown ring, exactly like the event queue -
+     * but the length is fixed for the LIFETIME of the ring (see audio.h): the
+     * callback indexes with `head % cap` while the logic thread indexes with
+     * `tail % cap`, so a length that changed under them would send the two
+     * ends to different slots for the same index. init picks it; shutdown
+     * frees it; nothing else touches it. */
     ame_aucmd ring[AME_AUDIO_CMD_CAP];
+    ame_aucmd *ring_heap;   /* non-NULL only after audio_init_cap grew it */
+    uint32_t   cmd_cap;     /* length in force; 0 == the inline ring */
+    uint32_t   ring_tag;    /* AU_RING_TAG when ring_heap is live */
     _Atomic uint32_t head; /* consumer increments */
     _Atomic uint32_t tail; /* producer increments */
     uint32_t dropped;
@@ -59,6 +68,25 @@ typedef struct {
 
 static au_state S;
 
+/* Written by audio_init_cap and nowhere else. */
+#define AU_RING_TAG 0x41555251u   /* "AURQ" */
+/* 4M commands is 224 MB of ame_aucmd (56 B each, measured): refused rather
+ * than attempted. A command
+ * ring is a FRAME of intent, not a soundtrack - if it is deeper than the frames
+ * between two callbacks can carry, the burst is unbounded and the failure has
+ * already happened. */
+#define AU_RING_MAX 4194304
+
+/* the ring in force. EVERY index below goes through these two, so "inline or
+ * heap" is answered in exactly one place. */
+static ame_aucmd *au_ring(void) {
+    return S.ring_tag == AU_RING_TAG && S.ring_heap ? S.ring_heap : S.ring;
+}
+static uint32_t au_cap(void) {
+    return S.ring_tag == AU_RING_TAG && S.ring_heap && S.cmd_cap
+               ? S.cmd_cap : (uint32_t)AME_AUDIO_CMD_CAP;
+}
+
 /* deterministic noise */
 static inline uint32_t au_noise(uint32_t *st) {
     uint32_t x = *st ? *st : 0x1234567u;
@@ -67,17 +95,64 @@ static inline uint32_t au_noise(uint32_t *st) {
     return x;
 }
 
+int audio_cmd_capacity(void) { return (int)au_cap(); }
+
 void audio_init(int sample_rate, int channels) {
+    (void)audio_init_cap(sample_rate, channels, 0);
+}
+
+bool audio_init_cap(int sample_rate, int channels, int n) {
+    if (n < 0) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "audio_init_cap: %d commands is negative", n);
+        return false;
+    }
+    uint32_t want = n == 0 ? (uint32_t)AME_AUDIO_CMD_CAP : (uint32_t)n;
+    if (want > AU_RING_MAX) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "audio_init_cap: %u commands is %zu bytes, past the %d "
+                       "limit", want, (size_t)want * sizeof(ame_aucmd),
+                       AU_RING_MAX);
+        return false;
+    }
+    /* THE DEVICE MUST BE OFF BEFORE THE RING CHANGES OR IS FREED: an attached
+     * callback may be inside au_pop(), holding the old ring. Detaching first is
+     * the only ordering that cannot free memory a live callback is reading. */
+    bool was_attached = S.attached;
+    audio_detach_sdl();
+
+    ame_aucmd *fresh = NULL;
+    if (want > AME_AUDIO_CMD_CAP) {
+        fresh = malloc((size_t)want * sizeof *fresh);
+        if (!fresh) {
+            ame_set_errorf(AME_ERR_OUT_OF_MEMORY,
+                           "audio_init_cap: no memory for %u commands", want);
+            if (was_attached)
+                audio_attach_sdl();
+            return false;
+        }
+    }
+    if (S.ring_tag == AU_RING_TAG)
+        free(S.ring_heap);   /* safe: detached above */
+
     memset(&S, 0, sizeof S);
     S.rate = sample_rate > 0 ? sample_rate : 48000;
     S.channels = channels == 2 ? 2 : 1;
     S.master = 1.0f;
+    S.ring_heap = fresh;
+    S.cmd_cap = fresh ? want : 0;
+    S.ring_tag = fresh ? AU_RING_TAG : 0;
     atomic_init(&S.head, 0);
     atomic_init(&S.tail, 0);
+    if (was_attached)
+        audio_attach_sdl();
+    return true;
 }
 
 void audio_shutdown(void) {
-    audio_detach_sdl();
+    audio_detach_sdl();       /* no callback may be reading the ring ... */
+    if (S.ring_tag == AU_RING_TAG)
+        free(S.ring_heap);    /* ... before it goes away */
     memset(&S, 0, sizeof S);
 }
 
@@ -136,11 +211,12 @@ void audio_detach_sdl(void) {
 static bool au_push(ame_aucmd c) {
     uint32_t t = atomic_load_explicit(&S.tail, memory_order_relaxed);
     uint32_t h = atomic_load_explicit(&S.head, memory_order_acquire);
-    if (t - h >= AME_AUDIO_CMD_CAP) {
+    uint32_t cap = au_cap();
+    if (t - h >= cap) {
         S.dropped++;
         return false;
     }
-    S.ring[t % AME_AUDIO_CMD_CAP] = c;
+    au_ring()[t % cap] = c;
     atomic_store_explicit(&S.tail, t + 1, memory_order_release);
     return true;
 }
@@ -150,7 +226,7 @@ static bool au_pop(ame_aucmd *c) {
     uint32_t t = atomic_load_explicit(&S.tail, memory_order_acquire);
     if (h == t)
         return false;
-    *c = S.ring[h % AME_AUDIO_CMD_CAP];
+    *c = au_ring()[h % au_cap()];
     atomic_store_explicit(&S.head, h + 1, memory_order_release);
     return true;
 }

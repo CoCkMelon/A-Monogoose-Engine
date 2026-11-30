@@ -4,6 +4,8 @@
 #include "utest.h"
 #include <ame/ame.h>
 #include <ame/audio.h>
+#include <math.h>
+#include <string.h>
 
 #define RATE 48000
 #define FRAMES 24000 /* 0.5 s */
@@ -43,6 +45,98 @@ static uint32_t render_schedule_hash(void) {
 
 int main(void) {
     printf("=== test_audio ===\n");
+
+    /* --- the command ring length is the APP's ------------------------ */
+    UT_CASE("audio_init_cap sizes the command ring, and 0 restores 128");
+    {
+        /* Same ruling as the text and event caps: a fixed array in a public
+         * header is not a policy, it is a recompile. Exact arithmetic, because
+         * "roughly the right number of drops" passes on a ring that loses one
+         * extra command every drain.
+         *
+         * The SPSC ring is length-fixed for its lifetime (see audio.h): the
+         * producer indexes tail % cap while the callback indexes head % cap,
+         * so a length that changed under them is silent corruption. These
+         * cases only change it through audio_init_cap, which detaches the
+         * device first - the one legal way. */
+        const int BIG = 4096;
+        UT_ASSERTF(audio_init_cap(RATE, 2, BIG),
+                   "audio_init_cap(%d) failed: %s", BIG, ame_last_error());
+        UT_ASSERTF(audio_cmd_capacity() == BIG, "capacity reads %d, not %d",
+                   audio_cmd_capacity(), BIG);
+
+        ame_synth_cfg c = { 0 };
+        c.wave = AME_WAVE_SINE; c.freq = 440; c.gain = 0.2f;
+        c.attack = 0.001f; c.hold = 10.0f; c.release = 0.01f;
+        int burst = AME_AUDIO_CMD_CAP * 2;   /* 256 single-command pushes */
+        int id = audio_new_synth(&c);        /* 1 command */
+        UT_ASSERTF(id >= 0, "no voice for the burst");
+        for (int i = 0; i < burst; i++)
+            audio_play(id);
+        fprintf(stderr, "\n  ring %5d: %d PLAYs -> dropped %u\n", BIG, burst,
+                audio_dropped_cmds());
+        UT_ASSERTF(audio_dropped_cmds() == 0u,
+                   "%u of %d commands were dropped into a %d ring: the ring "
+                   "grew and the producer still checked the old constant",
+                   audio_dropped_cmds(), burst, BIG);
+
+        /* the measured consequence: a voice whose PLAY was dropped is SILENT */
+        static float buf[4096 * 2];
+        float energy = 0;
+        for (int i = 0; i < 4; i++) {
+            memset(buf, 0, sizeof buf);
+            audio_render(buf, 1024);
+            for (int k = 0; k < 1024 * 2; k++) energy += fabsf(buf[k]);
+        }
+        UT_ASSERTF(energy > 0.0f,
+                   "the voice is silent after its %d PLAYs were applied "
+                   "(energy %f): the consumer did not read the grown ring",
+                   burst, energy);
+
+        /* the same burst at the default ring drops exactly the excess */
+        UT_ASSERT(audio_init_cap(RATE, 2, 0));
+        UT_ASSERTF(audio_cmd_capacity() == AME_AUDIO_CMD_CAP,
+                   "cap 0 must mean the default 128");
+        id = audio_new_synth(&c);
+        UT_ASSERTF(id >= 0, "no voice for the burst (default ring)");
+        for (int i = 0; i < burst; i++)
+            audio_play(id);
+        UT_ASSERTF(audio_dropped_cmds()
+                       == (uint32_t)(burst - AME_AUDIO_CMD_CAP) + 1u,
+                   "the default ring must drop exactly %d (dropped %u)",
+                   burst - AME_AUDIO_CMD_CAP + 1, audio_dropped_cmds());
+        memset(buf, 0, sizeof buf);
+        audio_render(buf, 256);
+
+        /* wraparound at a NON-default, non-power-of-two length: head and tail
+         * cross the modulo boundary repeatedly. A consumer using a different
+         * length than the producer corrupts here and nowhere else. */
+        UT_ASSERT(audio_init_cap(RATE, 2, 3000));
+        for (int round = 0; round < 9; round++) {
+            for (int i = 0; i < 200; i++)
+                audio_play(id);
+            memset(buf, 0, sizeof buf);
+            audio_render(buf, 256);
+        }
+        UT_ASSERTF(audio_dropped_cmds() == 0u,
+                   "wraparound at a non-default length dropped %u commands",
+                   audio_dropped_cmds());
+
+        /* refusals leave the ring alone: the app keeps running on the size it
+         * already had rather than failing to start */
+        ame_clear_error();
+        UT_ASSERTF(!audio_init_cap(RATE, 2, -3),
+                   "a negative ring must be refused");
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "and refused for the right reason");
+        ame_clear_error();
+        UT_ASSERTF(!audio_init_cap(RATE, 2, 100000000),
+                   "a 100M-command ring (10 GB) must be refused, not attempted");
+        UT_ASSERTF(audio_cmd_capacity() == 3000,
+                   "a refused init must leave the ring alone (reads %d)",
+                   audio_cmd_capacity());
+        audio_init(RATE, 2);
+    }
 
     UT_CASE("attach before init is refused with a diagnostic");
     {
