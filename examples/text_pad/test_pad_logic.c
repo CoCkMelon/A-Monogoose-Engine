@@ -752,6 +752,16 @@ int main(void) {
         remove(drop_a);
     }
 
+    /* layout_fitted guarantees status text never overflows into buttons */
+    {
+        ame_text_layout fit;
+        layout_fitted("very_long_directory_name/another_long_segment/example_file.txt *   Ln 12/40, Col 5",
+                      240.0f, AME_FONT_PIXEL, &fit);
+        CHECK(fit.w <= 240.0f && fit.w > 0.0f);
+        layout_fitted("short", 240.0f, AME_FONT_PIXEL, &fit);
+        CHECK(fit.w <= 240.0f && fit.w > 0.0f);
+    }
+
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

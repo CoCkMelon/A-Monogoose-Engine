@@ -96,12 +96,14 @@ typedef struct {
     int find_match_idx;     /* 1-based active match, 0 = none */
     char find_query[FIND_CAP];
     char status[320];
+    char notice[160];
 } pad_snap_t;
 AME_SNAP_DEFINE(pad_snap_t)
 
 static ame_camera CAM;
 static ame_cam_desc CAM_desc;
 static int g_chrome_pass = -1;
+static int g_btn_pass = -1;
 static bool g_hires_ok;
 static pad_snap_t_snap SNAP;
 static _Atomic int g_view_w = VIEW_W;
@@ -1204,11 +1206,18 @@ static void publish(void) {
         snprintf(sel_buf, sizeof sel_buf, "   Sel %d", sel_hi() - sel_lo());
     else
         sel_buf[0] = '\0';
+    char disp_name[40];
+    size_t fn_len = strlen(file_name);
+    if (fn_len <= 36)
+        snprintf(disp_name, sizeof disp_name, "%s", file_name);
+    else
+        snprintf(disp_name, sizeof disp_name, "...%s", file_name + (fn_len - 33));
     snprintf(pub.status, sizeof pub.status,
-             "%.96s%s   Ln %d/%d, Col %d%s%s%.130s",
-             file_name, modified ? " *" : "",
+             "%s%s   Ln %d/%d, Col %d%s",
+             disp_name, modified ? " *" : "",
              l + 1, logic_geom.line_count, col + 1,
-             sel_buf, msg[0] ? "   " : "", msg);
+             sel_buf);
+    snprintf(pub.notice, sizeof pub.notice, "%s", msg);
     pad_snap_t_publish(&SNAP, &pub);
     dirty = false;
 }
@@ -1442,7 +1451,9 @@ int app_init(void) {
         return 1;
 
     /* Pass 0 draws document text/highlights/caret; chrome pass draws gutter,
-     * scrollbar, find bar and status bar on top so scrolled text clips cleanly. */
+     * scrollbar, find/notice bars and status text; button pass draws opaque
+     * right-aligned Save/Exit controls strictly on top (render sort key is
+     * pass -> tex -> layer). */
     g_chrome_pass = rp_pass_create(&(ame_rp_pass_desc){
         .kind = AME_RP_PASS_TEXTURED,
         .order = AME_RP_ORDER_DEFAULT + 10,
@@ -1450,6 +1461,14 @@ int app_init(void) {
         .depth = AME_RP_DEPTH_INHERIT,
     });
     if (g_chrome_pass < 0)
+        return 1;
+    g_btn_pass = rp_pass_create(&(ame_rp_pass_desc){
+        .kind = AME_RP_PASS_TEXTURED,
+        .order = AME_RP_ORDER_DEFAULT + 20,
+        .blend = AME_RP_BLEND_INHERIT,
+        .depth = AME_RP_DEPTH_INHERIT,
+    });
+    if (g_btn_pass < 0)
         return 1;
 
     if (text_init(true) < 0)
@@ -1708,7 +1727,36 @@ static pad_snap_t cur;
 static pad_geom draw_geom;
 static uint32_t draw_rev = 0xFFFFFFFFu;
 static ame_text_layout status_lay;
+static ame_text_layout notice_lay;
 static ame_text_layout btn_lay;
+
+/* Layout `src` truncated with "..." if needed so it fits within `max_w` px. */
+static void layout_fitted(const char *src, float max_w, int face,
+                          ame_text_layout *out) {
+    text_layout_plain(src, 0.0f, AME_TEXT_ALIGN_L, 1.0f, face, out);
+    if (max_w <= 0.0f) {
+        text_layout_plain("", 0.0f, AME_TEXT_ALIGN_L, 1.0f, face, out);
+        return;
+    }
+    if (out->w <= max_w)
+        return;
+    char tmp[360];
+    int n = (int)strlen(src);
+    if (n > (int)sizeof tmp - 4)
+        n = (int)sizeof tmp - 4;
+    while (n > 0) {
+        /* step back to a UTF-8 codepoint boundary */
+        n--;
+        while (n > 0 && ((unsigned char)src[n] & 0xC0u) == 0x80u)
+            n--;
+        memcpy(tmp, src, (size_t)n);
+        memcpy(tmp + n, "...", 4);
+        text_layout_plain(tmp, 0.0f, AME_TEXT_ALIGN_L, 1.0f, face, out);
+        if (out->w <= max_w)
+            return;
+    }
+    text_layout_plain("", 0.0f, AME_TEXT_ALIGN_L, 1.0f, face, out);
+}
 static ame_text_layout find_lay;
 static ame_text_layout find_cnt_lay;
 static ame_text_layout num_lay;
@@ -1992,6 +2040,33 @@ int app_render(void) {
     }
 
     /* status bar along the bottom edge */
+    pad_btn_rect save_btn, exit_btn;
+    status_button_rects(vw, vh, lh, face, cur.quit_armed,
+                        &save_btn, &exit_btn, &btn_lay);
+    float status_max_w = save_btn.x - 16.0f - 0.5f * PAD;
+    if (status_max_w < 0.0f)
+        status_max_w = 0.0f;
+
+    /* Show transient notice inline when it fits cleanly (and not quit_armed);
+     * otherwise show a dedicated 100% opaque banner above the status/find bar
+     * so warnings like unsaved changes are always fully readable. */
+    bool show_notice_banner = false;
+    char left_status[480];
+    if (cur.notice[0] && !cur.quit_armed) {
+        snprintf(left_status, sizeof left_status, "%s   %s",
+                 cur.status, cur.notice);
+        text_layout_plain(left_status, 0.0f, AME_TEXT_ALIGN_L, 1.0f, face,
+                          &status_lay);
+        if (status_lay.w > status_max_w) {
+            show_notice_banner = true;
+            layout_fitted(cur.status, status_max_w, face, &status_lay);
+        }
+    } else {
+        if (cur.notice[0])
+            show_notice_banner = true;
+        layout_fitted(cur.status, status_max_w, face, &status_lay);
+    }
+
     rp_push_sprite_screen(&(ame_rp_sprite){
         .tex = rp_white_texture(),
         .x = 0, .y = status_y, .w = vw, .h = bh,
@@ -2004,7 +2079,6 @@ int app_render(void) {
         .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
         .tint = { 0.25f, 0.27f, 0.33f, 1.0f },
         .layer = 5 });
-    text_layout_plain(cur.status, 0.0f, AME_TEXT_ALIGN_L, 1.0f, face, &status_lay);
     float status_ty = floorf(status_y + 0.5f * (bh - lh));
     ame_text_draw(&(ame_text_draw_arg){
         .layout = &status_lay,
@@ -2015,10 +2089,42 @@ int app_render(void) {
         .face = face,
     });
 
-    /* right-aligned clickable Save and Exit buttons on the status bar */
-    pad_btn_rect save_btn, exit_btn;
-    status_button_rects(vw, vh, lh, face, cur.quit_armed,
-                        &save_btn, &exit_btn, &btn_lay);
+    /* ---- Pass 2: opaque notice banner + right-aligned Save/Exit buttons --- */
+    rp_pass_begin(&(ame_rp_pass_frame){ .pass = g_btn_pass });
+
+    if (show_notice_banner) {
+        float ny = chrome_bottom - bh;
+        float nbg[4] = { 0.14f, 0.17f, 0.24f, 1.0f };
+        float nbd[4] = { 0.30f, 0.36f, 0.48f, 1.0f };
+        float ntx[4] = { 0.92f, 0.94f, 0.98f, 1.0f };
+        if (cur.quit_armed) {
+            nbg[0] = 0.34f; nbg[1] = 0.14f; nbg[2] = 0.14f;
+            nbd[0] = 0.68f; nbd[1] = 0.28f; nbd[2] = 0.26f;
+            ntx[0] = 0.99f; ntx[1] = 0.94f; ntx[2] = 0.93f;
+        }
+        rp_push_sprite_screen(&(ame_rp_sprite){
+            .tex = rp_white_texture(),
+            .x = 0, .y = ny, .w = vw, .h = bh,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { nbg[0], nbg[1], nbg[2], nbg[3] },
+            .layer = 1 });
+        rp_push_sprite_screen(&(ame_rp_sprite){
+            .tex = rp_white_texture(),
+            .x = 0, .y = ny, .w = vw, .h = 1.0f,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { nbd[0], nbd[1], nbd[2], nbd[3] },
+            .layer = 2 });
+        layout_fitted(cur.notice, vw - PAD, face, &notice_lay);
+        ame_text_draw(&(ame_text_draw_arg){
+            .layout = &notice_lay,
+            .x = 0.5f * PAD,
+            .y = floorf(ny + 0.5f * (bh - lh)),
+            .tint = { ntx[0], ntx[1], ntx[2], ntx[3] },
+            .layer = 3,
+            .face = face,
+        });
+    }
+
     float mask_x = save_btn.x - 10.0f;
     if (mask_x < 0.0f)
         mask_x = 0.0f;
@@ -2028,7 +2134,7 @@ int app_render(void) {
         .w = vw - mask_x, .h = bh - 1.0f,
         .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
         .tint = { 0.16f, 0.17f, 0.22f, 1.0f },
-        .layer = 12 });
+        .layer = 1 });
 
     pad_btn_rect btns[2] = { save_btn, exit_btn };
     for (int bi = 0; bi < 2; bi++) {
@@ -2045,14 +2151,14 @@ int app_render(void) {
             .w = btns[bi].w, .h = btns[bi].h,
             .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
             .tint = { fill[0], fill[1], fill[2], fill[3] },
-            .layer = 13 });
+            .layer = 2 });
         text_layout_plain(btns[bi].label, 0.0f, AME_TEXT_ALIGN_L, 1.0f, face, &btn_lay);
         ame_text_draw(&(ame_text_draw_arg){
             .layout = &btn_lay,
             .x = floorf(btns[bi].x + 0.5f * (btns[bi].w - btn_lay.w)),
             .y = status_ty,
             .tint = { txt_col[0], txt_col[1], txt_col[2], txt_col[3] },
-            .layer = 14,
+            .layer = 3,
             .face = face,
         });
     }
