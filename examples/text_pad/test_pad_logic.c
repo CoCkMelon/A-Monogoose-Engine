@@ -39,6 +39,7 @@ static void set_text(const char *s) {
     find_match_idx = 0;
     click_streak = 0;
     last_click_step = 0;
+    drag_doc = false;
     drag_scrollbar = false;
     msg[0] = '\0';
     hist_reset();
@@ -491,6 +492,27 @@ int main(void) {
         in_on_key(AME_KEY_LSHIFT, false);
         tick();
     }
+
+    /* Enter over cross-line selection keeps surviving start line's indent */
+    set_text("top\n    deep");
+    anchor = 2; /* "to|p" on unindented line 1 */
+    caret = 10; /* "    de|ep" on 4-space indented line 2 */
+    newline();
+    CHECK(text_is("to\nep"));
+
+    /* clicking status bar and dragging into document does not select text */
+    set_text("hello\nworld");
+    caret = anchor = 0;
+    pointer(200.0f, (float)VIEW_H - 10.0f, true);  /* press on status bar */
+    pointer(200.0f, y0, true);                     /* drag up into document */
+    CHECK(!has_sel() && caret == 0);
+    pointer(200.0f, y0, false);
+
+    /* dragging from document past bottom bar keeps updating selection */
+    pointer(TEXT_X, y0, true);                     /* press at line 1 col 0 */
+    pointer(1200.0f, (float)VIEW_H - 5.0f, true);  /* drag past status bar */
+    CHECK(sel_lo() == 0 && sel_hi() == buf_len);
+    pointer(1200.0f, (float)VIEW_H - 5.0f, false);
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

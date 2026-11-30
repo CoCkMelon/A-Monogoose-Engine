@@ -325,6 +325,7 @@ static char file_name[256];
 static char msg[160];
 static uint32_t held_steps[AME_KEYS_MAX];
 static bool prev_left;
+static bool drag_doc;
 static bool drag_scrollbar;
 static float drag_sb_grab;
 static float wheel_acc;
@@ -766,12 +767,13 @@ static void indent_lines(bool dedent) {
 }
 
 static void newline(void) {
-    /* keep the current line's leading spaces */
+    /* keep the surviving line's leading spaces (before any active selection) */
     char tmp[LINE_MAX_BYTES + 2];
-    int ls = line_start_of(caret);
+    int start = has_sel() ? sel_lo() : caret;
+    int ls = line_start_of(start);
     int n = 0;
     tmp[n++] = '\n';
-    for (int i = ls; i < caret && buf[i] == ' ' && n < LINE_MAX_BYTES; i++)
+    for (int i = ls; i < start && buf[i] == ' ' && n < LINE_MAX_BYTES; i++)
         tmp[n++] = ' ';
     insert_text(tmp, n, K_TYPE);
 }
@@ -1390,8 +1392,10 @@ int app_fixed(float dt) {
     bool left = in_held(AME_ACT_CONFIRM);
     float bh = bar_height_for(logic_geom.line_h);
     float bottom = (float)logic_view_h - (find_open ? 2.0f * bh : bh);
-    if (!left)
+    if (!left) {
+        drag_doc = false;
         drag_scrollbar = false;
+    }
     if (left && mx >= 0.0f) {
         if (!prev_left && my < bottom && mx >= (float)logic_view_w - SCROLLBAR_W) {
             float ty, th;
@@ -1424,32 +1428,38 @@ int app_fixed(float dt) {
                     }
                 }
             }
-        } else if (my < bottom) {
+        } else if (!prev_left && my < bottom) {
             float doc_x = mx < TEXT_X ? mx : mx + scroll_x;
             int idx = mouse_to_index(&logic_geom, doc_x,
                                      my + (float)scroll * logic_geom.line_h, buf_len);
-            if (!prev_left) {
-                if (find_open)
-                    close_find();
-                if (!shift && step_count - last_click_step <= DBLCLICK_STEPS
-                    && fabsf(mx - last_click_x) <= DBLCLICK_PX
-                    && fabsf(my - last_click_y) <= DBLCLICK_PX) {
-                    click_streak = (click_streak % 3) + 1;
-                } else {
-                    click_streak = 1;
-                }
-                last_click_step = step_count;
-                last_click_x = mx;
-                last_click_y = my;
-                if (click_streak == 2)
-                    select_word_at(idx);
-                else if (click_streak == 3)
-                    select_line_at(idx);
-                else
-                    move_to(idx, shift);
-            } else if (click_streak == 1 && idx != caret) {
-                move_to(idx, true);
+            drag_doc = true;
+            if (find_open)
+                close_find();
+            if (!shift && step_count - last_click_step <= DBLCLICK_STEPS
+                && fabsf(mx - last_click_x) <= DBLCLICK_PX
+                && fabsf(my - last_click_y) <= DBLCLICK_PX) {
+                click_streak = (click_streak % 3) + 1;
+            } else {
+                click_streak = 1;
             }
+            last_click_step = step_count;
+            last_click_x = mx;
+            last_click_y = my;
+            if (click_streak == 2)
+                select_word_at(idx);
+            else if (click_streak == 3)
+                select_line_at(idx);
+            else
+                move_to(idx, shift);
+        } else if (drag_doc && click_streak == 1) {
+            float doc_x = mx < TEXT_X ? mx : mx + scroll_x;
+            float doc_y = my < bottom ? my : bottom - 1.0f;
+            if (doc_y < 0.0f)
+                doc_y = 0.0f;
+            int idx = mouse_to_index(&logic_geom, doc_x,
+                                     doc_y + (float)scroll * logic_geom.line_h, buf_len);
+            if (idx != caret)
+                move_to(idx, true);
         }
     }
     prev_left = left;
