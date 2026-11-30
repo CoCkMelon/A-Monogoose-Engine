@@ -1295,7 +1295,14 @@ void rp_frame_depth_clear(bool on) {
 }
 
 void rp_frame_clear_mode(int clear) {
-    if (clear != AME_RP_CLEAR_INHERIT && clear != AME_RP_CLEAR_NONE
+    if (clear == AME_RP_CLEAR_INHERIT) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_frame_clear_mode: AME_RP_CLEAR_INHERIT has no outer "
+                      "frame state to inherit (use AME_RP_CLEAR_ALL for "
+                      "default or AME_RP_CLEAR_NONE to skip clearing)");
+        return;
+    }
+    if (clear != AME_RP_CLEAR_NONE
         && clear != AME_RP_CLEAR_COLOR && clear != AME_RP_CLEAR_DEPTH
         && clear != AME_RP_CLEAR_ALL) {
         ame_set_errorf(AME_ERR_INVALID_ARGUMENT,

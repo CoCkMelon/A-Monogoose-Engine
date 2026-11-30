@@ -3308,6 +3308,26 @@ ame_rp_desc d_restore = {
         rp_frame_clear_mode(77);
         UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
                    "an out-of-range clear mode must be refused");
+        /* AME_RP_CLEAR_INHERIT on the frame must be refused (not silently
+         * treated as CLEAR_NONE) and must leave the current mode intact. */
+        rp_frame_clear_mode(AME_RP_CLEAR_COLOR);
+        ame_clear_error();
+        rp_frame_clear_mode(AME_RP_CLEAR_INHERIT);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "AME_RP_CLEAR_INHERIT on rp_frame_clear_mode must be refused");
+        rp_begin_frame();
+        rp_push_quad(&(ame_rp_quad){ .tex = 0,
+            .p0 = { 10, 10, 0 }, .p1 = { 110, 10, 0 },
+            .p2 = { 110, 110, 0 }, .p3 = { 10, 110, 0 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1.0f, 0.0f, 0.0f, 1 }, .layer = 0 });
+        rp_end_frame();
+        rp_begin_frame();
+        rp_end_frame();
+        rp_read_pixels(fp, W, H);
+        UT_ASSERTF(fp[bi] == 64 && fp[bi + 1] == 128,
+                   "refused CLEAR_INHERIT changed clear mode (%d,%d,%d)",
+                   fp[bi], fp[bi + 1], fp[bi + 2]);
         ame_clear_error();
         rp_frame_clear_mode(AME_RP_CLEAR_ALL);
         UT_ASSERTF(ame_last_error_code() == AME_ERR_OK,

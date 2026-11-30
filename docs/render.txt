@@ -410,13 +410,14 @@ what a pass falls back to through _INHERIT.
 What the frame gained, so "one frame, one clear, one depth configuration" is no
 longer true:
   rp_frame_clear(rgba)      the clear colour, for ONE frame
-  rp_frame_clear_mode(m)    AME_RP_CLEAR_*: what rp_begin_frame clears. The
-                            default is ALL (colour + depth), which is what
-                            rp_begin_frame has always done; NONE is what makes
-                            "accumulate across frames" expressible at all
-                            (a paint surface, a tracer, a decal layer) instead
-                            of needing an app-owned target that never sees a
-                            frame clear
+  rp_frame_clear_mode(m)    AME_RP_CLEAR_*: what rp_begin_frame clears (NONE,
+                            COLOR, DEPTH, or ALL; INHERIT is refused because the
+                            frame has no outer state to inherit). The default is
+                            ALL (colour + depth), which is what rp_begin_frame
+                            has always done; NONE is what makes "accumulate
+                            across frames" expressible at all (a paint surface,
+                            a tracer, a decal layer) instead of needing an
+                            app-owned target that never sees a frame clear
   rp_frame_depth_clear(on)  compose with whatever mode is in force
   rp_frame_depth(on)        the frame's depth test, which used to be fixed at
                             rp_init
