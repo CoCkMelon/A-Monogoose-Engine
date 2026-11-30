@@ -3352,6 +3352,124 @@ ame_rp_desc d_restore = {
                    fp[c0], fp[c0 + 1], fp[c0 + 2]);
     }
 
+
+    UT_CASE("clear depth: DEPTH_TEST draws, and the depth clear value survives");
+    {
+        /* Regression for the loader entry X(CLEARDEPTH, ClearDepthf). The
+         * pointer is declared PFNGLCLEARDEPTHPROC - the GLdouble prototype,
+         * glcorearb.h:262 - and bound to the glClearDepthf symbol, which takes
+         * a GLfloat (gl3.h:381). Every call therefore passes a double where a
+         * float is read: the callee sees the LOW 32 BITS of the double.
+         *   1.0f         -> 0.0
+         *   0.9f         -> -1.07e8, which GL clamps to 0
+         *   0.50000006f  -> 1.0842022e-19   (asserted below)
+         * GL_DEPTH_CLEAR_VALUE ends up 0 for the rest of the session, and
+         * rp_begin_frame clears GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT every
+         * frame, so with GL_LEQUAL nothing depth-tested draws again: measured
+         * 23660 px -> 0 px into a target and 4096 px -> 0 px into the window.
+         *
+         * Still live at a103826 DESPITE clear_depth_value(): that wrapper
+         * prefers the correctly typed glClearDepthD (the double spelling) when
+         * the driver exports it, which is every desktop GL - so on desktop this
+         * case passes even unfixed and the bug is masked. Its else branch is
+         * the GLES3 loader path, where glClearDepth does not exist, and there
+         * the mistyped pointer is still what gets called. Forcing
+         * glClearDepthD = NULL to model that path, trunk fails #38's own
+         * assertion at tests/test_render.c:2825 ("only 0 of 40960 px sample the
+         * 0.5 clear value") and this one; with the one-token fix both pass.
+         * Android is build-only in CI, so nothing there runs the suite.
+         *
+         * The wrapper's comment calls the mistyped call a silent no-op ("still
+         * reports the old value"). It is not: a no-op would leave 1.0, and what
+         * is observed is 0.0 for dyadic values and 1.08e-19 for this one. */
+        static PFNGLGETFLOATVPROC   glGetFloatv_;
+        static PFNGLCLEARDEPTHFPROC glClearDepthf_;
+        glGetFloatv_   = (void *)eglGetProcAddress("glGetFloatv");
+        glClearDepthf_ = (void *)eglGetProcAddress("glClearDepthf");
+        UT_ASSERTF(glGetFloatv_ && glClearDepthf_,
+                   "could not resolve the GL queries this case needs");
+
+        rp_shutdown();
+        ame_camera pc = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
+            .zoom = 1, .snap = 0 });
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                .max_quads = 1024, .depth_test = false, .blend = false,
+                .clear = { 0, 0, 0, 1 }, .cam = pc, .max_passes = 16,
+                .max_textures = 8 }) == AME_ERR_OK, "rp_init failed");
+        int tgt = rp_render_target(&(ame_rp_target_desc){ .width = 64,
+                .height = 64, .depth = true });
+        UT_ASSERTF(tgt >= 0, "target creation failed");
+        ame_m4 v64 = ame_m4_ortho_px_y_up(64, 64, -1000, 1000);
+        ame_m4 vWH = ame_m4_ortho_px_y_up((float)W, (float)H, -1000, 1000);
+        int tested = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 10, .view = v64.m,
+            .target = tgt, .depth = AME_RP_DEPTH_TEST,
+            .clear = AME_RP_CLEAR_ALL, .clear_color = { 0, 0, 0, 1 },
+            .clear_depth = 1.0f });
+        int off = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 11, .view = v64.m,
+            .target = tgt, .depth = AME_RP_DEPTH_OFF,
+            .clear = AME_RP_CLEAR_COLOR, .clear_color = { 0, 0, 0, 1 } });
+        int show = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 2000, .view = vWH.m });
+        UT_ASSERTF(tested >= 0 && off >= 0 && show >= 0, "pass creation failed");
+
+        /* half 1: DEPTH_TEST draws. The DEPTH_OFF control runs the identical
+         * geometry through the identical target and sampling path, so a 0 below
+         * is the depth state and not a vacuous case. */
+        int lit[2] = { 0, 0 };
+        for (int k = 0; k < 2; k++) {
+            rp_begin_frame();
+            rp_pass_begin(&(ame_rp_pass_frame){ .pass = k ? off : tested });
+            rp_push_sprite(&(ame_rp_sprite){ .tex = rp_white_texture(),
+                .x = 8, .y = 8, .w = 48, .h = 48, .u0 = 0, .v0 = 0,
+                .u1 = 1, .v1 = 1, .tint = { 1, 1, 1, 1 }, .layer = 0 });
+            rp_pass_begin(&(ame_rp_pass_frame){ .pass = show });
+            rp_push_sprite(&(ame_rp_sprite){ .tex = tgt, .x = 0, .y = 0,
+                .w = (float)W, .h = (float)H, .u0 = 0, .v0 = 0, .u1 = 1,
+                .v1 = 1, .tint = { 1, 1, 1, 1 }, .layer = 0 });
+            rp_end_frame();
+            rp_read_pixels(px, W, H);
+            for (int i = 0; i < W * H; i++)
+                if (px[i*4] > 60 || px[i*4+1] > 60 || px[i*4+2] > 60) lit[k]++;
+        }
+        UT_ASSERTF(lit[1] > 0, "the DEPTH_OFF control drew %d px - this case "
+                               "would be vacuous", lit[1]);
+        UT_ASSERTF(lit[0] == lit[1],
+                   "AME_RP_DEPTH_TEST drew %d px where DEPTH_OFF drew %d: a "
+                   "pass that clears depth to 1.0 and tests LEQUAL must draw "
+                   "the same sprite. 0 here means GL_DEPTH_CLEAR_VALUE was "
+                   "corrupted by the ClearDepthf loader entry's pointer type",
+                   lit[0], lit[1]);
+
+        /* half 2: the value itself, which is what the pixels only imply. Set it
+         * through a CORRECTLY typed pointer, run one frame containing a pass
+         * clear, read it back: the engine saves and restores it around the
+         * clear, so it must be unchanged. 0.5 because the mismatched call turns
+         * it into 0.0 - not confusable with rounding. */
+        glClearDepthf_(0.50000006f);   /* mistyped call -> 1.0842022e-19 */
+        float before = -1.0f, after = -1.0f;
+        glGetFloatv_(GL_DEPTH_CLEAR_VALUE, &before);
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = tested });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = rp_white_texture(), .x = 8,
+            .y = 8, .w = 48, .h = 48, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        glGetFloatv_(GL_DEPTH_CLEAR_VALUE, &after);
+        UT_ASSERTF(before > 0.49f && before < 0.51f,
+                   "this case's own glClearDepthf(0.50000006) did not take "
+                   "(%.9g) - the instrument is broken, not the engine", before);
+        UT_ASSERTF(after > 0.49f && after < 0.51f,
+                   "GL_DEPTH_CLEAR_VALUE was %.9g before a pass clear and "
+                   "%.9g after: the save/restore around glClearDepthf must "
+                   "leave it alone. 1.0842022e-19 here is the double-typed "
+                   "pointer handing the callee the low half of a double",
+                   before, after);
+    }
+
     rp_shutdown();
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroyContext(dpy, ctx);
