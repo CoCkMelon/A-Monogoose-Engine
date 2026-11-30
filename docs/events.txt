@@ -189,3 +189,19 @@ CENSUS (S1, tests-only surface)
   Intended consumers for events.h tests-only functions (events_init,
   events_clear, events_subscribe, events_drain, events_*_count): S18
   trigger/collider events and S26 puzzle game gameplay event bus.
+
+SUBSCRIBER REFUSALS ARE ALWAYS DIAGNOSABLE
+  events_subscribe() returns false in three cases: the kind is out of range, the
+  handler is NULL, or that kind already has AME_EV_MAX_SUBS (8) subscribers.
+  Each sets a diagnostic naming the reason and the cap.
+
+  This was measured, not assumed: before the fix, filling a kind's table refused
+  4 further subscribers and left ame_last_error_detail() EMPTY all four times.
+  A bare `false` made "the table is full" - the one case an app actually hits
+  as a level grows - indistinguishable from a typo in the enum, and nothing
+  reached the log. A subscriber that silently did not register means an event
+  handler that never fires, which reads as a broken feature rather than a full
+  table.
+
+  in_bind_key() already behaved this way (its refusals name the action and the
+  slot limit) and is the pattern to follow.

@@ -100,10 +100,29 @@ void events_clear(void) {
 }
 
 bool events_subscribe(ame_ev_kind kind, ame_ev_fn fn, void *user) {
-    if (kind < 0 || kind >= EV_KIND_COUNT || !fn)
+    /* Every refusal sets a diagnostic. Returning a bare `false` left the ONE
+     * thing an app is likely to hit at scale - the per-kind table filling up -
+     * with no way to tell it from a bad argument, and nothing in the log. A
+     * subscriber that silently did not register means an event handler that
+     * never fires, which reads downstream as "the feature does not work". */
+    if (kind < 0 || kind >= EV_KIND_COUNT) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "events_subscribe: kind %d is out of range (0..%d)",
+                       (int)kind, EV_KIND_COUNT - 1);
         return false;
-    if (S.sub_count[kind] >= AME_EV_MAX_SUBS)
+    }
+    if (!fn) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "events_subscribe: null handler");
         return false;
+    }
+    if (S.sub_count[kind] >= AME_EV_MAX_SUBS) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "events_subscribe: kind %d already has %d subscribers "
+                       "(AME_EV_MAX_SUBS) - this handler did NOT register",
+                       (int)kind, AME_EV_MAX_SUBS);
+        return false;
+    }
     int i = S.sub_count[kind]++;
     S.subs[kind][i].fn = fn;
     S.subs[kind][i].user = user;

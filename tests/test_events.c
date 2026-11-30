@@ -154,6 +154,34 @@ int main(void) {
     UT_ASSERT(!events_subscribe(EV_IMPACT, NULL, &h1));      /* no fn */
     UT_ASSERT(!events_subscribe((ame_ev_kind)EV_KIND_COUNT, count_only, &h1));
     UT_ASSERT(!events_subscribe((ame_ev_kind)-1, count_only, &h1));
+
+    /* EVERY refusal must be DIAGNOSABLE. A bare `false` made the one case an
+     * app hits at scale - the per-kind table filling up - indistinguishable
+     * from a typo in the kind, with nothing in the log: a handler that never
+     * fires reads downstream as "the feature does not work". */
+    ame_clear_error();
+    UT_ASSERT(!events_subscribe(EV_IMPACT, count_only, &h1)); /* still full */
+    UT_ASSERTF(ame_last_error_detail()[0] != '\0',
+               "a full handler table must say so, got no diagnostic");
+    UT_ASSERTF(strstr(ame_last_error_detail(), "AME_EV_MAX_SUBS") != NULL,
+               "the diagnostic must name the cap: '%s'",
+               ame_last_error_detail());
+
+    ame_clear_error();
+    UT_ASSERT(!events_subscribe(EV_IMPACT, NULL, &h1));
+    UT_ASSERTF(strstr(ame_last_error_detail(), "null handler") != NULL,
+               "a null handler must be named: '%s'",
+               ame_last_error_detail());
+
+    ame_clear_error();
+    UT_ASSERT(!events_subscribe((ame_ev_kind)-1, count_only, &h1));
+    UT_ASSERTF(strstr(ame_last_error_detail(), "out of range") != NULL,
+               "a bad kind must be named: '%s'", ame_last_error_detail());
+
+    /* and a SUCCESSFUL subscribe must not leave a stale error behind */
+    ame_clear_error();
+    UT_ASSERT(events_subscribe(EV_OVERLAP_EXIT, count_only, &h1));
+    UT_ASSERT(ame_last_error_detail()[0] == '\0');
     UT_OK();
 
     /* --- 6. overflow: bounded ring drops the OLDEST -------------------- */
