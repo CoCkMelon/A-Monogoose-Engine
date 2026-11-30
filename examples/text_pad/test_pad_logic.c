@@ -545,6 +545,44 @@ int main(void) {
         pointer(TEXT_X, (float)VIEW_H - 4.0f, false);
     }
 
+    /* clicking top margin while scrolled lands on first visible line */
+    {
+        char lines40[256];
+        int p = 0;
+        for (int i = 0; i < 40; i++) {
+            lines40[p++] = 'a';
+            if (i + 1 < 40)
+                lines40[p++] = '\n';
+        }
+        lines40[p] = '\0';
+        set_text(lines40);
+        scroll = 10;
+        pointer(TEXT_X, 4.0f, true); /* inside top PAD margin */
+        pointer(TEXT_X, 4.0f, false);
+        CHECK(line_of_byte(&logic_geom, caret) == 10);
+    }
+
+    /* overlapping find matches keep find_match_idx consistent (never 0/N) */
+    set_text("aaa");
+    open_find();
+    snprintf(find_query, sizeof find_query, "aa");
+    find_len = 2;
+    CHECK(find_jump(1, 0));
+    CHECK(find_match_count == 1 && find_match_idx == 1 && sel_lo() == 0);
+    CHECK(find_jump(1, sel_lo() + 1));
+    CHECK(find_match_count == 1 && find_match_idx == 1 && sel_lo() == 0);
+    set_text("aaaa");
+    open_find();
+    snprintf(find_query, sizeof find_query, "aa");
+    find_len = 2;
+    CHECK(find_jump(1, 0));
+    CHECK(find_match_count == 2 && find_match_idx == 1 && sel_lo() == 0);
+    CHECK(find_jump(1, sel_lo() + 1));
+    CHECK(find_match_count == 2 && find_match_idx == 2 && sel_lo() == 2);
+    CHECK(find_jump(-1, sel_lo() - 1));
+    CHECK(find_match_count == 2 && find_match_idx == 1 && sel_lo() == 0);
+    close_find();
+
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

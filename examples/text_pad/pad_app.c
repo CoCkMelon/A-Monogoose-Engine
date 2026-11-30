@@ -264,7 +264,7 @@ static void index_to_px(const pad_geom *g, int idx, float *x, float *y) {
 
 /* document px -> byte index (mx, my include scroll_x and vertical scroll) */
 static int mouse_to_index(const pad_geom *g, float mx, float my, int len) {
-    int l = (int)((my - PAD) / g->line_h);
+    int l = (int)floorf((my - PAD) / g->line_h);
     if (l < 0)
         l = 0;
     if (l >= g->line_count)
@@ -841,8 +841,10 @@ static void paste(void) {
 }
 
 /* --- find bar -------------------------------------------------------------- */
-/* Jump to the next (dir > 0) or previous (dir < 0) match starting from `from`,
- * wrapping around the buffer. */
+/* Jump to the next (dir >= 0) or previous (dir < 0) non-overlapping match
+ * relative to `from`, wrapping around the buffer. Uses the same stepping rule
+ * as find_recount and the renderer highlights so the match index is always
+ * 1..find_match_count whenever any match exists. */
 static bool find_jump(int dir, int from) {
     if (find_len <= 0 || buf_len < find_len) {
         find_match_count = 0;
@@ -850,43 +852,26 @@ static bool find_jump(int dir, int from) {
         dirty = true;
         return false;
     }
-    int found = -1;
-    if (dir >= 0) {
-        if (from < 0)
-            from = 0;
-        for (int i = from; i + find_len <= buf_len; i++) {
-            if (match_ci(buf, buf_len, i, find_query, find_len)) {
-                found = i;
-                break;
-            }
-        }
-        if (found < 0) {
-            for (int i = 0; i < from && i + find_len <= buf_len; i++) {
-                if (match_ci(buf, buf_len, i, find_query, find_len)) {
-                    found = i;
-                    break;
-                }
-            }
-        }
-    } else {
-        int start = from;
-        if (start > buf_len - find_len)
-            start = buf_len - find_len;
-        for (int i = start; i >= 0; i--) {
-            if (match_ci(buf, buf_len, i, find_query, find_len)) {
-                found = i;
-                break;
-            }
-        }
-        if (found < 0) {
-            for (int i = buf_len - find_len; i > start && i >= 0; i--) {
-                if (match_ci(buf, buf_len, i, find_query, find_len)) {
-                    found = i;
-                    break;
-                }
-            }
+    int first = -1, last = -1;
+    int next_m = -1, prev_m = -1;
+    for (int i = 0; i + find_len <= buf_len;) {
+        if (match_ci(buf, buf_len, i, find_query, find_len)) {
+            if (first < 0)
+                first = i;
+            last = i;
+            if (next_m < 0 && i >= from)
+                next_m = i;
+            if (i <= from)
+                prev_m = i;
+            i += find_len;
+        } else {
+            i++;
         }
     }
+    int found = -1;
+    if (first >= 0)
+        found = (dir >= 0) ? (next_m >= 0 ? next_m : first)
+                           : (prev_m >= 0 ? prev_m : last);
     if (found >= 0) {
         anchor = found;
         caret = found + find_len;
@@ -1437,8 +1422,9 @@ int app_fixed(float dt) {
             }
         } else if (!prev_left && my < bottom) {
             float doc_x = mx < TEXT_X ? mx : mx + scroll_x;
+            float doc_y = my < PAD ? PAD : my;
             int idx = mouse_to_index(&logic_geom, doc_x,
-                                     my + (float)scroll * logic_geom.line_h, buf_len);
+                                     doc_y + (float)scroll * logic_geom.line_h, buf_len);
             drag_doc = true;
             if (find_open)
                 close_find();
@@ -1468,9 +1454,7 @@ int app_fixed(float dt) {
                     dirty = true;
             }
             float doc_x = mx < TEXT_X ? mx : mx + scroll_x;
-            float doc_y = my < bottom ? my : bottom - 1.0f;
-            if (doc_y < 0.0f)
-                doc_y = 0.0f;
+            float doc_y = my < PAD ? PAD : (my < bottom ? my : bottom - 1.0f);
             int idx = mouse_to_index(&logic_geom, doc_x,
                                      doc_y + (float)scroll * logic_geom.line_h, buf_len);
             if (idx != caret)
