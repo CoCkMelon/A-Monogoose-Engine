@@ -435,6 +435,19 @@ typedef struct {
      * then blitted to the real window. 0 == directly on the window, which is
      * what every app does today (audit #8 - the platform layer had no
      * app-owned surface concept at all). */
+    /* Frame settings the app can move per frame (audit #9): reset to the
+     * descriptor's values by rp_begin_frame, like every other frame-scoped
+     * fact here. AME_RP_CLEAR_COLOR|DEPTH == 6 is the historical behaviour. */
+    int  frame_clear_mode;   /* AME_RP_CLEAR_* for rp_begin_frame */
+    /* The frame's clear colour. It is APP-SETTABLE but FRAME-SCOPED: a frame
+     * must be reproducible from its own code, so a colour that was changed is
+     * put back to the descriptor's value after the frame that used it. The
+     * flag is what makes "changed" expressible - reverting unconditionally
+     * would also undo the descriptor value the app deliberately set at init
+     * and never touched, which is the same store. */
+    float frame_clear[4];
+    float desc_clear[4];     /* ame_rp_desc.clear, the value to revert to */
+    bool  frame_clear_dirty; /* rp_frame_clear was called since the last frame */
     int present_target;   /* 0 == the window, > 0 == an app target */
     int present_mode;     /* AME_RP_PRESENT_* */
     int presented_frames; /* how many frames the present blit has run for */
@@ -1254,6 +1267,53 @@ void rp_pass_state(int pass, int blend, int depth, int cull) {
     if (cull >= -1 && cull <= 2) S.passes[pass].cull = cull < 0 ? S.passes[pass].cull : cull;
 }
 
+void rp_frame_clear(const float rgba[4]) {
+    if (!rgba) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT, "rp_frame_clear: NULL colour");
+        return;
+    }
+    for (int i = 0; i < 4; i++)
+        S.frame_clear[i] = rgba[i];
+    S.frame_clear_dirty = true;
+}
+
+void rp_frame_depth_clear(bool on) {
+    switch (S.frame_clear_mode) {
+    case AME_RP_CLEAR_ALL:
+        S.frame_clear_mode = on ? AME_RP_CLEAR_ALL : AME_RP_CLEAR_COLOR;
+        break;
+    case AME_RP_CLEAR_COLOR:
+        S.frame_clear_mode = on ? AME_RP_CLEAR_ALL : AME_RP_CLEAR_COLOR;
+        break;
+    case AME_RP_CLEAR_DEPTH:
+        S.frame_clear_mode = on ? AME_RP_CLEAR_DEPTH : AME_RP_CLEAR_NONE;
+        break;
+    default:   /* INHERIT/NONE: nothing is cleared, so nothing to add */
+        S.frame_clear_mode = on ? AME_RP_CLEAR_DEPTH : AME_RP_CLEAR_NONE;
+        break;
+    }
+}
+
+void rp_frame_clear_mode(int clear) {
+    if (clear != AME_RP_CLEAR_INHERIT && clear != AME_RP_CLEAR_NONE
+        && clear != AME_RP_CLEAR_COLOR && clear != AME_RP_CLEAR_DEPTH
+        && clear != AME_RP_CLEAR_ALL) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rp_frame_clear_mode: %d is not an AME_RP_CLEAR_*",
+                       clear);
+        return;
+    }
+    S.frame_clear_mode = clear;
+}
+
+void rp_frame_depth(bool on) {
+    S.live.depth_test = on;
+    if (on)
+        glEnable(GL_DEPTH_TEST);
+    else
+        glDisable(GL_DEPTH_TEST);
+}
+
 void rp_frame_blend(int blend) {
     if (blend == -1)
         return;
@@ -1448,6 +1508,12 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     S.live.depth_test = desc->depth_test;
     S.live.blend = desc->blend;
     for (int i = 0; i < 4; i++) S.live.clear[i] = desc->clear[i];
+    for (int i = 0; i < 4; i++) S.frame_clear[i] = desc->clear[i];
+    for (int i = 0; i < 4; i++) S.desc_clear[i] = desc->clear[i];
+    S.frame_clear_dirty = false;
+    /* rp_begin_frame has always cleared colour AND depth; that is the
+     * starting point, and rp_frame_clear_mode moves it from there. */
+    S.frame_clear_mode = AME_RP_CLEAR_ALL;
     S.cam = desc->cam;
     /* rp_init already refused AME_CAM_INVALID above, so this only has to
      * distinguish "a camera was supplied" (kind set, vw/vh > 0) from "no
@@ -2182,9 +2248,36 @@ void rp_begin_frame(void) {
          * nothing would ever read the app's target. */
         glBindFramebuffer(GL_FRAMEBUFFER, S.target_fbo[S.present_target]);
     }
-    glClearColor(S.live.clear[0], S.live.clear[1], S.live.clear[2],
-                 S.live.clear[3]);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    {
+        GLbitfield bits = 0;
+        if (S.frame_clear_mode == AME_RP_CLEAR_COLOR
+            || S.frame_clear_mode == AME_RP_CLEAR_ALL)
+            bits |= GL_COLOR_BUFFER_BIT;
+        if (S.frame_clear_mode == AME_RP_CLEAR_DEPTH
+            || S.frame_clear_mode == AME_RP_CLEAR_ALL)
+            bits |= GL_DEPTH_BUFFER_BIT;
+        if (bits) {
+            glClearColor(S.frame_clear[0], S.frame_clear[1], S.frame_clear[2],
+                         S.frame_clear[3]);
+            /* glClear respects the depth mask, and a frame that turned depth
+             * writing off must still be able to clear depth - otherwise
+             * "clear depth, do not write" is silently "clear nothing". */
+            GLboolean had_mask = GL_TRUE;
+            glGetBooleanv(GL_DEPTH_WRITEMASK, &had_mask);
+            if (bits & GL_DEPTH_BUFFER_BIT)
+                glDepthMask(GL_TRUE);
+            glClear(bits);
+            glDepthMask(had_mask);
+        }
+    }
+    /* ONE FRAME ONLY: the colour is used above, then put back, so the next
+     * frame is the descriptor's again unless the app says otherwise again.
+     * Same rule as pass selection and the lit/normal stamps. */
+    if (S.frame_clear_dirty) {
+        for (int i = 0; i < 4; i++)
+            S.frame_clear[i] = S.desc_clear[i];
+        S.frame_clear_dirty = false;
+    }
 }
 
 /* The framebuffer that "the frame's own target" means RIGHT NOW: the scene
