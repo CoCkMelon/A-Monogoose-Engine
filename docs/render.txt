@@ -239,6 +239,24 @@ pass did before the field existed.
 rp_pass_clear(pass, mode, color /* NULL = keep */, depth /* <0 = keep */)
 changes it after creation.
 
+THE DEPTH COMPARE IS PER PASS, AND IT IS RESTORED
+.depthfunc takes an ame_rp_depthfunc: INHERIT (0, the zeroed default, == the
+frame's GL_LEQUAL), LESS, LEQUAL, GREATER, ALWAYS. rp_pass_depthfunc(pass,
+func) changes it afterwards with the same -1-means-unchanged rule as
+rp_pass_state.
+
+Two reasons it is a field rather than a constant. The engine assumed LEQUAL
+everywhere, which was safe only while nothing but the engine ever wrote
+depth - per-pass depth state and app-owned DEPTH_ONLY targets both broke that
+(an app caster may need LESS so that two casters at the same depth do not each
+write). And the shadow branch used to SET the compare and never restore it,
+relying on "it is always LEQUAL" with nobody owning the invariant: it now
+saves the value with glGetIntegerv(GL_DEPTH_FUNC) and puts back what it found.
+The restore in pass_state_restore is keyed on what the pass CHANGED, so a pass
+that sets only the compare (with .depth left INHERIT) is restored too - that
+is the leak test_render pins, and removing the restore makes exactly that
+assertion fail.
+
 WHY IT WAS NEEDED: rp_begin_frame clears exactly ONE framebuffer, the
 frame's own. A render target was therefore never cleared by anyone, so a
 target drawn every frame accumulated over the previous frame's pixels

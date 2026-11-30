@@ -2840,6 +2840,182 @@ ame_rp_desc d_restore = {
                    "(0x%08x vs 0x%08x)", h1, h2);
     }
 
+    UT_CASE("depth compare is per pass, restored, and cannot leak (audit #7)");
+    {
+        rp_shutdown();
+        ame_camera c2 = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
+            .zoom = 1, .snap = 0 });
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                                          .max_quads = 4096, .cam = c2,
+                                          .max_passes = 8, .depth_test = true,
+                                          .blend = false,
+                                          .clear = { 0, 0, 0, 1 } }) == 0,
+                   "init: %s", ame_last_error());
+
+        /* Two passes that draw the SAME quad at the SAME depth, the second in
+         * a different colour. With LEQUAL (the default) the second wins; with
+         * LESS it ties and is rejected, so the first colour survives. That
+         * difference is the whole point: it can only appear if the compare is
+         * applied at all. */
+        int pA = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_CUSTOM, .order = 100,
+            .depth = AME_RP_DEPTH_TEST, .blend = AME_RP_BLEND_NONE,
+            .vs_src = "in vec3 a_pos;\n uniform mat4 u_vp;\n"
+                      "void main(){ gl_Position = u_vp * vec4(a_pos,1.0); }\n",
+            .fs_src = "out vec4 o; void main(){ o = vec4(1.0,0.0,0.0,1.0); }\n" });
+        UT_ASSERTF(pA > 0, "pass A: %s", ame_last_error());
+        int pB = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_CUSTOM, .order = 200,
+            .depth = AME_RP_DEPTH_TEST, .blend = AME_RP_BLEND_NONE,
+            .vs_src = "in vec3 a_pos;\n uniform mat4 u_vp;\n"
+                      "void main(){ gl_Position = u_vp * vec4(a_pos,1.0); }\n",
+            .fs_src = "out vec4 o; void main(){ o = vec4(0.0,0.0,1.0,1.0); }\n" });
+        UT_ASSERTF(pB > 0, "pass B: %s", ame_last_error());
+
+        /* INTERLEAVED so that both quads land in the same 2D position: the
+         * batch sorts by pass, so each pass paints the same pixels in turn. */
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = pA });
+        rp_push_quad(&(ame_rp_quad){ .tex = 0, .p0 = { 0, 0, 5 },
+            .p1 = { W, 0, 5 }, .p2 = { W, H, 5 }, .p3 = { 0, H, 5 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = pB });
+        rp_push_quad(&(ame_rp_quad){ .tex = 0, .p0 = { 0, 0, 5 },
+            .p1 = { W, 0, 5 }, .p2 = { W, H, 5 }, .p3 = { 0, H, 5 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        static uint8_t dc[W * H * 4];
+        rp_read_pixels(dc, W, H);
+        int mid = (H / 2 * W + W / 2) * 4;
+        fprintf(stderr, "\n  depthfunc LEQUAL: centre = %d,%d,%d\n",
+                dc[mid], dc[mid + 1], dc[mid + 2]);
+        UT_ASSERTF(dc[mid + 2] > 200 && dc[mid] < 60,
+                   "with the default compare the SECOND pass must win at equal "
+                   "depth (got %d,%d,%d)", dc[mid], dc[mid + 1], dc[mid + 2]);
+
+        /* now the same, but the second pass says LESS: the tie is rejected */
+        rp_pass_depthfunc(pB, AME_RP_DEPTHFUNC_LESS);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_OK,
+                   "rp_pass_depthfunc refused a valid value: %s",
+                   ame_last_error());
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = pA });
+        rp_push_quad(&(ame_rp_quad){ .tex = 0, .p0 = { 0, 0, 5 },
+            .p1 = { W, 0, 5 }, .p2 = { W, H, 5 }, .p3 = { 0, H, 5 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = pB });
+        rp_push_quad(&(ame_rp_quad){ .tex = 0, .p0 = { 0, 0, 5 },
+            .p1 = { W, 0, 5 }, .p2 = { W, H, 5 }, .p3 = { 0, H, 5 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        rp_read_pixels(dc, W, H);
+        mid = (H / 2 * W + W / 2) * 4;
+        fprintf(stderr, "  depthfunc LESS:   centre = %d,%d,%d\n",
+                dc[mid], dc[mid + 1], dc[mid + 2]);
+        UT_ASSERTF(dc[mid] > 200 && dc[mid + 2] < 60,
+                   "with LESS the second pass must LOSE the tie and leave the "
+                   "first colour (got %d,%d,%d)", dc[mid], dc[mid + 1],
+                   dc[mid + 2]);
+
+        /* and it does not leak: the very next pass, back on INHERIT, wins its
+         * tie again, which is only true if the restore put LEQUAL back */
+        rp_pass_depthfunc(pB, AME_RP_DEPTHFUNC_INHERIT);
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = pA });
+        rp_push_quad(&(ame_rp_quad){ .tex = 0, .p0 = { 0, 0, 5 },
+            .p1 = { W, 0, 5 }, .p2 = { W, H, 5 }, .p3 = { 0, H, 5 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = pB });
+        rp_push_quad(&(ame_rp_quad){ .tex = 0, .p0 = { 0, 0, 5 },
+            .p1 = { W, 0, 5 }, .p2 = { W, H, 5 }, .p3 = { 0, H, 5 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        rp_read_pixels(dc, W, H);
+        mid = (H / 2 * W + W / 2) * 4;
+        UT_ASSERTF(dc[mid + 2] > 200 && dc[mid] < 60,
+                   "the compare LEAKED past its pass: after LESS, a pass back "
+                   "on INHERIT still lost its tie (got %d,%d,%d)", dc[mid],
+                   dc[mid + 1], dc[mid + 2]);
+
+        /* THE LEAK THAT MATTERS (audit #7): a pass may set the COMPARE without
+         * touching the depth MODE. draw order: pass C writes a NEAR quad with
+         * ALWAYS, then pass D draws a FAR quad on INHERIT. If the compare
+         * leaked out of C, D's far quad would overwrite C's colour; with the
+         * compare restored, D is correctly rejected behind C. */
+        int pC = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_CUSTOM, .order = 300,
+            .depth = AME_RP_DEPTH_INHERIT,      /* mode unchanged ... */
+            .depthfunc = AME_RP_DEPTHFUNC_ALWAYS, /* ... compare changed */
+            .blend = AME_RP_BLEND_NONE,
+            .vs_src = "in vec3 a_pos;\n uniform mat4 u_vp;\n"
+                      "void main(){ gl_Position = u_vp * vec4(a_pos,1.0); }\n",
+            .fs_src = "out vec4 o; void main(){ o = vec4(0.0,1.0,0.0,1.0); }\n" });
+        UT_ASSERTF(pC > 0, "pass C: %s", ame_last_error());
+        int pD = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_CUSTOM, .order = 400,
+            .depth = AME_RP_DEPTH_INHERIT, .blend = AME_RP_BLEND_NONE,
+            .vs_src = "in vec3 a_pos;\n uniform mat4 u_vp;\n"
+                      "void main(){ gl_Position = u_vp * vec4(a_pos,1.0); }\n",
+            .fs_src = "out vec4 o; void main(){ o = vec4(0.0,0.0,0.0,1.0); }\n" });
+        UT_ASSERTF(pD > 0, "pass D: %s", ame_last_error());
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = pC });
+        rp_push_quad(&(ame_rp_quad){ .tex = 0, .p0 = { 0, 0, 2 },
+            .p1 = { W, 0, 2 }, .p2 = { W, H, 2 }, .p3 = { 0, H, 2 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = pD });
+        rp_push_quad(&(ame_rp_quad){ .tex = 0, .p0 = { 0, 0, 9 },
+            .p1 = { W, 0, 9 }, .p2 = { W, H, 9 }, .p3 = { 0, H, 9 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        rp_read_pixels(dc, W, H);
+        mid = (H / 2 * W + W / 2) * 4;
+        fprintf(stderr, "  depthfunc ALWAYS then INHERIT: centre = %d,%d,%d\n",
+                dc[mid], dc[mid + 1], dc[mid + 2]);
+        UT_ASSERTF(dc[mid + 1] > 200 && dc[mid + 2] < 60,
+                   "the compare set by a pass with an INHERIT depth mode "
+                   "LEAKED into the next pass: the far quad overwrote the near "
+                   "one (got %d,%d,%d)", dc[mid], dc[mid + 1], dc[mid + 2]);
+
+        /* refusals are loud, and -1 means "unchanged" like rp_pass_state */
+        ame_clear_error();
+        rp_pass_depthfunc(999, AME_RP_DEPTHFUNC_LESS);
+        UT_ASSERTF(ame_last_error_code() != AME_ERR_OK,
+                   "a dead pass handle must be refused");
+        ame_clear_error();
+        rp_pass_depthfunc(pB, 99);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "an out-of-range compare must be refused");
+        ame_clear_error();
+        rp_pass_depthfunc(pB, -1);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_OK,
+                   "-1 means unchanged and must not raise an error");
+        ame_clear_error();
+        UT_ASSERTF(rp_pass_create(&(ame_rp_pass_desc){
+                       .kind = AME_RP_PASS_CUSTOM,
+                       .depthfunc = (ame_rp_depthfunc)77,
+                       .vs_src = "in vec3 a_pos;\n uniform mat4 u_vp;\n"
+                                 "void main(){ gl_Position = u_vp * "
+                                 "vec4(a_pos,1.0); }\n",
+                       .fs_src = "out vec4 o; void main(){ o = vec4(1.0); }\n" })
+                       == -1,
+                   "a descriptor with an out-of-range compare must be refused "
+                   "at creation");
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "and refused for the right reason (got %d)",
+                   ame_last_error_code());
+    }
+
     rp_shutdown();
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroyContext(dpy, ctx);
