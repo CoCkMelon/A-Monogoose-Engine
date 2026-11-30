@@ -208,6 +208,45 @@ rp_init returns ame_error_code and validates the whole descriptor
 BEFORE load_gl() and before pass 0 is created, so a malformed
 descriptor costs no loader latch and no shader. AME_ERR_OK == 0.
 
+CLEARS ARE EXPLICIT AND OPTIONAL
+A pass says what it clears; the default says "nothing", which is what every
+pass did before the field existed.
+
+  AME_RP_CLEAR_INHERIT (0)  the pass clears nothing (the zeroed default)
+  AME_RP_CLEAR_NONE    (1)  same, spelled out where all of them are written
+  AME_RP_CLEAR_COLOR   (2)  colour   -> .clear_color (RGBA, 0..1)
+  AME_RP_CLEAR_DEPTH   (3)  depth    -> .clear_depth (0..1)
+  AME_RP_CLEAR_ALL     (4)  both
+
+rp_pass_clear(pass, mode, color /* NULL = keep */, depth /* <0 = keep */)
+changes it after creation.
+
+WHY IT WAS NEEDED: rp_begin_frame clears exactly ONE framebuffer, the
+frame's own. A render target was therefore never cleared by anyone, so a
+target drawn every frame accumulated over the previous frame's pixels
+(measured before the fix: an 8x8 quad drawn for three frames left 960 px of
+the old content in place). But "keep what is there" is a legitimate mode too
+- a decal layer, a tracer buffer, a paint surface - so the answer is not
+"always clear" but a per-pass choice, and the DEFAULT had to stay "clear
+nothing" or the change would have been a silent behaviour change for every
+existing app and the 9 goldens.
+
+WHERE THE CLEAR HAPPENS: on the target BIND, which is the first moment the
+viewport is the target's size. Clearing at rp_begin_frame would be wrong for
+a target drawn by a later pass (it would wipe an earlier pass's pixels) and
+clearing on the bind makes "clear then draw" one instruction with no ordering
+rule to remember. Only app targets are cleared this way: the frame's own
+target was already cleared at begin_frame and clearing it mid-frame would
+erase passes that have already drawn. A pass with no quads is SKIPPED, so it
+does not clear either - the clear belongs to a pass that draws.
+
+TWO GL DETAILS THAT BIT DURING DEVELOPMENT, both handled in the code:
+glClear RESPECTS the depth mask, and a per-pass DEPTH_READ may have left it
+FALSE, so depth bits are forced writable around the clear and the pass's own
+mask is restored afterwards rather than coerced; and glClearDepth is saved
+and restored around the call, for the same reason as the colour - a leaked
+clear colour is the exact class of bug the per-pass blend work found once.
+
 RENDER TARGETS ARE THE APP'S TOO
 rp_render_target(desc) makes an offscreen color buffer the app owns and
 draws into: .width/.height (both > 0, each <= 16384), .depth, .nearest.

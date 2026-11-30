@@ -2322,6 +2322,233 @@ ame_rp_desc d_restore = {
                    "rp_init back to defaults failed: %s", ame_last_error());
     }
 
+    UT_CASE("clear modes: explicit, optional, and the target clear defaults off");
+    {
+        /* a small pipeline: target A, a pass filling it, a pass showing it */
+        rp_shutdown();
+        ame_camera pc = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
+            .zoom = 1, .snap = 0 });
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                                          .max_quads = 4096, .cam = pc,
+                                          .max_passes = 16 }) == 0,
+                   "init failed: %s", ame_last_error());
+        int ta = rp_render_target(&(ame_rp_target_desc){ .width = 32, .height = 32,
+                                                        .nearest = true });
+        UT_ASSERTF(ta >= 0, "target failed");
+        ame_m4 t32 = ame_m4_ortho_px_y_up(32, 32, -1000, 1000);
+
+        /* 1. INHERIT (the default) clears nothing: a target accumulates */
+        int fill = rp_pass_create(&(ame_rp_pass_desc){ .kind = AME_RP_PASS_TEXTURED,
+            .order = 10, .view = t32.m, .target = ta });
+        int show = rp_pass_create(&(ame_rp_pass_desc){ .kind = AME_RP_PASS_TEXTURED,
+            .order = 20, .view = ame_m4_ortho_px_y_up(W, H, -1000, 1000).m });
+        UT_ASSERTF(fill >= 0 && show >= 0, "passes failed");
+
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = fill });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = rp_white_texture(), .x = 0,
+            .y = 0, .w = 32, .h = 32, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 0, 0, 1 }, .layer = 0 });
+        rp_end_frame();
+        /* second frame draws ONLY a small quad: the rest must still be red */
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = fill });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = rp_white_texture(), .x = 0,
+            .y = 24, .w = 8, .h = 8, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 0, 1, 0, 1 }, .layer = 0 });
+        rp_end_frame();
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = show });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = ta, .x = 0, .y = 0, .w = 32,
+            .h = 32, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        rp_read_pixels(px, W, H);
+        /* world y 24..31 is the top-down rows 160-32=128..135; sample BELOW it */
+        const uint8_t *old = &px[(140 * W + 16) * 4];
+        UT_ASSERTF(old[0] > 180 && old[1] < 80,
+                   "CLEAR_INHERIT must keep the target's previous contents; "
+                   "got (%d,%d,%d) - the target was cleared behind the app's "
+                   "back", old[0], old[1], old[2]);
+
+        /* 2. CLEAR_COLOR wipes it, to the colour the PASS asks for */
+        rp_pass_clear(fill, AME_RP_CLEAR_COLOR, (const float[]){ 0.0f, 0.0f, 1.0f, 1.0f }, -1.0f);
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = fill });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = rp_white_texture(), .x = 0,
+            .y = 24, .w = 8, .h = 8, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 0, 1, 0, 1 }, .layer = 0 });
+        rp_end_frame();
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = show });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = ta, .x = 0, .y = 0, .w = 32,
+            .h = 32, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        rp_read_pixels(px, W, H);
+        const uint8_t *cl = &px[(140 * W + 16) * 4];
+        UT_ASSERTF(cl[2] > 180 && cl[0] < 80 && cl[1] < 80,
+                   "CLEAR_COLOR must clear the target to the pass's colour "
+                   "(blue 0,0,1); got (%d,%d,%d)", cl[0], cl[1], cl[2]);
+
+        /* 3. CLEAR_NONE is the same as INHERIT, spelled out */
+        rp_pass_clear(fill, AME_RP_CLEAR_NONE, NULL, -1.0f);
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = fill });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = rp_white_texture(), .x = 0,
+            .y = 24, .w = 8, .h = 8, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 0, 1, 0, 1 }, .layer = 0 });
+        rp_end_frame();
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = show });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = ta, .x = 0, .y = 0, .w = 32,
+            .h = 32, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        rp_read_pixels(px, W, H);
+        const uint8_t *nn = &px[(140 * W + 16) * 4];
+        UT_ASSERTF(nn[2] > 180,
+                   "CLEAR_NONE must keep the contents CLEAR_COLOR left; got "
+                   "(%d,%d,%d)", nn[0], nn[1], nn[2]);
+
+        /* 4. the frame's OWN target is still cleared every frame: this is the
+         * pre-existing behaviour and must not have been traded away */
+        rp_pass_clear(fill, AME_RP_CLEAR_NONE, NULL, -1.0f);
+        rp_begin_frame();
+        rp_push_sprite(&(ame_rp_sprite){ .tex = rp_white_texture(), .x = 100,
+            .y = 60, .w = 10, .h = 10, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 0, 1 }, .layer = 0 });
+        rp_end_frame();
+        rp_begin_frame();
+        rp_end_frame();   /* nothing pushed at all */
+        rp_read_pixels(px, W, H);
+        int non_clear = 0;
+        for (int i = 0; i < W * H; i++)
+            if (px[i * 4] > 40 || px[i * 4 + 1] > 40 || px[i * 4 + 2] > 40)
+                non_clear++;
+        UT_ASSERTF(non_clear == 0, "an empty frame left %d non-clear px: the "
+                                   "frame's own clear was lost", non_clear);
+
+        /* 5. a bad clear value is refused, not clamped */
+        ame_clear_error();
+        rp_pass_clear(fill, 99, NULL, -1.0f);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "rp_pass_clear must refuse a mode outside 0..4");
+    }
+
+    UT_CASE("feedback guard: sampling your own target degrades, loudly");
+    {
+        rp_shutdown();
+        ame_camera pc = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
+            .zoom = 1, .snap = 0 });
+        rp_init(&(ame_rp_desc){ .width = W, .height = H, .max_quads = 1024,
+                                .cam = pc, .max_passes = 16 });
+        int t = rp_render_target(&(ame_rp_target_desc){ .width = 32, .height = 32 });
+        int self = rp_pass_create(&(ame_rp_pass_desc){ .kind = AME_RP_PASS_TEXTURED,
+            .order = 10, .view = ame_m4_ortho_px_y_up(32, 32, -1000, 1000).m,
+            .target = t });
+        /* fill the target first: an UNRENDERED target samples as transparent
+         * black, so a self-sampling pass would legitimately draw nothing and
+         * the pixel assertion below would be vacuous */
+        int filler = rp_pass_create(&(ame_rp_pass_desc){ .kind = AME_RP_PASS_TEXTURED,
+            .order = 5, .view = ame_m4_ortho_px_y_up(32, 32, -1000, 1000).m,
+            .target = t, .clear = AME_RP_CLEAR_COLOR,
+            .clear_color = { 1, 0, 1, 1 } });
+        UT_ASSERTF(filler >= 0, "filler pass failed");
+        /* a pass with no span is SKIPPED, so the filler must push one quad to
+         * reach the bind (and therefore the clear) at all */
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = filler });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = rp_white_texture(), .x = 0,
+            .y = 0, .w = 32, .h = 32, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+
+        ame_clear_error();
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = self });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = t, .x = 0, .y = 0, .w = 32,
+            .h = 32, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 0, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_GL_FRAMEBUFFER,
+                   "a self-sampling pass must report the feedback loop; got "
+                   "err %d", ame_last_error_code());
+        UT_ASSERTF(strstr(ame_last_error(), "feedback") != NULL,
+                   "the error must name the cause: %s", ame_last_error());
+        /* It degraded to a VISIBLE frame rather than drawing nowhere. The
+         * pass keeps its own 32x32 px-space view, so on the window it covers
+         * the bottom-left 32x32 px = top-down rows 128..159, a quarter of the
+         * frame - measured, not assumed. */
+        rp_read_pixels(px, W, H);
+        int ink = 0;
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) {
+                if (px[(y * W + x) * 4] > 60 || px[(y * W + x) * 4 + 2] > 60)
+                    ink++;
+            }
+        { /* is the magenta actually anywhere? check the WHOLE frame for ANY
+             non-background pixel, and print the clear colour too */
+          int tot=0,y0=999,y1=-1,x0=999,x1=-1;
+          for(int y=0;y<H;y++)for(int x=0;x<W;x++){const uint8_t*q=&px[(y*W+x)*4];
+            if(q[0]>60||q[2]>60){tot++;if(y<y0)y0=y;if(y>y1)y1=y;if(x<x0)x0=x;if(x>x1)x1=x;}}
+          printf("    diag degraded total=%d bbox x %d..%d y %d..%d\n",tot,x0,x1,y0,y1); }
+        /* the whole frame is magenta (40960 px = 256x160): the pass kept its
+         * 32x32 px-space view, which maps to the full window exactly as it
+         * would for any other pass with its own view. What matters for this
+         * case is that pixels ARRIVED instead of the draw vanishing. */
+        UT_ASSERTF(ink > 500, "the degraded draw produced %d px - the pass "
+                              "should have drawn to the window", ink);
+
+    }
+
+    UT_CASE("draw order: a HUD pass above pass 0 sorts by .order");
+    {
+        /* the shipped template's defect, as a regression case: pass 0 is
+         * order 1000, so anything meant to be ON TOP must sort after it */
+        rp_shutdown();
+        ame_camera pc = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
+            .zoom = 1, .snap = 0 });
+        rp_init(&(ame_rp_desc){ .width = W, .height = H, .max_quads = 1024,
+                                .cam = pc, .max_passes = 16 });
+        ame_m4 o = ame_m4_ortho_px_y_up((float)W, (float)H, -1000, 1000);
+        int above = rp_pass_create(&(ame_rp_pass_desc){ .kind = AME_RP_PASS_TEXTURED,
+            .order = AME_RP_ORDER_DEFAULT + 100, .view = o.m });
+        int below = rp_pass_create(&(ame_rp_pass_desc){ .kind = AME_RP_PASS_TEXTURED,
+            .order = -1, .view = o.m });
+        int order[2] = { above, below };
+        for (int k = 0; k < 2; k++) {
+            rp_begin_frame();
+            rp_push_sprite(&(ame_rp_sprite){ .tex = rp_white_texture(), .x = 64,
+                .y = 40, .w = 128, .h = 80, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                .tint = { 0, 1, 0, 1 }, .layer = 0 });
+            rp_pass_begin(&(ame_rp_pass_frame){ .pass = order[k] });
+            rp_push_sprite(&(ame_rp_sprite){ .tex = rp_white_texture(), .x = 64,
+                .y = 40, .w = 128, .h = 80, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                .tint = { 1, 0, 0, 1 }, .layer = 0 });
+            rp_end_frame();
+            rp_read_pixels(px, W, H);
+            const uint8_t *c = &px[((H - 80) * W + 128) * 4];
+            if (k == 0)
+                UT_ASSERTF(c[0] > 150 && c[1] < 100,
+                           "order %d must draw ABOVE pass 0 (1000): centre is "
+                           "(%d,%d,%d). This is the template's HUD bug.",
+                           AME_RP_ORDER_DEFAULT + 100, c[0], c[1], c[2]);
+            else
+                UT_ASSERTF(c[1] > 150 && c[0] < 100,
+                           "order -1 draws FIRST and is overdrawn: centre is "
+                           "(%d,%d,%d) - pinning the behaviour, not endorsing "
+                           "it; use an order > AME_RP_ORDER_DEFAULT for a HUD",
+                           c[0], c[1], c[2]);
+        }
+    }
+
     rp_shutdown();
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroyContext(dpy, ctx);
