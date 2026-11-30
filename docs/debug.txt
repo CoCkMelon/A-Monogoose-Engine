@@ -1,0 +1,16 @@
+
+WATCH NAMES ARE KEYS, AND A CLIPPED NAME IS NOT A KEY
+  AME_DEBUG_NAME_MAX (24) is the longest STORABLE watch name including the NUL.
+  A new registration whose name is longer is REFUSED (-1), never stored
+  clipped.
+
+  Measured before the fix: registering "abcdefghijklmnopqrstuvw" + "A" and the
+  same prefix + "B" produced TWO rows whose stored names were both
+  "abcdefghijklmnopqrstuvw". An overlay cannot tell them apart, and a reader
+  debugging gets a label that is not the one the source says. (With a slightly
+  different shared prefix the old strncmp match instead merged them into ONE
+  slot, so the second value silently never appeared.)
+
+  The lookup still accepts a LONGER string for an existing watch - the name is
+  clipped to the storable width before the comparison - so a call site that
+  widens its name does not orphan its row. Only a NEW registration is refused.

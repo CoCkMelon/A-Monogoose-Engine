@@ -18,11 +18,19 @@ extern "C" {
 #endif
 
 #define AME_DEBUG_WATCH_MAX 32
+/* Longest STORABLE name, including the NUL: a new watch whose name is longer
+ * is REFUSED (returns -1), never stored clipped. Clipping used to make two
+ * different names that shared a prefix register as one entry, so the overlay
+ * silently drew a single row for two values. A caller that passes a longer
+ * string still FINDS an already-registered watch of that prefix, so widening
+ * a name at a call site does not orphan the row. */
 #define AME_DEBUG_NAME_MAX 24
 
 /* Register (or replace, keyed by name) a watched float. The pointer must
  * outlive the draws; games typically point into a static snapshot struct.
- * Returns the slot index, or -1 when the table is full. */
+ * Returns the slot index, or -1 when the table is full OR the name is longer
+ * than AME_DEBUG_NAME_MAX-1 characters (it would have to be shown under a
+ * name the caller did not ask for). */
 int ame_debug_watch(const char *name, const float *value);
 
 /* Same, but the value is formatted as an integer (counts, fps, ...). */

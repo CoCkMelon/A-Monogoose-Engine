@@ -39,14 +39,35 @@ typedef struct {
 
 static watch_t g_watch[AME_DEBUG_WATCH_MAX];
 
+/* Slot lookup for a watch called `name`.
+ *
+ * Two names that differ only past AME_DEBUG_NAME_MAX-1 characters used to
+ * COLLIDE here: the table matched with strncmp over the full width, and
+ * watch_add() stored the clipped form, so ame_debug_watch("...A") and
+ * ("...B") with a 23-character common prefix registered ONE watch - a debug
+ * overlay silently showed a single row where the app asked for two, and the
+ * value it displayed was whichever pointer was registered first.
+ *
+ * The match is now width-limited with strcmp against the STORED (clipped)
+ * name, which keeps the long-standing behaviour that matters - a caller that
+ * passes a longer string finds the watch it registered - while making it
+ * impossible for two distinct registrations to share an entry. A name that
+ * cannot be stored is REFUSED by watch_add (see there), never silently
+ * merged. */
 static int watch_slot(const char *name)
 {
     int free_slot = -1;
     if (!name || !name[0])
         return -1;
+    char clipped[AME_DEBUG_NAME_MAX];
+    size_t nlen = strlen(name);
+    if (nlen > AME_DEBUG_NAME_MAX - 1)
+        nlen = AME_DEBUG_NAME_MAX - 1;
+    memcpy(clipped, name, nlen);
+    clipped[nlen] = '\0';
     for (int k = 0; k < AME_DEBUG_WATCH_MAX; k++) {
         if (g_watch[k].used) {
-            if (strncmp(g_watch[k].name, name, AME_DEBUG_NAME_MAX) == 0)
+            if (strcmp(g_watch[k].name, clipped) == 0)
                 return k;
         } else if (free_slot < 0) {
             free_slot = k;
@@ -57,12 +78,21 @@ static int watch_slot(const char *name)
 
 static int watch_add(const char *name, const float *f, const int *i)
 {
+    if (!name || (!f && !i))
+        return -1;
+    /* An EXISTING watch still matches a longer name (see watch_slot), so a
+     * caller passing the full string keeps working. But a NEW registration
+     * whose name can only be stored by clipping is refused: it would be
+     * displayed under a name that is not the one the caller asked for, and
+     * two such names would be indistinguishable in the overlay. A debug
+     * label is not worth a silent lie - return -1 and let the caller see it.
+     */
     int k = watch_slot(name);
-    if (k < 0 || (!f && !i))
+    if (k < 0)
         return -1;
     size_t nlen = strlen(name);
     if (nlen > AME_DEBUG_NAME_MAX - 1)
-        nlen = AME_DEBUG_NAME_MAX - 1;
+        return -1;
     memcpy(g_watch[k].name, name, nlen);
     g_watch[k].name[nlen] = '\0';
     g_watch[k].f = f;
