@@ -152,3 +152,34 @@ CENSUS (S1, tests-only surface)
   Intended consumers for prefab.h tests-only functions
   (ame_prefab_register, ame_prefab_reset): S12 behaviour tables +
   prefab integration and S26 level reload/spawn.
+
+PARTICLE POOL CAPACITY: THE APP'S (caps ruling)
+  AME_PT_MAX (2048) is the DEFAULT, not a limit. The pool is SoA with every
+  array INLINE in ame_particles, so the default costs 98 KB per pool
+  (2048 x 48 B, measured) - fine as a file-scope static, a stack-killer the
+  moment anyone writes `ame_particles p;` inside a function, and immovable for
+  an app that wants 20k sparks.
+
+      pt_reserve(&p, n)    attach room for n particles (heap); 0 detaches
+      pt_free(&p)          release (the struct is the caller's)
+      pt_copy(&dst, &src)  DEEP copy - a plain struct copy aliases a heap
+      pt_field_ptr(&p, PT_F_PX)  the array for one field, inline or heap
+      pt_colors(&p, 0|1)         c0 or c1, [i][k] rgba
+
+  THE MACRO THAT MUST NOT EXIST. The obvious accessor is
+  `p->heap ? ((t*)p->heap)[i] : p->arr[i]`, and it is WRONG: the heap branch
+  cannot know which field's offset `arr` names, so it returns heap[0] for
+  every field - px, py and pz all read the same float. It was written, it
+  compiled, and it survived a review; only a test that compared the three
+  values caught it. The heap is therefore addressed BY NAME through
+  pt_field_ptr(), where the compiler checks the field.
+
+  COPYING: `ame_particles q = p;` is a safe value copy while p uses the inline
+  arrays, and still is for every app that never reserves. Once p owns a heap,
+  a plain struct copy gives two structs pointing at ONE buffer: writes through
+  either appear in both, and two frees are a double free. Use pt_copy().
+
+  pt_spawn returns false at the cap - visible, never a silent overflow - at
+  every size. Above roughly 20k particles a bigger scalar array stops being
+  the right answer: the cost moves to quad count and fill rate, and the fix
+  becomes a stride-32 particle lane rather than a number in a header.
