@@ -273,14 +273,44 @@ typedef struct {
  *     for world y-up, so the ordinary .u0/.v0 = 0, .u1/.v1 = 1 samples a
  *     target upright; an app that ALSO flips gets the image upside down (a
  *     live trap in testing - the bar was in the wrong quarter).
- *   - A target that is bound while ITS OWN texture is sampled by the pass
- *     drawing into it is a feedback loop: undefined on desktop GL, an error on
- *     WebGL. rp_pass_target refuses that pairing at creation instead of
- *     producing driver-dependent pixels. */
+ *   - A target bound while ITS OWN texture is sampled by the pass drawing into
+ *     it is a feedback loop: undefined on desktop GL, an error on WebGL. It
+ *     cannot be refused at CREATION (whether a pass samples its own target
+ *     depends on what the app pushes, not on the descriptor), so the refusal
+ *     happens at draw time: the pass draws to the window instead and reports
+ *     AME_ERR_GL_FRAMEBUFFER once. */
+/* What a target can hold. DEPTH_ONLY is the newest and it exists for a
+ * specific reason: the engine's shadow map is a depth-only 2048x2048 buffer
+ * that an app can neither create nor sample, so an app could not write a
+ * second shadow-casting light - or any of the other things a depth map is for
+ * (height fog, depth-based outlines, a mini-map of occlusion).
+ *
+ *   AME_RP_TARGET_COLOR       colour only. The painter/2D case, and the one
+ *                             that is complete on every driver.
+ *   AME_RP_TARGET_COLOR_DEPTH colour + depth. 3D content that needs depth
+ *                             testing while it renders.
+ *   AME_RP_TARGET_DEPTH_ONLY  depth only, sampled as a DEPTH texture (the
+ *                             same plain-sampler2D + manual compare the engine
+ *                             shadow uses, because shadow samplers poison
+ *                             fragments on llvmpipe even when never sampled).
+ *                             Its handle is still registered so that
+ *                             rp_texture_size agrees, but pushing a sprite
+ *                             with it is refused: there is no colour to
+ *                             sample, and a driver would return garbage. */
+typedef enum {
+    AME_RP_TARGET_COLOR       = 0, /* zero == the pre-existing behaviour */
+    AME_RP_TARGET_COLOR_DEPTH = 1,
+    AME_RP_TARGET_DEPTH_ONLY  = 2,
+} ame_rp_target_kind;
+
 typedef struct {
     int   width, height;  /* px; both must be > 0 */
+    /* .depth is kept for compatibility and means "also attach a depth
+     * buffer"; .kind == COLOR + .depth == true is the same as COLOR_DEPTH.
+     * A zeroed descriptor is COLOR with no depth, exactly as before. */
     bool  depth;          /* attach a depth buffer (3D content) */
     bool  nearest;        /* GL_NEAREST sampling; default (false) is LINEAR */
+    ame_rp_target_kind kind; /* see above; 0 == COLOR */
 } ame_rp_target_desc;
 
 /* returns the target handle (> 0, ALSO its texture id) or -1. Handle 0 is
@@ -300,6 +330,13 @@ void rp_free_render_target(int target);
  * it pushes a sprite whose .tex came from app state. */
 bool rp_render_target_size(int target, int *w, int *h);
 
+/* the target's kind, or AME_RP_TARGET_KIND_NONE (-1) if `target` is not a
+ * live target. An app that keeps one handle list needs this to know whether it
+ * may push the handle as a sprite (.tex) or only bind it as a sampler in a
+ * custom shader. */
+#define AME_RP_TARGET_KIND_NONE (-1)
+int rp_render_target_kind(int target);
+
 /* change a pass's blend/depth/cull after creation (a fade to additive at
  * runtime, a UI that turns depth off when a panel opens). Each -1 leaves
  * that field unchanged; see ame_rp_pass_desc for the values. */
@@ -312,6 +349,30 @@ int rp_pass_create(const ame_rp_pass_desc *desc);
 /* replace a pass's view matrix after creation (window resize, a HUD whose
  * px-space changes with the backbuffer). NULL restores "use the camera". */
 void rp_pass_view(int pass, const float *view);
+
+/* Bind a texture or render target to a sampler unit for THIS pass, so a
+ * CUSTOM pass's own `uniform sampler2D` can read it.
+ *
+ * Without this an app-authored target could be created and drawn into but
+ * never SAMPLED by a shader: the engine binds unit 0 (the batch texture) and,
+ * when a SHADOW pass exists, keeps unit 1 for its own depth texture for the
+ * life of the pass, and every other sampler uniform defaults to 0 - so an
+ * app's `uniform sampler2D u_my_map;` silently read the sprite sheet.
+ *
+ * UNITS: 0 is the batch texture and is re-bound every pass; 1 is the engine
+ * shadow (a pass that samples it gets what it always got); APP SAMPLERS START
+ * AT 2. Binding below 2 is refused rather than silently overwritten, because
+ * a sampler that changes what it points at mid-frame is a debugging session
+ * with no error message.
+ *
+ * Survives frames: the binding is per PASS, re-applied on every draw of that
+ * pass, so a target that is rebuilt must be re-bound by the app.
+ * rp_pass_sampler(pass, -1, ...) clears a unit. */
+void rp_pass_sampler(int pass, int unit, int tex);
+
+/* What rp_pass_sampler last stored on that unit: a texture/target handle,
+ * or -1 when unbound (also for a dead pass or an out-of-range unit). */
+int rp_pass_sampler_ref(int pass, int unit);
 
 /* change where a pass draws after creation. 0 or -1 restores the window.
  * Repeating
