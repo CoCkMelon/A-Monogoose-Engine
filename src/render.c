@@ -666,17 +666,24 @@ int rp_render_target(const ame_rp_target_desc *desc) {
                        desc->width, desc->height, RP_TARGET_MAX_PX);
         return -1;
     }
-    if (S.tex_count >= S.tex_cap) {
+    GLint prev_fb, prev_tex, prev_rb;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fb);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+
+    /* HANDLE 0 IS RESERVED. Registry slot 0 is the engine's 1x1 white
+     * texture (rp_init loads it), so an APP resource never occupies 0 and a
+     * zeroed pass descriptor can mean "the window" without a sentinel
+     * constant. Targets are therefore allocated from 1. S.tex_count IS the
+     * texture id, so the target's handle stays equal to its texture id - one
+     * namespace, no mapping table. */
+    int id = S.tex_count > 0 ? S.tex_count : 1;
+    if (id >= S.tex_cap) {
         ame_set_error(AME_ERR_TEXTURE_LIMIT,
                       "no room for a render target: the texture registry is "
                       "full (raise .max_textures)");
         return -1;
     }
-    GLint prev_fb, prev_tex, prev_rb;
-    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fb);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
-
-    int id = S.tex_count;
+    S.tex_count = id + 1;
     glGenTextures(1, &S.tex[id]);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, S.tex[id]);
@@ -724,7 +731,6 @@ int rp_render_target(const ame_rp_target_desc *desc) {
     S.tex_w[id] = desc->width;
     S.tex_h[id] = desc->height;
     S.tex_comps[id] = 4;
-    S.tex_count++;
     return id;
 }
 
@@ -947,12 +953,14 @@ void rp_pass_target(int pass, int target) {
         ame_set_error(AME_ERR_PASS_KIND, "rp_pass_target: unknown pass handle");
         return;
     }
-    if (target >= 0 && (target >= S.target_cap || !S.target_fbo[target])) {
+    /* <= 0 is the window (0 is the reserved handle, -1 is what the API used
+     * before handle 0 was reserved); either spelling is always valid. */
+    if (target > 0 && (target >= S.target_cap || !S.target_fbo[target])) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT,
                       "rp_pass_target: that handle is not a live render target");
         return;
     }
-    S.passes[pass].target = target;
+    S.passes[pass].target = target > 0 ? target : -1;
 }
 
 int rp_pass_create(const ame_rp_pass_desc *desc) {
@@ -987,10 +995,12 @@ int rp_pass_create(const ame_rp_pass_desc *desc) {
      * 0 as "unset" only when no target 0 exists, so an app that asks for
      * target 0 after creating it gets it, and an app that never mentions
      * targets keeps drawing to the window. */
-    S.passes[h].target = -1;
-    if (desc->target != 0 || (desc->target == 0 && S.target_fbo
-                              && S.target_fbo[0]))
-        S.passes[h].target = desc->target;
+    /* target <= 0 == the window, unconditionally. The previous version asked
+     * "is 0 set?" only when no target 0 existed, which made the meaning of an
+     * OMITTED field depend on whether the app had created a target yet. With
+     * handle 0 reserved for the window, the zeroed struct is correct and no
+     * sentinel is needed. */
+    S.passes[h].target = desc->target > 0 ? desc->target : -1;
     /* clears: INHERIT (0) == "this pass clears nothing", which is what every
      * pass did before the field existed. A zeroed descriptor therefore stays
      * byte-identical, and the clear_COLOR/clear_DEPTH values are only read
@@ -1564,7 +1574,10 @@ bool rp_texture_size(int id, int *w, int *h) {
 }
 
 void rp_free_texture(int id) {
-    if (id < 0 || id >= S.tex_count || !S.tex[id])
+    /* slot 0 is the engine's white texture, not the app's to free: freeing it
+     * would leave every sprite pushed with .tex = 0 drawing an empty handle,
+     * and 0 is the value a zeroed sprite carries. */
+    if (id <= 0 || id >= S.tex_count || !S.tex[id])
         return;
     glDeleteTextures(1, &S.tex[id]);
     S.tex[id] = 0;

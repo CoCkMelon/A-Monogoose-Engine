@@ -208,6 +208,24 @@ rp_init returns ame_error_code and validates the whole descriptor
 BEFORE load_gl() and before pass 0 is created, so a malformed
 descriptor costs no loader latch and no shader. AME_ERR_OK == 0.
 
+HANDLE 0 IS RESERVED, AND MEANS "NO RESOURCE"
+Texture 0 is the engine's 1x1 white texture (rp_init loads it; it is not the
+app's to free - rp_free_texture(0) is ignored). A render target is therefore
+allocated from 1, and 0 means THE WINDOW wherever a handle names a
+destination. -1 is accepted for the window too, because that is what the API
+said before handle 0 was reserved.
+
+Why this is worth a rule rather than a comment per field: a pass descriptor is
+usually written as a struct literal, so an OMITTED field is a ZERO. With 0
+reserved, an omitted .target means "the window" - the right answer - instead
+of "the first target the app happened to create". The previous version asked
+"did the app set .target, or is 0 just the zero value?" by checking whether a
+target 0 existed, which made the meaning of one field depend on the order of
+unrelated calls. That check is gone; .target <= 0 is the window, full stop.
+
+The handle space is uniform across resource kinds, which matters for the next
+one: compute buffers will be allocated from the same reserved-0 convention.
+
 CLEARS ARE EXPLICIT AND OPTIONAL
 A pass says what it clears; the default says "nothing", which is what every
 pass did before the field existed.
