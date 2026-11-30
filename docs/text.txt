@@ -215,3 +215,49 @@ COORDINATE SPACES (coords.txt)
 CENSUS (S1, tests-only surface)
   Intended consumer for text.h tests-only query (text_font_px): S13
   HUD/UI/text components and app layout metrics queries.
+
+CAPACITY: A DEFAULT THAT COSTS NOTHING, AND APP-OWNED STORAGE WHEN IT DOES NOT FIT
+  ame_text_layout holds el[AME_TXT_MAX_GLYPHS] INLINE: 512 elements x 20
+  bytes = 10 KB. Callers allocate layouts on the stack and in arrays (the
+  text editor keeps 512 of them, so the inline default costs it 5.25 MB of
+  static storage), which is why this cap could NOT become an rp_init field the
+  way the render caps did (#28): the storage lives inside a caller-allocated
+  struct, and a struct whose stride is chosen at runtime is a struct whose
+  stride differs between translation units.
+
+  The shape is therefore an inline default PLUS optional app-owned storage:
+    el[]                      the inline 512, used when no heap is attached.
+                              Every existing app keeps working and pays nothing.
+    text_layout_reserve(&l, n) attaches room for n (heap); (.., 0) detaches.
+    text_layout_free(&l)       release the heap (the layout itself is the
+                              caller's; it is inside their struct).
+  IF you reserve, read elements through text_el(l), never l->el[i] - el[] is
+  the inline array and is not where the elements live any more. The accessor is
+  one branch for every app that does not reserve.
+
+  THE TAG IS NOT PARANOIA. Every caller in the tree declares an
+  ame_text_layout UNINITIALISED and text_layout has always been free to leave
+  unknown fields alone, so a bare el_heap pointer was garbage on entry and the
+  first layout wrote through it (segfault, measured). Requiring zero-init would
+  have silently broken every existing app, so the heap is used only when
+  .el_tag holds the value reserve() itself wrote.
+
+TRUNCATION IS ALWAYS DETECTABLE, AND THE DOC USED TO LIE ABOUT IT
+  text_layout returns the CODEPOINT count of the whole string - including what
+  did not fit - while out->count is how many were STORED, and .truncated bit 1
+  is set when they differ. Comparing the two is how an app detects truncation
+  without counting the string itself.
+
+  The header said this for a long time and the code returned out->count: a
+  documented contract that was simply false, found by the test that compares
+  the two numbers (700 codepoints in, 512 stored, returned 512). No caller in
+  the tree depended on the old value, but the benchmark sink added it to a
+  float, so the fix went in with the cap work.
+
+  A REFUSED reserve leaves the layout EXACTLY as it was - a reserve that
+  half-succeeded would be a layout truncating at a cap nobody asked for.
+  Capacity above 65536 elements (1.25 MB) is refused, not attempted.
+
+text_measure now heap-allocates its 10 KB scratch instead of putting it on the
+stack: measured, no caller in the tree uses it, so it was never hot - but 10 KB
+per call is a landmine for the first caller that is.

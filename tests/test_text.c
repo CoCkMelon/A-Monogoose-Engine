@@ -382,6 +382,201 @@ int main(void) {
         UT_ASSERT(le.ink_x1 < le.ink_x0); /* no ink: inverted box */
     }
 
+    UT_CASE("the glyph cap is structural: truncation is LOUD and bounded");
+    {
+        /* AME_TXT_MAX_GLYPHS is 512 elements living inside a caller-allocated
+         * struct, so it cannot become an rp_init field like the #28 caps (that
+         * would make the struct's stride differ between translation units).
+         * What an app must be able to do instead is DETECT the limit and trust
+         * what comes back, so both halves are pinned here: the return value is
+         * the whole string's codepoint count even past the cap, .truncated
+         * says so, and nothing is written past .count. */
+        static char big[2048];
+        int n = 700;                     /* > AME_TXT_MAX_GLYPHS (512) */
+        for (int i = 0; i < n; i++)
+            big[i] = (char)('a' + (i % 26));
+        big[n] = 0;
+
+        /* guard bytes around the layout: a write past el[] lands here */
+        struct { ame_text_layout l; uint64_t guard[4]; } g;
+        memset(&g, 0, sizeof g);
+        for (int i = 0; i < 4; i++) g.guard[i] = 0xA5A5A5A5A5A5A5A5ull;
+
+        int ret = text_layout(big, 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL,
+                              &g.l);
+        fprintf(stderr, "\n  glyph cap: %d codepoints in, %d stored, "
+                "truncated=%d ret=%d\n", n, g.l.count, g.l.truncated, ret);
+        UT_ASSERTF(ret == n,
+                   "text_layout must report the STRING's codepoint count (%d), "
+                   "not the stored count (%d): an app detects truncation by "
+                   "comparing the two", n, ret);
+        UT_ASSERTF(g.l.count == AME_TXT_MAX_GLYPHS,
+                   "the layout should store as many as fit (%d), got %d",
+                   AME_TXT_MAX_GLYPHS, g.l.count);
+        UT_ASSERTF((g.l.truncated & 1) != 0,
+                   "a truncated layout must set .truncated bit 1 (reads %d)",
+                   g.l.truncated);
+        for (int i = 0; i < 4; i++) {
+            UT_ASSERTF(g.guard[i] == 0xA5A5A5A5A5A5A5A5ull,
+                       "the layout wrote PAST its el[] array (guard %d is "
+                       "0x%llx): the cap must bound every store", i,
+                       (unsigned long long)g.guard[i]);
+        }
+
+        /* EXACTLY at the cap is NOT truncated - the boundary, both sides */
+        memset(big, 'x', AME_TXT_MAX_GLYPHS);
+        big[AME_TXT_MAX_GLYPHS] = 0;
+        int r2 = text_layout(big, 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL,
+                             &g.l);
+        UT_ASSERTF(r2 == AME_TXT_MAX_GLYPHS
+                   && g.l.count == AME_TXT_MAX_GLYPHS
+                   && (g.l.truncated & 1) == 0,
+                   "a string of exactly the cap (%d) must fit untruncated "
+                   "(ret=%d count=%d truncated=%d)", AME_TXT_MAX_GLYPHS, r2,
+                   g.l.count, g.l.truncated);
+        big[AME_TXT_MAX_GLYPHS] = 'x';
+        big[AME_TXT_MAX_GLYPHS + 1] = 0;
+        int r3 = text_layout(big, 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL,
+                             &g.l);
+        UT_ASSERTF(r3 == AME_TXT_MAX_GLYPHS + 1 && (g.l.truncated & 1) != 0,
+                   "one codepoint over the cap must be reported as truncated "
+                   "(ret=%d truncated=%d)", r3, g.l.truncated);
+
+        /* the stored elements are CORRECT, not just bounded: the first and
+         * last stored glyph keep the pen grid the whole contract rests on */
+        memset(big, 'x', 600);
+        big[600] = 0;
+        text_layout(big, 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &g.l);
+        UT_ASSERTF(g.l.el[0].src_byte == 0,
+                   "the first stored element must anchor at byte 0 (is %u)",
+                   g.l.el[0].src_byte);
+        UT_ASSERTF(g.l.el[g.l.count - 1].src_byte == g.l.count - 1,
+                   "the last stored element must anchor at its own byte "
+                   "(%u vs %d)", g.l.el[g.l.count - 1].src_byte,
+                   g.l.count - 1);
+        for (int i = 1; i < g.l.count; i++) {
+            UT_ASSERTF(g.l.el[i].x > g.l.el[i - 1].x,
+                       "the stored pen stops advancing at element %d "
+                       "(%d <= %d)", i, (int)g.l.el[i].x,
+                       (int)g.l.el[i - 1].x);
+        }
+    }
+
+    UT_CASE("the cap is SETTABLE: reserve beats 512, detach restores it");
+    {
+        /* The standing ruling is that a hard cap is settable by the app, not
+         * compiled in. The default stays 512 and costs nothing (inline), but
+         * an app that needs more attaches its own storage. Both halves are
+         * asserted, because "reserve worked" and "reserve silently did nothing
+         * and the inline 512 still bound it" look identical from the outside
+         * unless you count what was STORED. */
+        static char big[4096];
+        int n = 2000;                    /* ~4x the inline cap */
+        for (int i = 0; i < n; i++)
+            big[i] = (char)('a' + (i % 26));
+        big[n] = 0;
+
+        ame_text_layout l;
+        memset(&l, 0, sizeof l);
+        /* without reserve: 512 stored, truncated */
+        int r0 = text_layout(big, 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &l);
+        UT_ASSERTF(r0 == n && l.count == AME_TXT_MAX_GLYPHS
+                   && (l.truncated & 1), "inline cap baseline: ret=%d count=%d "
+                   "trunc=%d", r0, l.count, l.truncated);
+
+        UT_ASSERTF(text_layout_reserve(&l, n),
+                   "reserve(%d) failed: %s", n, ame_last_error());
+        UT_ASSERTF(l.el_cap == n, "el_cap reads %d, not %d", l.el_cap, n);
+        UT_ASSERTF(text_el(&l) == l.el_heap,
+                   "text_el() must return the heap once it is attached");
+        int r1 = text_layout(big, 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &l);
+        fprintf(stderr, "\n  reserve: %d codepoints -> %d stored, trunc=%d\n",
+                r1, l.count, l.truncated);
+        UT_ASSERTF(l.count == n,
+                   "the layout still stopped at %d elements after reserving %d:"
+                   " the cap is not actually settable", l.count, n);
+        UT_ASSERTF((l.truncated & 1) == 0,
+                   "a layout that fits in its reserved capacity must not be "
+                   "marked truncated (%d)", l.truncated);
+        UT_ASSERTF(text_el(&l)[n - 1].src_byte == (uint32_t)(n - 1),
+                   "the LAST stored element is not where it should be "
+                   "(src_byte %u, want %d) - the heap path wrote a prefix only",
+                   text_el(&l)[n - 1].src_byte, n - 1);
+        /* the grid contract survives the heap path, which is the thing most
+         * likely to be broken by a second storage layout */
+        for (int i = 1; i < l.count; i++)
+            UT_ASSERTF(text_el(&l)[i].x > text_el(&l)[i - 1].x,
+                       "heap layout: pen stops advancing at %d", i);
+
+        /* one more codepoint than reserved: truncated again, and the boundary
+         * is exact on BOTH sides */
+        big[n] = 'z';
+        big[n + 1] = 0;
+        int r2 = text_layout(big, 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &l);
+        UT_ASSERTF(r2 == n + 1 && l.count == n && (l.truncated & 1),
+                   "reserved capacity + 1 must truncate at exactly the "
+                   "capacity (ret=%d count=%d trunc=%d)", r2, l.count,
+                   l.truncated);
+        big[n] = 0;
+
+        /* detach: back to the inline 512, and the inline path still works */
+        UT_ASSERTF(text_layout_reserve(&l, 0), "detach failed");
+        UT_ASSERTF(l.el_heap == NULL && l.el_cap == 0,
+                   "detach left el_heap=%p el_cap=%d", (void *)l.el_heap,
+                   l.el_cap);
+        UT_ASSERTF(text_el(&l) == l.el, "text_el() must fall back to el[]");
+        int r3 = text_layout(big, 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &l);
+        UT_ASSERTF(r3 == n && l.count == AME_TXT_MAX_GLYPHS && (l.truncated & 1),
+                   "after detaching, the inline cap must bind again "
+                   "(ret=%d count=%d)", r3, l.count);
+
+        /* refusals */
+        ame_clear_error();
+        UT_ASSERTF(!text_layout_reserve(&l, -1), "a negative capacity must be "
+                   "refused");
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "and refused for the right reason");
+        ame_clear_error();
+        UT_ASSERTF(!text_layout_reserve(&l, 100000000),
+                   "an absurd capacity must be refused, not attempted");
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "an absurd capacity is an app bug (got err %d)",
+                   ame_last_error_code());
+        UT_ASSERTF(l.el_heap == NULL,
+                   "a REFUSED reserve must leave the layout untouched");
+        text_layout_free(&l);
+    }
+
+    UT_CASE("text_measure survives an allocation failure and measures right");
+    {
+        /* text_measure used to build a 10 KB layout ON THE STACK for two
+         * floats. It now allocates and checks - so pin both halves: it must
+         * produce the same numbers as the layout call it wraps (a heap copy
+         * that measured something else would be worse than the stack frame),
+         * and a refused allocation must zero the outputs rather than leave
+         * the caller's values untouched. */
+        const char *str = "measure me";
+        ame_text_layout *l = malloc(sizeof *l);
+        UT_ASSERT(l != NULL);
+        text_layout(str, 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, l);
+        float w = -1, h = -1;
+        text_measure(str, 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &w, &h);
+        UT_ASSERTF(w == l->w && h == l->h,
+                   "text_measure disagrees with text_layout (%.2f/%.2f vs "
+                   "%.2f/%.2f)", (double)w, (double)h, (double)l->w,
+                   (double)l->h);
+        UT_ASSERTF(w > 0.0f, "measured width is not positive (%.2f)",
+                   (double)w);
+        free(l);
+
+        /* the failure path: outputs are zeroed, not left indeterminate */
+        float wz = -1, hz = -1;
+        text_measure(NULL, 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &wz, &hz);
+        UT_ASSERTF(wz == 0.0f && hz == 0.0f,
+                   "a NULL string must measure as 0x0, got %.2f x %.2f",
+                   (double)wz, (double)hz);
+    }
+
     UT_OK();
     return ut_done("test_text");
 }

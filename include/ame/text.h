@@ -21,8 +21,45 @@ extern "C" {
 #define AME_TEXT_ALIGN_C 1
 #define AME_TEXT_ALIGN_R 2
 
+/* AME_TXT_MAX_GLYPHS IS THE DEFAULT CAPACITY, NOT A LIMIT (the caps ruling).
+ *
+ * 512 elements x 20 bytes = 10 KB, inline in ame_text_layout - which callers
+ * allocate on the stack and in arrays (the text editor keeps 512 of them, so
+ * the default costs it 5.25 MB of static storage). That is why the capacity
+ * cannot just become "a number you pass to an init call" the way the render
+ * caps did (#28): the storage lives INSIDE a caller-allocated struct, and a
+ * struct whose stride is chosen at runtime is a struct whose stride differs
+ * between translation units - the layout hazard that kept the render
+ * descriptor "one frame, one target" far longer than it should have.
+ *
+ * So the shape is: an inline default, plus optional app-owned storage.
+ *
+ *   layout.el[]        the inline 512, used when no heap is attached. Every
+ *                      existing app keeps working unchanged and pays nothing.
+ *   text_layout_reserve(&layout, n)
+ *                      attaches room for n elements (heap). From then on the
+ *                      layout can hold n, and text_layout_reserve(&l, 0)
+ *                      detaches and goes back to the inline array.
+ *   text_layout_free(&layout)
+ *                      release the heap (does NOT free the layout itself,
+ *                      which the caller owns).
+ *
+ * IF YOU USE reserve(), READ ELEMENTS THROUGH text_el(l, i) - never l->el[i],
+ * which is the inline array and is not where the elements are any more. The
+ * accessor is a no-op branch for every app that does not use reserve(), which
+ * is why the default path stays byte-identical.
+ *
+ * Truncation is always detectable: text_layout returns the CODEPOINT count of
+ * the whole string (whether or not it fit), out->count is how many were
+ * stored, and out->truncated bit 1 is set when they differ.
+ *
+ * 512 inline is a paragraph: at 32px, ~40 columns of CJK or ~90 of latin.
+ * Reserve more only for text the engine genuinely has to layout in one piece;
+ * splitting across layouts (one per line, as the text editor does) also keeps
+ * each ink box small enough to aim a camera at. */
 #define AME_TXT_MAX_GLYPHS 512
 #define AME_TXT_MAX_LINES  64  /* alignment bookkeeping cap (line_first[]) */
+#define AME_TXT_MAX_PAUSES 32  /* .pause[] capacity (typewriter markers) */
 #define AME_TXT_TAG_STACK  8
 
 /* glyph = AME_TXT_TAB marks an invisible TAB element: it owns a snapped
@@ -47,10 +84,23 @@ typedef struct {
 } ame_txt_pause;
 
 typedef struct {
-    ame_txt_el   el[AME_TXT_MAX_GLYPHS];
+    ame_txt_el   el[AME_TXT_MAX_GLYPHS]; /* inline storage (see above) */
+    /* App-owned storage, attached by text_layout_reserve(). When the TAG
+     * matches, it REPLACES el[] and every read must go through text_el().
+     *
+     * The tag is not paranoia. Every caller in the tree declares an
+     * ame_text_layout UNINITIALISED (`ame_text_layout l;` on the stack) and
+     * text_layout has always been free to leave unknown fields alone, so a
+     * plain `el_heap` pointer here was garbage on entry: the first layout then
+     * wrote elements through it and segfaulted. Requiring zero-initialisation
+     * would silently break every existing app, so the heap is used only when
+     * a value that reserve() itself set is present. */
+    ame_txt_el  *el_heap;
+    int          el_cap;   /* heap capacity; 0 == use the inline el[] */
+    uint32_t     el_tag;   /* AME_TXT_EL_TAG when el_heap is live */
     int          count;
     float        scale;   /* draw scale captured at layout time */
-    ame_txt_pause pause[32];
+    ame_txt_pause pause[AME_TXT_MAX_PAUSES];
     int          npause;
     float        w, h;     /* measured box: w = snapped pen AFTER the last
                             * STORED element (the EOL caret basis - never a
@@ -64,6 +114,25 @@ typedef struct {
      * ink_x1 < ink_x0. */
     float        ink_x0, ink_y0, ink_x1, ink_y1;
 } ame_text_layout;
+
+/* Written into .el_tag by text_layout_reserve() and nowhere else. */
+#define AME_TXT_EL_TAG 0x4C41594Fu   /* "LAYO" */
+
+/* the element array in use: the heap when reserve() was called, else the
+ * inline one. A no-op branch on the default path. */
+static inline ame_txt_el *text_el(ame_text_layout *l) {
+    return l->el_tag == AME_TXT_EL_TAG && l->el_heap ? l->el_heap : l->el;
+}
+static inline const ame_txt_el *text_el_c(const ame_text_layout *l) {
+    return l->el_tag == AME_TXT_EL_TAG && l->el_heap ? l->el_heap : l->el;
+}
+
+/* Attach room for `capacity` elements (heap), or detach with 0 and go back to
+ * the inline 512. FALSE on allocation failure, with the layout left exactly as
+ * it was - a reserve that half-succeeded would be a layout that truncates at a
+ * cap nobody asked for. Contents are NOT preserved: re-layout after this. */
+bool text_layout_reserve(ame_text_layout *layout, int capacity);
+void text_layout_free(ame_text_layout *layout);
 
 /* register the baked atlas with the renderer (creates one texture).
  * Returns the texture id (>=0) or -1. Call once at init. */
@@ -106,7 +175,12 @@ int  text_face_resolve(int face);
 
 /* layout/measure are pure CPU — no GL needed (headless-testable).
  * box_w <= 0 disables wrapping. scale multiplies glyph metrics.
- * Returns glyph count; out may be NULL to just measure.
+ * Returns the CODEPOINT count of the whole string, ALWAYS - including the
+ * codepoints that did not fit (see .truncated bit 1 and the AME_TXT_MAX_GLYPHS
+ * note above). It is therefore "how much text is here", not "how much was
+ * stored": out->count is the latter. Comparing the two is how an app detects
+ * truncation without counting anything itself.
+ * out may be NULL to just measure.
  *
  * GRID CONTRACT (mirrored in lean/Ame/Text.lean): el[].x/.y and w are
  * SNAPPED to whole pixels (floor(+0.5)) - the pen grid. Draw snaps

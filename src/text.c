@@ -7,6 +7,13 @@
 #include "font_atlas_dsdf.h"
 #include "font_atlas_hires.h"
 
+/* The hard ceiling on a reserved layout. A layout is ONE contiguous block that
+ * layout, alignment and draw all walk in order, so the limit is memory, not
+ * semantics: 65536 elements is 1.25 MB, past which an app is asking the text
+ * engine to hold a book. Refused loudly rather than attempting the allocation,
+ * the same way rp_init refuses an absurd sort-workspace bucket count. */
+#define RP_TEXT_EL_CAP 65536
+
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -430,6 +437,72 @@ static float tab_advance(float scale, int face) {
  *    an explicit '\n' is content;
  *  - '\r' is consumed silently (CRLF paste = one break);
  *  - '\t' = invisible AME_TXT_TAB element, 4-space advance. */
+/* THE ONE PLACE THAT KNOWS WHERE ELEMENTS LIVE. 8 read sites + this cap
+ * check; everything else in the file goes through el_of(). */
+static ame_txt_el *el_of(ame_text_layout *l) {
+    return text_el(l);
+}
+static int cap_of(const ame_text_layout *l) {
+    return text_el_c(l) == l->el_heap && l->el_tag == AME_TXT_EL_TAG
+               ? l->el_cap : AME_TXT_MAX_GLYPHS;
+}
+
+bool text_layout_reserve(ame_text_layout *layout, int capacity) {
+    if (!layout) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "text_layout_reserve: NULL layout");
+        return false;
+    }
+    if (capacity < 0) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "text_layout_reserve: capacity %d is negative",
+                       capacity);
+        return false;
+    }
+    if (capacity == 0) {          /* detach, back to the inline array */
+        free(layout->el_tag == AME_TXT_EL_TAG ? layout->el_heap : NULL);
+        layout->el_heap = NULL;
+        layout->el_cap = 0;
+        layout->el_tag = 0;
+        return true;
+    }
+    if (capacity > RP_TEXT_EL_CAP) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "text_layout_reserve: %d elements exceeds the %d "
+                       "limit (a layout is one contiguous block: %zu bytes "
+                       "at %d)", capacity, RP_TEXT_EL_CAP,
+                       (size_t)capacity * sizeof(ame_txt_el), capacity);
+        return false;
+    }
+    /* realloc only a heap WE own: an uninitialised layout has garbage in
+     * el_heap, and realloc(garbage) is the segfault this tag exists to avoid */
+    ame_txt_el *p = realloc(layout->el_tag == AME_TXT_EL_TAG ? layout->el_heap
+                                                             : NULL,
+                            (size_t)capacity * sizeof *p);
+    if (!p) {
+        /* leave the layout EXACTLY as it was: a reserve that half-succeeded
+         * would be a layout truncating at a cap nobody chose */
+        ame_set_errorf(AME_ERR_OUT_OF_MEMORY,
+                       "text_layout_reserve: no memory for %d elements",
+                       capacity);
+        return false;
+    }
+    layout->el_heap = p;
+    layout->el_cap = capacity;
+    layout->el_tag = AME_TXT_EL_TAG;
+    return true;
+}
+
+void text_layout_free(ame_text_layout *layout) {
+    if (!layout)
+        return;
+    if (layout->el_tag == AME_TXT_EL_TAG)
+        free(layout->el_heap);
+    layout->el_heap = NULL;
+    layout->el_cap = 0;
+    layout->el_tag = 0;
+}
+
 static int text_layout_core(const char *utf8, float box_w, int align,
                             float scale, int face, ame_text_layout *out,
                             bool tags) {
@@ -524,8 +597,8 @@ static int text_layout_core(const char *utf8, float box_w, int align,
         if (cp == ' ' && pen_x == 0 && total > 0 && wrapped)
             continue; /* dropped ONLY right after a wrap */
 
-        if (out && out->count < AME_TXT_MAX_GLYPHS) {
-            ame_txt_el *e = &out->el[out->count];
+        if (out && out->count < cap_of(out)) {
+            ame_txt_el *e = &el_of(out)[out->count];
             e->x = pen_snap(pen_x); /* snapped pen: the one grid */
             e->y = pen_snap(pen_y);
             e->color = color;
@@ -553,10 +626,10 @@ static int text_layout_core(const char *utf8, float box_w, int align,
             continue;
         double line_w = 0;
         for (int i = first; i < last; i++) {
-            int g = out->el[i].glyph;
+            int g = el_of(out)[i].glyph;
             float a = glyph_advance(g, scale, face);
-            if ((double)out->el[i].x + a > line_w)
-                line_w = (double)out->el[i].x + a;
+            if ((double)el_of(out)[i].x + a > line_w)
+                line_w = (double)el_of(out)[i].x + a;
         }
         double shift = 0;
         if (align == AME_TEXT_ALIGN_C)
@@ -565,7 +638,7 @@ static int text_layout_core(const char *utf8, float box_w, int align,
             shift = (box_w > 0 ? (double)box_w : max_line_w) - line_w;
         shift = pen_snap(shift); /* keep the grid under alignment */
         for (int i = first; i < last; i++)
-            out->el[i].x += (float)shift;
+            el_of(out)[i].x += (float)shift;
     }
 
     out->w = pen_snap(max_line_w); /* EOL caret sits here exactly */
@@ -575,7 +648,7 @@ static int text_layout_core(const char *utf8, float box_w, int align,
      * caller fitting text to a surface centres/sizes by real ink. */
     float ix0 = 1e9f, iy0 = 1e9f, ix1 = -1e9f, iy1 = -1e9f;
     for (int i = 0; i < out->count; i++) {
-        const ame_txt_el *e = &out->el[i];
+        const ame_txt_el *e = &el_of(out)[i];
         if (e->glyph == AME_TXT_TAB || e->glyph < 0)
             continue;
         float x0, y0, w, h;
@@ -613,7 +686,13 @@ static int text_layout_core(const char *utf8, float box_w, int align,
     out->ink_y0 = iy0;
     out->ink_x1 = ix1;
     out->ink_y1 = iy1;
-    return out->count;
+    /* THE CODEPOINT COUNT, not out->count. They differ exactly when the string
+     * did not fit AME_TXT_MAX_GLYPHS, and that difference is the only way an
+     * app can detect truncation without counting the string itself. The
+     * comment above text_layout has said this for a long time and the code
+     * returned out->count: a documented contract that was simply false, found
+     * by the test that compares the two numbers. */
+    return total;
 }
 
 int text_layout(const char *utf8, float box_w, int align, float scale,
@@ -628,11 +707,22 @@ int text_layout_plain(const char *utf8, float box_w, int align, float scale,
 
 void text_measure(const char *utf8, float box_w, int align, float scale,
                   int face, float *w, float *h) {
-    ame_text_layout tmp;
-    int n = text_layout(utf8, box_w, align, scale, face, &tmp);
-    (void)n;
-    if (w) *w = tmp.w;
-    if (h) *h = tmp.h;
+    /* A layout is 10 KB (AME_TXT_MAX_GLYPHS elements) and this function lays
+     * the whole string out just to read two floats. Measured: no caller in the
+     * tree uses it, so it was NOT a hot stack frame - but 10 KB per call is a
+     * landmine for the first caller that does, so it says so. */
+    ame_text_layout *tmp = malloc(sizeof *tmp);
+    if (!tmp) {
+        ame_set_error(AME_ERR_OUT_OF_MEMORY,
+                      "text_measure: no memory for a layout");
+        if (w) *w = 0;
+        if (h) *h = 0;
+        return;
+    }
+    (void)text_layout(utf8, box_w, align, scale, face, tmp);
+    if (w) *w = tmp->w;
+    if (h) *h = tmp->h;
+    free(tmp);
 }
 
 /* --- draw ------------------------------------------------------------------ */
@@ -792,7 +882,7 @@ void ame_text_draw(const ame_text_draw_arg *a) {
         oy = pen_snap(oy - a->y);
         float sc = l->scale > 0.0f ? l->scale : 1.0f;
         for (int i = 0; i < l->count; i++)
-            draw_glyph(&l->el[i], ox, oy, sc, tint, a->layer, face);
+            draw_glyph(&text_el_c(l)[i], ox, oy, sc, tint, a->layer, face);
         g_rot = 0.0f;
         return;
     }
@@ -807,7 +897,7 @@ void ame_text_draw(const ame_text_draw_arg *a) {
      * (screen path was correct; world path silently dropped it). */
     const float sc = l->scale > 0.0f ? l->scale : 1.0f;
     for (int i = 0; i < l->count; i++) {
-        const ame_txt_el *e = &l->el[i];
+        const ame_txt_el *e = &text_el_c(l)[i];
         if (e->glyph == AME_TXT_TAB)
             continue; /* invisible: owns a pen cell, draws nothing */
         float col[4];
