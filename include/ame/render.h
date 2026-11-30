@@ -416,7 +416,11 @@ int rp_presented_frames(void);
  *     cannot be refused at CREATION (whether a pass samples its own target
  *     depends on what the app pushes, not on the descriptor), so the refusal
  *     happens at draw time: the pass draws to the window instead and reports
- *     AME_ERR_GL_FRAMEBUFFER once. */
+ *     AME_ERR_GL_FRAMEBUFFER once per (pass, target) pairing - not once per
+ *     session, so a second distinct loop is not swallowed - and LOGS it,
+ *     since the error slot is one deep and any later refusal overwrites it.
+ *     The report re-arms when the pass is retargeted or the target is
+ *     freed. */
 /* What a target can hold. DEPTH_ONLY is the newest and it exists for a
  * specific reason: the engine's shadow map is a depth-only 2048x2048 buffer
  * that an app can neither create nor sample, so an app could not write a
@@ -527,7 +531,15 @@ void rp_pass_target(int pass, int target);
 
 /* change a pass's clear mode after creation. `clear` takes an ame_rp_clear;
  * color is NULL to leave the colour unchanged, and depth < 0 to leave depth
- * unchanged. Same values as the descriptor. */
+ * unchanged. Same values as the descriptor.
+ * ONLY MEANINGFUL FOR A PASS WITH A TARGET: a pass clear is applied on the
+ * bind, and the bind clears app targets only - rp_begin_frame already cleared
+ * the window. On a pass that draws to the window this is REFUSED with
+ * AME_ERR_INVALID_ARGUMENT rather than stored where nothing reads it, because
+ * accepting it returned err 0 and cleared nothing. INHERIT with color NULL and
+ * depth < 0 asks for no change and is still accepted. The WINDOW's clear
+ * the frame's: rp_frame_clear() / rp_frame_clear_mode() /
+ * rp_frame_depth_clear(), or ame_rp_desc at init. */
 void rp_pass_clear(int pass, int clear, const float *color, float depth);
 
 /* select the pass subsequent pushes target (default: pass 0). Pushes to
