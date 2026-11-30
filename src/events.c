@@ -1,10 +1,20 @@
 /* ame-next — events queue implementation (events.txt). One .c owns state. */
 #include <ame/events.h>
 
+#include <stdlib.h>
 #include <string.h>
 
+/* THE HARD CEILING on a grown ring: 1M events is 40 MB. Refused loudly rather
+ * than attempted, the same way text_layout_reserve refuses 65536 elements. */
+#define EV_RING_MAX 1048576
+
 typedef struct {
+    /* Inline default (the ring, before events_init_cap grows it). An app that
+     * never calls events_init_cap pays nothing and behaves exactly as before. */
     ame_event ring[AME_EV_QUEUE_CAP];
+    ame_event *heap;      /* non-NULL only after events_init_cap grew the ring */
+    uint32_t cap;         /* ring length in force; 0 == the inline ring */
+    uint32_t tag;         /* EV_RING_TAG when .heap is live */
     uint32_t head; /* pop index */
     uint32_t tail; /* push index */
     uint32_t count;
@@ -18,8 +28,71 @@ typedef struct {
 
 static events_state S;
 
+/* Written by events_init_cap and nowhere else. The queue is static and zeroed,
+ * so a plain pointer WOULD have been safe here - the tag is kept anyway because
+ * this is the file whose ring the #48 text bug taught us not to trust, and one
+ * word buys the same code shape in both places. */
+#define EV_RING_TAG 0x45565251u   /* "EVRQ" */
+
+/* The ring the queue actually uses, and its length. EVERY accessor below goes
+ * through these two: there is no other place in this file that indexes a
+ * ring, so "did I use the heap or the inline array" can only be answered here. */
+static ame_event *ev_ring(void) {
+    return S.tag == EV_RING_TAG && S.heap ? S.heap : S.ring;
+}
+static uint32_t ev_cap(void) {
+    return S.tag == EV_RING_TAG && S.heap && S.cap ? S.cap : AME_EV_QUEUE_CAP;
+}
+
+uint32_t events_capacity(void) { return ev_cap(); }
+
 void events_init(void) {
+    /* keep the sized ring: init means "empty and reset", not "forget the size"
+     * - an app calls events_init_cap once at startup and events_init on every
+     * restart, and losing the size on the second call was a real trap here. */
+    ame_event *heap = S.tag == EV_RING_TAG ? S.heap : NULL;
+    uint32_t cap = S.tag == EV_RING_TAG ? S.cap : 0;
     memset(&S, 0, sizeof S);
+    S.heap = heap;
+    S.cap = cap;
+    S.tag = heap ? EV_RING_TAG : 0;
+}
+
+bool events_init_cap(int n) {
+    if (n < 0) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "events_init_cap: %d is negative", n);
+        return false;
+    }
+    uint32_t want = n == 0 ? AME_EV_QUEUE_CAP : (uint32_t)n;
+    if (want > EV_RING_MAX) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "events_init_cap: %u events is %zu bytes, past the %d "
+                       "limit (a queue is drained every fixed step; a queue "
+                       "nobody drains is a leak with extra steps)",
+                       want, (size_t)want * sizeof(ame_event), EV_RING_MAX);
+        return false;
+    }
+    ame_event *fresh = NULL;
+    if (want > AME_EV_QUEUE_CAP) {
+        fresh = malloc((size_t)want * sizeof *fresh);
+        if (!fresh) {
+            /* leave the previous queue EXACTLY as it was: a half-applied cap
+             * would silently keep dropping events at the old size */
+            ame_set_errorf(AME_ERR_OUT_OF_MEMORY,
+                           "events_init_cap: no memory for %u events", want);
+            return false;
+        }
+    }
+    /* shrink back to the inline ring: the events in flight were in the old
+     * ring, so init them away rather than pretend the queue is still full */
+    if (S.tag == EV_RING_TAG)
+        free(S.heap);
+    S.heap = fresh;
+    S.cap = want > AME_EV_QUEUE_CAP ? want : 0;
+    S.tag = fresh ? EV_RING_TAG : 0;
+    S.head = S.tail = S.count = 0;
+    return true;
 }
 
 void events_clear(void) {
@@ -42,13 +115,14 @@ void events_push(ame_ev_kind kind, ame_ref a, ame_ref b,
                  float rel_speed, uint32_t flags) {
     if ((unsigned)kind >= EV_KIND_COUNT)
         return;
-    if (S.count >= AME_EV_QUEUE_CAP) {
+    uint32_t cap = ev_cap();
+    if (S.count >= cap) {
         /* drop-oldest: deterministic, bounded */
-        S.head = (S.head + 1) % AME_EV_QUEUE_CAP;
+        S.head = (S.head + 1) % cap;
         S.count--;
         S.overflow++;
     }
-    ame_event *e = &S.ring[S.tail];
+    ame_event *e = &ev_ring()[S.tail];
     e->kind = (uint8_t)kind;
     e->a = a;
     e->b = b;
@@ -58,7 +132,7 @@ void events_push(ame_ev_kind kind, ame_ref a, ame_ref b,
     }
     e->rel_speed = rel_speed;
     e->flags = flags;
-    S.tail = (S.tail + 1) % AME_EV_QUEUE_CAP;
+    S.tail = (S.tail + 1) % ev_cap();
     S.count++;
     S.pushed++;
 }
@@ -68,8 +142,8 @@ void events_drain(void) {
         return; /* no re-entrancy into the same drain */
     S.draining = true;
     while (S.count > 0) {
-        ame_event ev = S.ring[S.head];
-        S.head = (S.head + 1) % AME_EV_QUEUE_CAP;
+        ame_event ev = ev_ring()[S.head];
+        S.head = (S.head + 1) % ev_cap();
         S.count--;
         S.dispatched++;
         for (int i = 0; i < S.sub_count[ev.kind]; i++) {

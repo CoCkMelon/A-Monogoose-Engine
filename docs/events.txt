@@ -106,10 +106,34 @@ name in the hot path. Kind is an enum, not a string.
   event_subscribe(EV_HAZARD, my_hazard_handler, my_ctx);
   event_drain();        // call ONCE per fixed step, logic thread
 
-Queue overflow: a bounded ring (size = compile-time constant). On
-overflow DROP the oldest record, set an overflow counter, log once
-in debug. Overflow policy is defined and deterministic (drop-oldest),
-never a silent unbounded grow.
+Queue overflow: a bounded ring. On overflow DROP the oldest record, set
+an overflow counter, log once in debug. Overflow policy is defined and
+deterministic (drop-oldest), never a silent unbounded grow.
+
+THE RING LENGTH IS THE APP'S (caps ruling)
+  AME_EV_QUEUE_CAP (256) is the DEFAULT, not a limit. 256 events x 40
+  bytes is 10 KB, which is right for overlap transitions and wrong for an
+  app that batch-pushes contact events during a physics step; the old
+  answer was "recompile the engine".
+
+      events_init();          the default 256, exactly as before
+      events_init_cap(n);     n events, n = 0 for the default
+      events_capacity();      what is in force right now
+
+  The queue is ENGINE-owned state, so this is the #28 shape (an init call
+  that sizes it) rather than the #48 shape (caller-owned storage): the
+  ring is allocated once, at init, never mid-frame, so push/drain stay
+  allocation-free and the logic thread never blocks on an allocator.
+
+  Two behaviours worth knowing before you rely on it:
+    - events_init() EMPTIES the queue and clears subscribers but KEEPS the
+      size. An app calls init_cap once at startup and init on every
+      restart; losing the size on the second call was a real trap.
+    - a REFUSED init_cap (negative, or past the 1M-event ceiling) leaves
+      the previous queue exactly as it was. A half-applied cap would
+      silently keep dropping events at the old size.
+
+  Same policy at every size: drop-oldest, counted, bounded.
 
 DETERMINISM
 Given the same seed and geometry input, the drained event stream is

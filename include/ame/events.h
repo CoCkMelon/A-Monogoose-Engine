@@ -36,12 +36,37 @@ typedef struct {
     uint32_t flags;       /* copied flags (e.g. hazard bit) */
 } ame_event;
 
-#define AME_EV_QUEUE_CAP   256  /* compile-time bounded ring */
+/* THE QUEUE LENGTH IS THE APP'S, NOT THE HEADER'S.
+ *
+ * AME_EV_QUEUE_CAP is the DEFAULT and nothing else. 256 events x 40 bytes is
+ * 10 KB, which is right for gameplay overlap transitions and wrong for an app
+ * that batch-pushes contact events during a physics step; the old answer was
+ * "recompile the engine". The queue is engine-owned state (unlike
+ * ame_text_layout, which the caller allocates), so the shape is the #28 one:
+ * an init call that sizes it.
+ *
+ *   events_init()        the default 256. Same behaviour as always.
+ *   events_init_cap(n)   n events; 0 means the default. Allocates once, at
+ *                        init, never mid-frame - so push/drain stay
+ *                        allocation-free and the logic thread never blocks.
+ *
+ * Overflow policy does not change with the size: bounded ring, DROP-OLDEST,
+ * counted in events_overflow_count() so a CI test can assert determinism.
+ * Shrinking the queue does not drop events that are already queued; the ring
+ * keeps what it holds and simply has less room for new pushes. */
+#define AME_EV_QUEUE_CAP   256  /* the DEFAULT ring length */
 #define AME_EV_MAX_SUBS    8    /* handlers per kind */
+
+/* the ring length actually in force (the default before any init) */
+uint32_t events_capacity(void);
 
 typedef void (*ame_ev_fn)(const ame_event *ev, void *user);
 
 void events_init(void);
+/* size the queue. Returns false (and leaves the previous queue intact, with
+ * the error set) for a negative size or one the engine refuses; see the block
+ * above for what n=0 means. */
+bool events_init_cap(int n);
 void events_clear(void);
 
 /* subscribe handler for a kind (fixed table; up to AME_EV_MAX_SUBS per kind).
