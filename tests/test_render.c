@@ -2330,9 +2330,15 @@ ame_rp_desc d_restore = {
             .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
             .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
             .zoom = 1, .snap = 0 });
+        /* .depth_test/.blend/.clear named for the record: their zero is a
+         * valid-but-wrong frame (docs/agent-sequence.txt rule 9), and the
+         * clear-mode cases below need depth OFF so a stale depth buffer can
+         * never mask a colour change */
         UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
                                           .max_quads = 4096, .cam = pc,
-                                          .max_passes = 16 }) == 0,
+                                          .max_passes = 16, .depth_test = false,
+                                          .blend = false,
+                                          .clear = { 0, 0, 0, 1 } }) == 0,
                    "init failed: %s", ame_last_error());
         int ta = rp_render_target(&(ame_rp_target_desc){ .width = 32, .height = 32,
                                                         .nearest = true });
@@ -2446,7 +2452,9 @@ ame_rp_desc d_restore = {
             .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
             .zoom = 1, .snap = 0 });
         rp_init(&(ame_rp_desc){ .width = W, .height = H, .max_quads = 1024,
-                                .cam = pc, .max_passes = 16 });
+                                .cam = pc, .max_passes = 16,
+                                .depth_test = false, .blend = false,
+                                .clear = { 0, 0, 0, 1 } });
         int t = rp_render_target(&(ame_rp_target_desc){ .width = 32, .height = 32 });
         int self = rp_pass_create(&(ame_rp_pass_desc){ .kind = AME_RP_PASS_TEXTURED,
             .order = 10, .view = ame_m4_ortho_px_y_up(32, 32, -1000, 1000).m,
@@ -2516,7 +2524,9 @@ ame_rp_desc d_restore = {
             .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
             .zoom = 1, .snap = 0 });
         rp_init(&(ame_rp_desc){ .width = W, .height = H, .max_quads = 1024,
-                                .cam = pc, .max_passes = 16 });
+                                .cam = pc, .max_passes = 16,
+                                .depth_test = false, .blend = false,
+                                .clear = { 0, 0, 0, 1 } });
         ame_m4 o = ame_m4_ortho_px_y_up((float)W, (float)H, -1000, 1000);
         int above = rp_pass_create(&(ame_rp_pass_desc){ .kind = AME_RP_PASS_TEXTURED,
             .order = AME_RP_ORDER_DEFAULT + 100, .view = o.m });

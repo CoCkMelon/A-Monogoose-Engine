@@ -111,7 +111,9 @@
     X(DEPTHFUNC, DepthFunc)         X(BLENDFUNC, BlendFunc)                     \
     X(DEPTHMASK, DepthMask)         X(CULLFACE, CullFace)                       \
     X(CLEARCOLOR, ClearColor)       X(CLEAR, Clear) X(VIEWPORT, Viewport)       \
-    X(CLEARDEPTH, ClearDepth)                                                   \
+    X(CLEARDEPTH, ClearDepthf)  /* GLES3 has NO glClearDepth (double):\
+                                    * WebGL2 and the Android NDK reject it,\
+                                    * which is how this got caught */          \
     X(READPIXELS, ReadPixels)       X(GETERROR, GetError)                       \
     X(GETBOOLEANV, GetBooleanv)     X(GETFLOATV, GetFloatv)                     \
     X(GETSTRING, GetString)         X(DELETETEXTURES, DeleteTextures)           \
@@ -2112,7 +2114,7 @@ static void bind_pass_target(int h) {
                          P->clear_color[2], P->clear_color[3]);
         }
         if (P->clear != AME_RP_CLEAR_COLOR)
-            glClearDepth((double)P->clear_depth);
+            glClearDepthf(P->clear_depth);
         GLbitfield bits = 0;
         if (P->clear != AME_RP_CLEAR_DEPTH) bits |= GL_COLOR_BUFFER_BIT;
         if (P->clear != AME_RP_CLEAR_COLOR) bits |= GL_DEPTH_BUFFER_BIT;
@@ -2122,7 +2124,7 @@ static void bind_pass_target(int h) {
          * per-pass blend work already found once. */
         glClearColor(S.live.clear[0], S.live.clear[1], S.live.clear[2],
                      S.live.clear[3]);
-        glClearDepth((double)had_depth);
+        glClearDepthf(had_depth);
         glDepthMask(had_mask);
     }
 }
