@@ -8,6 +8,8 @@
 int main(void) {
 
     ame_particles p;
+    /* pt_reset() initialises an untouched pool, which is why this line is
+     * enough even though p is uninitialised (see pt_reset in particles.c) */
     pt_reset(&p);
     UT_ASSERT(p.count == 0);
 
@@ -75,6 +77,40 @@ int main(void) {
         printf("    alive after 40/60s steps: %d/64\n", p.count);
     }
 
+    UT_CASE("pt_reset initialises a POISONED pool (uninitialised stack)");
+    {
+        /* CI caught this and this sandbox did not: a pool declared
+         * `ame_particles p;` and only half-set read count=2032 on the runner
+         * and 0 here, because the stack happened to be clean locally. The
+         * struct has heap/cap/tag now, so "uninitialised" is a real hazard and
+         * pt_reset must define it away rather than hope the stack is zeroed.
+         * 0xA5 is chosen because it is neither 0 nor PT_TAG. */
+        ame_particles poi;
+        memset(&poi, 0xA5, sizeof poi);
+        pt_reset(&poi);
+        UT_ASSERTF(poi.count == 0, "pt_reset left count=%d", poi.count);
+        UT_ASSERTF(poi.tag != PT_TAG && poi.heap == NULL,
+                   "pt_reset kept poisoned pool fields (tag %08x heap %p): "
+                   "spawns would route through a garbage pointer",
+                   poi.tag, poi.heap);
+        uint8_t c0[4] = { 1, 2, 3, 255 }, c1[4] = { 4, 5, 6, 0 };
+        UT_ASSERTF(pt_spawn(&poi, 1.0f, 2.0f, 3.0f, 0, 0, 0, 1.0f, 1, 0,
+                            c0, c1),
+                   "spawn into a reset poisoned pool failed");
+        UT_ASSERTF(poi.count == 1 && pt_field_ptr(&poi, PT_F_PY)[0] == 2.0f,
+                   "the poisoned pool did not store correctly (count %d)",
+                   poi.count);
+        /* and a SECOND reset on a reserved pool must empty it, not free it */
+        UT_ASSERTF(pt_reserve(&poi, 4000), "reserve on the poisoned pool");
+        pt_spawn(&poi, 0, 0, 0, 0, 0, 0, 1.0f, 1, 0, c0, c1);
+        pt_reset(&poi);
+        UT_ASSERTF(poi.count == 0 && poi.tag == PT_TAG && poi.cap == 4000,
+                   "pt_reset on a RESERVED pool must empty it and keep the "
+                   "storage (count %d cap %d tag %08x)",
+                   poi.count, poi.cap, poi.tag);
+        pt_free(&poi);
+    }
+
     /* --- the pool size is the APP's ---------------------------------- */
     /* UT_ASSERT* `return 1` on failure, which would leak whatever the pool
      * had reserved - and leak on precisely the run someone is debugging, so
@@ -111,6 +147,11 @@ int main(void) {
          * version that grew the allocation but kept comparing against
          * AME_PT_MAX passes every old test and fails both. */
         ame_particles r;
+        memset(&r, 0, sizeof r);   /* explicit: a stack pool must be zeroed
+                                    * before it is used, and NOT relying on a
+                                    * zeroed stack is exactly the bug CI caught
+                                    * here (it read count=2032 on the runner
+                                    * and 0 in this sandbox) */
         /* EVERY assert inside this block frees first: UT_ASSERTF returns on
          * failure, so a bare `pt_free(&r)` at the end leaks exactly on the
          * path where someone is debugging. (ASan caught that: a 144 KB

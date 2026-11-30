@@ -1159,7 +1159,15 @@ ame_rp_desc d_restore = {
         pt_draw(pt, &cam3, rp_white_texture(), 30);
         rp_end_frame();
         uint32_t pb = hash_frame();
-        ame_particles qt = *pt;
+        /* pt_copy, NOT `ame_particles qt = *pt;`. The plain struct copy is
+         * only safe while pt uses the inline arrays; the moment an app calls
+         * pt_reserve() it aliases a heap pointer, and the second pt_step()
+         * runs the heap layout on a pointer it does not own. This line was a
+         * struct copy and the difference was invisible until pools could be
+         * reserved. */
+        ame_particles qt;
+        memset(&qt, 0, sizeof qt);
+        UT_ASSERTF(pt_copy(&qt, pt), "pt_copy failed: %s", ame_last_error());
         for (int k = 0; k < 30; k++) {
             pt_step(pt, 1.0f / 60.0f, 0, -1.7f, 0, 0.12f);
             pt_step(&qt, 1.0f / 60.0f, 0, -1.7f, 0, 0.12f);
@@ -1178,6 +1186,7 @@ ame_rp_desc d_restore = {
         rp_begin_frame();
         rp_end_frame();
         UT_ASSERT(rp_quads_last_frame() == 0);
+        pt_free(&qt);   /* pt_copy gave qt its own storage (inline here) */
     }
 
     UT_CASE("text orientation matches atlas (SCREEN path)");

@@ -192,6 +192,21 @@ const uint8_t (*pt_colors(const ame_particles *p, int which))[4] {
 }
 
 void pt_reset(ame_particles *p) {
+    /* pt_reset IS THE INITIALISER, because that is how it is used: apps (and
+     * tests/test_particles.c) write `ame_particles p; pt_reset(&p);` on an
+     * UNINITIALISED struct. Before the pool could be reserved that was
+     * complete - count was the only field that mattered. Now heap/cap/tag
+     * exist, and leaving them as stack garbage would make pt_cap() depend on
+     * whatever was in that memory (it compares tag against PT_TAG, so a
+     * lucky stack could route spawns through a garbage pointer).
+     *
+     * So: if the tag is not ours, this is a pool that was never reserved and
+     * has never been touched - initialise the whole struct, which is defined
+     * behaviour for every caller and costs nothing for a pool that is already
+     * in use. If the tag IS ours the pool owns a heap, and emptying must not
+     * free it (pt_free does that), so only count is reset. */
+    if (p->tag != PT_TAG)
+        memset(p, 0, sizeof *p);
     p->count = 0;
 }
 
