@@ -251,5 +251,96 @@ int main(void) {
     UT_ASSERT(ih == 0);
     UT_OK();
 
+    /* --- 13. the queue length is the APP's --------------------------- */
+    UT_CASE("events_init_cap sizes the ring, and detaching restores 256");
+    {
+        /* The ruling: a hard cap is settable by the app. Before this, the only
+         * way to hold more than 256 events was to recompile the engine. The
+         * two halves of the claim are "the bigger ring HOLDS more" and "the
+         * overflow counter does not move while it does" - a version that grew
+         * the array but still compared against the old constant passes every
+         * existing test and fails both of these. */
+        events_init();
+        UT_ASSERTF(events_capacity() == AME_EV_QUEUE_CAP,
+                   "a plain events_init must keep the default 256 (reads %u)",
+                   events_capacity());
+
+        const int BIG = 1000;   /* ~4x the default, ~40 KB of ring */
+        UT_ASSERTF(events_init_cap(BIG), "events_init_cap(%d) failed: %s",
+                   BIG, ame_last_error());
+        UT_ASSERTF(events_capacity() == (uint32_t)BIG,
+                   "capacity reads %u after asking for %d",
+                   events_capacity(), BIG);
+
+        /* push exactly one more than the OLD cap: all of it must survive */
+        const int total = AME_EV_QUEUE_CAP + 4;
+        int got = 0;
+        for (int i = 0; i < total; i++)
+            events_push(EV_OVERLAP_ENTER, AME_REF_INVALID, AME_REF_INVALID,
+                        p0, n0, (float)i, 0);
+        events_subscribe(EV_OVERLAP_ENTER, count_only, &got);
+        events_drain();
+        fprintf(stderr, "\n  cap %d: pushed %d, dispatched %d, overflow %u\n",
+                BIG, total, got, events_overflow_count());
+        UT_ASSERTF(got == total,
+                   "%d events pushed into a %d ring but only %d dispatched: "
+                   "the ring grew and the overflow check did not",
+                   total, BIG, got);
+        UT_ASSERTF(events_overflow_count() == 0u,
+                   "nothing was dropped, yet the overflow counter says %u",
+                   events_overflow_count());
+
+        /* fill it past the new cap: drop-oldest still applies, at the NEW size,
+         * and the count is exactly how far past it we went.
+         * events_init() here, not init_cap(BIG): init clears the SUBSCRIBERS
+         * (the previous phase already registered count_only, and a second
+         * registration on the same counter would double every dispatch) while
+         * keeping the size - which is the behaviour asserted two blocks down. */
+        events_init();
+        UT_ASSERTF(events_capacity() == (uint32_t)BIG,
+                   "init() after init_cap(%d) must keep the sized ring", BIG);
+        got = 0;
+        for (int i = 0; i < BIG + 7; i++)
+            events_push(EV_OVERLAP_ENTER, AME_REF_INVALID, AME_REF_INVALID,
+                        p0, n0, (float)i, 0);
+        events_subscribe(EV_OVERLAP_ENTER, count_only, &got);
+        events_drain();
+        UT_ASSERTF(got == BIG && events_overflow_count() == 7u,
+                   "a %d ring must hold %d and drop exactly 7 (dispatched %d, "
+                   "overflow %u)", BIG, BIG, got, events_overflow_count());
+
+        /* init() resets, but does NOT silently drop the size the app asked for
+         * - an app calls init_cap once and init on every restart */
+        events_init();
+        UT_ASSERTF(events_capacity() == (uint32_t)BIG,
+                   "events_init() forgot the size: capacity reads %u, not %d "
+                   "(apps call init_cap at startup and init on restart)",
+                   events_capacity(), BIG);
+        UT_ASSERTF(events_pushed_count() == 0u && events_overflow_count() == 0u,
+                   "init() must still reset the counters");
+
+        /* n = 0 detaches back to the inline default */
+        UT_ASSERTF(events_init_cap(0), "events_init_cap(0) failed");
+        UT_ASSERTF(events_capacity() == AME_EV_QUEUE_CAP,
+                   "cap 0 must mean the default 256, reads %u",
+                   events_capacity());
+
+        /* refusals leave the queue exactly as it was */
+        ame_clear_error();
+        UT_ASSERTF(!events_init_cap(-5), "a negative size must be refused");
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "and refused for the right reason");
+        ame_clear_error();
+        UT_ASSERTF(!events_init_cap(100000000),
+                   "an absurd queue (100M events) must be refused, not "
+                   "attempted");
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "an absurd size is an app bug");
+        UT_ASSERTF(events_capacity() == AME_EV_QUEUE_CAP,
+                   "a refused init_cap must leave the queue untouched (reads "
+                   "%u)", events_capacity());
+        events_init();
+    }
+
     return ut_done("events");
 }
