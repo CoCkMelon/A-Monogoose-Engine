@@ -1,6 +1,7 @@
 /* tests — geometry module (physics.txt), built per-dimension by CMake:
  * test_geometry_2d (AME_2D) and test_geometry_3d (AME_3D). */
 #include "utest.h"
+#include <float.h>
 #include <math.h>
 #include <string.h>
 #include <ame/ame.h>
@@ -323,6 +324,173 @@ static int t_world2(void) {
         r.tmax = 60; /* long edge ray hits */
         UT_ASSERT(ame_geo_raycast(r, &h));
         UT_ASSERT_NEAR(h.t, 49.0f, 1e-3f);
+    }
+
+    UT_CASE("issue #32: six-shape spanning box must not drop earlier cells");
+    {
+        ame_geo_reset();
+        const float pts[5][3] = {
+            { -40.0f, -40.0f, -20.0f },
+            { -20.0f,  15.0f,  10.0f },
+            {   0.0f,   0.0f,   0.0f },
+            {  25.0f, -10.0f, -15.0f },
+            {  40.0f,  40.0f,  25.0f },
+        };
+        for (int k = 0; k < 5; k++)
+            UT_ASSERT(ame_geo_add_aabb(
+                          box_at(pts[k][0], pts[k][1], pts[k][2], 0.5f),
+                          AME_GEO_FLAG_SOLID) == k);
+        /* large spanning box inserted LAST touches all 4096 cells */
+        UT_ASSERT(ame_geo_add_aabb(box_at(0, 0, 0, 50.0f),
+                                   AME_GEO_FLAG_TRIGGER) == 5);
+        ame_geo_rebuild_broadphase();
+
+        for (int k = 0; k < 5; k++) {
+            int hits[AME_GEO_MAX_HITS];
+            int n = ame_geo_overlap_world(
+                box_at(pts[k][0], pts[k][1], pts[k][2], 0.25f), hits);
+            UT_ASSERTF(n == 2 && hits[0] == k && hits[1] == 5,
+                       "shape %d dropped by spanning box (n=%d, hits[0]=%d)",
+                       k, n, n > 0 ? hits[0] : -1);
+        }
+
+        /* reverse insertion order (spanning box FIRST, small boxes AFTER) */
+        ame_geo_reset();
+        UT_ASSERT(ame_geo_add_aabb(box_at(0, 0, 0, 50.0f),
+                                   AME_GEO_FLAG_TRIGGER) == 0);
+        for (int k = 0; k < 5; k++)
+            UT_ASSERT(ame_geo_add_aabb(
+                          box_at(pts[k][0], pts[k][1], pts[k][2], 0.5f),
+                          AME_GEO_FLAG_SOLID) == k + 1);
+        ame_geo_rebuild_broadphase();
+        for (int k = 0; k < 5; k++) {
+            int hits[AME_GEO_MAX_HITS];
+            int n = ame_geo_overlap_world(
+                box_at(pts[k][0], pts[k][1], pts[k][2], 0.25f), hits);
+            UT_ASSERTF(n == 2 && hits[0] == 0 && hits[1] == k + 1,
+                       "reverse order mismatch for shape %d (n=%d)", k, n);
+        }
+    }
+
+    UT_CASE("issue #32: randomized world + spanning shapes match brute-force oracle");
+    {
+        uint32_t rng = 0x32badc0du;
+        #define NEXT_U32() (rng = rng * 1664525u + 1013904223u)
+        #define RAND_F(lo, hi) \
+            ((lo) + ((float)(NEXT_U32() >> 8) / 16777216.0f) * ((hi) - (lo)))
+
+        typedef struct {
+            bool is_sphere;
+            ame_aabb box;
+            ame_sphere sph;
+            uint32_t flags;
+        } oracle_shape;
+        static oracle_shape oshapes[256];
+
+        for (int trial = 0; trial < 5; trial++) {
+            ame_geo_reset();
+            int count = 180;
+            for (int i = 0; i < count; i++) {
+                memset(&oshapes[i], 0, sizeof oshapes[i]);
+                oshapes[i].flags = (uint32_t)(1u << (i % 3));
+                /* include a few giant shapes spanning the entire 4096-cell grid */
+                float half = (i == 0 || i == 77 || i == count - 1)
+                                 ? 55.0f
+                                 : RAND_F(0.25f, 4.0f);
+                if (i % 4 == 0 && half < 10.0f) {
+                    oshapes[i].is_sphere = true;
+                    for (int k = 0; k < AME_DIM; k++)
+                        oshapes[i].sph.c[k] = RAND_F(-45.0f, 45.0f);
+                    oshapes[i].sph.r = half;
+                    UT_ASSERT(ame_geo_add_sphere(oshapes[i].sph,
+                                                 oshapes[i].flags) == i);
+                } else {
+                    oshapes[i].is_sphere = false;
+                    for (int k = 0; k < AME_DIM; k++) {
+                        oshapes[i].box.c[k] = (half > 20.0f)
+                                                  ? 0.0f
+                                                  : RAND_F(-45.0f, 45.0f);
+                        oshapes[i].box.h[k] = half;
+                    }
+                    UT_ASSERT(ame_geo_add_aabb(oshapes[i].box,
+                                               oshapes[i].flags) == i);
+                }
+            }
+            ame_geo_rebuild_broadphase();
+
+            /* 60 random overlap queries vs brute-force oracle */
+            for (int q = 0; q < 60; q++) {
+                ame_aabb qbox;
+                memset(&qbox, 0, sizeof qbox);
+                for (int k = 0; k < AME_DIM; k++) {
+                    qbox.c[k] = RAND_F(-60.0f, 60.0f);
+                    qbox.h[k] = RAND_F(0.2f, 12.0f);
+                }
+                int got[AME_GEO_MAX_HITS];
+                int gn = ame_geo_overlap_world(qbox, got);
+
+                int exp_idx[AME_GEO_MAX_HITS];
+                int en = 0;
+                for (int i = 0; i < count; i++) {
+                    bool ov = oshapes[i].is_sphere
+                                  ? ame_geo_aabb_sphere_overlap(qbox, oshapes[i].sph)
+                                  : ame_geo_aabb_overlap(qbox, oshapes[i].box);
+                    if (ov && en < AME_GEO_MAX_HITS)
+                        exp_idx[en++] = i;
+                }
+                UT_ASSERTF(gn == en,
+                           "trial %d q %d overlap count %d != oracle %d",
+                           trial, q, gn, en);
+                for (int j = 0; j < gn; j++)
+                    UT_ASSERTF(got[j] == exp_idx[j],
+                               "trial %d q %d idx[%d]=%d != %d",
+                               trial, q, j, got[j], exp_idx[j]);
+            }
+
+            /* 60 random raycast queries vs brute-force oracle */
+            for (int q = 0; q < 60; q++) {
+                ame_ray r;
+                memset(&r, 0, sizeof r);
+                for (int k = 0; k < AME_DIM; k++) {
+                    r.o[k] = RAND_F(-65.0f, 65.0f);
+                    r.d[k] = RAND_F(-1.0f, 1.0f);
+                }
+                r.d[0] = fabsf(r.d[0]) < 0.05f ? 0.5f : r.d[0];
+                r.tmax = RAND_F(5.0f, 150.0f);
+
+                ame_hit got;
+                bool ghit = ame_geo_raycast(r, &got);
+
+                ame_hit exp;
+                exp.t = FLT_MAX;
+                exp.shape = -1;
+                exp.flags = 0;
+                bool ehit = false;
+                for (int i = 0; i < count; i++) {
+                    ame_hit h;
+                    bool hit = oshapes[i].is_sphere
+                                   ? ame_geo_ray_sphere(r, oshapes[i].sph, &h)
+                                   : ame_geo_ray_aabb(r, oshapes[i].box, &h);
+                    if (hit && h.t < exp.t) {
+                        exp = h;
+                        exp.shape = i;
+                        exp.flags = oshapes[i].flags;
+                        ehit = true;
+                    }
+                }
+                UT_ASSERTF(ghit == ehit,
+                           "trial %d ray %d hit %d != oracle %d",
+                           trial, q, ghit, ehit);
+                if (ehit) {
+                    UT_ASSERTF(got.shape == exp.shape,
+                               "trial %d ray %d shape %d != oracle %d",
+                               trial, q, got.shape, exp.shape);
+                    UT_ASSERT_NEAR(got.t, exp.t, 1e-5f);
+                }
+            }
+        }
+        #undef NEXT_U32
+        #undef RAND_F
     }
     return 0;
 }

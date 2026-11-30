@@ -6,7 +6,7 @@
 #include <float.h>
 #include <string.h>
 
-/* broadphase grid: 64x64 head table in 2D, 16x16x16 in 3D (fixed budget) */
+/* broadphase grid: 64x64 bitset table in 2D, 16x16x16 in 3D (fixed budget) */
 #if AME_DIM == 2
 #  define AME_GEO_GRID_CELLS 64
 #  define AME_GEO_HEAD_N     (64 * 64)
@@ -14,6 +14,22 @@
 #  define AME_GEO_GRID_CELLS 16
 #  define AME_GEO_HEAD_N     (16 * 16 * 16)
 #endif
+#define AME_GEO_WORDS ((AME_GEO_MAX_STATIC + 63) / 64)
+
+static inline int geo_ctz64(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctzll(x);
+#else
+    int n = 0;
+    if ((x & 0xffffffffull) == 0) { n += 32; x >>= 32; }
+    if ((x & 0xffffull) == 0)     { n += 16; x >>= 16; }
+    if ((x & 0xffull) == 0)       { n += 8;  x >>= 8;  }
+    if ((x & 0xfull) == 0)        { n += 4;  x >>= 4;  }
+    if ((x & 0x3ull) == 0)        { n += 2;  x >>= 2;  }
+    if ((x & 0x1ull) == 0)        { n += 1;            }
+    return n;
+#endif
+}
 
 /* ------------------------------------------------------------------ */
 /* primitive tests                                                      */
@@ -450,8 +466,9 @@ static struct {
     float world_max[AME_DIM];
     float cell;
     int  dim_n[3];
-    int  head[AME_GEO_HEAD_N];   /* first shape index in cell, -1 empty */
-    int  next[AME_GEO_MAX_STATIC]; /* linked list within cell */
+    /* Per-cell candidate bitset: each shape can belong to every cell its
+     * AABB touches without overwriting another cell's list (issue #32). */
+    uint64_t cell_bits[AME_GEO_HEAD_N][AME_GEO_WORDS];
 } W;
 
 void ame_geo_reset(void) {
@@ -459,8 +476,7 @@ void ame_geo_reset(void) {
     for (int i = 0; i < AME_DIM; i++) { W.world_min[i] = 0; W.world_max[i] = 0; }
     W.cell = 1.0f;
     W.dim_n[0] = W.dim_n[1] = W.dim_n[2] = 0;
-    for (int i = 0; i < AME_GEO_HEAD_N; i++) W.head[i] = -1;
-    for (int i = 0; i < AME_GEO_MAX_STATIC; i++) W.next[i] = -1;
+    memset(W.cell_bits, 0, sizeof W.cell_bits);
 }
 
 int ame_geo_add_aabb(ame_aabb box, uint32_t flags) {
@@ -612,6 +628,7 @@ void ame_geo_rebuild_broadphase(void) {
     if (W.count == 0) {
         W.cell = 1.0f;
         W.dim_n[0] = W.dim_n[1] = W.dim_n[2] = 0;
+        memset(W.cell_bits, 0, sizeof W.cell_bits);
         return;
     }
     float extent = 0.0f;
@@ -626,8 +643,7 @@ void ame_geo_rebuild_broadphase(void) {
     W.dim_n[1] = AME_GEO_GRID_CELLS;
     W.dim_n[2] = 1;
 #endif
-    for (int i = 0; i < AME_GEO_HEAD_N; i++) W.head[i] = -1;
-    for (int i = 0; i < W.count; i++) W.next[i] = -1;
+    memset(W.cell_bits, 0, sizeof W.cell_bits);
 
     /* insert each shape into every cell its AABB touches */
     for (int i = 0; i < W.count; i++) {
@@ -640,26 +656,25 @@ void ame_geo_rebuild_broadphase(void) {
             lo[k] = lo[k] < 0 ? 0 : (lo[k] > AME_GEO_GRID_CELLS - 1 ? AME_GEO_GRID_CELLS - 1 : lo[k]);
             hi[k] = hi[k] < 0 ? 0 : (hi[k] > AME_GEO_GRID_CELLS - 1 ? AME_GEO_GRID_CELLS - 1 : hi[k]);
         }
+        int word = i >> 6;
+        uint64_t bit = 1ull << (i & 63);
         for (int z = lo[2]; z <= hi[2]; z++)
         for (int y = lo[1]; y <= hi[1]; y++)
         for (int x = lo[0]; x <= hi[0]; x++) {
             int cell = x + W.dim_n[0] * (y + W.dim_n[1] * z);
             if (cell < 0 || cell >= AME_GEO_HEAD_N) continue;
-            /* keep per-cell lists in DESCENDING index order so a walk
-             * visiting head->next yields ASCENDING index order (deterministic) */
-            int *slot = &W.head[cell];
-            while (*slot != -1 && *slot > i) slot = &W.next[*slot];
-            W.next[i] = *slot;
-            *slot = i;
+            W.cell_bits[cell][word] |= bit;
         }
     }
 }
 
 bool ame_geo_raycast(ame_ray r, ame_hit *best) {
+    if (!best)
+        return false;
     best->t = FLT_MAX;
     best->shape = -1;
     best->flags = 0;
-    if (W.count == 0)
+    if (W.count == 0 || W.dim_n[0] == 0)
         return false;
 
     /* v0: walk cells along the ray's AABB span. The ray may be long, but the
@@ -696,26 +711,24 @@ bool ame_geo_raycast(ame_ray r, ame_hit *best) {
         hi[k] = hi[k] < 0 ? 0 : (hi[k] > AME_GEO_GRID_CELLS - 1 ? AME_GEO_GRID_CELLS - 1 : hi[k]);
     }
 
-    /* candidate stamp to avoid double-testing a shape across cells */
-    static uint8_t stamp[AME_GEO_MAX_STATIC];
-    static uint8_t cur_stamp = 0;
-    cur_stamp++;
-    if (cur_stamp == 0) { /* wrapped: clear */
-        memset(stamp, 0, sizeof stamp);
-        cur_stamp = 1;
-    }
-
-    ame_hit h;
-    bool any = false;
+    int words = (W.count + 63) >> 6;
+    uint64_t cand[AME_GEO_WORDS] = { 0 };
     for (int z = lo[2]; z <= hi[2]; z++)
     for (int y = lo[1]; y <= hi[1]; y++)
     for (int x = lo[0]; x <= hi[0]; x++) {
         int cell = x + W.dim_n[0] * (y + W.dim_n[1] * z);
         if (cell < 0 || cell >= AME_GEO_HEAD_N) continue;
-        for (int i = W.head[cell]; i != -1; i = W.next[i]) {
-            if (i < 0 || i >= W.count || stamp[i] == cur_stamp)
-                continue;
-            stamp[i] = cur_stamp;
+        for (int w = 0; w < words; w++)
+            cand[w] |= W.cell_bits[cell][w];
+    }
+
+    ame_hit h;
+    bool any = false;
+    for (int w = 0; w < words; w++) {
+        uint64_t m = cand[w];
+        while (m) {
+            int i = (w << 6) + geo_ctz64(m);
+            m &= m - 1;
             ame_gshape *s = &W.shapes[i];
             bool hit = s->is_sphere ? ame_geo_ray_sphere(r, s->sph, &h)
                                     : ame_geo_ray_aabb(r, s->box, &h);
@@ -731,15 +744,7 @@ bool ame_geo_raycast(ame_ray r, ame_hit *best) {
 }
 
 int ame_geo_overlap_world(ame_aabb box, int out_indices[AME_GEO_MAX_HITS]) {
-    static uint8_t stamp[AME_GEO_MAX_STATIC];
-    static uint8_t cur_stamp = 0;
-    cur_stamp++;
-    if (cur_stamp == 0) {
-        memset(stamp, 0, sizeof stamp);
-        cur_stamp = 1;
-    }
-    int n = 0;
-    if (W.count == 0)
+    if (!out_indices || W.count == 0 || W.dim_n[0] == 0)
         return 0;
     {
         ame_aabb wb;
@@ -758,32 +763,33 @@ int ame_geo_overlap_world(ame_aabb box, int out_indices[AME_GEO_MAX_HITS]) {
         lo[k] = lo[k] < 0 ? 0 : (lo[k] > AME_GEO_GRID_CELLS - 1 ? AME_GEO_GRID_CELLS - 1 : lo[k]);
         hi[k] = hi[k] < 0 ? 0 : (hi[k] > AME_GEO_GRID_CELLS - 1 ? AME_GEO_GRID_CELLS - 1 : hi[k]);
     }
+
+    int words = (W.count + 63) >> 6;
+    uint64_t cand[AME_GEO_WORDS] = { 0 };
     for (int z = lo[2]; z <= hi[2]; z++)
     for (int y = lo[1]; y <= hi[1]; y++)
     for (int x = lo[0]; x <= hi[0]; x++) {
         int cell = x + W.dim_n[0] * (y + W.dim_n[1] * z);
         if (cell < 0 || cell >= AME_GEO_HEAD_N) continue;
-        for (int i = W.head[cell]; i != -1; i = W.next[i]) {
-            if (i < 0 || i >= W.count || stamp[i] == cur_stamp)
-                continue;
-            stamp[i] = cur_stamp;
+        for (int w = 0; w < words; w++)
+            cand[w] |= W.cell_bits[cell][w];
+    }
+
+    int n = 0;
+    for (int w = 0; w < words; w++) {
+        uint64_t m = cand[w];
+        while (m) {
+            int i = (w << 6) + geo_ctz64(m);
+            m &= m - 1;
             ame_gshape *s = &W.shapes[i];
             bool ov = s->is_sphere ? ame_geo_aabb_sphere_overlap(box, s->sph)
                                    : ame_geo_aabb_overlap(box, s->box);
             if (ov) {
-                if (n < AME_GEO_MAX_HITS)
-                    out_indices[n] = i;
-                n++;
+                out_indices[n++] = i;
+                if (n == AME_GEO_MAX_HITS)
+                    return n;
             }
         }
-    }
-    if (n > AME_GEO_MAX_HITS)
-        n = AME_GEO_MAX_HITS;
-    /* per-cell lists walk descending; report ascending (deterministic) */
-    for (int i = 1; i < n; i++) {
-        int key = out_indices[i], j = i - 1;
-        while (j >= 0 && out_indices[j] > key) { out_indices[j+1] = out_indices[j]; j--; }
-        out_indices[j+1] = key;
     }
     return n;
 }
