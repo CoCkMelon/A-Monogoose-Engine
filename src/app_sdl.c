@@ -170,9 +170,19 @@ static SDL_GLContext g_gl = NULL;
 static SDL_Thread *g_logic = NULL;
 static _Atomic int g_run;       /* 1 = running, 0 = stop requested */
 static _Atomic int g_exit_code;
+static int g_argc;
+static char **g_argv;
 
 void ame_request_quit(void) {
     atomic_store_explicit(&g_run, 0, memory_order_release);
+}
+
+int ame_argc(void) {
+    return g_argc;
+}
+
+const char *ame_argv(int index) {
+    return (index >= 0 && index < g_argc && g_argv) ? g_argv[index] : NULL;
 }
 
 void ame_cursor_visible(bool on) {
@@ -355,7 +365,8 @@ static int logic_thread(void *ud) {
 }
 
 SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
-    (void)argc; (void)argv;
+    g_argc = argc;
+    g_argv = argv;
     *appstate = NULL;
     const char *log_path = SDL_getenv("AME_LOG_FILE");
     if (log_path && log_path[0] && !ame_log_open(log_path))

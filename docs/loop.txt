@@ -146,7 +146,8 @@ PUBLIC API SHAPE
     ame_loop_set_scale()                readback + pause (queries, not config)
     int  app_render(void)               (main thread) build + submit one frame
     void app_quit(void)                 (optional weak no-op)
-    ame_request_quit(), ame_cursor_visible(), ame_time_seconds()
+    ame_request_quit(), ame_cursor_visible(), ame_time_seconds(),
+    ame_sleep_seconds(), ame_argc(), ame_argv(int index)
   There are NO built-in key binds (2026-11-18 decision): ESC -> AME_ACT_CANCEL
   remains app-written in app_init() because default binds are hidden state.
 

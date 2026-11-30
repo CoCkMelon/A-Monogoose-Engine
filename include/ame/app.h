@@ -108,10 +108,12 @@ void      ame_loop_set_scale(float scale);
 
 /* Platform services.  These are deliberately tiny so game code remains
  * identical on SDL desktop, Emscripten, and future native bootstraps. */
-void   ame_request_quit(void);
-void   ame_cursor_visible(bool on);
-double ame_time_seconds(void);
-void   ame_sleep_seconds(double seconds);   /* WALL clock, unaffected by scale */
+void        ame_request_quit(void);
+void        ame_cursor_visible(bool on);
+double      ame_time_seconds(void);
+void        ame_sleep_seconds(double seconds); /* WALL clock, unaffected by scale */
+int         ame_argc(void);                    /* process argv count (0 if none) */
+const char *ame_argv(int index);               /* NULL if out of range */
 
 #ifdef __cplusplus
 }
