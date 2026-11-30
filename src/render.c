@@ -136,6 +136,36 @@ AME_GL_FUNCS(AME_GL_DECL)
 #undef AME_GL_DECL
 static ame_gl_getproc_fn g_getproc;
 
+/* glClearDepth (the double-precision spelling) is OPTIONAL: GLES3 and WebGL2
+ * do not have it at all, so it is not in AME_GL_FUNCS and a target without it
+ * still initialises. It is preferred on desktop for a measured reason - see
+ * clear_depth_value() below. */
+#ifndef AME_GL_DIRECT
+static PFNGLCLEARDEPTHPROC glClearDepthD;
+#endif
+
+/* Set the depth clear value.
+ *
+ * WHY THIS IS A FUNCTION AND NOT ONE CALL: resolving "glClearDepthf" through
+ * eglGetProcAddress on a desktop EGL/llvmpipe context returns a NON-NULL
+ * pointer that silently does nothing - no GL error, no warning, and
+ * glGetFloatv(GL_DEPTH_CLEAR_VALUE) still reports the old value. The
+ * consequence was invisible for a long time because the default is 1.0 and
+ * almost every clear wants 1.0: it only surfaced when an app-authored
+ * DEPTH_ONLY target asked for clear_depth = 0.5 and got 0.0. glClearDepth
+ * (double) works on the same context, and GLES3/WebGL2 keep glClearDepthf
+ * because they are the targets where glClearDepth does not exist. */
+static void clear_depth_value(double d) {
+#ifdef AME_GL_DIRECT
+    glClearDepthf((float)d);   /* GLES3 / WebGL2 / Apple: one spelling */
+#else
+    if (glClearDepthD)
+        glClearDepthD(d);
+    else
+        glClearDepthf((float)d);
+#endif
+}
+
 /* Set ONCE, before rp_init: rp_init resolves every GL entry point through
  * this loader, so a call afterwards changes nothing that is already resolved
  * - previously it was accepted silently and the app kept whatever it had
@@ -175,6 +205,8 @@ static bool load_gl(void) {
     }
     AME_GL_FUNCS(AME_GL_LOAD)
 #undef AME_GL_LOAD
+    /* best effort: absent on GLES3-style contexts, which is not an error */
+    glClearDepthD = (PFNGLCLEARDEPTHPROC)g_getproc("glClearDepth");
     return true;
 #endif
 }
@@ -269,6 +301,8 @@ static char *shader_compose(const char *src) {
  * 8x32x256 is 65 537 buckets, so this is ~1000x the historical need and only
  * a nonsense cap trips it. */
 #define RP_BUCKET_CAP 67108864LL
+#define RP_SAMPLER_BASE 2   /* unit 0 = batch, unit 1 = engine shadow */
+#define RP_PASS_SAMPLERS 6  /* app units 2..7 */
 #define RP_TARGET_MAX_PX 16384 /* per axis; GL_MAX_TEXTURE_SIZE floor is 16384
                                 * everywhere we run, and a target is a
                                 * full-frame render */
@@ -336,6 +370,11 @@ typedef struct {
     int clear;
     float clear_color[4];
     float clear_depth;
+    /* app sampler bindings, unit -> texture id; -1 = unbound. Units 0/1 are
+     * engine-owned (the batch texture and the shadow map) and never stored
+     * here. Sized by RP_PASS_SAMPLERS, indices offset by RP_SAMPLER_BASE. */
+    int sampler[RP_PASS_SAMPLERS];
+    bool app_samplers;  /* any binding set: skipped entirely when false */
     /* this pass's span of the sorted batch (computed per frame) */
     int span_first, span_count;
 } rp_pass;
@@ -374,6 +413,7 @@ typedef struct {
      * for it, which is the honest accounting. */
     GLuint *target_fbo;
     GLuint *target_depth;
+    int *target_kind;   /* AME_RP_TARGET_* per slot (1-based ids) */
     int target_cap;
     /* the pass currently drawing into a target, -1 when the window is bound:
      * the restore rule needs to know whether the frame's own GL state has to
@@ -666,6 +706,17 @@ int rp_render_target(const ame_rp_target_desc *desc) {
                        desc->width, desc->height, RP_TARGET_MAX_PX);
         return -1;
     }
+    /* .kind with .depth as the back-compatible spelling of COLOR_DEPTH */
+    int kind = (int)desc->kind;
+    if (kind != AME_RP_TARGET_COLOR && kind != AME_RP_TARGET_COLOR_DEPTH
+        && kind != AME_RP_TARGET_DEPTH_ONLY) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "render target kind %d is not 0..2", kind);
+        return -1;
+    }
+    if (kind == AME_RP_TARGET_COLOR && desc->depth)
+        kind = AME_RP_TARGET_COLOR_DEPTH;
+
     GLint prev_fb, prev_tex, prev_rb;
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fb);
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
@@ -693,20 +744,39 @@ int rp_render_target(const ame_rp_target_desc *desc) {
                     desc->nearest ? GL_NEAREST : GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, desc->width, desc->height, 0,
-                 GL_RGBA, GL_UNSIGNED_BYTE, NULL);
     glGenFramebuffers(1, &S.target_fbo[id]);
     glBindFramebuffer(GL_FRAMEBUFFER, S.target_fbo[id]);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                           GL_TEXTURE_2D, S.tex[id], 0);
-    if (desc->depth) {
+    if (kind == AME_RP_TARGET_DEPTH_ONLY) {
+        /* A DEPTH TEXTURE as the attachment, sampled through a plain
+         * sampler2D with a manual compare - exactly what the engine shadow
+         * does, and for the same reason (shadow samplers poison fragments on
+         * llvmpipe even when never sampled). No colour attachment exists, so
+         * the draw buffer list is set to NONE; without that the FBO is
+         * incomplete on desktop GL. */
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, desc->width,
+                     desc->height, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT,
+                     NULL);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                               GL_TEXTURE_2D, S.tex[id], 0);
+        GLenum none_buf = GL_NONE;
+        glDrawBuffers(1, &none_buf);
+        S.tex_comps[id] = 1;   /* depth: one channel, and NOT pushable as a
+                                * sprite (the push path refuses comps != 4
+                                * targets explicitly) */
+    } else {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, desc->width, desc->height, 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                               GL_TEXTURE_2D, S.tex[id], 0);
+    }
+    if (kind == AME_RP_TARGET_COLOR_DEPTH) {
         glGenRenderbuffers(1, &S.target_depth[id]);
         glBindRenderbuffer(GL_RENDERBUFFER, S.target_depth[id]);
         glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24,
                               desc->width, desc->height);
         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
                                   GL_RENDERBUFFER, S.target_depth[id]);
-    } else {
+    } else if (kind == AME_RP_TARGET_COLOR) {
         /* a color-only FBO must SAY so: without this the attachment list
          * still names GL_COLOR_ATTACHMENT0, which is fine, but an app that
          * later swaps in a depth renderbuffer would keep drawing with it
@@ -730,7 +800,9 @@ int rp_render_target(const ame_rp_target_desc *desc) {
     }
     S.tex_w[id] = desc->width;
     S.tex_h[id] = desc->height;
-    S.tex_comps[id] = 4;
+    if (kind != AME_RP_TARGET_DEPTH_ONLY)
+        S.tex_comps[id] = 4;
+    S.target_kind[id] = kind;
     return id;
 }
 
@@ -763,6 +835,13 @@ void rp_free_render_target(int target) {
         glDeleteTextures(1, &S.tex[target]);
         S.tex[target] = 0;
     }
+}
+
+int rp_render_target_kind(int target) {
+    if (!S.inited || target <= 0 || target >= S.target_cap
+        || !S.target_fbo[target])
+        return AME_RP_TARGET_KIND_NONE;
+    return S.target_kind[target];
 }
 
 bool rp_render_target_size(int target, int *w, int *h) {
@@ -930,6 +1009,41 @@ static int pass_create_inner(int kind, int order, int src, const char *vs,
     return h;
 }
 
+void rp_pass_sampler(int pass, int unit, int tex) {
+    if (pass < 0 || pass >= S.pass_count) {
+        ame_set_error(AME_ERR_PASS_KIND, "rp_pass_sampler: unknown pass handle");
+        return;
+    }
+    if (unit < 0) {   /* clear every app unit */
+        for (int i = 0; i < RP_PASS_SAMPLERS; i++)
+            S.passes[pass].sampler[i] = -1;
+        return;
+    }
+    if (unit < RP_SAMPLER_BASE || unit >= RP_SAMPLER_BASE + RP_PASS_SAMPLERS) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rp_pass_sampler: unit %d is outside the app range "
+                       "%d..%d (unit 0 is the batch texture, unit 1 the "
+                       "engine shadow)", unit, RP_SAMPLER_BASE,
+                       RP_SAMPLER_BASE + RP_PASS_SAMPLERS - 1);
+        return;
+    }
+    if (tex >= 0 && (tex >= S.tex_count || !S.tex[tex])) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_pass_sampler: that handle is not a live texture");
+        return;
+    }
+    S.passes[pass].sampler[unit - RP_SAMPLER_BASE] = tex;
+    S.passes[pass].app_samplers = true;
+}
+
+int rp_pass_sampler_ref(int pass, int unit) {
+    if (pass < 0 || pass >= S.pass_count)
+        return -1;
+    if (unit < RP_SAMPLER_BASE || unit >= RP_SAMPLER_BASE + RP_PASS_SAMPLERS)
+        return -1;
+    return S.passes[pass].sampler[unit - RP_SAMPLER_BASE];
+}
+
 void rp_pass_clear(int pass, int clear, const float *color, float depth) {
     if (pass < 0 || pass >= S.pass_count) {
         ame_set_error(AME_ERR_PASS_KIND, "rp_pass_clear: unknown pass handle");
@@ -1005,6 +1119,8 @@ int rp_pass_create(const ame_rp_pass_desc *desc) {
      * pass did before the field existed. A zeroed descriptor therefore stays
      * byte-identical, and the clear_COLOR/clear_DEPTH values are only read
      * when the mode asks for them. */
+    for (int i = 0; i < RP_PASS_SAMPLERS; i++)
+        S.passes[h].sampler[i] = -1;
     S.passes[h].clear = AME_RP_CLEAR_INHERIT;
     S.passes[h].clear_depth = 1.0f;
     if (desc->clear != AME_RP_CLEAR_INHERIT) {
@@ -1275,6 +1391,7 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     S.draw_seq = calloc((size_t)S.pass_cap, sizeof *S.draw_seq);
     S.target_fbo = calloc((size_t)S.tex_cap, sizeof *S.target_fbo);
     S.target_depth = calloc((size_t)S.tex_cap, sizeof *S.target_depth);
+    S.target_kind = calloc((size_t)S.tex_cap, sizeof *S.target_kind);
     S.target_cap = S.tex_cap;
     S.frame_fbo_pass = -1;
     S.tex = calloc((size_t)S.tex_cap, sizeof *S.tex);
@@ -1282,7 +1399,8 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     S.tex_h = calloc((size_t)S.tex_cap, sizeof *S.tex_h);
     S.tex_comps = calloc((size_t)S.tex_cap, sizeof *S.tex_comps);
     if (!S.passes || !S.draw_seq || !S.tex || !S.tex_w || !S.tex_h
-        || !S.tex_comps || !S.target_fbo || !S.target_depth) {
+        || !S.tex_comps || !S.target_fbo || !S.target_depth
+        || !S.target_kind) {
         ame_set_error(AME_ERR_OUT_OF_MEMORY,
                       "rp_init: could not allocate the pass/texture tables");
         return ame_last_error_code();
@@ -1425,6 +1543,7 @@ void rp_shutdown(void) {
     free(S.tex);        S.tex = NULL;
     free(S.target_fbo);   S.target_fbo = NULL;
     free(S.target_depth); S.target_depth = NULL;
+    free(S.target_kind);  S.target_kind = NULL;
     S.target_cap = 0;
     free(S.tex_w);      S.tex_w = NULL;
     free(S.tex_h);      S.tex_h = NULL;
@@ -1579,8 +1698,17 @@ void rp_free_texture(int id) {
      * and 0 is the value a zeroed sprite carries. */
     if (id <= 0 || id >= S.tex_count || !S.tex[id])
         return;
+    /* A DEPTH_ONLY target's texture and its renderbuffer both hang off the
+     * framebuffer, and rp_render_target deleted the fbo already; the texture
+     * is still ours to delete here, and the kind slot must not outlive it or
+     * a recycled id inherits "this is a depth map". */
     glDeleteTextures(1, &S.tex[id]);
     S.tex[id] = 0;
+    if (id < S.target_cap) {
+        S.target_kind[id] = AME_RP_TARGET_COLOR;
+        S.target_fbo[id] = 0;
+        S.tex_comps[id] = 4;
+    }
 }
 
 /* Update an existing texture IN PLACE (same id, same dims/format) -
@@ -1647,6 +1775,18 @@ static bool push_quad_common(int tex,
         return false;
     if (S.batch.quad_count >= S.batch.quad_cap) {
         ame_set_error(AME_ERR_BATCH_FULL, "render quad capacity was exceeded");
+        return false;
+    }
+    /* A DEPTH_ONLY render target has no colour to sample: pushing it would
+     * read whatever the driver returns for a depth attachment, so refuse
+     * loudly and drop the quad rather than produce a wrong picture.
+     * Keyed on the target KIND, never on comps: a legitimate A8 alpha atlas
+     * also has one channel and must keep drawing. */
+    if (tex > 0 && tex < S.target_cap && S.target_fbo[tex]
+        && S.target_kind[tex] == AME_RP_TARGET_DEPTH_ONLY) {
+        ame_set_error(AME_ERR_TEXTURE_FORMAT,
+                      "a DEPTH_ONLY render target cannot be sampled as a "
+                      "sprite texture (bind it as a sampler in a CUSTOM pass)");
         return false;
     }
     if (tex < 0 || tex >= S.tex_count)
@@ -2037,6 +2177,31 @@ static void pass_arm(int h) {
         glUniform2f(P->u_dsdf_tsize, S.dsdf_tsize[0], S.dsdf_tsize[1]);
         glUniform1f(P->u_dsdf_range, S.dsdf_range);
     }
+    /* app sampler bindings (rp_pass_sampler): re-applied every pass, because
+     * the previous pass, the shadow pass and the engine's own passes all move
+     * units around underneath us. A pass that binds none pays one loop of six
+     * stores to -1 and two API calls, and touches no unit it does not own. */
+    if (P->app_samplers) {
+        GLint prev = 0;
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &prev);
+        for (int i = 0; i < RP_PASS_SAMPLERS; i++) {
+            int t = P->sampler[i];
+            if (t < 0)
+                continue;
+            glActiveTexture((GLenum)(GL_TEXTURE0 + RP_SAMPLER_BASE + i));
+            glBindTexture(GL_TEXTURE_2D, S.tex[t]);
+            /* the uniform name is the app's own, so it is bound by unit
+             * number through the shader's declared sampler ordering: the app
+             * writes `u_s0..u_s5` and these exist only for CUSTOM passes. */
+            char nm[8];
+            nm[0] = 'u'; nm[1] = '_'; nm[2] = 's'; nm[3] = (char)('0' + i);
+            nm[4] = 0;
+            GLint loc = glGetUniformLocation(P->prog, nm);
+            if (loc >= 0)
+                glUniform1i(loc, RP_SAMPLER_BASE + i);
+        }
+        glActiveTexture((GLenum)prev);
+    }
 }
 
 /* Bind the framebuffer a pass draws into, or restore the frame's own one.
@@ -2112,9 +2277,12 @@ static void bind_pass_target(int h) {
      *  - glClear RESPECTS the depth mask, and pass_state_apply may have left
      *    it FALSE (DEPTH_READ). Depth bits are forced writable around the
      *    clear and the pass's own mask is restored after it, not coerced.
-     *  - glClearDepth is the one piece of clear state the engine did not
-     *    already load; it is saved/restored around the call for the same
-     *    reason as the colour. */
+     *  - the depth clear VALUE is the one piece of clear state the engine did
+     *    not already load; it is saved/restored around the call for the same
+     *    reason as the colour. It goes through clear_depth_value() and not
+     *    glClearDepthf: resolving that name through eglGetProcAddress on a
+     *    desktop EGL context gives a pointer that silently does nothing, so
+     *    every clear_depth other than the default 1.0 was ignored. */
     if (P->clear == AME_RP_CLEAR_COLOR || P->clear == AME_RP_CLEAR_DEPTH
         || P->clear == AME_RP_CLEAR_ALL) {
         GLboolean had_mask = GL_TRUE;
@@ -2127,7 +2295,7 @@ static void bind_pass_target(int h) {
                          P->clear_color[2], P->clear_color[3]);
         }
         if (P->clear != AME_RP_CLEAR_COLOR)
-            glClearDepthf(P->clear_depth);
+            clear_depth_value(P->clear_depth);
         GLbitfield bits = 0;
         if (P->clear != AME_RP_CLEAR_DEPTH) bits |= GL_COLOR_BUFFER_BIT;
         if (P->clear != AME_RP_CLEAR_COLOR) bits |= GL_DEPTH_BUFFER_BIT;
@@ -2137,7 +2305,7 @@ static void bind_pass_target(int h) {
          * per-pass blend work already found once. */
         glClearColor(S.live.clear[0], S.live.clear[1], S.live.clear[2],
                      S.live.clear[3]);
-        glClearDepthf(had_depth);
+        clear_depth_value(had_depth);
         glDepthMask(had_mask);
     }
 }

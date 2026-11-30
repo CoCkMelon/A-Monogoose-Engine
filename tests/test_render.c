@@ -2638,6 +2638,208 @@ ame_rp_desc d_restore = {
                    "handle 0 reported itself as a render target");
     }
 
+    UT_CASE("depth-only targets: an app can build a second shadow-casting light");
+    {
+        /* The gap this closes: the engine's shadow map is a depth-only buffer
+         * an app can neither create nor sample. With AME_RP_TARGET_DEPTH_ONLY
+         * the app writes its OWN depth map, in its own pass, with its own
+         * light matrix, and samples it from its own shader - which needs the
+         * second primitive here, rp_pass_sampler, because unit 0 is the batch
+         * texture and unit 1 is the engine's own shadow map.
+         *
+         * The assertions are chosen so that a depth map with NO CONTENT in it
+         * cannot pass: with an empty map every sampled depth is 1.0, the
+         * receiver outputs white everywhere, and the "occluded" count is 0. */
+        rp_shutdown();
+        ame_camera pc = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
+            .zoom = 1, .snap = 0 });
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                                          .max_quads = 4096, .cam = pc,
+                                          .max_passes = 16,
+                                          .depth_test = true, .blend = false,
+                                          .clear = { 0, 0, 0, 1 } }) == 0,
+                   "init: %s", ame_last_error());
+        int dm = rp_render_target(&(ame_rp_target_desc){ .width = 64,
+            .height = 64, .nearest = true, .kind = AME_RP_TARGET_DEPTH_ONLY });
+        UT_ASSERTF(dm > 0, "a DEPTH_ONLY target failed to create: %s",
+                   ame_last_error());
+        UT_ASSERTF(rp_render_target_kind(dm) == AME_RP_TARGET_DEPTH_ONLY,
+                   "kind query reads %d", rp_render_target_kind(dm));
+        int dw = 0, dh = 0;
+        UT_ASSERTF(rp_render_target_size(dm, &dw, &dh) && dw == 64 && dh == 64,
+                   "a depth target still reports its size (%dx%d)", dw, dh);
+        UT_ASSERTF(rp_render_target_kind(0) == AME_RP_TARGET_KIND_NONE
+                   && rp_render_target_kind(9999) == AME_RP_TARGET_KIND_NONE,
+                   "the kind query must answer NONE for the window and for a "
+                   "handle that does not exist");
+
+        /* it is a DEPTH map: pushing it as a sprite is refused, loudly */
+        ame_clear_error();
+        rp_begin_frame();
+        rp_push_sprite(&(ame_rp_sprite){ .tex = dm, .x = 0, .y = 0, .w = 64,
+            .h = 64, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_TEXTURE_FORMAT,
+                   "pushing a depth-only target as a sprite must be refused; "
+                   "got err %d", ame_last_error_code());
+        UT_ASSERTF(rp_quads_last_frame() == 0,
+                   "the refused push still queued %d quads",
+                   rp_quads_last_frame());
+
+        /* an A8 alpha atlas also has one channel and must KEEP drawing: the
+         * refusal is keyed on the target kind, never on comps */
+        {
+            static uint8_t alpha8[8 * 8];
+            for (int i = 0; i < 64; i++) alpha8[i] = 255;
+            int a8 = rp_load_texture(alpha8, 8, 8, 1, true);
+            rp_begin_frame();
+            rp_push_sprite(&(ame_rp_sprite){ .tex = a8, .x = 0, .y = 0,
+                .w = 8, .h = 8, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                .tint = { 1, 1, 1, 1 }, .layer = 0 });
+            rp_end_frame();
+            UT_ASSERTF(rp_quads_last_frame() == 1,
+                       "an A8 alpha texture is not a depth map and must still "
+                       "push (queued %d quads, err %s)",
+                       rp_quads_last_frame(), ame_last_error());
+        }
+
+        /* the light's own view, and two passes: one writes the depth map, one
+         * reads it and prints what it sampled as greyscale */
+        ame_m4 light_vp = ame_m4_mul(
+            ame_m4_ortho(-10, 10, -10, 10, 0.1f, 30.0f),
+            ame_m4_look_at(ame_v3_(6, 6, 6), ame_v3_(0, 0, 0),
+                           ame_v3_(0, 1, 0)));
+        int caster = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_CUSTOM,
+            .order = 10, .view = light_vp.m, .target = dm,
+            /* 0.5, not the default 1.0: the clear value has to actually reach
+             * the buffer, or "clear worked" and "clear was silently ignored"
+             * look identical on a map the caster covers completely. */
+            .clear = AME_RP_CLEAR_DEPTH, .clear_depth = 0.5f,
+            .depth = AME_RP_DEPTH_TEST, .blend = AME_RP_BLEND_NONE,
+            /* the engine's shadow_depth.vert reads `u_svp`, which the engine
+             * binds only for the pass it owns; a CUSTOM pass is given `u_vp`
+             * from .view, so the app writes this three-line caster itself. */
+            .vs_src =
+                "in vec3 a_pos;\n"
+                "uniform mat4 u_vp;\n"
+                "void main(){ gl_Position = u_vp * vec4(a_pos, 1.0); }\n",
+            .fs_src = "void main() {}\n" });
+        UT_ASSERTF(caster > 0, "the app caster pass failed to compile: %s",
+                   ame_last_error());
+
+        int recv = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_CUSTOM, .order = 20,
+            .view = ame_m4_ortho_px_y_up(W, H, -1000, 1000).m,
+            .depth = AME_RP_DEPTH_OFF, .blend = AME_RP_BLEND_NONE,
+            .vs_src =
+                "in vec3 a_pos; in vec2 a_uv;\n"
+                "uniform mat4 u_vp;\n"
+                "out vec2 v_uv;\n"
+                "void main(){ v_uv = a_uv;\n"
+                "  gl_Position = u_vp * vec4(a_pos, 1.0); }\n",
+            /* u_s0 is the app's own sampler, bound by rp_pass_sampler(.., 2,
+             * dm). Without that call it reads unit 0 - the sprite sheet - and
+             * this prints the sprite sheet instead of the depth map. */
+            .fs_src =
+                "uniform sampler2D u_s0;\n"
+                "in vec2 v_uv; out vec4 o;\n"
+                "void main(){ float d = texture(u_s0, v_uv).r;\n"
+                "  o = vec4(d, d, d, 1.0); }\n" });
+        UT_ASSERTF(recv > 0, "the receiving pass failed to compile: %s",
+                   ame_last_error());
+
+        /* units 0 and 1 belong to the engine: refused, not stolen */
+        ame_clear_error();
+        rp_pass_sampler(recv, 0, dm);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "binding to unit 0 (the batch texture) must be refused "
+                   "(got err %d)", ame_last_error_code());
+        ame_clear_error();
+        rp_pass_sampler(recv, 1, dm);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "binding to unit 1 (the engine shadow) must be refused");
+        ame_clear_error();
+        rp_pass_sampler(recv, 99, dm);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "an out-of-range unit must be refused");
+        ame_clear_error();
+        rp_pass_sampler(recv, 2, 0x7fff);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "binding a handle that is not a live texture must be "
+                   "refused");
+
+        ame_clear_error();
+        rp_pass_sampler(recv, 2, dm);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_OK,
+                   "a valid binding must be accepted: %s", ame_last_error());
+        UT_ASSERTF(rp_pass_sampler_ref(recv, 2) == dm,
+                   "the binding did not stick (reads %d)",
+                   rp_pass_sampler_ref(recv, 2));
+        UT_ASSERTF(rp_pass_sampler_ref(recv, 3) == -1,
+                   "an unbound unit must read -1, not garbage");
+
+        /* the caster: a small quad in the middle of the light's frustum, so
+         * the map is PART occluded and PART at the clear value */
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = caster });
+        rp_set_lit(1);
+        rp_push_quad(&(ame_rp_quad){ .tex = 0,
+            .p0 = { -5, -5, 0 }, .p1 = { 5, -5, 0 },
+            .p2 = { 5, 5, 0 }, .p3 = { -5, 5, 0 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_set_lit(0);
+        /* the receiver: full-screen, greyscale of the sampled depth */
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = recv });
+        rp_push_quad(&(ame_rp_quad){ .tex = 0,
+            .p0 = { 0, 0, 0 }, .p1 = { W, 0, 0 },
+            .p2 = { W, H, 0 }, .p3 = { 0, H, 0 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+
+        static uint8_t plx[W * H * 4];
+        UT_ASSERTF(rp_read_pixels(plx, W, H), "read back failed: %s",
+                   ame_last_error());
+        int occl = 0, at_clear = 0, nowhere = 0;
+        for (int i = 0; i < W * H; i++) {
+            int r = plx[i * 4];
+            if (r < 100) occl++;
+            else if (r > 110 && r < 140) at_clear++;   /* ~0.5 * 255 */
+            else nowhere++;
+        }
+        fprintf(stderr, "\n  depth-only: %d px occluded, %d px at the 0.5 "
+                "clear, %d elsewhere\n", occl, at_clear, nowhere);
+        UT_ASSERTF(occl > W * H / 20,
+                   "only %d of %d px sample a depth nearer than the clear "
+                   "value: the caster never reached the app's depth map",
+                   occl, W * H);
+        UT_ASSERTF(at_clear > W * H / 20,
+                   "only %d of %d px sample the 0.5 clear value: either "
+                   "clear_depth never reached the buffer (it defaults to 1.0 "
+                   "and is silently ignored when broken) or the caster covered "
+                   "the whole map", at_clear, W * H);
+        UT_ASSERTF(nowhere < W * H / 10,
+                   "%d px match neither the caster nor the clear value - what "
+                   "is being sampled is not the depth map", nowhere);
+
+        /* and it is reproducible: same calls, same pixels */
+        static uint8_t plx2[W * H * 4];
+        rp_end_frame();
+        rp_read_pixels(plx2, W, H);
+        unsigned h1 = 0, h2 = 0;
+        for (int i = 0; i < W * H; i++) {
+            h1 = h1 * 31u + plx[i];
+            h2 = h2 * 31u + plx2[i];
+        }
+        UT_ASSERTF(h1 == h2, "a second frame of the same calls differs "
+                   "(0x%08x vs 0x%08x)", h1, h2);
+    }
+
     rp_shutdown();
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroyContext(dpy, ctx);

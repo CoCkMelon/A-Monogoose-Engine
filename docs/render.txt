@@ -264,6 +264,11 @@ FALSE, so depth bits are forced writable around the clear and the pass's own
 mask is restored afterwards rather than coerced; and glClearDepth is saved
 and restored around the call, for the same reason as the colour - a leaked
 clear colour is the exact class of bug the per-pass blend work found once.
+The depth clear VALUE goes through clear_depth_value() rather than straight to
+glClearDepthf: on desktop EGL, resolving "glClearDepthf" returns a pointer
+that silently does nothing, so every .clear_depth other than the default 1.0
+was ignored. glClearDepth (double) is preferred where it exists and
+glClearDepthf stays for GLES3/WebGL2, which have no other spelling.
 
 RENDER TARGETS ARE THE APP'S TOO
 rp_render_target(desc) makes an offscreen color buffer the app owns and
@@ -300,6 +305,71 @@ The rules, all of them deliberate:
   - rp_free_render_target (NOT rp_free_texture) frees it, and resets any
     pass still naming it back to the window - the alternative is drawing
     into a deleted framebuffer, which no driver reports.
+
+A TARGET CAN BE DEPTH-ONLY, AND THAT IS WHAT MADE MULTI-LIGHT EXPRESSIBLE
+ame_rp_target_desc.kind picks what the target contains:
+
+  AME_RP_TARGET_COLOR       (0) colour only
+  AME_RP_TARGET_COLOR_DEPTH (1) colour + depth renderbuffer (.depth = true is
+                                the older spelling of exactly this)
+  AME_RP_TARGET_DEPTH_ONLY  (2) a DEPTH TEXTURE, no colour attachment
+
+rp_render_target_kind(handle) answers which one it is, and
+AME_RP_TARGET_KIND_NONE (-1) for the window, a dead handle, or garbage.
+
+WHY DEPTH_ONLY EXISTS: the engine had exactly one depth-only buffer - its own
+2048x2048 shadow map - which an app could neither create nor sample. The
+SHADOW pass, rp_shadow() and the light it describes are all engine-owned, so
+an app with a second light was stuck. Everything else it needed was already
+public: #include "shadow_recv.glsl" resolves in a CUSTOM pass's shader, and a
+CUSTOM pass can take .view and draw into a target. The missing piece was a
+depth buffer of the app's own.
+
+The FIVE things that make it actually work, each of which was measured:
+
+  1. A depth TEXTURE on GL_DEPTH_ATTACHMENT with glDrawBuffers(GL_NONE), the
+     same configuration as the engine's shadow map. No colour attachment, and
+     the draw-buffer list SAYS so - without that call the FBO is incomplete on
+     desktop GL.
+  2. Sample it as a PLAIN sampler2D and compare by hand, exactly as
+     shadow_recv.glsl does. Shadow samplers (sampler2DShadow) poison fragments
+     on llvmpipe even when never sampled, which is why the engine never used
+     them either.
+  3. rp_pass_sampler(pass, unit, tex) - see below. Without it an app target
+     could be drawn into but never READ by a shader.
+  4. The clear value must reach the buffer. It does not through
+     eglGetProcAddress("glClearDepthf") on desktop EGL: the pointer is
+     non-NULL and the call does NOTHING, with no GL error raised. That was
+     invisible for as long as every clear wanted the default 1.0; a depth map
+     cleared to 0.5 kept its old value and the shadow came out inverted. The
+     engine now prefers glClearDepth (double) where it exists and falls back
+     to glClearDepthf on GLES3/WebGL2, which is the only spelling those have.
+  5. Pushing a DEPTH_ONLY target as a sprite's .tex is REFUSED
+     (AME_ERR_TEXTURE_FORMAT) rather than sampled: a depth attachment has no
+     colour, and what a driver returns for it is not a picture. The refusal is
+     keyed on the target KIND, never on the channel count - an A8 alpha atlas
+     also has one channel and must keep drawing.
+
+SHADOWS FROM A DEPTH TARGET: a CUSTOM pass with .view = the light's VP and
+.target = the depth map writes the map; a second CUSTOM pass samples it via
+rp_pass_sampler and compares with ame_shadow_pcf() or by hand.
+test_render asserts the whole chain end to end: the map ends up PART occluded
+(nearer than the clear value) and PART at the clear value, so an empty map
+cannot pass the test, and partial coverage cannot be mistaken for a full one.
+Note that the engine's shadow_depth.vert reads `u_svp`, a uniform the engine
+binds only for the SHADOW pass it owns; a CUSTOM pass gets `u_vp` from .view,
+so a caster pass is three lines of the app's own shader.
+
+APP SAMPLER UNITS: rp_pass_sampler(pass, unit, tex) binds a texture or target
+to a sampler unit for that pass. Unit 0 is the batch texture and unit 1 is the
+engine shadow map, both re-bound by the engine; APP UNITS START AT 2 (six of
+them, 2..7). Binding below 2 is REFUSED, not silently overwritten: a sampler
+that quietly changes what it points at is a debugging session with no error
+message. The binding is re-applied on every draw of the pass, so rebuilding a
+target means re-binding it. The app names the sampler u_s0..u_s5 in its own
+shader - the engine sets the unit number on that name, which is the only way
+to reach a sampler the engine did not declare. rp_pass_sampler(pass, -1, ...)
+clears all of them, and rp_pass_sampler_ref reports what is bound (for tests).
 
 THE CAPS ARE THE APP'S, NOT THE ENGINE'S
 .max_passes, .max_textures and .max_layers are the three capacity
