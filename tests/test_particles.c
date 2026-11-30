@@ -75,6 +75,151 @@ int main(void) {
         printf("    alive after 40/60s steps: %d/64\n", p.count);
     }
 
+    /* --- the pool size is the APP's ---------------------------------- */
+    /* UT_ASSERT* `return 1` on failure, which would leak whatever the pool
+     * had reserved - and leak on precisely the run someone is debugging, so
+     * ASan would blame pt_reserve for the test's mistake. These variants free
+     * first and report the same way. */
+#define POOL_ASSERT(cond) do { \
+    ut_checks++; \
+    if (!(cond)) { \
+        ut_failures++; \
+        printf("FAIL\n    %s:%d: assert failed: %s\n", __FILE__, __LINE__, #cond); \
+        pt_free(&r); \
+        return 1; \
+    } } while (0)
+#define POOL_ASSERTF(cond, ...) do { \
+    ut_checks++; \
+    if (!(cond)) { \
+        ut_failures++; \
+        printf("FAIL\n    %s:%d: ", __FILE__, __LINE__); \
+        printf(__VA_ARGS__); \
+        printf("\n"); \
+        pt_free(&r); \
+        return 1; \
+    } } while (0)
+
+    UT_CASE("pt_reserve holds more than 2048, and detach restores it");
+    {
+        /* Same ruling as text/events/audio. The pool is SoA with every array
+         * INLINE in the struct (98 KB at the default), so this is the
+         * caller-allocated shape (#48): inline default that costs nothing,
+         * plus app-owned storage.
+         *
+         * The two halves that must both be true: a bigger pool HOLDS more
+         * (spawn 3000, count 3000) and the default still refuses at 2048. A
+         * version that grew the allocation but kept comparing against
+         * AME_PT_MAX passes every old test and fails both. */
+        ame_particles r;
+        /* EVERY assert inside this block frees first: UT_ASSERTF returns on
+         * failure, so a bare `pt_free(&r)` at the end leaks exactly on the
+         * path where someone is debugging. (ASan caught that: a 144 KB
+         * direct leak attributed to pt_reserve when the test was the
+         * problem.) */
+        uint8_t c0[4] = { 255, 0, 0, 255 }, c1[4] = { 0, 0, 255, 0 };
+        int spawned = 0;
+        for (int i = 0; i < AME_PT_MAX + 4; i++)
+            if (pt_spawn(&r, 0, 0, 0, 0, 0, 0, 1.0f, 1, 0, c0, c1))
+                spawned++;
+        POOL_ASSERTF(spawned == AME_PT_MAX && r.count == AME_PT_MAX,
+                   "the inline default must stop at %d (spawned %d, count %d)",
+                   AME_PT_MAX, spawned, r.count);
+
+        const int BIG = 3000;
+        POOL_ASSERTF(pt_reserve(&r, BIG), "pt_reserve(%d) failed: %s",
+                   BIG, ame_last_error());
+        POOL_ASSERTF(r.cap == BIG && r.tag == PT_TAG,
+                   "reserve did not take (cap %d, tag %08x)", r.cap, r.tag);
+        POOL_ASSERTF(r.count == 0,
+                   "reserve must not carry contents across (count %d)", r.count);
+        int k = 0;
+        for (int i = 0; i < BIG; i++)
+            if (pt_spawn(&r, (float)i, 2.0f * i, -1.0f, 0, 0, 0,
+                         10.0f, 1, 0, c0, c1))
+                k++;
+        fprintf(stderr, "\n  reserve(%d): spawned %d, count %d\n",
+                BIG, k, r.count);
+        POOL_ASSERTF(k == BIG && r.count == BIG,
+                   "a %d pool stored %d particles (count %d): the cap is still "
+                   "the header constant", BIG, k, r.count);
+
+        /* THE FIELD VALUES, not just the count. A heap layout that aliased
+         * two fields still stores and reports BIG particles; it just reads
+         * the wrong numbers back. (The first version of the accessor did
+         * exactly that: every field returned heap[0], so px, py and pz were
+         * the same float. Only comparing the values catches it.) */
+        POOL_ASSERTF(pt_field_ptr(&r, PT_F_PX)[BIG - 1] == (float)(BIG - 1),
+                   "last particle's px reads %g, wanted %d",
+                   pt_field_ptr(&r, PT_F_PX)[BIG - 1], BIG - 1);
+        POOL_ASSERTF(pt_field_ptr(&r, PT_F_PY)[7] == 14.0f,
+                   "py reads %g, wanted 14 (fields must not alias)",
+                   pt_field_ptr(&r, PT_F_PY)[7]);
+        POOL_ASSERTF(pt_field_ptr(&r, PT_F_PZ)[7] == -1.0f,
+                   "pz reads %g, wanted -1 (fields must not alias)",
+                   pt_field_ptr(&r, PT_F_PZ)[7]);
+        /* and the COLOURS: c0/c1 are two-dimensional, the field that used to
+         * be indexed with the wrong stride and aliased at n=3000 */
+        POOL_ASSERTF(pt_colors(&r, 0)[5][0] == 255 && pt_colors(&r, 1)[5][2] == 255,
+                   "colours read %u,%u,%u / %u,%u,%u (wanted 255,0,0 / 0,0,255)",
+                   pt_colors(&r, 0)[5][0], pt_colors(&r, 0)[5][1],
+                   pt_colors(&r, 0)[5][2], pt_colors(&r, 1)[5][0],
+                   pt_colors(&r, 1)[5][1], pt_colors(&r, 1)[5][2]);
+
+        /* step and draw must both work on the heap layout: pt_step is a
+         * read-modify write over every field, pt_draw reads colour+size */
+        for (int i = 0; i < 30; i++)
+            pt_step(&r, 1.0f / 60.0f, 0, -9.8f, 0, 0.0f);
+        POOL_ASSERTF(r.count == BIG, "pt_step dropped particles that are still "
+                   "alive (%d of %d): the heap swap-with-last is wrong",
+                   r.count, BIG);
+        POOL_ASSERTF(pt_field_ptr(&r, PT_F_VY)[BIG - 1] < 0.0f,
+                   "gravity did not reach the last heap particle (vy %g)",
+                   pt_field_ptr(&r, PT_F_VY)[BIG - 1]);
+
+        /* DEEP COPY: the struct-copy idiom in the determinism case above
+         * aliases a heap pointer, so pt_copy must exist and must NOT alias */
+        ame_particles cp;
+        memset(&cp, 0, sizeof cp);
+        POOL_ASSERTF(pt_copy(&cp, &r), "pt_copy failed: %s", ame_last_error());
+        POOL_ASSERTF(cp.heap && cp.heap != r.heap,
+                   "pt_copy shared the buffer (dst %p src %p)",
+                   cp.heap, r.heap);
+        POOL_ASSERTF(cp.count == r.count, "pt_copy copied %d of %d",
+                   cp.count, r.count);
+        pt_step(&cp, 1.0f / 60.0f, 0, -1000.0f, 0, 0.0f); /* separate pools */
+        POOL_ASSERTF(pt_field_ptr(&r, PT_F_VY)[0]
+                         > pt_field_ptr(&cp, PT_F_VY)[0],
+                   "stepping the copy changed the source: they share storage");
+        pt_free(&cp);
+        POOL_ASSERTF(cp.heap == NULL && cp.tag == 0 && cp.count == 0,
+                   "pt_free must leave a clean struct");
+
+        /* detach: the inline 2048 binds again */
+        POOL_ASSERTF(pt_reserve(&r, 0), "detach failed");
+        POOL_ASSERTF(r.heap == NULL && r.cap == 0 && r.tag == 0,
+                   "detach left heap %p cap %d tag %08x",
+                   r.heap, r.cap, r.tag);
+        spawned = 0;
+        for (int i = 0; i < BIG; i++)
+            if (pt_spawn(&r, 0, 0, 0, 0, 0, 0, 1.0f, 1, 0, c0, c1))
+                spawned++;
+        POOL_ASSERTF(spawned == AME_PT_MAX,
+                   "after detaching, the inline cap must bind again (got %d)",
+                   spawned);
+
+        /* refusals leave the pool alone */
+        ame_clear_error();
+        POOL_ASSERTF(!pt_reserve(&r, -1), "a negative size must be refused");
+        POOL_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "and refused for the right reason");
+        ame_clear_error();
+        POOL_ASSERTF(!pt_reserve(&r, 100000000),
+                   "100M particles (4.8 GB) must be refused, not attempted");
+        POOL_ASSERTF(r.heap == NULL && r.count == AME_PT_MAX,
+                   "a refused reserve must leave the pool untouched");
+        pt_free(&r);
+    }
+
     UT_OK();
     return ut_done("test_particles");
 }

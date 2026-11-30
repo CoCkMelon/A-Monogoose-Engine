@@ -1085,6 +1085,51 @@ ame_rp_desc d_restore = {
                baked_cube_vert_count, tris, mh);
     }
 
+    UT_CASE("Stage 2 particles: the RESERVED layout draws the same pixels");
+    {
+        /* pt_draw is the only consumer that reads BOTH the float fields and
+         * the 2-D colour arrays, and it is the path a real app hits. A heap
+         * layout that aliased c0/c1 or mis-strided them still passes the
+         * count check in test_particles and renders garbage here, so the two
+         * storage layouts are compared PIXEL FOR PIXEL: the same particles
+         * through the inline arrays and through a reserved pool must produce
+         * the same frame. */
+        rp_set_camera(&cam3);
+        ame_particles *inl = &(ame_particles){ 0 };
+        static ame_particles res;       /* static: the struct itself is big */
+        memset(&res, 0, sizeof res);
+        pt_reset(inl);
+        UT_ASSERTF(pt_reserve(&res, 512), "pt_reserve failed: %s",
+                   ame_last_error());
+        uint8_t c0[4] = { 255, 200, 90, 255 }, c1[4] = { 255, 60, 30, 0 };
+        for (int i = 0; i < 40; i++) {
+            float x = -1.5f + 3.0f * (i / 40.0f), y = 0.6f, z = -0.4f;
+            float vx = 0.2f * (i % 5 - 2), vy = 0.8f + 0.02f * i;
+            float vz = 0.1f * (i % 3), ttl = 0.5f + 0.01f * i;
+            pt_spawn(inl, x, y, z, vx, vy, vz, ttl, 0.10f, 0.02f, c0, c1);
+            pt_spawn(&res, x, y, z, vx, vy, vz, ttl, 0.10f, 0.02f, c0, c1);
+        }
+        for (int k = 0; k < 20; k++) {
+            pt_step(inl, 1.0f / 60.0f, 0, -1.7f, 0, 0.12f);
+            pt_step(&res, 1.0f / 60.0f, 0, -1.7f, 0, 0.12f);
+        }
+        rp_begin_frame();
+        int di = pt_draw(inl, &cam3, rp_white_texture(), 30);
+        rp_end_frame();
+        uint32_t hi = hash_frame();
+        rp_begin_frame();
+        int dr = pt_draw(&res, &cam3, rp_white_texture(), 30);
+        rp_end_frame();
+        uint32_t hr = hash_frame();
+        fprintf(stderr, "\n  particles: inline %d quads 0x%08x | reserved %d "
+                "quads 0x%08x\n", di, hi, dr, hr);
+        UT_ASSERTF(di == dr, "the two layouts drew %d vs %d particles", di, dr);
+        UT_ASSERTF(hi == hr,
+                   "the reserved pool rendered a DIFFERENT frame (0x%08x vs "
+                   "0x%08x): pt_draw reads the heap layout wrong", hi, hr);
+        pt_free(&res);
+    }
+
     UT_CASE("Stage 2 particles: billboards batch, fade, expire");
     {
         rp_set_camera(&cam3); /* back to 3D after the later camera cases */
