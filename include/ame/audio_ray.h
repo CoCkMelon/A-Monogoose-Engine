@@ -59,12 +59,15 @@ typedef struct {
 } ame_audio_ray_cfg;
 
 /* Attach an acoustic material to a static geometry shape (setup layer,
- * call after ame_geo_add_*). NULL detaches. Materials live in a fixed
- * table by shape id. */
+ * call after ame_geo_add_*). NULL detaches. Shapes 0..255 live inline; higher
+ * shape ids (for default 1024-shape or custom ame_geo_init() worlds up to
+ * AME_GEO_MAX_STATIC_CAP) grow a heap extension freed by
+ * ame_audio_ray_reset(). Out-of-range shape ids log a warning and set
+ * ame_last_error_detail(). */
 void ame_audio_ray_material(int shape, const ame_acoustic_material *mat);
 
-/* detach ALL materials (pair with ame_geo_reset when the world is
- * rebuilt, or shape ids from the old world keep their materials) */
+/* detach ALL materials and release any extended material storage (pair with
+ * ame_geo_reset / shutdown when the world is rebuilt or torn down) */
 void ame_audio_ray_reset(void);
 
 /* Compute stereo gains for one source. Pure function of the geometry

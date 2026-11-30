@@ -351,5 +351,67 @@ int main(void) {
         ame_geo_shutdown();
     }
 
+    UT_OK();
+    UT_CASE("material table scales past 256 shapes (1024 default and 2048 custom)");
+    {
+        /* Before the fix, AME_AURAY_SHAPES was fixed at 256 while the default
+         * geometry world already held 1024 shapes (and ame_geo_init(n) scales
+         * higher), so any shape >= 256 silently dropped its material and fell
+         * back to cfg->occlusion_db (0 dB when unset). */
+        ame_audio_ray_reset();
+        UT_ASSERT(ame_geo_init(0)); /* default 1024 */
+        for (int i = 0; i < 300; i++) {
+            ame_geo_add_aabb(((ame_aabb){ .c = { 50.0f + (float)i, 0.0f },
+                                          .h = { 0.1f, 0.1f } }), 0);
+        }
+        int wall300 = ame_geo_add_aabb(
+            ((ame_aabb){ .c = { 2.0f, 0.0f }, .h = { 0.1f, 2.0f } }), 0);
+        UT_ASSERT(wall300 == 300);
+        ame_geo_rebuild_broadphase();
+        ame_audio_ray_material(wall300, &AME_MAT_CONCRETE); /* 18 dB */
+
+        ame_audio_ray_cfg c = { { 0, 0 }, { 4, 0 }, 1, 20, 0.0f, 0.0f };
+        float l = 0, r = 0, l0 = 0, r0 = 0;
+        ame_audio_spatial_gains(0, 0, 4, 0, 1, 20, &l0, &r0);
+        UT_ASSERT(ame_audio_ray_compute(&c, &l, &r));
+        float loss = db(l0 + r0) - db(l + r);
+        UT_ASSERTF(fabsf(loss - AME_MAT_CONCRETE.transmission_loss_db) <= 0.25f,
+                   "shape 300 material dropped (loss=%.2f dB, want %.2f)",
+                   loss, AME_MAT_CONCRETE.transmission_loss_db);
+
+        /* Custom 2048-shape world: shape 1500 gets AME_MAT_WOOD (8 dB), and
+         * NULL detaches it cleanly back to 0 dB. */
+        ame_audio_ray_reset();
+        UT_ASSERT(ame_geo_init(2048));
+        for (int i = 0; i < 1500; i++) {
+            ame_geo_add_aabb(((ame_aabb){ .c = { 50.0f + (float)i, 0.0f },
+                                          .h = { 0.1f, 0.1f } }), 0);
+        }
+        int wall1500 = ame_geo_add_aabb(
+            ((ame_aabb){ .c = { 2.0f, 0.0f }, .h = { 0.1f, 2.0f } }), 0);
+        UT_ASSERT(wall1500 == 1500);
+        ame_geo_rebuild_broadphase();
+        ame_audio_ray_material(wall1500, &AME_MAT_WOOD);
+        UT_ASSERT(ame_audio_ray_compute(&c, &l, &r));
+        loss = db(l0 + r0) - db(l + r);
+        UT_ASSERTF(fabsf(loss - AME_MAT_WOOD.transmission_loss_db) <= 0.25f,
+                   "shape 1500 material dropped (loss=%.2f dB, want %.2f)",
+                   loss, AME_MAT_WOOD.transmission_loss_db);
+
+        ame_audio_ray_material(wall1500, NULL);
+        UT_ASSERT(ame_audio_ray_compute(&c, &l, &r));
+        loss = db(l0 + r0) - db(l + r);
+        UT_ASSERTF(fabsf(loss) <= 0.05f,
+                   "detached shape 1500 still occluded (loss=%.2f dB)", loss);
+
+        /* Negative shape refuses with diagnostic instead of corrupting state */
+        ame_clear_error();
+        ame_audio_ray_material(-1, &AME_MAT_STEEL);
+        UT_ASSERT(ame_last_error_detail() && ame_last_error_detail()[0] != '\0');
+
+        ame_audio_ray_reset();
+        ame_geo_shutdown();
+    }
+
     return ut_done("test_audio_ray");
 }
