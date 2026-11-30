@@ -258,6 +258,13 @@ static void on_event(SDL_Event *e) {
         sync_mouse_scale();
         return;
     }
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+    case SDL_EVENT_WINDOW_MINIMIZED:
+    case SDL_EVENT_WINDOW_HIDDEN:
+        /* Tab switch / blur / minimize drops key-up / pointer-up events in the
+         * browser; clear down state to prevent stuck keys (#29). */
+        in_clear_down();
+        return;
     default:
         break;
     }

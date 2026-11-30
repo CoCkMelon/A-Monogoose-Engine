@@ -79,6 +79,8 @@ static int ni_to_sdl(int code) {
 static void on_raw_input(const struct ni_event *ev, void *ud) {
     (void)ud;
     if (ni_is_key_event(ev)) {
+        if (ev->value == 2) /* evdev auto-repeat: ignore (matches SDL repeat filter) */
+            return;
         /* mouse buttons arrive as NI_EV_KEY with NI_BTN_* codes */
         if (ni_is_mouse_button_code(ev->code)) {
             int btn = ev->code == NI_BTN_LEFT ? AME_BTN_LEFT

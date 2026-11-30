@@ -374,6 +374,99 @@ static int utest_devices_tail(void) {
     }
     UT_ASSERT(!saw_pad);
 
+    UT_CASE("sub-step tap delivers both pressed and released edges (#29)");
+    in_reset();
+    UT_ASSERT(in_bind_key(AME_ACT_JUMP, KEY_SP));
+    UT_ASSERT(in_bind_button(AME_ACT_JUMP, AME_BTN_LEFT));
+    UT_ASSERT(in_bind_gamepad(AME_ACT_BOOST, 0, AME_GP_A));
+    /* Key down + up before the next step. */
+    in_on_key(KEY_SP, true);
+    in_on_key(KEY_SP, false);
+    in_begin_step();
+    UT_ASSERT(!in_held(AME_ACT_JUMP));
+    UT_ASSERT(in_pressed(AME_ACT_JUMP));
+    UT_ASSERT(in_released(AME_ACT_JUMP));
+    /* Edges must not leak into the following step. */
+    in_begin_step();
+    UT_ASSERT(!in_held(AME_ACT_JUMP));
+    UT_ASSERT(!in_pressed(AME_ACT_JUMP));
+    UT_ASSERT(!in_released(AME_ACT_JUMP));
+    /* Mouse button sub-step tap. */
+    in_on_mouse_button(AME_BTN_LEFT, true);
+    in_on_mouse_button(AME_BTN_LEFT, false);
+    in_begin_step();
+    UT_ASSERT(!in_held(AME_ACT_JUMP));
+    UT_ASSERT(in_pressed(AME_ACT_JUMP));
+    UT_ASSERT(in_released(AME_ACT_JUMP));
+    /* Gamepad button sub-step tap. */
+    in_on_gamepad_button(0, AME_GP_A, true);
+    in_on_gamepad_button(0, AME_GP_A, false);
+    in_begin_step();
+    UT_ASSERT(!in_held(AME_ACT_BOOST));
+    UT_ASSERT(in_pressed(AME_ACT_BOOST));
+    UT_ASSERT(in_released(AME_ACT_BOOST));
+    /* Held across multiple steps still triggers pressed only on step 1. */
+    in_on_key(KEY_SP, true);
+    in_begin_step();
+    UT_ASSERT(in_held(AME_ACT_JUMP));
+    UT_ASSERT(in_pressed(AME_ACT_JUMP));
+    UT_ASSERT(!in_released(AME_ACT_JUMP));
+    in_begin_step();
+    UT_ASSERT(in_held(AME_ACT_JUMP));
+    UT_ASSERT(!in_pressed(AME_ACT_JUMP));
+    UT_ASSERT(!in_released(AME_ACT_JUMP));
+    /* Sub-step release + re-press delivers both edges and ends held. */
+    in_on_key(KEY_SP, false);
+    in_on_key(KEY_SP, true);
+    in_begin_step();
+    UT_ASSERT(in_held(AME_ACT_JUMP));
+    UT_ASSERT(in_pressed(AME_ACT_JUMP));
+    UT_ASSERT(in_released(AME_ACT_JUMP));
+
+    UT_CASE("raw queries ignore edge bits, bind-after-tap consumes 0x06, focus loss clears (#29)");
+    in_reset();
+    /* Raw queries must mask IN_BIT_DOWN so a sub-step tap reads false once released. */
+    in_on_key(KEY_SP, true);
+    UT_ASSERT(in_key_down_raw(KEY_SP));
+    in_on_key(KEY_SP, false);
+    UT_ASSERT(!in_key_down_raw(KEY_SP));
+    in_on_mouse_button(AME_BTN_LEFT, true);
+    UT_ASSERT(in_mouse_button_raw(AME_BTN_LEFT));
+    in_on_mouse_button(AME_BTN_LEFT, false);
+    UT_ASSERT(!in_mouse_button_raw(AME_BTN_LEFT));
+    /* Binding after a pre-bind tap must consume pending edge bits. */
+    UT_ASSERT(in_bind_key(AME_ACT_JUMP, KEY_SP));
+    UT_ASSERT(in_bind_button(AME_ACT_JUMP, AME_BTN_LEFT));
+    in_on_gamepad_button(0, AME_GP_A, true);
+    in_on_gamepad_button(0, AME_GP_A, false);
+    UT_ASSERT(in_bind_gamepad(AME_ACT_BOOST, 0, AME_GP_A));
+    in_begin_step();
+    UT_ASSERT(!in_pressed(AME_ACT_JUMP));
+    UT_ASSERT(!in_released(AME_ACT_JUMP));
+    UT_ASSERT(!in_pressed(AME_ACT_BOOST));
+    UT_ASSERT(!in_released(AME_ACT_BOOST));
+    /* Binding a second action to an already-bound button must NOT swallow
+     * an in-flight sub-step tap on the first action. */
+    in_on_mouse_button(AME_BTN_LEFT, true);
+    in_on_mouse_button(AME_BTN_LEFT, false);
+    UT_ASSERT(in_bind_button(AME_ACT_RIGHT, AME_BTN_LEFT));
+    in_begin_step();
+    UT_ASSERT(in_pressed(AME_ACT_JUMP));
+    UT_ASSERT(in_released(AME_ACT_JUMP));
+    /* Focus loss via in_clear_down clears held state and pending edge bits. */
+    in_on_key(KEY_SP, true);
+    in_begin_step();
+    UT_ASSERT(in_held(AME_ACT_JUMP));
+    in_on_mouse_button(AME_BTN_LEFT, true);
+    in_on_mouse_button(AME_BTN_LEFT, false);
+    in_clear_down();
+    in_begin_step();
+    UT_ASSERT(!in_held(AME_ACT_JUMP));
+    UT_ASSERT(!in_pressed(AME_ACT_JUMP));
+    UT_ASSERT(in_released(AME_ACT_JUMP));
+    in_begin_step();
+    UT_ASSERT(!in_released(AME_ACT_JUMP));
+
     UT_CASE("threaded soak: backend writer vs logic reader (TSan bait)");
     in_reset();
     utest_soak_start();
