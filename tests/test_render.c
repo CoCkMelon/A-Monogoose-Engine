@@ -2499,12 +2499,6 @@ ame_rp_desc d_restore = {
                 if (px[(y * W + x) * 4] > 60 || px[(y * W + x) * 4 + 2] > 60)
                     ink++;
             }
-        { /* is the magenta actually anywhere? check the WHOLE frame for ANY
-             non-background pixel, and print the clear colour too */
-          int tot=0,y0=999,y1=-1,x0=999,x1=-1;
-          for(int y=0;y<H;y++)for(int x=0;x<W;x++){const uint8_t*q=&px[(y*W+x)*4];
-            if(q[0]>60||q[2]>60){tot++;if(y<y0)y0=y;if(y>y1)y1=y;if(x<x0)x0=x;if(x>x1)x1=x;}}
-          printf("    diag degraded total=%d bbox x %d..%d y %d..%d\n",tot,x0,x1,y0,y1); }
         /* the whole frame is magenta (40960 px = 256x160): the pass kept its
          * 32x32 px-space view, which maps to the full window exactly as it
          * would for any other pass with its own view. What matters for this
@@ -2557,6 +2551,91 @@ ame_rp_desc d_restore = {
                            "it; use an order > AME_RP_ORDER_DEFAULT for a HUD",
                            c[0], c[1], c[2]);
         }
+    }
+
+    UT_CASE("handle 0 is reserved: a zeroed pass descriptor means the window");
+    {
+        /* THE BUG THIS PINS. Before handle 0 was reserved, a pass created
+         * AFTER any render target existed and with .target omitted inherited
+         * target 0 - so an omitted field meant different things depending on
+         * what the app had created earlier. */
+        rp_shutdown();
+        ame_camera pc = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
+            .zoom = 1, .snap = 0 });
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                                          .max_quads = 1024, .cam = pc,
+                                          .max_passes = 16,
+                                          .depth_test = false, .blend = false,
+                                          .clear = { 0, 0, 0, 1 } }) == 0,
+                   "init: %s", ame_last_error());
+
+        /* 0. the reserved slot: white, and not the app's to free */
+        UT_ASSERTF(rp_white_texture() == 0, "the white texture must be id 0");
+        int wt = 0, ht = 0;
+        UT_ASSERTF(rp_texture_size(0, &wt, &ht) && wt == 1 && ht == 1,
+                   "texture 0 must be the 1x1 white (%dx%d)", wt, ht);
+        rp_free_texture(0);   /* ignored, must not break anything */
+        UT_ASSERTF(rp_texture_size(0, &wt, &ht),
+                   "rp_free_texture(0) freed the engine's white texture");
+
+        /* 1. the first app target is > 0, and still a usable texture id */
+        int t1 = rp_render_target(&(ame_rp_target_desc){ .width = 32,
+                                                        .height = 32 });
+        UT_ASSERTF(t1 > 0, "the first render target must not be handle 0 "
+                           "(got %d)", t1);
+        UT_ASSERTF(rp_texture_size(t1, &wt, &ht) && wt == 32,
+                   "a target's handle must still be its texture id");
+
+        /* 2. a ZEROED pass descriptor draws to the window, with that target
+         *    alive. This is the regression: it used to draw into target 0. */
+        int zeroed = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 10,
+            .view = ame_m4_ortho_px_y_up(W, H, -1000, 1000).m });
+        UT_ASSERTF(zeroed > 0, "zeroed pass creation failed");
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = zeroed });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = rp_white_texture(), .x = 60,
+            .y = 50, .w = 100, .h = 60, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 0, 0, 1 }, .layer = 0 });
+        rp_end_frame();
+        rp_read_pixels(px, W, H);
+        /* world (60,50) 100x60 -> top-down rows 160-110=50 .. 109 */
+        const uint8_t *c = &px[(80 * W + 110) * 4];
+        UT_ASSERTF(c[0] > 180 && c[1] < 80,
+                   "a pass with .target omitted must draw to the WINDOW even "
+                   "when a target exists; centre reads (%d,%d,%d) - the "
+                   "sprite went into the target instead", c[0], c[1], c[2]);
+        /* and the target itself must still be untouched (transparent) */
+        int show = rp_pass_create(&(ame_rp_pass_desc){ .kind = AME_RP_PASS_TEXTURED,
+            .order = 20, .view = ame_m4_ortho_px_y_up(W, H, -1000, 1000).m });
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = show });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = t1, .x = 0, .y = 0, .w = 32,
+            .h = 32, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        rp_read_pixels(px, W, H);
+        const uint8_t *tc = &px[(150 * W + 16) * 4];
+        UT_ASSERTF(tc[0] < 40 && tc[1] < 40 && tc[2] < 40,
+                   "the zeroed pass wrote into the render target: target "
+                   "centre reads (%d,%d,%d)", tc[0], tc[1], tc[2]);
+
+        /* 3. both 0 and -1 restore the window, and neither is a target */
+        ame_clear_error();
+        rp_pass_target(zeroed, 0);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_OK,
+                   "rp_pass_target(pass, 0) must mean the window, not an "
+                   "invalid target: %s", ame_last_error());
+        ame_clear_error();
+        rp_pass_target(zeroed, -1);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_OK,
+                   "rp_pass_target(pass, -1) must mean the window");
+
+        /* and 0 must never be accepted as a real target */
+        UT_ASSERTF(!rp_render_target_size(0, NULL, NULL),
+                   "handle 0 reported itself as a render target");
     }
 
     rp_shutdown();

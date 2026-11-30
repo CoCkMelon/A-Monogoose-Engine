@@ -220,9 +220,11 @@ typedef struct {
      * 1 == cull back faces, 2 == cull front faces. Mirrored geometry and
      * single-sided decals both need it. */
     int     cull;
-    /* -1 == "the window" (the pre-existing behaviour: the swapchain, or the
-     * app's own FBO when embedded). >= 0 == a handle from rp_render_target:
-     * this pass draws there instead, and everything it pushes lands there.
+    /* <= 0 == "the window" (the pre-existing behaviour: the swapchain, or the
+     * app's own FBO when embedded) - so a ZEROED descriptor draws to the
+     * window, and -1 (what the field meant before handle 0 was reserved) still
+     * works. > 0 == a handle from rp_render_target: this pass draws there
+     * instead, and everything it pushes lands there.
      *
      * Draw order is unchanged - the pass runs at its .order, so a target
      * pass with a low order is finished before a later pass samples it. */
@@ -281,7 +283,10 @@ typedef struct {
     bool  nearest;        /* GL_NEAREST sampling; default (false) is LINEAR */
 } ame_rp_target_desc;
 
-/* returns the target handle (>= 0, ALSO its texture id) or -1. -1 covers:
+/* returns the target handle (> 0, ALSO its texture id) or -1. Handle 0 is
+ * RESERVED for the window: an app resource never carries it, which is what
+ * lets a zeroed pass descriptor mean "draw to the window" with no sentinel
+ * constant (see .target below). -1 covers:
  * no rp_init, non-positive size, a size above RP_TARGET_MAX_PX on either
  * axis, the registry being full (AME_ERR_TEXTURE_LIMIT), or an incomplete
  * framebuffer (AME_ERR_GL_FRAMEBUFFER). */
@@ -308,7 +313,8 @@ int rp_pass_create(const ame_rp_pass_desc *desc);
  * px-space changes with the backbuffer). NULL restores "use the camera". */
 void rp_pass_view(int pass, const float *view);
 
-/* change where a pass draws after creation. -1 restores the window. Repeating
+/* change where a pass draws after creation. 0 or -1 restores the window.
+ * Repeating
  * a pass's OWN target is allowed (it just keeps drawing there). A target that
  * was freed while a pass still names it RESETS that pass to the window and
  * logs once, because the alternative - a stale GL name - is a driver-defined
@@ -439,7 +445,9 @@ void rp_set_dsdf_atlas(const ame_rp_dsdf_atlas *a);
  * dynamic-texture path for software-shaded content (a CPU raymarcher
  * uploading each frame, video frames later). false on mismatch. */
 bool rp_update_texture(int id, const uint8_t *pixels, int w, int h, int comps);
-int  rp_white_texture(void); /* 1x1 white, always id 0 */
+/* 1x1 white, always id 0. Handle 0 is RESERVED: it is the engine's, it is
+ * never an app texture or render target, and rp_free_texture(0) is ignored. */
+int  rp_white_texture(void);
 
 /* world_y_up px of the current view's TOP-LEFT corner (ortho camera only).
  * The _y_up suffix matters: the world's lower-left is a different point
