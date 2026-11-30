@@ -237,7 +237,14 @@ pass did before the field existed.
   AME_RP_CLEAR_ALL     (4)  both
 
 rp_pass_clear(pass, mode, color /* NULL = keep */, depth /* <0 = keep */)
-changes it after creation.
+changes it after creation - but ONLY for a pass with a target. A pass clear
+fires on the bind and the bind clears app targets only (rp_begin_frame
+already cleared the window), so on a window pass the call is REFUSED with
+AME_ERR_INVALID_ARGUMENT instead of storing values nothing reads. INHERIT
+with color NULL and depth < 0 asks for no change and stays accepted. The
+WINDOW's clear belongs to the frame: rp_frame_clear(rgba),
+rp_frame_clear_mode(mode), rp_frame_depth_clear(on) - or ame_rp_desc at
+init.
 
 THE DEPTH COMPARE IS PER PASS, AND IT IS RESTORED
 .depthfunc takes an ame_rp_depthfunc: INHERIT (0, the zeroed default, == the

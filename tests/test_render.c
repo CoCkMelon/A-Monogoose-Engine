@@ -31,6 +31,33 @@
 
 static uint8_t px[W * H * 4]; /* readback buffer (shared by the cases) */
 
+/* assay: count non-overlapping occurrences of `needle` in a file, or -1 if the
+ * file cannot be read. Used to assert that a report actually reached the
+ * LOGGER, which is the only channel an app that does not poll ame_last_error()
+ * after every call will ever see. */
+static int assay_count_in_file(const char *path, const char *needle) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    char buf[16384];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    size_t nl = strlen(needle);
+    if (!nl) return -1;
+    int hits = 0;
+    for (const char *p = buf; (p = strstr(p, needle)) != NULL; p += nl)
+        hits++;
+    return hits;
+}
+
+/* assay: count pixels that are unambiguously the pure blue 0,0,1 */
+static int assay_blue_px(void) {
+    int nb = 0;
+    for (int i = 0; i < W * H; i++)
+        if (px[i * 4 + 2] > 200 && px[i * 4] < 60 && px[i * 4 + 1] < 60) nb++;
+    return nb;
+}
+
 /* find the bbox of bright pixels; returns false if none */
 static bool bright_bbox(int *minx, int *maxx, int *miny, int *maxy) {
     *minx = W; *maxx = -1; *miny = H; *maxy = -1;
@@ -3544,6 +3571,255 @@ ame_rp_desc d_restore = {
                    before, after);
     }
 
+
+    UT_CASE("a pass clear on a WINDOW pass is refused, not silently stored");
+    {
+        /* rp_pass_clear() applied its fields to any pass, but the clear fires
+         * on the BIND and the bind clears app targets only. On a pass that
+         * draws to the window the values were stored and never read: measured
+         * err 0 "success" and 0 of 40960 px blue, where the identical call on
+         * a pass with a .target produced 30400. Pass 0 is the DEFAULT pass, so
+         * this is the first mistake an app makes with the API. */
+        rp_shutdown();
+        ame_camera pc = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
+            .zoom = 1, .snap = 0 });
+        /* CONTROL FIRST: prove the blue-px instrument with a frame-level clear
+         * of the same colour. Without this, a 0 below could mean the counter
+         * is broken rather than the clear being refused. */
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                .max_quads = 1024, .cam = pc, .max_passes = 16,
+                .max_textures = 8, .depth_test = false, .blend = false,
+                .clear = { 0, 0, 1, 1 } }) == AME_ERR_OK, "rp_init failed");
+        int cw = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 10 });
+        UT_ASSERTF(cw >= 0, "control pass failed: %s", ame_last_error());
+        const float blue[4] = { 0, 0, 1, 1 };
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = cw });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = rp_white_texture(), .x = 8,
+            .y = 8, .w = 16, .h = 16, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 0, 0, 1 }, .layer = 0 });
+        rp_end_frame();
+        rp_read_pixels(px, W, H);
+        int ctl = assay_blue_px();
+        UT_ASSERTF(ctl > 40000,
+                   "the blue-px instrument is broken: a frame-level "
+                   ".clear={0,0,1,1} gave only %d of %d px - nothing below "
+                   "means anything", ctl, W * H);
+        fprintf(stderr, "  control: frame-level blue clear = %d px\n", ctl);
+
+        /* the refusal itself */
+        rp_shutdown();
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                .max_quads = 1024, .cam = pc, .max_passes = 16,
+                .max_textures = 8, .depth_test = false, .blend = false,
+                .clear = { 0, 0, 0, 1 } }) == AME_ERR_OK, "rp_init failed");
+        int win = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 10 });
+        UT_ASSERTF(win >= 0, "window pass failed: %s", ame_last_error());
+        ame_clear_error();
+        rp_pass_clear(win, AME_RP_CLEAR_COLOR, blue, -1.0f);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "rp_pass_clear on a WINDOW pass must be refused: it stores "
+                   "values no bind ever reads. got err %d ('%s')",
+                   (int)ame_last_error_code(), ame_last_error());
+        UT_ASSERTF(strstr(ame_last_error(), "WINDOW") != NULL,
+                   "the refusal must say why, and name the window: '%s'",
+                   ame_last_error());
+        UT_ASSERTF(strstr(ame_last_error(), "rp_frame_clear") != NULL,
+                   "the refusal must name a remedy that exists for a WINDOW - "
+                   "rp_frame_clear() since #42, not only the init-time "
+                   "descriptor: '%s'", ame_last_error());
+        fprintf(stderr, "  window refusal: err=%d msg='%s'\n",
+                (int)ame_last_error_code(), ame_last_error());
+        /* and nothing was drawn blue: the refusal is a refusal, not a clear */
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = win });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = rp_white_texture(), .x = 8,
+            .y = 8, .w = 16, .h = 16, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 0, 0, 1 }, .layer = 0 });
+        rp_end_frame();
+        rp_read_pixels(px, W, H);
+        UT_ASSERTF(assay_blue_px() == 0,
+                   "a refused pass clear must not clear anything: %d blue px",
+                   assay_blue_px());
+
+        /* INHERIT with nothing else asked for is a request to change nothing,
+         * so it stays accepted: a reset-by-assignment call must not start
+         * failing in apps that clear every pass in a loop. */
+        ame_clear_error();
+        rp_pass_clear(win, AME_RP_CLEAR_INHERIT, NULL, -1.0f);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_OK,
+                   "rp_pass_clear(window, INHERIT, NULL, -1) asks for no change "
+                   "and must stay accepted: got err %d ('%s')",
+                   (int)ame_last_error_code(), ame_last_error());
+        /* an out-of-range mode must still be refused as a MODE error, not
+         * swallowed by the new target check */
+        ame_clear_error();
+        rp_pass_clear(win, 99, NULL, -1.0f);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT
+                   && strstr(ame_last_error(), "0..4") != NULL,
+                   "a bad mode must still be refused as a bad mode: err %d '%s'",
+                   (int)ame_last_error_code(), ame_last_error());
+
+        /* CONTROL LAST: the IDENTICAL call one field away, on a pass with a
+         * target, must still work - otherwise the refusal is not specific to
+         * the window, it is a blanket break. */
+        int t = rp_render_target(&(ame_rp_target_desc){ .width = 32,
+            .height = 32 });
+        UT_ASSERTF(t >= 1, "target failed: %s", ame_last_error());
+        int tp = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 5,
+            .view = ame_m4_ortho_px_y_up(32, 32, -1000, 1000).m,
+            .target = t });
+        int show = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 20 });
+        UT_ASSERTF(tp >= 0 && show >= 0, "target passes failed");
+        ame_clear_error();
+        rp_pass_clear(tp, AME_RP_CLEAR_COLOR, blue, -1.0f);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_OK,
+                   "the same call on a pass WITH a target must be accepted: "
+                   "err %d ('%s')", (int)ame_last_error_code(), ame_last_error());
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = tp });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = rp_white_texture(), .x = 0,
+            .y = 0, .w = 8, .h = 32, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 0, 0, 1 }, .layer = 0 });
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = show });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = t, .x = 0, .y = 0, .w = W,
+            .h = H, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        rp_read_pixels(px, W, H);
+        int got = assay_blue_px();
+        UT_ASSERTF(got > 20000,
+                   "rp_pass_clear(CLEAR_COLOR, blue) on a TARGET pass must "
+                   "clear it: only %d of %d px blue came back through the "
+                   "sampling pass", got, W * H);
+        fprintf(stderr, "  target control: same call = %d blue px\n", got);
+    }
+
+    UT_CASE("the feedback report is audible, and per (pass, target)");
+    {
+        /* Two defects in one report path. It lived only in the error slot,
+         * which is ONE deep and overwritten by any later refusal, and nothing
+         * in the frame loop calls ame_log_last_error() - so an app that does
+         * not poll after every call never sees it. And the latch was
+         * session-wide, so a SECOND DISTINCT loop reported err 0 "success":
+         * measured, pass 1 -> target 1 gave err 16 with 153 chars of detail,
+         * one unrelated refusal replaced it, and pass 2 -> target 2 gave
+         * err 0 len 7 'success'. With ame_log_open() redirecting the logger,
+         * the file held 0 bytes from the renderer. */
+        const char *lp = "ame_assay_feedback.log";
+        remove(lp);
+        UT_ASSERTF(ame_log_open(lp), "ame_log_open(%s) failed - the audibility "
+                                     "assertion below would be vacuous", lp);
+        /* CONTROL FIRST: prove the logger writes to that file at all. */
+        ame_log_error(AME_ERR_INVALID_ARGUMENT, "ASSAY-AUDIBILITY-CONTROL");
+        UT_ASSERTF(assay_count_in_file(lp, "ASSAY-AUDIBILITY-CONTROL") == 1,
+                   "the logger itself is not reaching %s, so a count of 0 "
+                   "below would prove nothing", lp);
+
+        rp_shutdown();
+        ame_camera pc = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
+            .zoom = 1, .snap = 0 });
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                .max_quads = 1024, .cam = pc, .max_passes = 16,
+                .max_textures = 8, .depth_test = false, .blend = false,
+                .clear = { 0, 0, 0, 1 } }) == AME_ERR_OK, "rp_init failed");
+        int t1 = rp_render_target(&(ame_rp_target_desc){ .width = 32, .height = 32 });
+        int t2 = rp_render_target(&(ame_rp_target_desc){ .width = 32, .height = 32 });
+        UT_ASSERTF(t1 >= 1 && t2 >= 1 && t1 != t2, "two distinct targets needed");
+        int p1 = rp_pass_create(&(ame_rp_pass_desc){ .kind = AME_RP_PASS_TEXTURED,
+            .order = 5, .view = ame_m4_ortho_px_y_up(32, 32, -1000, 1000).m,
+            .target = t1 });
+        int p2 = rp_pass_create(&(ame_rp_pass_desc){ .kind = AME_RP_PASS_TEXTURED,
+            .order = 6, .view = ame_m4_ortho_px_y_up(32, 32, -1000, 1000).m,
+            .target = t2 });
+        UT_ASSERTF(p1 >= 0 && p2 >= 0, "passes failed: %s", ame_last_error());
+
+        ame_clear_error();
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = p1 });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = t1, .x = 0, .y = 0, .w = 32,
+            .h = 32, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 0, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_GL_FRAMEBUFFER,
+                   "pairing #1 must report the feedback loop: got err %d",
+                   (int)ame_last_error_code());
+
+        /* one unrelated refusal, the kind any app hits in normal use */
+        ame_clear_error();
+        rp_pass_clear(999, AME_RP_CLEAR_COLOR, NULL, -1.0f);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_PASS_KIND,
+                   "the unrelated refusal should have taken the one-deep slot: "
+                   "got err %d", (int)ame_last_error_code());
+
+        /* THE FIX: a second DISTINCT pairing must still be reported. Before,
+         * the session-wide latch made this err 0 len 7 'success'. */
+        ame_clear_error();
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = p2 });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = t2, .x = 0, .y = 0, .w = 32,
+            .h = 32, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 0, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_GL_FRAMEBUFFER,
+                   "a SECOND DISTINCT feedback loop (pass %d -> target %d) was "
+                   "swallowed by a session-wide latch: got err %d ('%s'). Each "
+                   "pairing is its own bug and must be reported",
+                   p2, t2, (int)ame_last_error_code(), ame_last_error());
+        UT_ASSERTF(strstr(ame_last_error(), "feedback") != NULL,
+                   "the report must name the cause: '%s'", ame_last_error());
+        fprintf(stderr, "  pairing #2: err=%d msg='%.60s'\n",
+                (int)ame_last_error_code(), ame_last_error());
+
+        /* and it must NOT become a per-frame firehose: the same pairing again
+         * in the next frame stays quiet. */
+        ame_clear_error();
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = p2 });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = t2, .x = 0, .y = 0, .w = 32,
+            .h = 32, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 0, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_OK,
+                   "the same pairing repeating must stay quiet, or a persistent "
+                   "loop logs every frame: got err %d",
+                   (int)ame_last_error_code());
+
+        /* retargeting breaks the pairing, so it re-arms: a pass moved onto a
+         * new target is a new mistake to hear about. */
+        ame_clear_error();
+        rp_pass_target(p1, t2);
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = p1 });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = t2, .x = 0, .y = 0, .w = 32,
+            .h = 32, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 0, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_GL_FRAMEBUFFER,
+                   "retargeting a pass must re-arm its report: got err %d",
+                   (int)ame_last_error_code());
+
+        /* AUDIBILITY: three reports were made, so three must be in the log -
+         * the channel an app that does not poll the error slot still has. */
+        int logged = assay_count_in_file(lp, "feedback");
+        UT_ASSERTF(logged >= 3,
+                   "the feedback report never reached the logger: %d of the 3 "
+                   "reports are in %s, so an app that does not poll "
+                   "ame_last_error() after every call cannot see any of them "
+                   "(the logger itself works - its control line is in there)",
+                   logged, lp);
+        fprintf(stderr, "  audibility: %d feedback lines in %s\n", logged, lp);
+        ame_log_close();
+        remove(lp);
+    }
     rp_shutdown();
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroyContext(dpy, ctx);

@@ -378,6 +378,13 @@ typedef struct {
     int clear;
     float clear_color[4];
     float clear_depth;
+    /* the target this pass last reported a feedback loop for, -1 for none.
+     * The latch has to be per (pass, target) and not per session: a pass
+     * can be retargeted (rp_pass_target), a target can be freed and its id
+     * reused, and a second DISTINCT loop is a second bug the app has to
+     * hear about. Reset to -1 wherever .target is reset, so breaking a
+     * pairing re-arms its report. */
+    int feedback_target;
     /* app sampler bindings, unit -> texture id; -1 = unbound. Units 0/1 are
      * engine-owned (the batch texture and the shadow map) and never stored
      * here. Sized by RP_PASS_SAMPLERS, indices offset by RP_SAMPLER_BASE. */
@@ -427,7 +434,6 @@ typedef struct {
      * the restore rule needs to know whether the frame's own GL state has to
      * come back mid-frame */
     int frame_fbo_pass;
-    bool feedback_logged; /* one report per session, not per frame */
 
     /* offscreen scene target + post compose (the POST pass module) */
     GLuint scene_fbo, scene_tex, scene_depth_rb;
@@ -846,6 +852,7 @@ void rp_free_render_target(int target) {
     for (int h = 0; h < S.pass_count; h++) {
         if (S.passes[h].target == target) {
             S.passes[h].target = -1;
+            S.passes[h].feedback_target = -1; /* the pairing is gone */
             reset_any = true;
         }
     }
@@ -967,6 +974,7 @@ static int pass_create_inner(int kind, int order, int src, const char *vs,
     P->used = true;
     P->kind = kind;
     P->order = order;
+    P->feedback_target = -1;
     P->seq = h;
     P->src = src;
     S.pass_count++;
@@ -1144,6 +1152,29 @@ void rp_pass_clear(int pass, int clear, const float *color, float depth) {
                       "rp_pass_clear: clear must be 0..4");
         return;
     }
+    /* A pass clear is applied on the BIND, and the bind only clears an app
+     * render target: rp_begin_frame already cleared the frame's own target,
+     * and clearing it again mid-frame would wipe every earlier pass. So on a
+     * pass that draws to the window these fields are stored and never read -
+     * measured: rp_pass_clear(window, CLEAR_COLOR, blue) returned err 0 and
+     * left 0 of 40960 px blue, where the same call on a pass with a .target
+     * produced 30400. Pass 0 is the DEFAULT pass, so this is the first
+     * mistake an app makes. Refuse it rather than accept it silently.
+     * INHERIT with nothing else asked for is a request to change nothing, so
+     * it stays accepted and a reset-by-assignment call cannot start failing. */
+    if (S.passes[pass].target < 0
+        && (clear != AME_RP_CLEAR_INHERIT || color || depth >= 0.0f)) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rp_pass_clear: pass %d draws to the WINDOW, which "
+                       "rp_begin_frame already clears - a pass clear only "
+                       "applies to an app render target, so this call would "
+                       "store values nothing ever reads. For the window "
+                       "use rp_frame_clear() / rp_frame_clear_mode(), or "
+                       "ame_rp_desc.clear at init; or give the pass a "
+                       ".target (or rp_pass_target) and call this again.",
+                       pass);
+        return;
+    }
     S.passes[pass].clear = clear;
     if (color)
         for (int i = 0; i < 4; i++)
@@ -1165,6 +1196,7 @@ void rp_pass_target(int pass, int target) {
         return;
     }
     S.passes[pass].target = target > 0 ? target : -1;
+    S.passes[pass].feedback_target = -1; /* a new pairing reports afresh */
 }
 
 int rp_pass_create(const ame_rp_pass_desc *desc) {
@@ -1226,6 +1258,7 @@ int rp_pass_create(const ame_rp_pass_desc *desc) {
     S.passes[h].depthfunc = (int)desc->depthfunc;
     S.passes[h].clear = AME_RP_CLEAR_INHERIT;
     S.passes[h].clear_depth = 1.0f;
+    S.passes[h].feedback_target = -1;
     if (desc->clear != AME_RP_CLEAR_INHERIT) {
         S.passes[h].clear = (int)desc->clear;
         for (int ci = 0; ci < 4; ci++)
@@ -2476,6 +2509,7 @@ static void bind_pass_target(int h) {
         /* a target that vanished between frames (freed, or a stale id from
          * app state): fall back rather than draw into a deleted FBO */
         P->target = -1;
+        P->feedback_target = -1;
         want = -1;
     }
     if (want < 0) {
@@ -2504,13 +2538,21 @@ static void bind_pass_target(int h) {
             }
         }
         if (self_sample) {
-            if (!S.feedback_logged) {
+            if (P->feedback_target != want) {
                 ame_set_errorf(AME_ERR_GL_FRAMEBUFFER,
                                "pass %d draws into render target %d while "
                                "sampling it - undefined in GL (a feedback "
                                "loop). The pass draws to the window instead.",
                                h, want);
-                S.feedback_logged = true;
+                /* The error slot is ONE deep and every later refusal
+                 * overwrites it, and nothing in the frame loop calls
+                 * ame_log_last_error() - so a report that only lives there
+                 * is a report the app never sees. Logged as well: stderr
+                 * always, plus the log file when one is open. Still once
+                 * per (pass, target), so a persistent loop is not a
+                 * per-frame firehose. */
+                ame_log_last_error();
+                P->feedback_target = want;
             }
             glBindFramebuffer(GL_FRAMEBUFFER, FRAME_TARGET_FBO());
             glViewport(0, 0, S.vw, S.vh);
