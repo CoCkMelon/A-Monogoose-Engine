@@ -4,6 +4,7 @@
 #include <float.h>
 #include <math.h>
 #include <string.h>
+#include <stdlib.h>
 #include <ame/ame.h>
 #include <ame/geometry.h>
 
@@ -107,7 +108,7 @@ static int t_world(void) {
     ame_aabb q;
     for (int i = 0; i < AME_DIM; i++) { q.c[i] = 2; q.h[i] = 1; }
     int hits[AME_GEO_MAX_HITS];
-    int n = ame_geo_overlap_world(q, hits);
+    int n = ame_geo_overlap_world(q, hits, AME_GEO_MAX_HITS);
     UT_ASSERT(n >= 1);
     bool found_hz = false;
     for (int i = 0; i < n; i++)
@@ -302,8 +303,8 @@ static int t_world2(void) {
         UT_ASSERT(h.shape >= 0);
         UT_ASSERT(h.t < 3.0f); /* enters the -2 blob first */
         ame_aabb mid = box_at(0, 0, 0, 0.4f);
-        UT_ASSERT(ame_geo_overlap_world(mid,
-                                        (int[AME_GEO_MAX_HITS]){ 0 }) == 0);
+        UT_ASSERT(ame_geo_overlap_world(mid, (int[AME_GEO_MAX_HITS]){ 0 },
+                                        AME_GEO_MAX_HITS) == 0);
     }
 
     UT_CASE("broadphase early-out: outside rays miss, edge rays hit");
@@ -348,7 +349,8 @@ static int t_world2(void) {
         for (int k = 0; k < 5; k++) {
             int hits[AME_GEO_MAX_HITS];
             int n = ame_geo_overlap_world(
-                box_at(pts[k][0], pts[k][1], pts[k][2], 0.25f), hits);
+                box_at(pts[k][0], pts[k][1], pts[k][2], 0.25f), hits,
+                AME_GEO_MAX_HITS);
             UT_ASSERTF(n == 2 && hits[0] == k && hits[1] == 5,
                        "shape %d dropped by spanning box (n=%d, hits[0]=%d)",
                        k, n, n > 0 ? hits[0] : -1);
@@ -366,7 +368,8 @@ static int t_world2(void) {
         for (int k = 0; k < 5; k++) {
             int hits[AME_GEO_MAX_HITS];
             int n = ame_geo_overlap_world(
-                box_at(pts[k][0], pts[k][1], pts[k][2], 0.25f), hits);
+                box_at(pts[k][0], pts[k][1], pts[k][2], 0.25f), hits,
+                AME_GEO_MAX_HITS);
             UT_ASSERTF(n == 2 && hits[0] == 0 && hits[1] == k + 1,
                        "reverse order mismatch for shape %d (n=%d)", k, n);
         }
@@ -427,7 +430,7 @@ static int t_world2(void) {
                     qbox.h[k] = RAND_F(0.2f, 12.0f);
                 }
                 int got[AME_GEO_MAX_HITS];
-                int gn = ame_geo_overlap_world(qbox, got);
+                int gn = ame_geo_overlap_world(qbox, got, AME_GEO_MAX_HITS);
 
                 int exp_idx[AME_GEO_MAX_HITS];
                 int en = 0;
@@ -523,7 +526,7 @@ static int t_world2(void) {
             ame_aabb q = left;
             q.c[0] = seam + 0.5f; /* touches left.c[0] + left.h[0] == seam */
             int hits[AME_GEO_MAX_HITS];
-            int n = ame_geo_overlap_world(q, hits);
+            int n = ame_geo_overlap_world(q, hits, AME_GEO_MAX_HITS);
             bool found = false;
             for (int i = 0; i < n; i++)
                 if (hits[i] == idx) found = true;
@@ -588,7 +591,7 @@ static int t_big_world(void) {
             q.c[2] = (float)(i / 4096) * 1.5f; q.h[2] = 0.9f;
 #endif
             int got[AME_GEO_MAX_HITS];
-            int n = ame_geo_overlap_world(q, got);
+            int n = ame_geo_overlap_world(q, got, AME_GEO_MAX_HITS);
             /* brute force over the same shapes, recomputed here */
             int want = 0;
             for (int k = 0; k < N; k++) {
@@ -662,6 +665,88 @@ static int t_big_world(void) {
     return 0;
 }
 
+/* the hit buffer belongs to the CALLER: the return is the TOTAL found, not
+ * the number stored. The old signature was int out[AME_GEO_MAX_HITS] and
+ * returned min(total, 64) - so a buffer that was too small looked exactly like
+ * a world with 64 overlaps. Anything acting on that (occlusion, hazard
+ * damage, "which traps am I standing on") silently under-sees. */
+static int t_hit_buffer(void) {
+    UT_CASE("hit buffer: the return is the TOTAL, not what fit");
+    {
+        const int N = 10;
+        UT_ASSERT(ame_geo_init(256));
+        for (int i = 0; i < N; i++)
+            UT_ASSERT(ame_geo_add_aabb(box_at(0.1f * (float)i, 0, 0, 0.5f),
+                                       AME_GEO_FLAG_SOLID) == i);
+        ame_geo_rebuild_broadphase();
+
+        ame_aabb q = box_at(0.5f, 0, 0, 20.0f);
+
+        /* a buffer that holds everything reports everything */
+        int all[AME_GEO_MAX_HITS];
+        int n_all = ame_geo_overlap_world(q, all, AME_GEO_MAX_HITS);
+        UT_ASSERTF(n_all == N, "expected %d overlaps, got %d", N, n_all);
+
+        /* a SMALLER buffer still reports all N, and fills exactly `max` */
+        int small[3] = { -1, -1, -1 };
+        int n_small = ame_geo_overlap_world(q, small, 3);
+        UT_ASSERTF(n_small == N,
+                   "a 3-slot buffer must still report the total %d, got %d",
+                   N, n_small);
+        /* the kept prefix is the same deterministic ascending order */
+        UT_ASSERT(small[0] == all[0] && small[1] == all[1] &&
+                  small[2] == all[2]);
+
+        /* one slot */
+        int one[1] = { -1 };
+        UT_ASSERT(ame_geo_overlap_world(q, one, 1) == N);
+        UT_ASSERT(one[0] == all[0]);
+
+        /* max 0 / negative / NULL: refused, reports nothing, writes nothing */
+        int guard[2] = { -7, -7 };
+        UT_ASSERT(ame_geo_overlap_world(q, guard, 0) == 0);
+        UT_ASSERT(ame_geo_overlap_world(q, guard, -5) == 0);
+        UT_ASSERT(ame_geo_overlap_world(q, NULL, 4) == 0);
+        UT_ASSERT(guard[0] == -7 && guard[1] == -7);
+    }
+
+    UT_CASE("hit buffer: a small buffer in a world past the default size");
+    {
+        /* the two caps compose: a big world whose overlap set is bigger than
+         * AME_GEO_MAX_HITS must still be counted exactly through a small
+         * buffer. This is the case the old fixed 64-entry array could not
+         * express at all. */
+        const int N = 3000;
+        UT_ASSERT(ame_geo_init(4096));
+        for (int i = 0; i < N; i++)
+            UT_ASSERT(ame_geo_add_aabb(
+                          box_at((float)(i % 100) * 0.05f,
+                                 (float)(i / 100) * 0.05f, 0, 0.02f),
+                          AME_GEO_FLAG_SOLID) == i);
+        ame_geo_rebuild_broadphase();
+
+        ame_aabb q = box_at(2.4f, 15.0f, 0, 400.0f);
+        int small[AME_GEO_MAX_HITS];
+        int n = ame_geo_overlap_world(q, small, AME_GEO_MAX_HITS);
+        UT_ASSERTF(n == N, "big world: expected %d, got %d", N, n);
+
+        /* and the same query with a buffer that fits agrees exactly */
+        int *fit = (int *)malloc(sizeof *fit * (size_t)n);
+        UT_ASSERT(fit != NULL);
+        if (fit) {
+            int n2 = ame_geo_overlap_world(q, fit, n);
+            UT_ASSERT(n2 == n);
+            bool same = true;
+            for (int i = 0; i < AME_GEO_MAX_HITS; i++)
+                if (fit[i] != small[i]) same = false;
+            UT_ASSERTF(same, "a fitting buffer must agree with the prefix");
+            free(fit);
+        }
+        ame_geo_shutdown();
+    }
+    return 0;
+}
+
 int main(void) {
     printf("=== test_geometry (%dD) ===\n", AME_DIM);
     if (t_prims()) return 1;
@@ -673,5 +758,6 @@ int main(void) {
     if (t_audit()) return 1;
     if (t_world2()) return 1;
     if (t_big_world()) return 1;
+    if (t_hit_buffer()) return 1;
     return ut_done("test_geometry");
 }

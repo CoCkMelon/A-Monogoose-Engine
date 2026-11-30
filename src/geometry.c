@@ -859,8 +859,8 @@ bool ame_geo_raycast(ame_ray r, ame_hit *best) {
     return any;
 }
 
-int ame_geo_overlap_world(ame_aabb box, int out_indices[AME_GEO_MAX_HITS]) {
-    if (!out_indices || W.count == 0 || W.dim_n[0] == 0)
+int ame_geo_overlap_world(ame_aabb box, int *out_indices, int max) {
+    if (!out_indices || max <= 0 || W.count == 0 || W.dim_n[0] == 0)
         return 0;
     {
         ame_aabb wb;
@@ -906,6 +906,12 @@ int ame_geo_overlap_world(ame_aabb box, int out_indices[AME_GEO_MAX_HITS]) {
             cand[w] |= row[w];
     }
 
+    /* Walk EVERY candidate and count every hit, but store only the first
+     * `max`. Stopping at the buffer size (the old behaviour, hard-wired to
+     * AME_GEO_MAX_HITS) made the return value a lie about the world: callers
+     * cannot tell "64 overlaps" from "the first 64 of 200". The count is the
+     * whole point of this contract, so the cost of walking the remaining
+     * candidates is paid even when the buffer is full. */
     int n = 0;
     for (int w = 0; w < words; w++) {
         uint64_t m = cand[w];
@@ -916,11 +922,9 @@ int ame_geo_overlap_world(ame_aabb box, int out_indices[AME_GEO_MAX_HITS]) {
             bool ov = s->is_sphere ? ame_geo_aabb_sphere_overlap(box, s->sph)
                                    : ame_geo_aabb_overlap(box, s->box);
             if (ov) {
-                out_indices[n++] = i;
-                if (n == AME_GEO_MAX_HITS) {
-                    free(cand);
-                    return n;
-                }
+                if (n < max)
+                    out_indices[n] = i;
+                n++;
             }
         }
     }
