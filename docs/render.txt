@@ -389,6 +389,55 @@ shader - the engine sets the unit number on that name, which is the only way
 to reach a sampler the engine did not declare. rp_pass_sampler(pass, -1, ...)
 clears all of them, and rp_pass_sampler_ref reports what is bound (for tests).
 
+WHERE THE FRAME GOES: PRESENTING FROM AN APP TARGET
+rp_present_target(target, mode) says "the frame's own pixels live in a target I
+own; put them on the drawable". mode is AME_RP_PRESENT_DIRECT (0),
+AME_RP_PRESENT_EVERY_FRAME (1, what a set target does by default) or
+AME_RP_PRESENT_MANUAL (2, never blit - the app presents it itself).
+rp_present_target(0, ...) goes back to drawing straight to the window.
+
+Why this is in the renderer and not in the platform layer, which is what the
+audit (#8) actually asked: the platform question - what IS the window - has a
+different answer on every target (an SDL swapchain, an EGL surface, a WebGL2
+canvas, an ANativeWindow) and ONE shape: a framebuffer bound before
+rp_begin_frame. So the runner keeps doing exactly what it always did, and never
+learns what a render target is. The blit sits between the runner's two calls.
+glBlitFramebuffer is GL 3.0 core AND GLES3 core, so desktop, WebGL2 and
+Android run the same line.
+
+The rules, each of them a decision:
+  - THE SIZES MUST MATCH, and a mismatch is refused rather than scaled. A
+    scaled present is a composite, which a POST pass already does with
+    filtering and an app-chosen look; a silently-scaled blit would be a third
+    mechanism with its own edge behaviour. rp_viewport can also move the frame
+    out from under a present target, so the sizes are compared EVERY FRAME and
+    a mismatch sends that frame to the window with a loud error rather than
+    presenting something torn.
+  - Presenting a DEPTH_ONLY target is refused: there is no colour in it.
+  - MANUAL means the frame still RENDERS into the target - the app wants its
+    pixels there, it just does the presenting - and nothing is blitted. That
+    is the mode for a scaled composite, a screenshot later in the frame, or
+    two windows off one render.
+  - rp_presented_frames() reports whether the LAST frame was blitted (1 or 0,
+    reset by rp_begin_frame). It is per-frame, not a running total: the
+    question worth answering is "was the frame I just built actually shown",
+    because from the outside "presented" and "rendered and quietly not shown"
+    look identical.
+  - Resize is the app's business, deliberately: rp_viewport then a new target,
+    in that order. The engine refuses a disagreement every frame instead of
+    inventing a resize policy that would then be wrong for half the apps.
+
+test_render asserts the property that makes this a *present* and not a second
+rendering path: a frame drawn straight to the window and the same frame drawn
+into a target and presented are BYTE-IDENTICAL (0 of 163840 channel values
+differ), and the compared frame is asserted non-flat first so "identical"
+means something.
+
+EVERY restore-to-the-window site now goes through one FRAME_TARGET_FBO()
+macro, so a present target cannot be half-honoured - a pass restoring "the
+window" while the rest of the frame lands in a target is a frame split across
+two surfaces, which no driver reports.
+
 THE CAPS ARE THE APP'S, NOT THE ENGINE'S
 .max_passes, .max_textures and .max_layers are the three capacity
 numbers an app used to have to recompile to change; they are fields

@@ -3016,6 +3016,189 @@ ame_rp_desc d_restore = {
                    ame_last_error_code());
     }
 
+    UT_CASE("present a frame from an app target (audit #8)");
+    {
+        /* The platform question, answered inside the renderer: the runner
+         * binds the window before rp_begin_frame and swaps after
+         * rp_end_frame and never learns what a target is. What must be true
+         * is that the pixels are IDENTICAL to drawing straight to the window
+         * - otherwise "present" is a second rendering path with its own
+         * look. */
+        rp_shutdown();
+        ame_camera c3 = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
+            .zoom = 1, .snap = 0 });
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                                          .max_quads = 4096, .cam = c3,
+                                          .max_passes = 8, .depth_test = false,
+                                          .blend = false,
+                                          .clear = { 0.1f, 0.2f, 0.3f, 1 } }) == 0,
+                   "init: %s", ame_last_error());
+
+        static uint8_t direct[W * H * 4], presented[W * H * 4];
+        /* a quad plus a sprite, so the frame has structure, not one colour */
+        static uint8_t sheet[16 * 16 * 4];
+        for (int i = 0; i < 16 * 16; i++) {
+            sheet[i * 4] = 40; sheet[i * 4 + 1] = 200;
+            sheet[i * 4 + 2] = 90; sheet[i * 4 + 3] = 255;
+        }
+        int st = rp_load_texture(sheet, 16, 16, 4, true);
+        UT_ASSERTF(st > 0, "texture: %s", ame_last_error());
+
+        /* 1. draw straight to the window */
+        UT_ASSERTF(rp_presented_frames() == 0, "no target is set yet");
+        rp_begin_frame();
+        rp_push_quad(&(ame_rp_quad){ .tex = 0,
+            .p0 = { 20, 20, 0 }, .p1 = { 120, 20, 0 },
+            .p2 = { 120, 120, 0 }, .p3 = { 20, 120, 0 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 0.5f, 0.25f, 1 }, .layer = 0 });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = st, .x = 150, .y = 40,
+            .w = 64, .h = 64, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 1 });
+        rp_end_frame();
+        UT_ASSERTF(rp_read_pixels(direct, W, H), "read: %s", ame_last_error());
+
+        /* 2. the same calls, with the frame living in an app target that is
+         *    then presented. Frame-sized, because present is a 1:1 blit. */
+        int pt = rp_render_target(&(ame_rp_target_desc){
+            .width = W, .height = H, .nearest = true });
+        UT_ASSERTF(pt > 0, "target: %s", ame_last_error());
+        rp_present_target(pt, AME_RP_PRESENT_EVERY_FRAME);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_OK,
+                   "rp_present_target refused a valid target: %s",
+                   ame_last_error());
+        rp_begin_frame();
+        rp_push_quad(&(ame_rp_quad){ .tex = 0,
+            .p0 = { 20, 20, 0 }, .p1 = { 120, 20, 0 },
+            .p2 = { 120, 120, 0 }, .p3 = { 20, 120, 0 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 0.5f, 0.25f, 1 }, .layer = 0 });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = st, .x = 150, .y = 40,
+            .w = 64, .h = 64, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 1 });
+        rp_end_frame();
+        UT_ASSERTF(rp_presented_frames() == 1,
+                   "the present blit ran %d times for one frame",
+                   rp_presented_frames());
+        UT_ASSERTF(rp_read_pixels(presented, W, H),
+                   "read: %s", ame_last_error());
+        int diff = 0, worst = 0;
+        for (int i = 0; i < W * H * 4; i++) {
+            int d = abs((int)direct[i] - (int)presented[i]);
+            if (d) diff++;
+            if (d > worst) worst = d;
+        }
+        fprintf(stderr, "\n  present: %d of %d channel values differ (worst "
+                "%d), blits=%d\n", diff, W * H * 4, worst,
+                rp_presented_frames());
+        UT_ASSERTF(diff == 0,
+                   "presenting from a target must be byte-identical to drawing "
+                   "to the window: %d channel values differ (worst %d)",
+                   diff, worst);
+        /* non-vacuity: the frame is not one flat colour, so "identical" means
+         * something */
+        int uniq = 0;
+        for (int i = 1; i < W * H; i++)
+            if (memcmp(&direct[i * 4], &direct[0], 4)) uniq++;
+        UT_ASSERTF(uniq > W * H / 10,
+                   "the compared frame is nearly flat (%d of %d px differ from "
+                   "the first), so byte-identity proves nothing", uniq, W * H);
+
+        /* 3. the refusals, all loud */
+        ame_clear_error();
+        rp_present_target(9999, AME_RP_PRESENT_DIRECT);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "presenting a handle that is not a live target must be "
+                   "refused");
+        int dt = rp_render_target(&(ame_rp_target_desc){
+            .width = 32, .height = 32, .nearest = true,
+            .kind = AME_RP_TARGET_DEPTH_ONLY });
+        UT_ASSERTF(dt > 0, "depth target: %s", ame_last_error());
+        ame_clear_error();
+        rp_present_target(dt, AME_RP_PRESENT_DIRECT);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_TEXTURE_FORMAT,
+                   "a DEPTH_ONLY target has no colour to present");
+        int small = rp_render_target(&(ame_rp_target_desc){
+            .width = 32, .height = 32, .nearest = true });
+        ame_clear_error();
+        rp_present_target(small, AME_RP_PRESENT_DIRECT);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "a target that is not frame-sized must be refused rather "
+                   "than scaled");
+        ame_clear_error();
+        rp_present_target(pt, 77);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "an out-of-range present mode must be refused");
+
+        /* 4. MANUAL: the frame still lands in the TARGET and the window is
+         *    left alone. Proven by painting the window a known colour first -
+         *    otherwise "the quad is not on the window" is indistinguishable
+         *    from "the window still shows the last frame's blit". */
+        rp_present_target(0, AME_RP_PRESENT_EVERY_FRAME);
+        rp_begin_frame();
+        rp_push_quad(&(ame_rp_quad){ .tex = 0,
+            .p0 = { 0, 0, 0 }, .p1 = { W, 0, 0 },
+            .p2 = { W, H, 0 }, .p3 = { 0, H, 0 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 0.0f, 0.0f, 1.0f, 1 }, .layer = 0 });   /* blue window */
+        rp_end_frame();
+
+        rp_present_target(pt, AME_RP_PRESENT_MANUAL);
+        rp_begin_frame();
+        rp_push_quad(&(ame_rp_quad){ .tex = 0,
+            .p0 = { 20, 20, 0 }, .p1 = { 120, 20, 0 },
+            .p2 = { 120, 120, 0 }, .p3 = { 20, 120, 0 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 0.5f, 0.25f, 1 }, .layer = 0 });
+        rp_end_frame();
+        UT_ASSERTF(rp_presented_frames() == 0,
+                   "MANUAL must not blit (count %d)", rp_presented_frames());
+        static uint8_t manual[W * H * 4];
+        rp_read_pixels(manual, W, H);
+        /* rp_read_pixels is TOP-DOWN, so the quad's world y 20..120 reads at
+         * rows H-120..H-20; sample its centre. */
+        int qi = ((H - 70) * W + 70) * 4;
+        fprintf(stderr, "  present MANUAL: window px = %d,%d,%d (want the "
+                "blue window)\n", manual[qi], manual[qi + 1], manual[qi + 2]);
+        UT_ASSERTF(manual[qi + 2] > 200 && manual[qi] < 60,
+                   "MANUAL put the frame on the WINDOW: the quad at (%d,%d) is "
+                   "%d,%d,%d, not the blue the window was painted with",
+                   70, H - 70, manual[qi], manual[qi + 1], manual[qi + 2]);
+
+        /* 5. back to the window: no blit, and the frame lands there again.
+         *    Compared against the SAME calls rather than against `direct`,
+         *    which had an extra sprite in it - a differing frame here would
+         *    otherwise prove only that the sprite is missing, not that the
+         *    window is being drawn to again. */
+        ame_clear_error();
+        rp_present_target(0, AME_RP_PRESENT_EVERY_FRAME);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_OK,
+                   "going back to the window must be accepted: %s",
+                   ame_last_error());
+        rp_begin_frame();
+        rp_push_quad(&(ame_rp_quad){ .tex = 0,
+            .p0 = { 20, 20, 0 }, .p1 = { 120, 20, 0 },
+            .p2 = { 120, 120, 0 }, .p3 = { 20, 120, 0 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 0.5f, 0.25f, 1 }, .layer = 0 });
+        rp_end_frame();
+        UT_ASSERTF(rp_presented_frames() == 0,
+                   "presenting to the window must not count as a present blit");
+        static uint8_t back[W * H * 4];
+        rp_read_pixels(back, W, H);
+        int bqi = ((H - 70) * W + 70) * 4;
+        fprintf(stderr, "  present back-to-window: px = %d,%d,%d\n",
+                back[bqi], back[bqi + 1], back[bqi + 2]);
+        UT_ASSERTF(back[bqi] > 200 && back[bqi + 1] > 100
+                   && back[bqi + 1] < 160,
+                   "after clearing the present target the frame must reach the "
+                   "WINDOW again (the quad centre is %d,%d,%d, and the window "
+                   "was blue before this frame)", back[bqi], back[bqi + 1],
+                   back[bqi + 2]);
+    }
+
     rp_shutdown();
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroyContext(dpy, ctx);
