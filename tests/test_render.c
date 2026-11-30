@@ -3896,6 +3896,32 @@ ame_rp_desc d_restore = {
         rp_push_quad(&q);
         UT_ASSERT(ame_last_error_code() == AME_ERR_NOT_INITIALIZED);
 
+        ame_clear_error();
+        rp_push_text_quad(&q);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_NOT_INITIALIZED);
+
+        ame_clear_error();
+        ame_rp_tri tr = {
+            .p0 = { 0, 0, 0 }, .p1 = { 10, 0, 0 }, .p2 = { 0, 10, 0 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 },
+        };
+        rp_push_tri(&tr);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_NOT_INITIALIZED);
+
+        ame_clear_error();
+        ame_rp_sprite sp_u = {
+            .x = 0, .y = 0, .w = 10, .h = 10,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 },
+        };
+        rp_push_sprite(&sp_u);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_NOT_INITIALIZED);
+
+        ame_clear_error();
+        rp_push_sprite_screen(&sp_u);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_NOT_INITIALIZED);
+
         uint8_t px_uninit[4] = { 0 };
         ame_clear_error();
         UT_ASSERT(!rp_read_pixels(px_uninit, 1, 1));

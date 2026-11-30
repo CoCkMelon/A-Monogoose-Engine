@@ -2109,6 +2109,11 @@ static bool push_quad_common(int tex,
      * Refusing BEFORE the capacity check matters: a no-camera frame would
      * otherwise fill the batch and report AME_ERR_BATCH_FULL, which points
      * the caller at the wrong defect entirely. */
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before pushing geometry");
+        return false;
+    }
     if (!cam_ok_for_draw("render"))
         return false;
     if (S.batch.quad_count >= S.batch.quad_cap) {
@@ -2176,6 +2181,11 @@ static bool push_quad_common(int tex,
 }
 
 void rp_push_tri(const ame_rp_tri *t) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before pushing geometry");
+        return;
+    }
     if (!t)
         return;
     /* p3 = p0 makes the second index triangle degenerate (zero area) */
@@ -2184,6 +2194,11 @@ void rp_push_tri(const ame_rp_tri *t) {
 }
 
 void rp_push_quad(const ame_rp_quad *q) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before pushing geometry");
+        return;
+    }
     if (!q)
         return;
     push_quad_common(q->tex, q->p0, q->p1, q->p2, q->p3, q->u0, q->v0,
@@ -2194,6 +2209,11 @@ void rp_push_quad(const ame_rp_quad *q) {
  * (nrm.y=1, unlit). The ONLY path that can set the marker - regular
  * quads/sprites/tris can never collide with it. */
 void rp_push_text_quad(const ame_rp_quad *q) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before pushing geometry");
+        return;
+    }
     if (!q)
         return;
     push_quad_common(q->tex, q->p0, q->p1, q->p2, q->p3, q->u0, q->v0,
@@ -2206,6 +2226,11 @@ void rp_push_text_quad(const ame_rp_quad *q) {
  * TOP: the v pair is therefore handed over swapped for the y-down atlas
  * convention, which is what keeps every texture upright after the flip. */
 void rp_push_sprite(const ame_rp_sprite *s) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before pushing geometry");
+        return;
+    }
     if (!s)
         return;
     /* z: an explicit world depth wins; 0 keeps the old layer-derived nudge.
@@ -2242,6 +2267,11 @@ void rp_push_sprite(const ame_rp_sprite *s) {
  * conversion to world_y_up happens here, once, using the current camera
  * (coords.txt rule 2). Screen-space code never sees a world y. */
 void rp_push_sprite_screen(const ame_rp_sprite *s) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before pushing geometry");
+        return;
+    }
     if (!s)
         return;
     float ox, oy;   /* world_y_up px of the view's TOP-LEFT */
