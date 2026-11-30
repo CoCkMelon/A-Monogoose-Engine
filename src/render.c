@@ -1294,6 +1294,35 @@ int rp_pass_create(const ame_rp_pass_desc *desc) {
                       "rp_pass_create: blend 0..4, depth 0..3, cull 0..2, clear 0..4, depthfunc 0..4");
         return -1;
     }
+    /* A pass clear is applied on the BIND, and the bind only clears an app
+     * render target: rp_begin_frame already cleared the frame's own target, and
+     * clearing it again mid-frame would wipe every earlier pass. So on a pass
+     * that draws to the window these fields would be stored and never read -
+     * measured at 9cb1ab3 and re-measured at c8f0d53: a window pass with
+     * .clear = AME_RP_CLEAR_COLOR and a green .clear_color returned
+     * `handle 1 err=0` and left 0 of 40960 px green, where the pixel
+     * instrument's control (ame_rp_desc.clear set green at init) gave 40960 of
+     * 40960, and the same clear fields on a pass WITH a .target are honoured.
+     * rp_pass_clear() has refused this since #43; the descriptor is the same
+     * defect through a different door, so it gets the same answer. INHERIT stays
+     * accepted: a zeroed descriptor means the window and asks for no clear,
+     * which is the correct and by far the most common combination.
+     *
+     * Kept above pass_create_inner() for the reason the enum validation directly
+     * above states: refusing after it leaks the pass slot and the GL program. */
+    if (desc->target <= 0 && desc->clear != AME_RP_CLEAR_INHERIT) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rp_pass_create: this pass draws to the WINDOW, which "
+                       "rp_begin_frame already clears - a pass clear only "
+                       "applies to an app render target, so .clear = %d would "
+                       "be stored and never read. For the window use "
+                       "rp_frame_clear() / rp_frame_clear_mode(), or "
+                       "ame_rp_desc.clear at init; or give the pass a .target "
+                       "and create it again. (.clear = AME_RP_CLEAR_INHERIT, "
+                       "the zeroed default, is what a window pass wants.)",
+                       (int)desc->clear);
+        return -1;
+    }
     int h = pass_create_inner(desc->kind, desc->order, desc->src,
                               desc->vs_src, desc->fs_src);
     if (h < 0) return h;
@@ -1318,7 +1347,20 @@ int rp_pass_create(const ame_rp_pass_desc *desc) {
         S.passes[h].clear = (int)desc->clear;
         for (int ci = 0; ci < 4; ci++)
             S.passes[h].clear_color[ci] = desc->clear_color[ci];
-        S.passes[h].clear_depth = desc->clear_depth;
+        /* Zero means "use the documented default", the same ruling the header
+         * states for .max_passes/.max_textures/.max_layers - and 1.0 IS the
+         * documented default (docs/render.txt: "every .clear_depth other than
+         * the default 1.0"), seeded a few lines above. Taking the descriptor's
+         * zero verbatim is what made an omitted .clear_depth silently empty the
+         * pass: measured at 9cb1ab3 and re-measured at c8f0d53 with a
+         * COLOR_DEPTH target, a DEPTH_TEST pass and the default GL_LEQUAL,
+         * clear_depth 0.0 drew 0 of 40960 px where 1.0 drew 23660, because the
+         * sprite's fragment depth (0.75 here) never satisfies <= 0.0. A caller
+         * who genuinely wants 0.0 - reversed-Z, say - has a door that can
+         * express it: rp_pass_clear(h, AME_RP_CLEAR_DEPTH, NULL, 0.0f), whose
+         * `depth >= 0.0f` test assigns the zero. */
+        if (desc->clear_depth > 0.0f)
+            S.passes[h].clear_depth = desc->clear_depth;
     }
     S.passes[h].blend = (int)desc->blend;
     S.passes[h].depth = (int)desc->depth;

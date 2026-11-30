@@ -289,6 +289,18 @@ FALSE, so depth bits are forced writable around the clear and the pass's own
 mask is restored afterwards rather than coerced; and glClearDepth is saved
 and restored around the call, for the same reason as the colour - a leaked
 clear colour is the exact class of bug the per-pass blend work found once.
+A zeroed `.clear_depth` means the DOCUMENTED DEFAULT, 1.0, not 0.0 - the same
+ruling as `.max_passes`/`.max_textures`/`.max_layers`. It has to: a designated
+initialiser that names `.clear` but not `.clear_depth` leaves 0.0, and clearing
+depth to 0.0 under the default GL_LEQUAL empties the pass - measured, a
+DEPTH_TEST pass into a COLOR_DEPTH target drew 0 of 40960 px with the field
+omitted and 23660 px with 1.0, silently either way. Clearing to exactly 0.0
+(reversed-Z) goes through `rp_pass_clear(pass, AME_RP_CLEAR_DEPTH, NULL, 0.0f)`,
+which can express it. And a pass that draws to the WINDOW may not ask to clear
+at all: `rp_pass_create()` refuses any `.clear` other than INHERIT there, because
+the window is already cleared by `rp_begin_frame()` and the fields would be
+stored and never read - `rp_pass_clear()` has refused the same since #43.
+
 The depth clear VALUE goes through clear_depth_value() rather than straight to
 glClearDepthf: on desktop EGL, resolving "glClearDepthf" returns a pointer
 that silently does nothing, so every .clear_depth other than the default 1.0
