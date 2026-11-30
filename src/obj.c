@@ -182,6 +182,17 @@ static const char *skip_ws(const char *s, const char *end)
 }
 
 /* copy a trimmed object/group name; returns length written */
+/* Copy a mesh group name. Returns the length written, or -1 when the name
+ * does not fit.
+ *
+ * A group name is an IDENTIFIER, not a label: levels find markers, spawn
+ * points and collision proxies by comparing it with strcmp
+ * (ame_mesh_group_find). Clipping it to dst_cap-1 is therefore not a cosmetic
+ * truncation - two groups whose names differ only past the limit COLLIDE, and
+ * a name that never fit can never be looked up at all. "marker_spawn_player_01"
+ * and "..._02" both become the same 63-character string and the level silently
+ * gets the wrong spawn. So refuse instead of clipping; erring is the caller's
+ * job, and it reports which line. */
 static int copy_name(const char *s, const char *end, char *dst, int dst_cap)
 {
     s = skip_ws(s, end);
@@ -189,7 +200,7 @@ static int copy_name(const char *s, const char *end, char *dst, int dst_cap)
         end--;
     int n = (int)(end - s);
     if (n >= dst_cap)
-        n = dst_cap - 1;
+        return -1;
     memcpy(dst, s, (size_t)n);
     dst[n] = 0;
     return n;
@@ -283,7 +294,16 @@ int ame_obj_parse(const char *text, ame_mesh *out)
             }
             obj_grp_t *g = &grps[ngrp++];
             memset(g->name, 0, sizeof g->name);
-            copy_name(s + 2, end, g->name, AME_MESH_NAME_MAX);
+            if (copy_name(s + 2, end, g->name, AME_MESH_NAME_MAX) < 0) {
+                /* silently clipping here would merge two groups into one
+                 * lookupable name - see copy_name */
+                ame_set_errorf(AME_ERR_MESH_FORMAT,
+                               "obj line %d: group name longer than %d chars "
+                               "(group names are identifiers, not labels)",
+                               lineno, AME_MESH_NAME_MAX - 1);
+                ok = 0;
+                break;
+            }
             g->first_idx = idx.n;
             g->first_vert = verts.n;
             g->first_pos = pos.n / 3;

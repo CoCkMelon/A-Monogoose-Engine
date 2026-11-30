@@ -10,6 +10,7 @@
 
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "assets/baked_cube.h"
@@ -265,6 +266,53 @@ int main(void)
         UT_ASSERT(ame_last_error_code() == AME_ERR_FILE_OPEN);
         /* a failed parse leaves the mesh zeroed, not half-built */
         UT_ASSERT(m.verts == NULL && m.idx == NULL && m.owned == 0);
+        UT_OK();
+    }
+
+    UT_CASE("group names are identifiers: too long is refused, never clipped");
+    {
+        /* A group name is what levels strcmp against to find markers, spawn
+         * points and collision proxies (ame_mesh_group_find). Clipping it to
+         * 63 characters makes two distinct names COLLIDE and makes a name
+         * that never fit impossible to look up - so the fix is refusal, and
+         * refusal has to be visible. */
+        char a[256], b[256], c[256];
+        const char *pre = "v 0 0 0\nv 1 0 0\nv 0 1 0\n";
+        int k = AME_MESH_NAME_MAX; /* the first length that does NOT fit */
+
+        char stem[AME_MESH_NAME_MAX + 8];
+        memset(stem, 'y', sizeof stem);        /* first N chars identical */
+        stem[AME_MESH_NAME_MAX - 1] = 0;       /* then a suffix PAST the limit */
+        snprintf(a, sizeof a, "%so %s_A\nf 1 2 3\n", pre, stem);
+        snprintf(b, sizeof b, "%so %s_B\nf 1 2 3\n", pre, stem);
+        (void)k;
+
+        UT_ASSERT(write_tmp(a) == 0);
+        ame_mesh m1;
+        int r1 = ame_obj_load_file(TMP_OBJ, &m1);
+        UT_ASSERTF(r1 == -1, "a name longer than %d chars must be refused, "
+                             "parsed %d groups instead",
+                   AME_MESH_NAME_MAX - 1, m1.group_count);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_MESH_FORMAT);
+        /* the error must NAME the limit, not just say "format" */
+        UT_ASSERT(strstr(ame_last_error_detail(), "group name") != NULL);
+        (void)b; (void)c;
+
+        /* exactly-at-the-limit is fine: AME_MESH_NAME_MAX-1 chars plus NUL */
+        char name[AME_MESH_NAME_MAX];
+        memset(name, 'x', sizeof name);
+        name[AME_MESH_NAME_MAX - 1] = 0;
+        snprintf(c, sizeof c, "%so %s\nf 1 2 3\n", pre, name);
+        UT_ASSERT(write_tmp(c) == 0);
+        ame_mesh m2;
+        UT_ASSERT(ame_obj_load_file(TMP_OBJ, &m2) == 0);
+        UT_ASSERT(m2.group_count == 1);
+        UT_ASSERT(strcmp(m2.groups[0].name, name) == 0);
+        /* and the name is still findable, which is the whole point */
+        UT_ASSERT(ame_mesh_group_find(&m2, name) != NULL);
+        UT_ASSERT(ame_mesh_group_find(&m2, "x") == NULL);
+        ame_mesh_free(&m2);
+        remove(TMP_OBJ);
         UT_OK();
     }
 
