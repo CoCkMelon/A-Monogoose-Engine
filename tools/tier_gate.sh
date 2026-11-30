@@ -105,13 +105,24 @@ def comment_spans(text):
         elif i + 1 < n and text[i] == '/' and text[i + 1] == '/':
             j = text.find('\n', i); j = n if j < 0 else j
             spans.append((i, j)); i = j
-        elif text[i] == '"' or text[i] == "'":
-            q = text[i]
+        elif text[i] == '"':
             j = i + 1
-            while j < n and text[j] != q:
+            while j < n and text[j] != '"':
                 j += 2 if text[j] == '\\' else 1
             end = min(n, j + 1)
             spans.append((i, end)); i = end
+        elif text[i] == "'":
+            # A C character constant cannot span a line; an unbalanced
+            # apostrophe (e.g. English prose inside #if 0) must not swallow
+            # code up to the next apostrophe later in the file.
+            nl = text.find('\n', i); nl = n if nl < 0 else nl
+            j = i + 1
+            while j < nl and text[j] != "'":
+                j += 2 if text[j] == '\\' else 1
+            if j < nl:
+                spans.append((i, j + 1)); i = j + 1
+            else:
+                i += 1
         else:
             i += 1
     return spans
