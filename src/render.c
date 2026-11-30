@@ -365,6 +365,10 @@ typedef struct {
      * >= 0 == an app-owned render target (rp_render_target) */
     int target;
     int blend, depth, cull;   /* AME_RP_*_INHERIT == 0 == pre-existing behaviour */
+    /* AME_RP_DEPTHFUNC_INHERIT (0) == GL_LEQUAL, the frame's compare. Kept as
+     * a per-pass field so the shadow branch's "it is always LEQUAL" invariant
+     * has an owner instead of an assumption (audit #7). */
+    int depthfunc;
     /* AME_RP_CLEAR_*: INHERIT (0) == this pass clears nothing. Applied on the
      * bind (bind_pass_target), where the viewport is the target's size. */
     int clear;
@@ -1036,6 +1040,23 @@ void rp_pass_sampler(int pass, int unit, int tex) {
     S.passes[pass].app_samplers = true;
 }
 
+void rp_pass_depthfunc(int pass, int func) {
+    if (pass < 0 || pass >= S.pass_count) {
+        ame_set_error(AME_ERR_PASS_KIND,
+                      "rp_pass_depthfunc: unknown pass handle");
+        return;
+    }
+    if (func < 0)
+        return;   /* -1 == leave unchanged, same rule as rp_pass_state */
+    if (func > AME_RP_DEPTHFUNC_ALWAYS) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rp_pass_depthfunc: %d is not 0..%d", func,
+                       AME_RP_DEPTHFUNC_ALWAYS);
+        return;
+    }
+    S.passes[pass].depthfunc = func;
+}
+
 int rp_pass_sampler_ref(int pass, int unit) {
     if (pass < 0 || pass >= S.pass_count)
         return -1;
@@ -1121,6 +1142,19 @@ int rp_pass_create(const ame_rp_pass_desc *desc) {
      * when the mode asks for them. */
     for (int i = 0; i < RP_PASS_SAMPLERS; i++)
         S.passes[h].sampler[i] = -1;
+    /* range-check the new field the same way as the others: a value outside
+     * the enum is an app bug, and silently treating it as INHERIT would make
+     * it look like the depth compare simply does not work */
+    if ((int)desc->depthfunc < AME_RP_DEPTHFUNC_INHERIT
+        || (int)desc->depthfunc > AME_RP_DEPTHFUNC_ALWAYS) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "pass depthfunc %d is not 0..%d", (int)desc->depthfunc,
+                       AME_RP_DEPTHFUNC_ALWAYS);
+        S.pass_count--;
+        pass_teardown(h);
+        return -1;
+    }
+    S.passes[h].depthfunc = (int)desc->depthfunc;
     S.passes[h].clear = AME_RP_CLEAR_INHERIT;
     S.passes[h].clear_depth = 1.0f;
     if (desc->clear != AME_RP_CLEAR_INHERIT) {
@@ -2086,6 +2120,17 @@ static void draw_span(int first, int count) {
  * A field left at _INHERIT (0) touches nothing, which is why every pass that
  * existed before these fields renders through exactly the same calls as
  * before. That is the compat argument, and the tests assert it by hash. */
+/* AME_RP_DEPTHFUNC_* -> GL. INHERIT is the frame's compare, GL_LEQUAL. */
+static GLenum gl_depthfunc(int f) {
+    switch (f) {
+    case AME_RP_DEPTHFUNC_LESS:    return GL_LESS;
+    case AME_RP_DEPTHFUNC_GREATER: return GL_GREATER;
+    case AME_RP_DEPTHFUNC_ALWAYS:  return GL_ALWAYS;
+    case AME_RP_DEPTHFUNC_LEQUAL:  /* fall through: the engine default */
+    default:                       return GL_LEQUAL;
+    }
+}
+
 static void pass_state_apply(int h) {
     const rp_pass *P = &S.passes[h];
     if (P->blend != AME_RP_BLEND_INHERIT) {
@@ -2122,6 +2167,8 @@ static void pass_state_apply(int h) {
         default: break;
         }
     }
+    if (P->depthfunc != AME_RP_DEPTHFUNC_INHERIT)
+        glDepthFunc(gl_depthfunc(P->depthfunc));
     if (P->cull == 1) { glEnable(GL_CULL_FACE); glCullFace(GL_BACK); }
     else if (P->cull == 2) { glEnable(GL_CULL_FACE); glCullFace(GL_FRONT); }
 }
@@ -2144,6 +2191,10 @@ static void pass_state_restore(int h) {
             glDisable(GL_DEPTH_TEST);
         }
         glDepthMask(GL_TRUE);   /* the frame's own state always writes */
+    } else if (P->depthfunc != AME_RP_DEPTHFUNC_INHERIT) {
+        /* a pass may set the compare without touching the depth MODE; the
+         * restore is keyed on what was changed, not on one of the two */
+        glDepthFunc(GL_LEQUAL);
     }
     if (P->cull) glDisable(GL_CULL_FACE);
 }
@@ -2416,7 +2467,7 @@ void rp_end_frame(void) {
         int src = S.passes[S.shadow_pass].src;
         if (src >= 0 && src < S.pass_count
             && S.passes[src].span_count > 0 && shadow_target_ensure()) {
-            GLint prev_fb;
+            GLint prev_fb, prev_depthfunc = GL_LEQUAL;
             glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fb);
             glBindFramebuffer(GL_FRAMEBUFFER, S.shadow_fbo);
             /* the shadow depth texture sits bound on unit 1 "for life":
@@ -2430,12 +2481,20 @@ void rp_end_frame(void) {
             glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
             glDisable(GL_BLEND);
             glEnable(GL_DEPTH_TEST);
+            /* the caster compare is LEQUAL, and it is SAVED rather than
+             * assumed: a pass that ran before this one may have set it to
+             * GL_LESS or GL_ALWAYS through .depthfunc, and this branch used
+             * to set the default and never put back whatever it found (audit
+             * #7 - the invariant was real, the guarantee was implicit). */
+            glGetIntegerv(GL_DEPTH_FUNC, &prev_depthfunc);
+            glDepthFunc(GL_LEQUAL);
             glClear(GL_DEPTH_BUFFER_BIT);
             rp_pass *DP = &S.passes[S.shadow_pass];
             glUseProgram(DP->prog);
             glUniformMatrix4fv(DP->u_svp, 1, GL_FALSE, S.svp.m);
             draw_span(S.passes[src].span_first, S.passes[src].span_count);
             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glDepthFunc((GLenum)prev_depthfunc);
             if (S.live.blend)
                 glEnable(GL_BLEND);
             if (!S.live.depth_test)

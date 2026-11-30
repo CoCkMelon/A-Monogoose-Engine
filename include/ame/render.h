@@ -152,6 +152,35 @@ typedef enum {
                                  * so a sorted blend layer stops occluding itself */
 } ame_rp_depth;
 
+/* DEPTH COMPARE, per pass. INHERIT keeps the frame's compare, which is
+ * GL_LEQUAL everywhere in this engine.
+ *
+ * Why it is a field and not a constant: the engine could assume LEQUAL only
+ * while nothing but the engine ever wrote depth. Two things broke that
+ * assumption - per-pass depth state (#27) and app-owned DEPTH_ONLY targets
+ * (#38), where an app writes a depth map for its own light and may need a
+ * caster pass with GL_LESS (two casters at the same depth must not each
+ * write). The shadow branch also used to set the compare and never restore
+ * it, relying on "it is always LEQUAL" with no owner; that invariant is now
+ * explicit here and restored symmetrically there.
+ *
+ *   AME_RP_DEPTHFUNC_INHERIT keep whatever the frame set (LEQUAL)
+ *   AME_RP_DEPTHFUNC_LESS    depth <  stored  (a caster that must not tie)
+ *   AME_RP_DEPTHFUNC_LEQUAL  depth <= stored  (the engine default)
+ *   AME_RP_DEPTHFUNC_GREATER depth >  stored  (reverse-Z style work)
+ *   AME_RP_DEPTHFUNC_ALWAYS  writes depth unconditionally, still tested off
+ *
+ * Only the four the engine can honour on every target it supports are
+ * offered; GL_NEVER/EQUAL/NOTEQUAL/GEQUAL buy nothing here and each one is
+ * another value to get wrong in a restore path. */
+typedef enum {
+    AME_RP_DEPTHFUNC_INHERIT = 0,
+    AME_RP_DEPTHFUNC_LESS    = 1,
+    AME_RP_DEPTHFUNC_LEQUAL  = 2,
+    AME_RP_DEPTHFUNC_GREATER = 3,
+    AME_RP_DEPTHFUNC_ALWAYS  = 4,
+} ame_rp_depthfunc;
+
 /* CLEARS, per pass, and they are EXPLICIT and OPTIONAL.
  *
  * INHERIT (0) is what every pass does today: the pass clears NOTHING. The
@@ -239,6 +268,10 @@ typedef struct {
     float   clear_color[4];
     /* read ONLY when clear is DEPTH or ALL; 0..1 */
     float   clear_depth;
+    /* the depth COMPARE for this pass (see ame_rp_depthfunc). 0 == inherit ==
+     * GL_LEQUAL, so a zeroed descriptor is unchanged. Meaningless with
+     * .depth == DEPTH_OFF (there is no test to configure). */
+    ame_rp_depthfunc depthfunc;
 } ame_rp_pass_desc;
 
 /* --- app-owned render targets ---------------------------------------------
@@ -341,6 +374,11 @@ int rp_render_target_kind(int target);
  * runtime, a UI that turns depth off when a panel opens). Each -1 leaves
  * that field unchanged; see ame_rp_pass_desc for the values. */
 void rp_pass_state(int pass, int blend, int depth, int cull);
+
+/* change a pass's depth COMPARE after creation. Same -1-means-unchanged rule
+ * as rp_pass_state, and for the same reason: adding a field to a void setter
+ * would silently change every existing call. */
+void rp_pass_depthfunc(int pass, int func);
 
 /* returns the pass handle (>= 0) or -1 (bad kind, second SHADOW/POST,
  * CUSTOM without sources, SHADOW with no/invalid src, shader failure). */
