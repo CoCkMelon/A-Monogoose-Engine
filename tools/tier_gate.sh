@@ -93,30 +93,81 @@ LIT_HEAD = re.compile(
 FIELD = re.compile(r'\.([a-z_][a-z0-9_]*)\s*=')
 
 def comment_spans(text):
-    """Byte ranges of comments and strings, so a match inside prose is not a
-    site. strip_comments() cannot be used for this: it collapses /*...*/ to one
+    """Byte ranges of comments and string/char literals, so a match or brace
+    inside prose/strings is not a site and cannot skew brace depth.
+    strip_comments() cannot be used for positions: it collapses /*...*/ to one
     space, which moves every line number after it."""
     spans, i, n = [], 0, len(text)
-    while i < n - 1:
-        if text[i] == '/' and text[i + 1] == '*':
+    while i < n:
+        if i + 1 < n and text[i] == '/' and text[i + 1] == '*':
             j = text.find('*/', i + 2); j = n if j < 0 else j + 2
             spans.append((i, j)); i = j
-        elif text[i] == '/' and text[i + 1] == '/':
+        elif i + 1 < n and text[i] == '/' and text[i + 1] == '/':
             j = text.find('\n', i); j = n if j < 0 else j
             spans.append((i, j)); i = j
         elif text[i] == '"':
             j = i + 1
             while j < n and text[j] != '"':
                 j += 2 if text[j] == '\\' else 1
-            i = j + 1
+            end = min(n, j + 1)
+            spans.append((i, end)); i = end
+        elif text[i] == "'":
+            # A C character constant cannot span a line; an unbalanced
+            # apostrophe (e.g. English prose inside #if 0) must not swallow
+            # code up to the next apostrophe later in the file.
+            nl = text.find('\n', i); nl = n if nl < 0 else nl
+            j = i + 1
+            while j < nl and text[j] != "'":
+                j += 2 if text[j] == '\\' else 1
+            if j < nl:
+                spans.append((i, j + 1)); i = j + 1
+            else:
+                i += 1
         else:
             i += 1
     return spans
 
-def brace_match(text, open_pos):
-    """Index just past the `}` matching the `{` at open_pos, or -1."""
+def span_index_for(spans, pos):
+    """First index into sorted non-overlapping `spans` with span_end > pos."""
+    lo, hi = 0, len(spans)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if spans[mid][1] <= pos:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+def mask_spans(text, start, end, spans):
+    """Return text[start:end] with any comment/string span blanked to spaces."""
+    if not spans:
+        return text[start:end]
+    out, cur = [], start
+    idx = span_index_for(spans, start)
+    while idx < len(spans) and spans[idx][0] < end:
+        a, b = spans[idx]
+        if a > cur:
+            out.append(text[cur:a])
+        lo, hi = max(cur, a), min(end, b)
+        if hi > lo:
+            out.append(' ' * (hi - lo))
+        cur = hi
+        idx += 1
+    if cur < end:
+        out.append(text[cur:end])
+    return ''.join(out)
+
+def brace_match(text, open_pos, spans=()):
+    """Index just past the `}` matching the `{` at open_pos, skipping spans."""
     depth, k, n = 0, open_pos, len(text)
+    si = span_index_for(spans, open_pos)
     while k < n:
+        if si < len(spans) and k >= spans[si][0]:
+            if k < spans[si][1]:
+                k = spans[si][1]
+                si += 1
+                continue
+            si += 1
         if text[k] == '{':
             depth += 1
         elif text[k] == '}':
@@ -182,14 +233,15 @@ def literal_sites():
         lines = text.split('\n')
         spans = comment_spans(text)
         for m in LIT_HEAD.finditer(text):
-            if any(a <= m.start() < b for a, b in spans):
+            si = span_index_for(spans, m.start())
+            if si < len(spans) and spans[si][0] <= m.start() < spans[si][1]:
                 continue                        # prose or a string, not a site
             head = m.start()
             open_pos = m.end() - 1              # LIT_HEAD ends at the '{'
-            end_pos = brace_match(text, open_pos)
+            end_pos = brace_match(text, open_pos, spans)
             if end_pos < 0:
                 continue
-            inner = text[open_pos + 1:end_pos - 1]
+            inner = mask_spans(text, open_pos + 1, end_pos - 1, spans)
             start_line = text.count('\n', 0, head)
             above = '\n'.join(lines[max(0, start_line - REASON_LINES):start_line + 1])
             comments = '\n'.join(l for l in above.split('\n')
@@ -336,7 +388,7 @@ else:
                 for s in missing[f]:            # print ALL of them: a truncated
                                        # failure list is how sites stay invisible
                     print('        explained omission at %s:%d' % (s['path'], s['line']))
-        members, mem_err = desc_members()
+    members, mem_err = desc_members()
     if members is None:
         print('  NOTE: could not derive ame_rp_desc members (%s) - the derived'
               ' check is skipped; the hand-written table is unvalidated' % mem_err)
