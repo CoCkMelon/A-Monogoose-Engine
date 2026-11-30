@@ -119,7 +119,11 @@
     X(GETSTRING, GetString)         X(DELETETEXTURES, DeleteTextures)           \
     X(DELETEBUFFERS, DeleteBuffers) X(DELETEVERTEXARRAYS, DeleteVertexArrays)   \
     X(DELETEPROGRAM, DeleteProgram) X(PIXELSTOREI, PixelStorei)           \
-    X(COLORMASK, ColorMask)       X(DRAWBUFFERS, DrawBuffers)
+    X(COLORMASK, ColorMask)       X(DRAWBUFFERS, DrawBuffers)                 \
+    /* glBlitFramebuffer: GL 3.0 core AND GLES3 core, so it is on every target
+     * this engine supports - which is exactly why presenting a frame from an
+     * app target can be a blit rather than a second render pass. */          \
+    X(BLITFRAMEBUFFER, BlitFramebuffer)
 /* NOTE: no glDrawBuffer (singular): desktop-only, absent from GLES3/WebGL2.
  * The one depth-only FBO site uses glDrawBuffers(1, {GL_NONE}), which is
  * valid on desktop GL 3.0+ too — one call for every target. */
@@ -427,6 +431,14 @@ typedef struct {
 
     /* offscreen scene target + post compose (the POST pass module) */
     GLuint scene_fbo, scene_tex, scene_depth_rb;
+    /* AME_RP_PRESENT_*: where the frame's own target is, and whether it is
+     * then blitted to the real window. 0 == directly on the window, which is
+     * what every app does today (audit #8 - the platform layer had no
+     * app-owned surface concept at all). */
+    int present_target;   /* 0 == the window, > 0 == an app target */
+    int present_mode;     /* AME_RP_PRESENT_* */
+    int presented_frames; /* how many frames the present blit has run for */
+    bool present_active;  /* this frame really renders into the target */
     GLint present_fbo; /* FB bound at begin_frame: the compose target
                         * (0 with SDL; a user FBO when embedded) */
     int scene_w, scene_h;
@@ -1038,6 +1050,50 @@ void rp_pass_sampler(int pass, int unit, int tex) {
     }
     S.passes[pass].sampler[unit - RP_SAMPLER_BASE] = tex;
     S.passes[pass].app_samplers = true;
+}
+
+void rp_present_target(int target, int mode) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before rp_present_target");
+        return;
+    }
+    int want = target > 0 ? target : 0;
+    if (want > 0) {
+        if (want >= S.target_cap || !S.target_fbo[want]) {
+            ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                          "rp_present_target: that handle is not a live "
+                          "render target");
+            return;
+        }
+        if (S.target_kind[want] == AME_RP_TARGET_DEPTH_ONLY) {
+            ame_set_error(AME_ERR_TEXTURE_FORMAT,
+                          "rp_present_target: a DEPTH_ONLY target has no "
+                          "colour to present");
+            return;
+        }
+        if (S.tex_w[want] != S.vw || S.tex_h[want] != S.vh) {
+            ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                           "rp_present_target: the target is %dx%d but the "
+                           "frame is %dx%d - present is a 1:1 blit (resize "
+                           "the target, or use a pass with .target instead "
+                           "for a scaled composite)", S.tex_w[want],
+                           S.tex_h[want], S.vw, S.vh);
+            return;
+        }
+    }
+    if (mode < AME_RP_PRESENT_DIRECT || mode > AME_RP_PRESENT_MANUAL) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rp_present_target: mode %d is not 0..%d", mode,
+                       AME_RP_PRESENT_MANUAL);
+        return;
+    }
+    S.present_target = want;
+    S.present_mode = (int)mode;
+}
+
+int rp_presented_frames(void) {
+    return S.presented_frames;
 }
 
 void rp_pass_depthfunc(int pass, int func) {
@@ -2037,6 +2093,15 @@ void rp_shadow_off(void) { S.shadow_on = false; }
 /* --- frame ------------------------------------------------------------------- */
 
 void rp_begin_frame(void) {
+    /* per-frame, like every other frame-scoped fact in this file: "did the
+     * present blit run" is a question about THIS frame, and a monotonic
+     * counter would answer a different one (an #8 test caught that). */
+    S.presented_frames = 0;
+    S.present_active = S.present_target > 0
+        && S.present_target < S.target_cap
+        && S.target_fbo[S.present_target]
+        && S.tex_w[S.present_target] == S.vw
+        && S.tex_h[S.present_target] == S.vh;
     /* FRAME-INDEPENDENT MODE STATE (docs/state-audit.txt #1).
      * The pass selection and the per-push stamps are frame state, not
      * process state: rp_init sets them once, but a frame must not inherit
@@ -2082,17 +2147,57 @@ void rp_begin_frame(void) {
      * when a host had embedded us). A stale framebuffer id is not an error
      * anywhere - it is just the wrong place, silently. */
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &S.present_fbo);
+    /* A present target and the frame must agree on their size. Checked every
+     * frame, not only when the target was chosen: rp_viewport can move the
+     * frame out from under it (that is the resize path), and the failure mode
+     * is a torn or clipped frame that no error reports. One comparison per
+     * frame; on a mismatch the frame goes to the window instead, with a
+     * loud error, rather than presenting something wrong. */
+    if (S.present_target > 0
+        && (S.present_target >= S.target_cap
+            || S.tex_w[S.present_target] != S.vw
+            || S.tex_h[S.present_target] != S.vh)) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "present target %d is %dx%d but the frame is %dx%d: "
+                       "the present blit is 1:1, so this frame goes to the "
+                       "window (make a new target after rp_viewport, or use a "
+                       "POST pass to composite at another size)",
+                       S.present_target,
+                       S.present_target < S.target_cap
+                           ? S.tex_w[S.present_target] : 0,
+                       S.present_target < S.target_cap
+                           ? S.tex_h[S.present_target] : 0,
+                       S.vw, S.vh);
+    }
     if (S.post_pass >= 0) {
         /* draw the frame OFFSCREEN, compose in rp_end_frame into
          * whatever target the app had bound (0 with an SDL window; an
          * embedding test/host FBO otherwise) */
         scene_target_ensure(S.vw, S.vh);
         glBindFramebuffer(GL_FRAMEBUFFER, S.scene_fbo);
+    } else if (S.present_active) {
+        /* the frame's own target is the APP's: draw the whole frame there,
+         * clear it there (below), and blit it to the drawable at the end.
+         * Not the scene target - that one belongs to the POST path and
+         * nothing would ever read the app's target. */
+        glBindFramebuffer(GL_FRAMEBUFFER, S.target_fbo[S.present_target]);
     }
     glClearColor(S.live.clear[0], S.live.clear[1], S.live.clear[2],
                  S.live.clear[3]);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 }
+
+/* The framebuffer that "the frame's own target" means RIGHT NOW: the scene
+ * target while composing, else the app's present target, else whatever the
+ * host had bound. Every restore-to-the-window site goes through this, so a
+ * present target cannot be half-honoured (a pass restoring "the window"
+ * while the rest of the frame lands in a target is a frame split across two
+ * surfaces, which no error reports). */
+#define FRAME_TARGET_FBO()                                                    \
+    (S.post_pass >= 0 ? S.scene_fbo                                           \
+                      : (S.present_target > 0 && S.target_fbo[S.present_target] \
+                             ? S.target_fbo[S.present_target]                 \
+                             : (GLuint)S.present_fbo))
 
 /* draw one sorted-batch span, ranges grouped by texture */
 static void draw_span(int first, int count) {
@@ -2277,9 +2382,7 @@ static void bind_pass_target(int h) {
         if (S.frame_fbo_pass < 0)
             return;  /* already on the frame's target: no rebind, no viewport
                       * change - the pre-target path, byte-identical */
-        glBindFramebuffer(GL_FRAMEBUFFER,
-                          S.post_pass >= 0 ? S.scene_fbo
-                                           : (GLuint)S.present_fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, FRAME_TARGET_FBO());
         glViewport(0, 0, S.vw, S.vh);
         S.frame_fbo_pass = -1;
         return;
@@ -2309,9 +2412,7 @@ static void bind_pass_target(int h) {
                                h, want);
                 S.feedback_logged = true;
             }
-            glBindFramebuffer(GL_FRAMEBUFFER,
-                              S.post_pass >= 0 ? S.scene_fbo
-                                               : (GLuint)S.present_fbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, FRAME_TARGET_FBO());
             glViewport(0, 0, S.vw, S.vh);
             return;
         }
@@ -2526,9 +2627,7 @@ void rp_end_frame(void) {
      * app target would leave THAT bound, and rp_end_frame's compose (or the
      * next begin_frame's present_fbo capture) would go to the wrong place. */
     if (S.frame_fbo_pass >= 0) {
-        glBindFramebuffer(GL_FRAMEBUFFER,
-                          S.post_pass >= 0 ? S.scene_fbo
-                                           : (GLuint)S.present_fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, FRAME_TARGET_FBO());
         glViewport(0, 0, S.vw, S.vh);
         S.frame_fbo_pass = -1;
     }
@@ -2555,6 +2654,34 @@ void rp_end_frame(void) {
             glEnable(GL_DEPTH_TEST);
         if (S.live.blend)
             glEnable(GL_BLEND);
+    }
+    /* PRESENT THE FRAME FROM AN APP TARGET (audit #8).
+     *
+     * rp_present_target(t, mode) says "the frame's own pixels live in target
+     * t; put them on the real drawable". The platform layer never needs to
+     * know what a target is: it binds the window before rp_begin_frame and
+     * swaps after rp_end_frame, exactly as before, and this blit happens in
+     * between. That is the whole point of doing it here rather than teaching
+     * app_sdl.c, app_web.c and Android about FBOs - the "what is the window"
+     * answer stays a platform question with ONE fixed shape (a bound FBO),
+     * while "what goes on it" becomes a renderer question.
+     *
+     * glBlitFramebuffer is GL 3.0 core AND GLES3 core, so this is the same
+     * call on desktop, WebGL2 and Android; NEAREST because the sizes are
+     * required equal (rp_present_target refuses a mismatch), so the filter
+     * cannot change any pixel. Colour only: the window's depth buffer was
+     * never readable by the app and presenting a colour image does not need
+     * it. */
+    if (S.present_active && S.present_mode != AME_RP_PRESENT_MANUAL) {
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, S.target_fbo[S.present_target]);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)S.present_fbo);
+        glBlitFramebuffer(0, 0, S.vw, S.vh, 0, 0, S.vw, S.vh,
+                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)S.present_fbo);
+        S.presented_frames++;
+    } else if (S.present_active && S.present_mode == AME_RP_PRESENT_MANUAL) {
+        /* the frame IS in the app's target; the app blits it out itself */
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)S.present_fbo);
     }
 }
 

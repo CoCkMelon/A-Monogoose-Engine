@@ -274,6 +274,55 @@ typedef struct {
     ame_rp_depthfunc depthfunc;
 } ame_rp_pass_desc;
 
+/* --- WHERE THE FRAME GOES -------------------------------------------------
+ * By default a frame lands wherever the host had bound when rp_begin_frame
+ * ran: the swapchain's default framebuffer with the SDL runner, an embedding
+ * host's FBO in a test. rp_present_target() says "no - the frame's own pixels
+ * live in a target I own, put them on the drawable".
+ *
+ * This is the app-side end of the platform question (audit #8). The point of
+ * keeping it in the renderer is that the PLATFORM LAYER DOES NOT CHANGE: a
+ * runner still binds the window before rp_begin_frame and swaps after
+ * rp_end_frame, and it never learns what a render target is. One blit sits
+ * between those two calls.
+ *
+ *   AME_RP_PRESENT_DIRECT      (0) blit at the end of every frame
+ *   AME_RP_PRESENT_EVERY_FRAME (1) same, spelled out; the DEFAULT
+ *   AME_RP_PRESENT_MANUAL      (2) never blit - the app does it itself, in
+ *                                  whatever way it likes (a scaled composite,
+ *                                  a screenshot later in the frame, two
+ *                                  windows from one render)
+ *
+ * THE SIZES MUST MATCH. The blit is 1:1 in pixels and the call refuses a
+ * target whose size differs from the frame's, instead of scaling: a scaled
+ * present is a composite, which a POST pass already does properly (with
+ * filtering and an app-chosen look), and a silently-scaled blit would be a
+ * third mechanism with its own edge behaviour. Presenting a DEPTH_ONLY target
+ * is refused for the same kind of reason - it has no colour.
+ *
+ * RESIZE IS THE APP'S BUSINESS, deliberately: the frame's vw/vh and the
+ * target's size are two numbers that the app resizes in app_resize(), in that
+ * order (rp_viewport then a new target, or rp_render_target after
+ * rp_viewport). If they disagree, EVERY FRAME reports it loudly rather
+ * than presenting a torn or stretched image - a wrong frame is much cheaper
+ * to notice than to debug.
+ *
+ * rp_present_target(0, ...) goes back to drawing straight to the window. */
+typedef enum {
+    AME_RP_PRESENT_DIRECT      = 0,
+    AME_RP_PRESENT_EVERY_FRAME = 1,   /* the default when a target is set */
+    AME_RP_PRESENT_MANUAL      = 2,   /* the app blits/presents it itself */
+} ame_rp_present;
+void rp_present_target(int target, int mode);
+
+/* Did the LAST frame's present blit run? 1 or 0, reset by rp_begin_frame -
+ * 0 in MANUAL, and 0 while no target is set. Per-frame rather than a running
+ * total, because the question worth being able to answer is "was the frame I
+ * just built actually shown", and an app that wants a total can add one.
+ * From the outside, "presented" and "rendered and quietly not shown" look
+ * identical, which is exactly why this exists. */
+int rp_presented_frames(void);
+
 /* --- app-owned render targets ---------------------------------------------
  * A target is an offscreen color buffer the APP owns: it creates one, draws
  * the passes that name it into it, and then samples it as a texture - either
