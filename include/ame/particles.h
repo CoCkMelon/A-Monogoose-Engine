@@ -112,11 +112,30 @@ const uint8_t (*pt_colors(const ame_particles *p, int which))[4];
  * live range is not copied, so call this between waves, not mid-step. */
 bool pt_reserve(ame_particles *p, int n);
 void pt_free(ame_particles *p);
-/* deep copy: dst gets its own storage when src owns a heap */
+/* deep copy: dst gets its own storage when src owns a heap.
+ * False (pool untouched, including its capacity) if either is NULL or if
+ * src->count is outside 0..pt_capacity(src) - a count that did not come from
+ * pt_spawn/pt_step would otherwise size twelve memcpys by itself. Copying a
+ * pool onto itself is a no-op that returns true. */
 bool pt_copy(ame_particles *dst, const ame_particles *src);
 
-/* reset to empty (does not zero the arrays - count is the truth) */
+/* INITIALISE a pool. Reads nothing, so it is defined behaviour on any memory,
+ * including a stack slot a previous pool left PT_TAG in. `ame_particles p = {0};`
+ * is equivalent. Does not free a heap the pool already owns - see pt_free. */
+void pt_init(ame_particles *p);
+/* reset to empty (does not zero the arrays - count is the truth).
+ *
+ * NOT an initialiser: it reads p->tag to tell a pool that owns a heap from one
+ * that does not, so the pool must already be defined - pt_init()'d,
+ * zero-initialised, or previously reset/freed. Calling it on an uninitialised
+ * `ame_particles p;` is undefined behaviour, and not merely theoretical: the
+ * struct is 98 KB with tag/heap/cap in its tail, so two pools at the same frame
+ * depth share a tag slot, and a prior pool that was reserved and not freed makes
+ * pt_reset keep that heap. Measured: the second pool then accepts 8 of 2048
+ * spawns and writes them through the inherited pointer. */
 void pt_reset(ame_particles *p);
+/* capacity in force: the reserved size, or AME_PT_MAX for the inline default */
+int pt_capacity(const ame_particles *p);
 
 /* append one particle; false (dropped, never silent overflow) if the
  * pool is full or ttl <= 0 */

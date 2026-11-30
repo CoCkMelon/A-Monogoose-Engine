@@ -1,5 +1,6 @@
 /* particles: pool semantics WITHOUT any GL (pure module) */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "ame/particles.h"
@@ -8,9 +9,12 @@
 int main(void) {
 
     ame_particles p;
-    /* pt_reset() initialises an untouched pool, which is why this line is
-     * enough even though p is uninitialised (see pt_reset in particles.c) */
-    pt_reset(&p);
+    /* pt_init(), not pt_reset(): pt_reset reads p->tag to decide whether the
+     * pool owns a heap, so it needs a pool that is already defined. Every other
+     * pool in this repo is zeroed at its declaration (see the memset at the
+     * pt_reserve case, and tests/test_render.c's `&(ame_particles){ 0 }`); this
+     * was the only one relying on pt_reset to define it. */
+    pt_init(&p);
     UT_ASSERT(p.count == 0);
 
     UT_CASE("spawn fills the dense front; overflow drops visibly");
@@ -84,7 +88,9 @@ int main(void) {
          * and 0 here, because the stack happened to be clean locally. The
          * struct has heap/cap/tag now, so "uninitialised" is a real hazard and
          * pt_reset must define it away rather than hope the stack is zeroed.
-         * 0xA5 is chosen because it is neither 0 nor PT_TAG. */
+         * 0xA5 is chosen because it is neither 0 nor PT_TAG - so this case covers
+     * a DEFINED non-PT_TAG poison and, by its own choice of value, does NOT
+     * cover the one that breaks pt_reset. The next case does. */
         ame_particles poi;
         memset(&poi, 0xA5, sizeof poi);
         pt_reset(&poi);
@@ -260,6 +266,180 @@ int main(void) {
                    "a refused reserve must leave the pool untouched");
         pt_free(&r);
     }
+
+    UT_CASE("pt_init defines a pool whose slot holds PT_TAG; pt_reset cannot");
+    {
+        /* ame_particles is 98 KB with tag/heap/cap in its TAIL, so two pools at
+         * the same frame depth share a tag slot. Measured at -O0: &a.tag and
+         * &b.tag were the SAME address, a reserved-and-not-freed pool a left
+         * tag == PT_TAG plus a live pointer there, b's pt_reset skipped its
+         * memset, and b accepted 8 of 2048 spawns - written through a's heap
+         * block, not b's inline arrays (pt_field_ptr(PX)[0] was 100.0 while
+         * b.px[0] stayed 0.0). Freeing a first, the control, gave 2048 of 2048.
+         * This case builds those bits deliberately instead of hoping for them. */
+        /* the sizing helper in src/particles.c is static, so size this
+         * locally. The block is never INDEXED - only its address matters,
+         * and it must be a real allocation so pt_free()/free() are valid
+         * and LSan sees no leak. 4096 is generous for a fabricated cap 8. */
+        void *blk = malloc(4096);
+        UT_ASSERTF(blk != NULL, "no memory for the fabricated heap block");
+        ame_particles owns;
+        memset(&owns, 0xA5, sizeof owns);
+        owns.tag = PT_TAG;          /* a pool that genuinely owns blk */
+        owns.heap = blk;
+        owns.cap = 8;
+        owns.count = 8;
+        pt_reset(&owns);
+        UT_ASSERTF(owns.count == 0 && owns.heap == blk && owns.cap == 8,
+                   "pt_reset must KEEP storage a defined pool owns (count %d "
+                   "cap %d heap %p) - and that is exactly why it cannot tell "
+                   "this from an undefined pool holding the same bits",
+                   owns.count, owns.cap, (void *)owns.heap);
+        pt_free(&owns);             /* releases blk through the tag */
+        UT_ASSERTF(owns.heap == NULL && owns.tag == 0 && owns.cap == 0,
+                   "pt_free must clear the pool it released");
+
+        /* the identical bits, now treated as an UNDEFINED pool: pt_init reads
+         * nothing, so it is defined behaviour and the pool comes up empty with
+         * the inline capacity. It does not free blk2 - the caller owns it. */
+        void *blk2 = malloc(4096);
+        UT_ASSERTF(blk2 != NULL, "no memory for the second fabricated block");
+        ame_particles q;
+        memset(&q, 0xA5, sizeof q);
+        q.tag = PT_TAG;
+        q.heap = blk2;
+        q.cap = 8;
+        q.count = 8;
+        pt_init(&q);
+        free(blk2);
+        UT_ASSERTF(q.tag == 0 && q.heap == NULL && q.cap == 0 && q.count == 0,
+                   "pt_init left garbage behind: tag %08x heap %p cap %d count %d",
+                   q.tag, (void *)q.heap, q.cap, q.count);
+        UT_ASSERTF(pt_capacity(&q) == AME_PT_MAX,
+                   "a pt_init'd pool must report the inline capacity, got %d",
+                   pt_capacity(&q));
+        uint8_t c0[4] = { 1, 2, 3, 255 }, c1[4] = { 4, 5, 6, 0 };
+        int spawned = 0;
+        for (int i = 0; i < AME_PT_MAX; i++)
+            if (pt_spawn(&q, 1.0f, 2.0f, 3.0f, 0, 0, 0, 1.0f, 1, 0, c0, c1))
+                spawned++;
+        UT_ASSERTF(spawned == AME_PT_MAX,
+                   "a pt_init'd pool accepted %d of %d spawns - 8 would mean it "
+                   "inherited the fabricated capacity and wrote through a freed "
+                   "pointer", spawned, AME_PT_MAX);
+        UT_ASSERTF(pt_field_ptr(&q, PT_F_PX)[0] == 1.0f && q.px[0] == 1.0f,
+                   "the spawns must land in THIS pool's inline array");
+    }
+
+    UT_CASE("pt_copy refuses a count outside 0..capacity and leaves dst alone");
+    {
+        ame_particles src, dst;
+        pt_init(&src);
+        pt_init(&dst);
+        uint8_t c0[4] = { 1, 2, 3, 255 }, c1[4] = { 4, 5, 6, 0 };
+        UT_ASSERTF(pt_spawn(&src, 1.0f, 0, 0, 0, 0, 0, 1.0f, 1, 0, c0, c1),
+                   "spawn into src");
+        UT_ASSERTF(pt_spawn(&dst, 7.0f, 0, 0, 0, 0, 0, 1.0f, 1, 0, c0, c1),
+                   "spawn into dst");
+        /* the value an uninitialised Release stack actually held for a pool in
+         * the probe that found this: 465567936 bytes memcpy'd out of a
+         * 98328-byte struct, SIGSEGV in Debug -O0 and Release -O3, and ASan
+         * memcpy-param-overlap. */
+        int bad[4] = { AME_PT_MAX + 1, 116391984, -1, -2147483647 - 1 };
+        for (int i = 0; i < 4; i++) {
+            src.count = bad[i];
+            ame_clear_error();
+            UT_ASSERTF(!pt_copy(&dst, &src),
+                       "count %d must be refused, not memcpy'd", bad[i]);
+            UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                       "count %d refused for the wrong reason: %d (%s)",
+                       bad[i], ame_last_error_code(),
+                       ame_error_name(ame_last_error_code()));
+        }
+        src.count = 1;
+        UT_ASSERTF(dst.count == 1 && pt_field_ptr(&dst, PT_F_PX)[0] == 7.0f,
+                   "four refused copies must leave dst untouched (count %d "
+                   "px %.1f)", dst.count, pt_field_ptr(&dst, PT_F_PX)[0]);
+        UT_ASSERTF(pt_capacity(&dst) == AME_PT_MAX,
+                   "and must not have reallocated it (%d)", pt_capacity(&dst));
+        ame_clear_error();
+        UT_ASSERTF(pt_copy(&dst, &src), "the same copy with count 1 succeeds");
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_OK,
+                   "a good copy must not leave an error behind: %d",
+                   ame_last_error_code());
+        UT_ASSERTF(dst.count == 1 && pt_field_ptr(&dst, PT_F_PX)[0] == 1.0f,
+                   "and must actually copy (px %.1f)",
+                   pt_field_ptr(&dst, PT_F_PX)[0]);
+        /* capacity is the bound, not AME_PT_MAX: a reserved pool may hold more */
+        UT_ASSERTF(pt_reserve(&src, 4000), "reserve 4000 on src");
+        src.count = 3000;
+        UT_ASSERTF(pt_copy(&dst, &src),
+                   "count 3000 is inside a 4000 capacity and must be accepted");
+        UT_ASSERTF(dst.count == 3000 && pt_capacity(&dst) == 4000,
+                   "dst took the source's capacity (count %d cap %d)",
+                   dst.count, pt_capacity(&dst));
+        src.count = 4001;
+        ame_clear_error();
+        UT_ASSERTF(!pt_copy(&dst, &src),
+                   "count 4001 is outside src's 4000 and must be refused");
+        src.count = 0;
+        pt_free(&src);
+        pt_free(&dst);
+    }
+
+    UT_CASE("pt_copy of a pool onto itself is a no-op that returns true");
+    {
+        ame_particles p;
+        pt_init(&p);
+        uint8_t c0[4] = { 9, 8, 7, 255 }, c1[4] = { 1, 2, 3, 0 };
+        for (int i = 0; i < 3; i++)
+            UT_ASSERTF(pt_spawn(&p, (float)i, 0, 0, 0, 0, 0, 1.0f, 1, 0, c0, c1),
+                       "spawn %d", i);
+        float px1 = pt_field_ptr(&p, PT_F_PX)[1];
+        ame_clear_error();
+        /* every memcpy in pt_copy would get identical dst and src, which the
+         * restrict qualifiers make undefined. Measured: no sanitiser in CI
+         * flags it (ASan/UBSan silent, while the same binary's ASan DOES report
+         * memcpy-param-overlap for the out-of-range case above), so it is
+         * answered explicitly rather than left to the implementation. */
+        UT_ASSERTF(pt_copy(&p, &p), "self-copy must return true");
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_OK,
+                   "self-copy must not set an error: %d (%s)",
+                   ame_last_error_code(),
+                   ame_error_name(ame_last_error_code()));
+        UT_ASSERTF(p.count == 3 && pt_field_ptr(&p, PT_F_PX)[1] == px1,
+                   "self-copy must preserve contents (count %d px1 %.1f)",
+                   p.count, pt_field_ptr(&p, PT_F_PX)[1]);
+    }
+
+    UT_CASE("pt_capacity reports inline, reserved, freed, and NULL");
+    {
+        ame_particles p;
+        pt_init(&p);
+        UT_ASSERTF(pt_capacity(&p) == AME_PT_MAX,
+                   "an inline pool must report %d, got %d", AME_PT_MAX,
+                   pt_capacity(&p));
+        UT_ASSERTF(pt_reserve(&p, 4000), "reserve 4000");
+        UT_ASSERTF(pt_capacity(&p) == 4000, "a reserved pool must report 4000, "
+                   "got %d", pt_capacity(&p));
+        pt_free(&p);
+        UT_ASSERTF(pt_capacity(&p) == AME_PT_MAX,
+                   "after pt_free it is the inline default again, got %d",
+                   pt_capacity(&p));
+        UT_ASSERTF(pt_capacity(NULL) == 0,
+                   "NULL must report 0 rather than dereference, got %d",
+                   pt_capacity(NULL));
+        /* and it must agree with what pt_spawn actually accepts */
+        int spawned = 0;
+        uint8_t c0[4] = { 1, 1, 1, 255 }, c1[4] = { 2, 2, 2, 0 };
+        while (pt_spawn(&p, 0, 0, 0, 0, 0, 0, 1.0f, 1, 0, c0, c1))
+            spawned++;
+        UT_ASSERTF(spawned == pt_capacity(&p),
+                   "pt_capacity said %d but pt_spawn accepted %d - an app "
+                   "bounding its own loop by pt_capacity would be wrong",
+                   pt_capacity(&p), spawned);
+    }
+
 
     UT_OK();
     return ut_done("test_particles");
