@@ -40,6 +40,7 @@ static void set_text(const char *s) {
     click_streak = 0;
     last_click_step = 0;
     drag_doc = false;
+    drag_scroll_step = 0;
     drag_scrollbar = false;
     msg[0] = '\0';
     hist_reset();
@@ -513,6 +514,36 @@ int main(void) {
     pointer(1200.0f, (float)VIEW_H - 5.0f, true);  /* drag past status bar */
     CHECK(sel_lo() == 0 && sel_hi() == buf_len);
     pointer(1200.0f, (float)VIEW_H - 5.0f, false);
+
+    /* double-click past EOL selects last word; on empty line stays collapsed */
+    set_text("hello world\n\nnext");
+    select_word_at(11); /* EOL of line 1 ('\n') */
+    CHECK(sel_lo() == 6 && sel_hi() == 11); /* "world", not '\n' */
+    select_word_at(12); /* empty line 2 */
+    CHECK(!has_sel() && caret == 12);
+
+    /* dragging past bottom edge of a long file auto-scrolls and extends sel */
+    {
+        char lines40[256];
+        int p = 0;
+        for (int i = 0; i < 40; i++) {
+            lines40[p++] = 'a';
+            if (i + 1 < 40)
+                lines40[p++] = '\n';
+        }
+        lines40[p] = '\0';
+        set_text(lines40);
+        caret = anchor = 0;
+        scroll = 0;
+        pointer(TEXT_X, y0, true);
+        pointer(TEXT_X, (float)VIEW_H - 4.0f, true);
+        int sel_before = sel_hi();
+        for (int i = 0; i < 200; i++)
+            tick();
+        CHECK(scroll > 0);
+        CHECK(sel_hi() > sel_before);
+        pointer(TEXT_X, (float)VIEW_H - 4.0f, false);
+    }
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

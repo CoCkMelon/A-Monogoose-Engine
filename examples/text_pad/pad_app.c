@@ -326,6 +326,7 @@ static char msg[160];
 static uint32_t held_steps[AME_KEYS_MAX];
 static bool prev_left;
 static bool drag_doc;
+static uint64_t drag_scroll_step;
 static bool drag_scrollbar;
 static float drag_sb_grab;
 static float wheel_acc;
@@ -957,7 +958,13 @@ static void select_word_at(int idx) {
         move_to(0, false);
         return;
     }
-    int p = idx < buf_len ? idx : prev_cp(buf_len);
+    int ls = line_start_of(idx);
+    int le = line_end_of(idx);
+    if (ls == le) {
+        move_to(ls, false); /* empty line: keep caret here, do not select '\n' */
+        return;
+    }
+    int p = idx < le ? idx : prev_cp(le);
     if (is_word(buf[p])) {
         int lo = p, hi = next_cp(p);
         while (lo > 0 && is_word(buf[prev_cp(lo)]))
@@ -1452,6 +1459,14 @@ int app_fixed(float dt) {
             else
                 move_to(idx, shift);
         } else if (drag_doc && click_streak == 1) {
+            if ((my < PAD || my >= bottom) && step_count - drag_scroll_step >= 45u) {
+                int old_scroll = scroll;
+                scroll += my < PAD ? -1 : 1;
+                clamp_scroll();
+                drag_scroll_step = step_count;
+                if (scroll != old_scroll)
+                    dirty = true;
+            }
             float doc_x = mx < TEXT_X ? mx : mx + scroll_x;
             float doc_y = my < bottom ? my : bottom - 1.0f;
             if (doc_y < 0.0f)
