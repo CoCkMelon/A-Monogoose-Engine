@@ -125,6 +125,8 @@ static float g_mouse_scale = 1.0f;
 static int g_running = 1;
 static int g_quit_called;
 static double g_last_time;
+static int g_argc;
+static char **g_argv;
 
 void ame_request_quit(void) {
     g_running = 0;
@@ -133,6 +135,14 @@ void ame_request_quit(void) {
         g_quit_called = 1;
         app_quit();
     }
+}
+
+int ame_argc(void) {
+    return g_argc;
+}
+
+const char *ame_argv(int index) {
+    return (index >= 0 && index < g_argc && g_argv) ? g_argv[index] : NULL;
 }
 
 void ame_cursor_visible(bool on) {
@@ -360,7 +370,9 @@ static void frame(void) {
     SDL_GL_SwapWindow(g_window);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    g_argc = argc;
+    g_argv = argv;
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
         ame_set_errorf(AME_ERR_PLATFORM, "SDL_Init failed: %s", SDL_GetError());
         ame_log_last_error();

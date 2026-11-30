@@ -25,12 +25,14 @@
  *   Ctrl+D duplicate line or selection
  *   Ctrl+F find bar (Enter/F3 next, Shift+Enter/Shift+F3 prev, ESC closes)
  *   Ctrl+S save         F2 toggle pixel / smooth font face
+ *   Ctrl+Q / ESC exit (or click Exit in the status bar; unsaved changes ask
+ *   for confirmation first; Ctrl+Shift+Q exits immediately)
  *   mouse: click places caret, double-click selects word, triple-click
- *          selects line, drag selects, wheel scrolls
- *   ESC closes find bar, or quits (with unsaved changes first ESC only warns)
+ *          selects line, drag selects, wheel scrolls, drop file opens it
  *
- * File: $AME_PAD_FILE or "pad.txt". Read from the working directory, else the
- * pref dir. Saved under the pref dir (ame_fs write rule).
+ * File: first CLI argument (text_pad [file]), else $AME_PAD_FILE, else
+ * "pad.txt". Read from the working directory, else the pref dir. Saved to the
+ * given absolute path or under the pref dir (ame_fs write rule).
  * Limits: MAX_LINES lines, LINE_MAX_BYTES bytes per line, BUF_CAP bytes total.
  */
 #include <ame/ame.h>
@@ -89,6 +91,7 @@ typedef struct {
     float scroll_x;         /* horizontal pixel scroll, snapped */
     int face;               /* AME_FONT_PIXEL or AME_FONT_SMOOTH */
     bool find_open;
+    bool quit_armed;
     int find_match_count;
     int find_match_idx;     /* 1-based active match, 0 = none */
     char find_query[FIND_CAP];
@@ -103,6 +106,9 @@ static bool g_hires_ok;
 static pad_snap_t_snap SNAP;
 static _Atomic int g_view_w = VIEW_W;
 static _Atomic int g_view_h = VIEW_H;
+/* Main -> logic drop-file handoff (0 = idle, 1 = writing, 2 = ready). */
+static char g_drop_path[512];
+static _Atomic int g_drop_state;
 
 /* --- per-thread line geometry (text_layout_plain is pure CPU) -------------- */
 typedef struct {
@@ -113,8 +119,43 @@ typedef struct {
     int face;
 } pad_geom;
 
+typedef struct {
+    float x, y, w, h;
+    const char *label;
+} pad_btn_rect;
+
 static float bar_height_for(float lh) {
     return ceilf(lh) + 8.0f;
+}
+
+static void status_button_rects(float vw, float vh, float lh, int face,
+                                bool armed,
+                                pad_btn_rect *out_save,
+                                pad_btn_rect *out_exit,
+                                ame_text_layout *tmp_lay) {
+    float bh = bar_height_for(lh);
+    float sy = vh - bh;
+    float pad_x = 8.0f;
+    float gap = 6.0f;
+    float btn_h = bh - 6.0f;
+    float btn_y = sy + 3.0f;
+
+    const char *exit_lbl = armed ? "Confirm Exit" : "Ctrl+Q Exit";
+    text_layout_plain(exit_lbl, 0.0f, AME_TEXT_ALIGN_L, 1.0f, face, tmp_lay);
+    float exit_w = ceilf(tmp_lay->w) + 2.0f * pad_x;
+    float exit_x = vw - 0.5f * PAD - exit_w;
+
+    const char *save_lbl = "Ctrl+S Save";
+    text_layout_plain(save_lbl, 0.0f, AME_TEXT_ALIGN_L, 1.0f, face, tmp_lay);
+    float save_w = ceilf(tmp_lay->w) + 2.0f * pad_x;
+    float save_x = exit_x - gap - save_w;
+
+    *out_save = (pad_btn_rect){ save_x, btn_y, save_w, btn_h, save_lbl };
+    *out_exit = (pad_btn_rect){ exit_x, btn_y, exit_w, btn_h, exit_lbl };
+}
+
+static bool rect_contains(const pad_btn_rect *r, float px, float py) {
+    return px >= r->x && px <= r->x + r->w && py >= r->y && py <= r->y + r->h;
 }
 
 static int visible_lines_for(float vh, float lh, bool find_bar_open) {
@@ -314,6 +355,7 @@ static int logic_view_h = VIEW_H;
 static bool dirty = true;
 static bool modified;
 static bool quit_armed;
+static bool quit_requested;
 static int last_kind;
 static uint32_t pub_rev;
 static uint64_t step_count;
@@ -321,7 +363,9 @@ static uint64_t last_click_step;
 static float last_click_x, last_click_y;
 static int click_streak;
 static pad_geom logic_geom;
-static char file_name[256];
+static ame_text_layout logic_btn_lay;
+static char file_name[512];
+static char drop_armed_path[512];
 static char msg[160];
 static uint32_t held_steps[AME_KEYS_MAX];
 static bool prev_left;
@@ -497,6 +541,7 @@ static void find_recount(int active_start) {
 /* After a text mutation, update geometry, find matches, and dirty state. */
 static void finish_change(void) {
     quit_armed = false;
+    drop_armed_path[0] = '\0';
     msg[0] = '\0';
     geom_rebuild(&logic_geom, buf, buf_len, logic_face);
     if (find_open)
@@ -980,18 +1025,76 @@ static void select_line_at(int idx) {
 }
 
 /* --- file I/O -------------------------------------------------------------- */
+/* Pick initial file path: first positional CLI arg (supports `--` end of
+ * options), else $AME_PAD_FILE, else "pad.txt". Returns false on -h/--help,
+ * bad options, extra args, or overlong path (prints a message to stderr). */
+static bool select_initial_file(int argc, const char *(*get_arg)(int),
+                                const char *env_file,
+                                char *out, size_t out_cap) {
+    const char *chosen = NULL;
+    bool end_opts = false;
+    for (int i = 1; i < argc; i++) {
+        const char *a = get_arg(i);
+        if (!a)
+            break;
+        if (!end_opts && strcmp(a, "--") == 0) {
+            end_opts = true;
+            continue;
+        }
+        if (!end_opts && (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0)) {
+            fprintf(stderr,
+                    "usage: text_pad [file]\n"
+                    "  file          text file to edit (overrides $AME_PAD_FILE and pad.txt)\n"
+                    "  Ctrl+S        save    Ctrl+Q / ESC  exit\n");
+            return false;
+        }
+        if (!end_opts && a[0] == '-' && a[1] != '\0') {
+            fprintf(stderr,
+                    "text_pad: unknown option '%s' (use -- for files starting with '-')\n",
+                    a);
+            return false;
+        }
+        if (chosen) {
+            fprintf(stderr,
+                    "text_pad: expected at most one file argument (got '%s' and '%s')\n",
+                    chosen, a);
+            return false;
+        }
+        chosen = a;
+    }
+    if (!chosen || !chosen[0])
+        chosen = (env_file && env_file[0]) ? env_file : "pad.txt";
+    if (snprintf(out, out_cap, "%s", chosen) >= (int)out_cap) {
+        fprintf(stderr, "text_pad: file path is too long\n");
+        return false;
+    }
+    return true;
+}
+
 /* Refuse unsupported files instead of opening a truncated or damaged copy
  * that Ctrl+S could overwrite. Stage the read before touching the document. */
-static bool load_file(void) {
+static bool load_file_from(const char *path, bool startup) {
     errno = 0;
-    FILE *f = ame_fs_fopen(file_name, "rb");
+    FILE *f = ame_fs_fopen(path, "rb");
     if (!f) {
         if (errno == ENOENT) {
+            if (path != file_name)
+                snprintf(file_name, sizeof file_name, "%s", path);
+            buf_len = 0;
+            buf[0] = '\0';
+            caret = anchor = 0;
+            scroll = 0;
+            scroll_x = 0.0f;
+            quit_armed = false;
+            drop_armed_path[0] = '\0';
             hist_reset();
             set_msg("new file");
             return true;
         }
-        fprintf(stderr, "text_pad: cannot open %s for reading\n", file_name);
+        if (startup)
+            fprintf(stderr, "text_pad: cannot open %s for reading\n", path);
+        else
+            set_msg("cannot open file");
         return false;
     }
     int n = 0, c, lines = 1, width = 0;
@@ -1011,20 +1114,31 @@ static bool load_file(void) {
     if (fclose(f) != 0)
         ok = false;
     if (!ok) {
-        fprintf(stderr,
-                "text_pad: cannot open %s: read error or file exceeds editor limits / contains NUL\n",
-                file_name);
+        if (startup)
+            fprintf(stderr,
+                    "text_pad: cannot open %s: read error or file exceeds editor limits / contains NUL\n",
+                    path);
+        else
+            set_msg("cannot open file (binary or exceeds limits)");
         return false;
     }
+    if (path != file_name)
+        snprintf(file_name, sizeof file_name, "%s", path);
     memcpy(buf, scratch_a, (size_t)n);
     buf[n] = '\0';
     buf_len = n;
     caret = anchor = 0;
     scroll = 0;
     scroll_x = 0.0f;
+    quit_armed = false;
+    drop_armed_path[0] = '\0';
     hist_reset();
     set_msg("opened");
     return true;
+}
+
+static bool load_file(void) {
+    return load_file_from(file_name, true);
 }
 
 static void save_file(void) {
@@ -1044,11 +1158,23 @@ static void save_file(void) {
     saved_epoch = hist[hist_pos].epoch;
     modified = false;
     quit_armed = false;
+    drop_armed_path[0] = '\0';
     last_kind = K_NONE; /* next edit starts a fresh undo step */
-    char path[480];
+    char path[640];
     const char *p = ame_fs_write_path(file_name, path, sizeof path);
     LOGD("text_pad: saved %s (%d bytes)", p ? p : file_name, buf_len);
     snprintf(msg, sizeof msg, "saved to %.148s", p ? p : file_name);
+    dirty = true;
+}
+
+static void request_exit(bool force) {
+    if (force || !modified || quit_armed) {
+        quit_requested = true;
+        ame_request_quit();
+        return;
+    }
+    quit_armed = true;
+    set_msg("unsaved changes: Ctrl+S save, Ctrl+Q / ESC again to exit");
     dirty = true;
 }
 
@@ -1066,6 +1192,7 @@ static void publish(void) {
     pub.scroll_x = scroll_x;
     pub.face = logic_face;
     pub.find_open = find_open;
+    pub.quit_armed = quit_armed;
     pub.find_match_count = find_match_count;
     pub.find_match_idx = find_match_idx;
     memcpy(pub.find_query, find_query, (size_t)find_len + 1);
@@ -1123,7 +1250,7 @@ static bool is_oneshot_key(int k, bool ctrl) {
         return true;
     if (!ctrl)
         return false;
-    return k == AME_KEY_S || k == AME_KEY_A || k == AME_KEY_C ||
+    return k == AME_KEY_S || k == AME_KEY_Q || k == AME_KEY_A || k == AME_KEY_C ||
            k == AME_KEY_X || k == AME_KEY_F || k == AME_KEY_D;
 }
 
@@ -1131,6 +1258,7 @@ static void find_key_action(int k, bool ctrl, bool shift) {
     if (ctrl) {
         switch (k) {
         case AME_KEY_S: save_file(); break;
+        case AME_KEY_Q: request_exit(shift); break;
         case AME_KEY_F: open_find(); break;
         case AME_KEY_V:
             if (clip_len > 0) {
@@ -1205,6 +1333,7 @@ static void key_action(int k, bool ctrl, bool shift) {
             move_to(buf_len, true);
             break;
         case AME_KEY_S: save_file(); break;
+        case AME_KEY_Q: request_exit(shift); break;
         case AME_KEY_C: copy_sel(); break;
         case AME_KEY_X: cut_sel(); break;
         case AME_KEY_V: paste(); break;
@@ -1277,6 +1406,16 @@ ame_loop_desc app_loop(void) {
 }
 
 int app_init(void) {
+    quit_requested = false;
+    quit_armed = false;
+    drop_armed_path[0] = '\0';
+    atomic_store_explicit(&g_drop_state, 0, memory_order_relaxed);
+
+    const char *env = getenv("AME_PAD_FILE");
+    if (!select_initial_file(ame_argc(), ame_argv, env,
+                             file_name, sizeof file_name))
+        return 1;
+
     if (!in_bind_key(AME_ACT_CANCEL, AME_KEY_ESCAPE)
         || !in_bind_button(AME_ACT_CONFIRM, AME_BTN_LEFT))
         return 1;
@@ -1317,12 +1456,6 @@ int app_init(void) {
         return 1;
     g_hires_ok = (text_init_hires() >= 0);
 
-    const char *env = getenv("AME_PAD_FILE");
-    if (snprintf(file_name, sizeof file_name, "%s", (env && *env) ? env : "pad.txt")
-        >= (int)sizeof file_name) {
-        fprintf(stderr, "text_pad: AME_PAD_FILE path is too long\n");
-        return 1;
-    }
     if (!load_file())
         return 1;
 
@@ -1332,9 +1465,55 @@ int app_init(void) {
     return 0;
 }
 
+int app_event(const ame_ev *ev) {
+    if (!ev)
+        return 0;
+    if (ev->kind == AME_EV_DROP_FILE && ev->path && ev->path[0]) {
+        int expected = 0;
+        if (atomic_compare_exchange_strong_explicit(
+                &g_drop_state, &expected, 1,
+                memory_order_acquire, memory_order_relaxed)) {
+            if (snprintf(g_drop_path, sizeof g_drop_path, "%s", ev->path)
+                < (int)sizeof g_drop_path) {
+                atomic_store_explicit(&g_drop_state, 2, memory_order_release);
+            } else {
+                atomic_store_explicit(&g_drop_state, 0, memory_order_release);
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static void handle_dropped_file(const char *path) {
+    if (modified && strcmp(drop_armed_path, path) != 0) {
+        snprintf(drop_armed_path, sizeof drop_armed_path, "%s", path);
+        set_msg("unsaved changes: Ctrl+S save, or drop file again to open");
+        dirty = true;
+        return;
+    }
+    if (load_file_from(path, false)) {
+        find_open = false;
+        find_match_count = 0;
+        find_match_idx = 0;
+        geom_rebuild(&logic_geom, buf, buf_len, logic_face);
+        clamp_scroll();
+        reveal_caret();
+    }
+    dirty = true;
+}
+
 int app_fixed(float dt) {
     (void)dt;
     step_count++;
+
+    /* Observe dropped file from main thread via atomic handoff. */
+    if (atomic_load_explicit(&g_drop_state, memory_order_acquire) == 2) {
+        char path[sizeof g_drop_path];
+        snprintf(path, sizeof path, "%s", g_drop_path);
+        atomic_store_explicit(&g_drop_state, 0, memory_order_release);
+        handle_dropped_file(path);
+    }
 
     /* Observe viewport resize on the logic thread (no race on `dirty`). */
     int vw = atomic_load(&g_view_w);
@@ -1354,16 +1533,12 @@ int app_fixed(float dt) {
         if (find_open) {
             close_find();
         } else {
-            if (!modified || quit_armed)
-                return 1;
-            quit_armed = true;
-            set_msg("unsaved changes: Ctrl+S to save, ESC again to quit");
-            dirty = true;
+            request_exit(false);
         }
     }
 
     /* keys: edge on press, then auto-repeat while held (except one-shot chords) */
-    for (int k = 1; k < AME_KEYS_MAX; k++) {
+    for (int k = 1; k < AME_KEYS_MAX && !quit_requested; k++) {
         if (!in_key_down_raw(k)) {
             held_steps[k] = 0;
             continue;
@@ -1378,18 +1553,34 @@ int app_fixed(float dt) {
             key_action(k, ctrl, shift);
     }
 
-    /* mouse: scrollbar click/drag, or document click/double/triple/drag */
+    if (quit_requested) {
+        if (dirty)
+            publish();
+        return 1;
+    }
+
+    /* mouse: status-bar Save/Exit buttons, scrollbar, or document click/drag */
     float mx = -1.0f, my = -1.0f;
     in_mouse_pos(&mx, &my);
     bool left = in_held(AME_ACT_CONFIRM);
     float bh = bar_height_for(logic_geom.line_h);
-    float bottom = (float)logic_view_h - (find_open ? 2.0f * bh : bh);
+    float status_y = (float)logic_view_h - bh;
+    float bottom = find_open ? status_y - bh : status_y;
     if (!left) {
         drag_doc = false;
         drag_scrollbar = false;
     }
     if (left && mx >= 0.0f) {
-        if (!prev_left && my < bottom && mx >= (float)logic_view_w - SCROLLBAR_W) {
+        if (!prev_left && my >= status_y) {
+            pad_btn_rect save_btn, exit_btn;
+            status_button_rects((float)logic_view_w, (float)logic_view_h,
+                                logic_geom.line_h, logic_face, quit_armed,
+                                &save_btn, &exit_btn, &logic_btn_lay);
+            if (rect_contains(&save_btn, mx, my))
+                save_file();
+            else if (rect_contains(&exit_btn, mx, my))
+                request_exit(false);
+        } else if (!prev_left && my < bottom && mx >= (float)logic_view_w - SCROLLBAR_W) {
             float ty, th;
             int vis = visible_lines();
             if (scrollbar_metrics(bottom, logic_geom.line_count, vis, scroll, &ty, &th)) {
@@ -1498,7 +1689,7 @@ int app_fixed(float dt) {
 
     if (dirty)
         publish();
-    return 0;
+    return quit_requested ? 1 : 0;
 }
 
 void app_resize(int w, int h) {
@@ -1517,6 +1708,7 @@ static pad_snap_t cur;
 static pad_geom draw_geom;
 static uint32_t draw_rev = 0xFFFFFFFFu;
 static ame_text_layout status_lay;
+static ame_text_layout btn_lay;
 static ame_text_layout find_lay;
 static ame_text_layout find_cnt_lay;
 static ame_text_layout num_lay;
@@ -1813,14 +2005,57 @@ int app_render(void) {
         .tint = { 0.25f, 0.27f, 0.33f, 1.0f },
         .layer = 5 });
     text_layout_plain(cur.status, 0.0f, AME_TEXT_ALIGN_L, 1.0f, face, &status_lay);
+    float status_ty = floorf(status_y + 0.5f * (bh - lh));
     ame_text_draw(&(ame_text_draw_arg){
         .layout = &status_lay,
         .x = 0.5f * PAD,
-        .y = floorf(status_y + 0.5f * (bh - lh)),
+        .y = status_ty,
         .tint = { 0.85f, 0.87f, 0.90f, 1.0f },
         .layer = 11,
         .face = face,
     });
+
+    /* right-aligned clickable Save and Exit buttons on the status bar */
+    pad_btn_rect save_btn, exit_btn;
+    status_button_rects(vw, vh, lh, face, cur.quit_armed,
+                        &save_btn, &exit_btn, &btn_lay);
+    float mask_x = save_btn.x - 10.0f;
+    if (mask_x < 0.0f)
+        mask_x = 0.0f;
+    rp_push_sprite_screen(&(ame_rp_sprite){
+        .tex = rp_white_texture(),
+        .x = mask_x, .y = status_y + 1.0f,
+        .w = vw - mask_x, .h = bh - 1.0f,
+        .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+        .tint = { 0.16f, 0.17f, 0.22f, 1.0f },
+        .layer = 12 });
+
+    pad_btn_rect btns[2] = { save_btn, exit_btn };
+    for (int bi = 0; bi < 2; bi++) {
+        bool is_exit = (bi == 1);
+        float fill[4] = { 0.22f, 0.24f, 0.31f, 1.0f };
+        float txt_col[4] = { 0.88f, 0.90f, 0.94f, 1.0f };
+        if (is_exit && cur.quit_armed) {
+            fill[0] = 0.62f; fill[1] = 0.23f; fill[2] = 0.22f;
+            txt_col[0] = 0.98f; txt_col[1] = 0.96f; txt_col[2] = 0.96f;
+        }
+        rp_push_sprite_screen(&(ame_rp_sprite){
+            .tex = rp_white_texture(),
+            .x = btns[bi].x, .y = btns[bi].y,
+            .w = btns[bi].w, .h = btns[bi].h,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { fill[0], fill[1], fill[2], fill[3] },
+            .layer = 13 });
+        text_layout_plain(btns[bi].label, 0.0f, AME_TEXT_ALIGN_L, 1.0f, face, &btn_lay);
+        ame_text_draw(&(ame_text_draw_arg){
+            .layout = &btn_lay,
+            .x = floorf(btns[bi].x + 0.5f * (btns[bi].w - btn_lay.w)),
+            .y = status_ty,
+            .tint = { txt_col[0], txt_col[1], txt_col[2], txt_col[3] },
+            .layer = 14,
+            .face = face,
+        });
+    }
 
     rp_end_frame();
     return 0;

@@ -20,8 +20,16 @@ static int failures;
         }                                                                    \
     } while (0)
 
-/* the platform bootstrap provides the clock; the test has no window */
+/* the platform bootstrap provides these services; the test has no window */
+static int test_argc;
+static const char *const *test_argv;
+static int test_quit_requests;
+void ame_request_quit(void) { test_quit_requests++; }
 double ame_time_seconds(void) { return 0.0; }
+int ame_argc(void) { return test_argc; }
+const char *ame_argv(int index) {
+    return (index >= 0 && index < test_argc && test_argv) ? test_argv[index] : NULL;
+}
 
 static int undo_available(void) { return hist_pos; }
 static int redo_available(void) { return hist_len - 1 - hist_pos; }
@@ -42,6 +50,12 @@ static void set_text(const char *s) {
     drag_doc = false;
     drag_scroll_step = 0;
     drag_scrollbar = false;
+    quit_armed = false;
+    quit_requested = false;
+    prev_left = false;
+    memset(held_steps, 0, sizeof held_steps);
+    drop_armed_path[0] = '\0';
+    atomic_store_explicit(&g_drop_state, 0, memory_order_relaxed);
     msg[0] = '\0';
     hist_reset();
     geom_rebuild(&logic_geom, buf, buf_len, logic_face);
@@ -582,6 +596,161 @@ int main(void) {
     CHECK(find_jump(-1, sel_lo() - 1));
     CHECK(find_match_count == 2 && find_match_idx == 1 && sel_lo() == 0);
     close_find();
+
+    /* CLI argument file selection (overrides AME_PAD_FILE and default) */
+    {
+        char out[64];
+        const char *av1[] = { "text_pad", "notes.txt" };
+        test_argc = 2; test_argv = av1;
+        CHECK(select_initial_file(ame_argc(), ame_argv, "env.txt", out, sizeof out));
+        CHECK(strcmp(out, "notes.txt") == 0);
+
+        const char *av_dash[] = { "text_pad", "--", "-weird.txt" };
+        test_argc = 3; test_argv = av_dash;
+        CHECK(select_initial_file(ame_argc(), ame_argv, "env.txt", out, sizeof out));
+        CHECK(strcmp(out, "-weird.txt") == 0);
+
+        const char *av_none[] = { "text_pad" };
+        test_argc = 1; test_argv = av_none;
+        CHECK(select_initial_file(ame_argc(), ame_argv, "env.txt", out, sizeof out));
+        CHECK(strcmp(out, "env.txt") == 0);
+        CHECK(select_initial_file(ame_argc(), ame_argv, NULL, out, sizeof out));
+        CHECK(strcmp(out, "pad.txt") == 0);
+
+        const char *av_help[] = { "text_pad", "--help" };
+        test_argc = 2; test_argv = av_help;
+        CHECK(!select_initial_file(ame_argc(), ame_argv, NULL, out, sizeof out));
+
+        const char *av_bad[] = { "text_pad", "--bogus" };
+        test_argc = 2; test_argv = av_bad;
+        CHECK(!select_initial_file(ame_argc(), ame_argv, NULL, out, sizeof out));
+
+        const char *av_two[] = { "text_pad", "a.txt", "b.txt" };
+        test_argc = 3; test_argv = av_two;
+        CHECK(!select_initial_file(ame_argc(), ame_argv, NULL, out, sizeof out));
+        test_argc = 0; test_argv = NULL;
+    }
+
+    /* Ctrl+Q exit (clean, unsaved confirmation, one-shot hold, find-open, force) */
+    input_setup();
+    set_text("clean");
+    test_quit_requests = 0;
+    in_on_key(AME_KEY_LCTRL, true);
+    in_on_key(AME_KEY_Q, true);
+    CHECK(tick() == 1);
+    CHECK(test_quit_requests == 1);
+    in_on_key(AME_KEY_Q, false);
+    in_on_key(AME_KEY_LCTRL, false);
+    tick();
+
+    /* Ctrl+Q with unsaved changes arms on first press, does not auto-repeat */
+    input_setup();
+    set_text("dirty");
+    type_str("!");
+    CHECK(modified);
+    test_quit_requests = 0;
+    in_on_key(AME_KEY_LCTRL, true);
+    in_on_key(AME_KEY_Q, true);
+    CHECK(tick() == 0);
+    CHECK(quit_armed && !quit_requested && test_quit_requests == 0);
+    for (int i = 0; i < REPEAT_DELAY + REPEAT_RATE * 3; i++)
+        CHECK(tick() == 0);
+    in_on_key(AME_KEY_Q, false);
+    tick();
+    /* second Ctrl+Q confirms exit */
+    in_on_key(AME_KEY_Q, true);
+    CHECK(tick() == 1);
+    CHECK(test_quit_requests == 1);
+    in_on_key(AME_KEY_Q, false);
+    in_on_key(AME_KEY_LCTRL, false);
+    tick();
+
+    /* Ctrl+Q exits even while the Find bar is open; Ctrl+Shift+Q forces exit */
+    input_setup();
+    set_text("abc");
+    type_str("d");
+    open_find();
+    test_quit_requests = 0;
+    in_on_key(AME_KEY_LCTRL, true);
+    in_on_key(AME_KEY_LSHIFT, true);
+    in_on_key(AME_KEY_Q, true);
+    CHECK(tick() == 1);
+    CHECK(test_quit_requests == 1);
+    in_on_key(AME_KEY_Q, false);
+    in_on_key(AME_KEY_LSHIFT, false);
+    in_on_key(AME_KEY_LCTRL, false);
+    tick();
+
+    /* clickable status-bar Save and Exit buttons */
+    {
+        char tmp_btn_path[128];
+        snprintf(tmp_btn_path, sizeof tmp_btn_path, "text_pad_btn_test.txt");
+        input_setup();
+        set_text("hello");
+        snprintf(file_name, sizeof file_name, "%s", tmp_btn_path);
+        type_str(" world");
+        CHECK(modified);
+
+        pad_btn_rect save_btn, exit_btn;
+        status_button_rects((float)VIEW_W, (float)VIEW_H,
+                            logic_geom.line_h, logic_face, quit_armed,
+                            &save_btn, &exit_btn, &logic_btn_lay);
+        /* click Exit once while modified -> arms quit_armed without exiting */
+        test_quit_requests = 0;
+        pointer(exit_btn.x + 0.5f * exit_btn.w, exit_btn.y + 0.5f * exit_btn.h, true);
+        pointer(exit_btn.x + 0.5f * exit_btn.w, exit_btn.y + 0.5f * exit_btn.h, false);
+        CHECK(quit_armed && !quit_requested && test_quit_requests == 0);
+
+        /* click Save -> saves file and clears modified + quit_armed */
+        status_button_rects((float)VIEW_W, (float)VIEW_H,
+                            logic_geom.line_h, logic_face, quit_armed,
+                            &save_btn, &exit_btn, &logic_btn_lay);
+        pointer(save_btn.x + 0.5f * save_btn.w, save_btn.y + 0.5f * save_btn.h, true);
+        pointer(save_btn.x + 0.5f * save_btn.w, save_btn.y + 0.5f * save_btn.h, false);
+        CHECK(!modified && !quit_armed);
+
+        /* click Exit now that buffer is saved -> exits immediately */
+        status_button_rects((float)VIEW_W, (float)VIEW_H,
+                            logic_geom.line_h, logic_face, quit_armed,
+                            &save_btn, &exit_btn, &logic_btn_lay);
+        in_on_mouse_move(exit_btn.x + 0.5f * exit_btn.w,
+                         exit_btn.y + 0.5f * exit_btn.h);
+        in_on_mouse_button(AME_BTN_LEFT, true);
+        CHECK(tick() == 1);
+        CHECK(test_quit_requests == 1);
+        in_on_mouse_button(AME_BTN_LEFT, false);
+        tick();
+        remove(tmp_btn_path);
+    }
+
+    /* drag-and-drop file via AME_EV_DROP_FILE */
+    {
+        const char *drop_a = "text_pad_drop_a.txt";
+        FILE *f = ame_fs_fopen(drop_a, "wb");
+        CHECK(f != NULL);
+        if (f) {
+            fputs("dropped content", f);
+            fclose(f);
+        }
+        input_setup();
+        set_text("original");
+        ame_ev ev = { .kind = AME_EV_DROP_FILE, .path = drop_a };
+        CHECK(app_event(&ev) == 1);
+        CHECK(tick() == 0);
+        CHECK(text_is("dropped content"));
+        CHECK(strcmp(file_name, drop_a) == 0);
+
+        /* dropping over modified doc warns first, opens on second drop */
+        type_str("!");
+        CHECK(modified);
+        CHECK(app_event(&ev) == 1);
+        CHECK(tick() == 0);
+        CHECK(text_is("!dropped content")); /* untouched on first drop */
+        CHECK(app_event(&ev) == 1);
+        CHECK(tick() == 0);
+        CHECK(text_is("dropped content")); /* opened on second drop */
+        remove(drop_a);
+    }
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
