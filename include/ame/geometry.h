@@ -40,8 +40,9 @@ extern "C" {
  *
  * EVERYTHING IS ALLOCATED AT INIT, because a static world is level data:
  * ame_geo_add_*() returns -1 when full (visible, never a silent drop) and
- * ame_geo_overlap_world() returns the count it wrote, so an app can size its
- * own output buffer and never needs AME_GEO_MAX_HITS as a compile-time fact. */
+ * ame_geo_overlap_world() takes the size of YOUR buffer and reports the total
+ * it found, so an app can size its own output and never needs
+ * AME_GEO_MAX_HITS as a compile-time fact. */
 #define AME_GEO_MAX_STATIC 1024   /* the DEFAULT world size */
 
 /* the hard ceiling: 1M shapes is 40 MB of shape data plus 512 MB of cells -
@@ -56,6 +57,9 @@ int ame_geo_capacity(void);
 /* release any heap the world holds (the world is engine state, not yours) */
 void ame_geo_shutdown(void);
 
+/* the DEFAULT hit buffer size, used for the inline buffers below and by the
+ * engine's own callers (audio occlusion). Not a limit on anything: the
+ * functions take the buffer size, so an app with a larger buffer gets more. */
 #define AME_GEO_MAX_HITS    64
 
 /* user flags per static shape (events.txt composes EV_HAZARD from these) */
@@ -159,9 +163,21 @@ bool ame_geo_raycast(ame_ray r, ame_hit *out);
  * NEVER tested as their bounding box */
 bool  ame_geo_ray_shape(int shape, ame_ray r, ame_hit *out);
 
-/* collect up to AME_GEO_MAX_HITS static shapes overlapping `box`
- * (ascending index order — deterministic). returns count. */
-int   ame_geo_overlap_world(ame_aabb box, int out_indices[AME_GEO_MAX_HITS]);
+/* collect the static shapes overlapping `box` into YOUR buffer
+ * (ascending index order — deterministic). `max` is how many entries
+ * out_indices can hold; max <= 0 with a buffer returns 0.
+ *
+ * RETURNS THE TOTAL NUMBER FOUND, which is the contract that makes this
+ * sizeable from the caller side: if the return EXCEEDS `max`, the query
+ * overflowed your buffer and the first `max` entries were kept. Silently
+ * dropping the rest would be the old AME_GEO_MAX_HITS behaviour, and an
+ * occlusion or hazard pass that quietly sees 64 of 200 overlapping shapes
+ * is wrong in a way nothing reports - so check the return.
+ *
+ * The engine asks for a single count. When it does not fit in the inline
+ * buffer the query RESTARTS with an exact heap buffer sized from that count
+ * (bounded by the world size), so the count it acts on is always complete. */
+int   ame_geo_overlap_world(ame_aabb box, int *out_indices, int max);
 
 /* mesh -> primitive proxies (spec: "approximation of an arbitrary mesh
  * by PRIMITIVES"): bounds the point cloud, splits it into a

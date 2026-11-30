@@ -31,6 +31,24 @@ STATIC WORLD CAPACITY: THE APP'S (caps ruling)
   and cannot see either bug.
 
   ame_geo_add_*() returns -1 when the world is full - visible, never a silent
-  drop - at every size, and ame_geo_overlap_world() returns the count it wrote,
-  so an app can size its own output buffer instead of trusting
-  AME_GEO_MAX_HITS.
+  drop - at every size.
+
+HIT BUFFERS: THE RETURN IS THE TOTAL, NOT WHAT FIT
+  ame_geo_overlap_world(box, out, max) takes the size of YOUR buffer and
+  returns the TOTAL number of overlapping shapes. If the return exceeds `max`,
+  the first `max` were kept and nothing was lost from the count. AME_GEO_MAX_HITS
+  (64) is now only a DEFAULT buffer size, not a query limit.
+
+  Why the return value is the contract, not the stored count: the old signature
+  was int out[AME_GEO_MAX_HITS] and it STOPPED at 64, so a truncated answer was
+  indistinguishable from a world with 64 overlaps. Everything downstream
+  silently under-sees - 100 thin walls behind a sound source were charged for
+  64 (measured: 64 dB of loss where the geometry says 100), and a hazard pass
+  is wrong for most of the overlap set.
+
+  The engine's own caller (audio occlusion) asks for one count and, if it did
+  not fit inline, ASKS AGAIN with an exact heap buffer. The second call cannot
+  overflow: it is sized from a count taken over the SAME immutable static
+  world, which is level data and never mutated during play. If that malloc
+  fails the pass keeps the truncated set and LOGS a warning - a missing
+  occluder makes a wall permeable, which is a wrong answer, not a slow one.

@@ -206,7 +206,7 @@ static void bench_geometry(void) {
     BENCH("overlap_world_512", 2000, {
         int out[AME_GEO_MAX_HITS];
         ame_aabb q = { .c = { 0, 0, 0 }, .h = { 5, 5, 5 } };
-        g_sink += ame_geo_overlap_world(q, out);
+        g_sink += ame_geo_overlap_world(q, out, AME_GEO_MAX_HITS);
     });
     BENCH("raycast_512", 2000, {
         ame_hit h;

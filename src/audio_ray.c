@@ -4,6 +4,7 @@
 #include "ame/audio_ray.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "ame/ame.h"
@@ -113,8 +114,36 @@ bool ame_audio_ray_compute(const ame_audio_ray_cfg *cfg, float *out_l,
             seg_box.h[0] = 0.5f * (hi[0] - lo[0]);
             seg_box.h[1] = 0.5f * (hi[1] - lo[1]);
         }
-        int cand[AME_GEO_MAX_HITS];
-        int n = ame_geo_overlap_world(seg_box, cand);
+        /* The broadphase takes the buffer SIZE and returns the TOTAL, so an
+         * occlusion pass can no longer silently miss occluders past
+         * AME_GEO_MAX_HITS - which would under-charge transmission loss and
+         * quietly make a wall permeable. Ask for one count; if the fit-inline
+         * guess was too small, ask again with an exact heap buffer. The
+         * second call cannot overflow: it is sized from a count taken over the
+         * SAME immutable static world (the world is level data, never mutated
+         * during play), so it is an exact size, not a guess. Bounded by the
+         * world size either way. */
+        int inline_cand[AME_GEO_MAX_HITS];
+        int *cand = inline_cand;
+        int n = ame_geo_overlap_world(seg_box, cand, AME_GEO_MAX_HITS);
+        if (n > AME_GEO_MAX_HITS) {
+            int *heap = malloc(sizeof *heap * (size_t)n);
+            if (heap) {
+                int n2 = ame_geo_overlap_world(seg_box, heap, n);
+                cand = heap;
+                n = n2 < n ? n2 : n;
+            }
+            else {
+                /* Out of memory while widening the set: keep the truncated
+                 * one, but SAY SO. A missing occluder makes a wall permeable,
+                 * which is a wrong answer, not a slow one. */
+                ame_log(AME_LOG_WARN,
+                        "audio_ray: %d occluders overlap the segment but only "
+                        "%d fit and no memory to widen - transmission loss is "
+                        "under-charged for this source", n, AME_GEO_MAX_HITS);
+                n = AME_GEO_MAX_HITS;
+            }
+        }
         ame_hit h;
         for (int ci = 0; ci < n; ci++) {
             int shape = cand[ci];
@@ -132,6 +161,8 @@ bool ame_audio_ray_compute(const ame_audio_ray_cfg *cfg, float *out_l,
             one_minus_mono *=
                 1.0f - ame_auray_clampf(mono, 0.0f, 1.0f);
         }
+        if (cand != inline_cand)
+            free(cand);
     }
     gain *= db_to_linear(-extra_db);
 

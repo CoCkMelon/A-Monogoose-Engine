@@ -303,5 +303,53 @@ int main(void) {
     }
 
     UT_OK();
+    UT_CASE("more occluders than the inline buffer still all count");
+    {
+        /* The occlusion pass used to read a fixed AME_GEO_MAX_HITS-entry
+         * buffer filled by a broadphase that STOPPED at 64, so a source
+         * behind 100 thin walls was charged for 64 of them - silently more
+         * audible than the geometry says. The buffer is now the caller's size
+         * and the count is the total; audio_ray widens on the heap. */
+        ame_audio_ray_reset();
+        UT_ASSERT(ame_geo_init(1024));
+        const int NWALL = 100; /* > AME_GEO_MAX_HITS */
+        for (int i = 0; i < NWALL; i++) {
+            float x = 0.25f + 0.05f * (float)i;
+            UT_ASSERT(ame_geo_add_aabb(
+                          ((ame_aabb){ .c = { x, 0 }, .h = { 0.02f, 3 } }), 0)
+                      == i);
+        }
+        ame_geo_rebuild_broadphase();
+
+        ame_audio_ray_cfg c;
+        memset(&c, 0, sizeof c);
+        c.listener[0] = 0; c.listener[1] = 0;
+        c.source[0] = 8;   c.source[1] = 0;
+        c.min_distance = 1.0f;
+        c.max_distance = 1e9f;
+        c.occlusion_db = 1.0f;      /* per wall, no material table */
+        c.air_absorption_db_per_meter = 0.0f;
+
+        float l = 0, r = 0;
+        UT_ASSERT(ame_audio_ray_compute(&c, &l, &r));
+
+        /* no-wall reference: same source, empty world */
+        ame_geo_reset();
+        ame_geo_rebuild_broadphase();
+        float l0 = 0, r0 = 0;
+        UT_ASSERT(ame_audio_ray_compute(&c, &l0, &r0));
+
+        float loss = db(l0 + r0) - db(l + r);
+        printf("    %d walls -> loss=%.1f dB (want %d)\n",
+               NWALL, loss, NWALL);
+        /* ALL 100 walls must be charged, not the first 64. A regression shows
+         * up as ~64 dB here, which is 36 dB of "the wall is thinner than it
+         * is" - the exact failure the fixed buffer caused. */
+        UT_ASSERTF(fabsf(loss - (float)NWALL) <= 1.0f,
+                   "occluders past the inline buffer were dropped "
+                   "(loss %.1f dB, want %d)", loss, NWALL);
+        ame_geo_shutdown();
+    }
+
     return ut_done("test_audio_ray");
 }
