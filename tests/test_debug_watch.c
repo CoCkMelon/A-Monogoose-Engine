@@ -64,5 +64,48 @@ int main(void)
         UT_OK();
     }
 
+    UT_CASE("names that differ only past the limit cannot collide");
+    {
+        /* Two DIFFERENT watches whose names share their first
+         * AME_DEBUG_NAME_MAX-1 characters used to register as ONE entry
+         * (strncmp over the full width + a clipped stored name), so the
+         * overlay silently drew a single row under one name while the app
+         * believed it had registered two values. */
+        static float a = 1.0f, b = 2.0f;
+        char n1[64], n2[64];
+        ame_debug_watch_clear();
+        memset(n1, 'p', sizeof n1);
+        memcpy(n2, n1, sizeof n1);
+        n1[AME_DEBUG_NAME_MAX - 1] = 'A';
+        n2[AME_DEBUG_NAME_MAX - 1] = 'B';
+        n1[AME_DEBUG_NAME_MAX] = '\0';
+        n2[AME_DEBUG_NAME_MAX] = '\0';
+
+        /* a name that cannot be stored whole is REFUSED, not clipped */
+        UT_ASSERTF(ame_debug_watch(n1, &a) < 0,
+                   "an unstorable name must be refused, not clipped");
+        UT_ASSERTF(ame_debug_watch(n2, &b) < 0,
+                   "an unstorable name must be refused, not clipped");
+        UT_ASSERTF(ame_debug_watch_count() == 0,
+                   "a refused watch must not occupy a slot, count=%d",
+                   ame_debug_watch_count());
+
+        /* EXACTLY at the limit still works, and stays distinct */
+        char ok1[AME_DEBUG_NAME_MAX], ok2[AME_DEBUG_NAME_MAX];
+        memset(ok1, 'q', sizeof ok1);
+        memset(ok2, 'q', sizeof ok2);
+        ok1[AME_DEBUG_NAME_MAX - 1] = '\0';
+        ok2[AME_DEBUG_NAME_MAX - 1] = '\0';
+        ok2[AME_DEBUG_NAME_MAX - 2] = 'Z'; /* differs inside the limit */
+        int s1 = ame_debug_watch(ok1, &a);
+        int s2 = ame_debug_watch(ok2, &b);
+        UT_ASSERT(s1 >= 0 && s2 >= 0);
+        UT_ASSERTF(s1 != s2, "two distinct names must be two slots");
+        UT_ASSERT(ame_debug_watch_count() == 2);
+        UT_ASSERT(strcmp(ame_debug_watch_name(s1), ok1) == 0);
+        UT_ASSERT(strcmp(ame_debug_watch_name(s2), ok2) == 0);
+        UT_OK();
+    }
+
     return ut_done("test_debug_watch");
 }
