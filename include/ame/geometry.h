@@ -21,7 +21,41 @@
 extern "C" {
 #endif
 
-#define AME_GEO_MAX_STATIC 1024
+/* THE STATIC WORLD SIZE IS THE APP'S (caps ruling).
+ *
+ * AME_GEO_MAX_STATIC is the DEFAULT. The world costs 40 KB per 1024 shapes and
+ * is written ONCE, at level load (setup data), so unlike the text/particle
+ * pools the cost is not per frame - but the grid that indexes it is
+ * AME_GEO_GRID_CELLS^DIM cells x (shapes/64) bitsets, and at the default that
+ * is 4096 x 16 x 8 = 512 KB in 2D. A level that wants 8000 colliders cannot
+ * have them, and the old answer was "recompile the engine".
+ *
+ *   ame_geo_init(n)   size the world for n static shapes; 0 = the default 1024
+ *
+ * The CELL COUNT IS FIXED at AME_GEO_GRID_CELLS per axis whatever n is. That is
+ * deliberate: the grid only picks a cell from the extent, so a fixed cell count
+ * prunes the same way at any n - more shapes means more per cell, not a finer
+ * grid. Keeping it fixed is also what makes the bitset width the only thing
+ * that follows n, which keeps the rebuild simple and the pruning identical.
+ *
+ * EVERYTHING IS ALLOCATED AT INIT, because a static world is level data:
+ * ame_geo_add_*() returns -1 when full (visible, never a silent drop) and
+ * ame_geo_overlap_world() returns the count it wrote, so an app can size its
+ * own output buffer and never needs AME_GEO_MAX_HITS as a compile-time fact. */
+#define AME_GEO_MAX_STATIC 1024   /* the DEFAULT world size */
+
+/* the hard ceiling: 1M shapes is 40 MB of shape data plus 512 MB of cells -
+ * refused rather than attempted */
+#define AME_GEO_MAX_STATIC_CAP 1048576
+
+/* size the static world (0 = the default). Clears it. False on failure, with
+ * the previous world EXACTLY as it was. */
+bool ame_geo_init(int max_static);
+/* the world size in force */
+int ame_geo_capacity(void);
+/* release any heap the world holds (the world is engine state, not yours) */
+void ame_geo_shutdown(void);
+
 #define AME_GEO_MAX_HITS    64
 
 /* user flags per static shape (events.txt composes EV_HAZARD from these) */

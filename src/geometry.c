@@ -4,6 +4,7 @@
 #include <ame/math.h>
 
 #include <float.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* broadphase grid: 64x64 bitset table in 2D, 16x16x16 in 3D (fixed budget) */
@@ -14,7 +15,8 @@
 #  define AME_GEO_GRID_CELLS 16
 #  define AME_GEO_HEAD_N     (16 * 16 * 16)
 #endif
-#define AME_GEO_WORDS ((AME_GEO_MAX_STATIC + 63) / 64)
+/* Word count for a given world size (not a compile-time constant any more). */
+#define GEO_WORDS(n) (((n) + 63) / 64)
 
 static inline int geo_ctz64(uint64_t x) {
 #if defined(__GNUC__) || defined(__clang__)
@@ -460,6 +462,10 @@ typedef struct {
 
 
 static struct {
+    /* Inline default + an optional world attached by ame_geo_init(): shapes and
+     * the per-cell bitset both follow the app's size, and NOTHING else in this
+     * file may grow the grid - the cell count stays AME_GEO_GRID_CELLS^DIM so
+     * pruning is identical at every size. */
     ame_gshape shapes[AME_GEO_MAX_STATIC];
     int count;
     float world_min[AME_DIM];
@@ -468,21 +474,109 @@ static struct {
     int  dim_n[3];
     /* Per-cell candidate bitset: each shape can belong to every cell its
      * AABB touches without overwriting another cell's list (issue #32). */
-    uint64_t cell_bits[AME_GEO_HEAD_N][AME_GEO_WORDS];
+    uint64_t cell_bits[AME_GEO_HEAD_N][GEO_WORDS(AME_GEO_MAX_STATIC)];
+    /* grown world: one block holding `cap` shapes then the cell bitset */
+    ame_gshape *heap_shapes;
+    uint64_t   *heap_bits;
+    int         cap;      /* world size in force; 0 == the inline default */
+    uint32_t    tag;      /* W_TAG when the heap fields are live */
 } W;
+
+/* Written by ame_geo_init and nowhere else. */
+#define W_TAG 0x47454f51u   /* "GEOQ" */
+
+/* THE ONE PLACE THAT KNOWS WHICH WORLD IS LIVE. Every accessor below goes
+ * through these three, so "inline or heap" cannot be answered differently in
+ * two places - the failure mode that made the particle accessor return heap[0]
+ * for every field. */
+static ame_gshape *geo_shapes(void) {
+    return W.tag == W_TAG && W.heap_shapes ? W.heap_shapes : W.shapes;
+}
+static uint64_t *geo_bits(void) {
+    return W.tag == W_TAG && W.heap_bits ? W.heap_bits : &W.cell_bits[0][0];
+}
+static int geo_cap(void) {
+    return W.tag == W_TAG && W.cap > 0 ? W.cap : AME_GEO_MAX_STATIC;
+}
+/* bytes of the bitset for a given size: cells x words x 8 */
+static size_t geo_bits_bytes(int n) {
+    return (size_t)AME_GEO_HEAD_N * (size_t)GEO_WORDS(n) * sizeof(uint64_t);
+}
+
+int ame_geo_capacity(void) { return geo_cap(); }
+
+void ame_geo_shutdown(void) {
+    if (W.tag == W_TAG) {
+        free(W.heap_shapes);
+        free(W.heap_bits);
+    }
+    W.heap_shapes = NULL;
+    W.heap_bits = NULL;
+    W.cap = 0;
+    W.tag = 0;
+    W.count = 0;
+}
+
+bool ame_geo_init(int max_static) {
+    if (max_static < 0) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "ame_geo_init: %d shapes is negative", max_static);
+        return false;
+    }
+    int want = max_static == 0 ? AME_GEO_MAX_STATIC : max_static;
+    if (want > AME_GEO_MAX_STATIC_CAP) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "ame_geo_init: %d static shapes needs %zu B of shapes "
+                       "and %zu B of cells, past the %d limit", want,
+                       (size_t)want * sizeof(ame_gshape),
+                       geo_bits_bytes(want), AME_GEO_MAX_STATIC_CAP);
+        return false;
+    }
+    ame_gshape *sh = NULL;
+    uint64_t *bits = NULL;
+    if (want > AME_GEO_MAX_STATIC) {
+        sh = calloc((size_t)want, sizeof *sh);
+        /* calloc: the bitset must start ZEROED, and the rebuild memsets it on
+         * every call anyway - but a zeroed first read is the difference between
+         * "no candidates" and "garbage candidates" if anything queries before
+         * a rebuild */
+        bits = calloc(1, geo_bits_bytes(want));
+        if (!sh || !bits) {
+            /* leave the previous world EXACTLY as it was */
+            free(sh);
+            free(bits);
+            ame_set_errorf(AME_ERR_OUT_OF_MEMORY,
+                           "ame_geo_init: no memory for %d static shapes "
+                           "(%zu B shapes + %zu B cells)", want,
+                           (size_t)want * sizeof(ame_gshape),
+                           geo_bits_bytes(want));
+            return false;
+        }
+    }
+    if (W.tag == W_TAG) {
+        free(W.heap_shapes);
+        free(W.heap_bits);
+    }
+    W.heap_shapes = sh;
+    W.heap_bits = bits;
+    W.cap = sh ? want : 0;
+    W.tag = sh ? W_TAG : 0;
+    ame_geo_reset();          /* clears count, bounds and the live bitset */
+    return true;
+}
 
 void ame_geo_reset(void) {
     W.count = 0;
     for (int i = 0; i < AME_DIM; i++) { W.world_min[i] = 0; W.world_max[i] = 0; }
     W.cell = 1.0f;
     W.dim_n[0] = W.dim_n[1] = W.dim_n[2] = 0;
-    memset(W.cell_bits, 0, sizeof W.cell_bits);
+    memset(geo_bits(), 0, geo_bits_bytes(geo_cap()));
 }
 
 int ame_geo_add_aabb(ame_aabb box, uint32_t flags) {
-    if (W.count >= AME_GEO_MAX_STATIC)
+    if (W.count >= geo_cap())
         return -1;
-    ame_gshape *s = &W.shapes[W.count];
+    ame_gshape *s = &geo_shapes()[W.count];
     s->box = box;
     s->is_sphere = false;
     s->flags = flags;
@@ -490,9 +584,9 @@ int ame_geo_add_aabb(ame_aabb box, uint32_t flags) {
 }
 
 int ame_geo_add_sphere(ame_sphere sph, uint32_t flags) {
-    if (W.count >= AME_GEO_MAX_STATIC)
+    if (W.count >= geo_cap())
         return -1;
-    ame_gshape *s = &W.shapes[W.count];
+    ame_gshape *s = &geo_shapes()[W.count];
     s->sph = sph;
     s->is_sphere = true;
     s->flags = flags;
@@ -513,7 +607,7 @@ static void shape_aabb(const ame_gshape *s, ame_aabb *b) {
 ame_aabb ame_geo_static_aabb(int i) {
     ame_aabb b = {0};
     if (i >= 0 && i < W.count)
-        shape_aabb(&W.shapes[i], &b);
+        shape_aabb(&geo_shapes()[i], &b);
     return b;
 }
 
@@ -522,7 +616,7 @@ int ame_geo_static_count(void) { return W.count; }
 bool ame_geo_ray_shape(int shape, ame_ray r, ame_hit *out) {
     if (!out || shape < 0 || shape >= W.count)
         return false;
-    ame_gshape *s = &W.shapes[shape];
+    ame_gshape *s = &geo_shapes()[shape];
     bool hit = s->is_sphere ? ame_geo_ray_sphere(r, s->sph, out)
                             : ame_geo_ray_aabb(r, s->box, out);
     if (hit) {
@@ -598,7 +692,7 @@ int ame_geo_add_mesh_proxies(const float *verts, int vert_count,
         }
     }
     int added = 0;
-    for (int cell = 0; cell < total && W.count < AME_GEO_MAX_STATIC; cell++) {
+    for (int cell = 0; cell < total && W.count < geo_cap(); cell++) {
         if (!cell_used[cell])
             continue;
         ame_aabb b;
@@ -619,7 +713,7 @@ void ame_geo_rebuild_broadphase(void) {
         W.world_max[i] = -1e30f;
     }
     for (int i = 0; i < W.count; i++) {
-        shape_aabb(&W.shapes[i], &b);
+        shape_aabb(&geo_shapes()[i], &b);
         for (int k = 0; k < AME_DIM; k++) {
             if (b.c[k] - b.h[k] < W.world_min[k]) W.world_min[k] = b.c[k] - b.h[k];
             if (b.c[k] + b.h[k] > W.world_max[k]) W.world_max[k] = b.c[k] + b.h[k];
@@ -628,7 +722,7 @@ void ame_geo_rebuild_broadphase(void) {
     if (W.count == 0) {
         W.cell = 1.0f;
         W.dim_n[0] = W.dim_n[1] = W.dim_n[2] = 0;
-        memset(W.cell_bits, 0, sizeof W.cell_bits);
+        memset(geo_bits(), 0, geo_bits_bytes(geo_cap()));
         return;
     }
     float extent = 0.0f;
@@ -643,13 +737,13 @@ void ame_geo_rebuild_broadphase(void) {
     W.dim_n[1] = AME_GEO_GRID_CELLS;
     W.dim_n[2] = 1;
 #endif
-    memset(W.cell_bits, 0, sizeof W.cell_bits);
+    memset(geo_bits(), 0, geo_bits_bytes(geo_cap()));
 
     /* insert each shape into every cell its AABB touches */
     const float inv_cell = 1.0f / W.cell;
     const float eps = W.cell * 1e-5f;
     for (int i = 0; i < W.count; i++) {
-        shape_aabb(&W.shapes[i], &b);
+        shape_aabb(&geo_shapes()[i], &b);
         int lo[3], hi[3];
         for (int k = 0; k < 3; k++) {
             if (k >= AME_DIM) { lo[k] = hi[k] = 0; continue; }
@@ -665,7 +759,11 @@ void ame_geo_rebuild_broadphase(void) {
         for (int x = lo[0]; x <= hi[0]; x++) {
             int cell = x + W.dim_n[0] * (y + W.dim_n[1] * z);
             if (cell < 0 || cell >= AME_GEO_HEAD_N) continue;
-            W.cell_bits[cell][word] |= bit;
+            /* geo_bits() is a flat block of (words) per cell: index it as
+             * cell * words + word, never as a 2-D array whose stride is a
+             * compile-time constant - the stride follows the app's world size */
+            geo_bits()[(size_t)cell * (size_t)GEO_WORDS(geo_cap()) + (size_t)word]
+                |= bit;
         }
     }
 }
@@ -716,14 +814,27 @@ bool ame_geo_raycast(ame_ray r, ame_hit *best) {
     }
 
     int words = (W.count + 63) >> 6;
-    uint64_t cand[AME_GEO_WORDS] = { 0 };
+    /* cand[] MUST follow the world size: a fixed AME_GEO_WORDS-sized array
+     * silently overflowed the moment a world could hold more than 1024 shapes
+     * (words > 16), and the overflow writes into whatever follows it. The
+     * memset covers the whole buffer, so every word is defined even when
+     * only `words` of them are filled below. */
+    int cap_words = GEO_WORDS(geo_cap());
+    uint64_t *cand = calloc((size_t)cap_words, sizeof *cand);
+    if (!cand) {
+        ame_set_error(AME_ERR_OUT_OF_MEMORY,
+                      "ame_geo: no memory for the candidate bitset");
+        return false;
+    }
     for (int z = lo[2]; z <= hi[2]; z++)
     for (int y = lo[1]; y <= hi[1]; y++)
     for (int x = lo[0]; x <= hi[0]; x++) {
         int cell = x + W.dim_n[0] * (y + W.dim_n[1] * z);
         if (cell < 0 || cell >= AME_GEO_HEAD_N) continue;
+        const uint64_t *row = geo_bits()
+                            + (size_t)cell * (size_t)GEO_WORDS(geo_cap());
         for (int w = 0; w < words; w++)
-            cand[w] |= W.cell_bits[cell][w];
+            cand[w] |= row[w];
     }
 
     ame_hit h;
@@ -733,7 +844,7 @@ bool ame_geo_raycast(ame_ray r, ame_hit *best) {
         while (m) {
             int i = (w << 6) + geo_ctz64(m);
             m &= m - 1;
-            ame_gshape *s = &W.shapes[i];
+            ame_gshape *s = &geo_shapes()[i];
             bool hit = s->is_sphere ? ame_geo_ray_sphere(r, s->sph, &h)
                                     : ame_geo_ray_aabb(r, s->box, &h);
             if (hit && h.t < best->t) {
@@ -744,6 +855,7 @@ bool ame_geo_raycast(ame_ray r, ame_hit *best) {
             }
         }
     }
+    free(cand);
     return any;
 }
 
@@ -771,14 +883,27 @@ int ame_geo_overlap_world(ame_aabb box, int out_indices[AME_GEO_MAX_HITS]) {
     }
 
     int words = (W.count + 63) >> 6;
-    uint64_t cand[AME_GEO_WORDS] = { 0 };
+    /* cand[] MUST follow the world size: a fixed AME_GEO_WORDS-sized array
+     * silently overflowed the moment a world could hold more than 1024 shapes
+     * (words > 16), and the overflow writes into whatever follows it. The
+     * memset covers the whole buffer, so every word is defined even when
+     * only `words` of them are filled below. */
+    int cap_words = GEO_WORDS(geo_cap());
+    uint64_t *cand = calloc((size_t)cap_words, sizeof *cand);
+    if (!cand) {
+        ame_set_error(AME_ERR_OUT_OF_MEMORY,
+                      "ame_geo: no memory for the candidate bitset");
+        return false;
+    }
     for (int z = lo[2]; z <= hi[2]; z++)
     for (int y = lo[1]; y <= hi[1]; y++)
     for (int x = lo[0]; x <= hi[0]; x++) {
         int cell = x + W.dim_n[0] * (y + W.dim_n[1] * z);
         if (cell < 0 || cell >= AME_GEO_HEAD_N) continue;
+        const uint64_t *row = geo_bits()
+                            + (size_t)cell * (size_t)GEO_WORDS(geo_cap());
         for (int w = 0; w < words; w++)
-            cand[w] |= W.cell_bits[cell][w];
+            cand[w] |= row[w];
     }
 
     int n = 0;
@@ -787,15 +912,18 @@ int ame_geo_overlap_world(ame_aabb box, int out_indices[AME_GEO_MAX_HITS]) {
         while (m) {
             int i = (w << 6) + geo_ctz64(m);
             m &= m - 1;
-            ame_gshape *s = &W.shapes[i];
+            ame_gshape *s = &geo_shapes()[i];
             bool ov = s->is_sphere ? ame_geo_aabb_sphere_overlap(box, s->sph)
                                    : ame_geo_aabb_overlap(box, s->box);
             if (ov) {
                 out_indices[n++] = i;
-                if (n == AME_GEO_MAX_HITS)
+                if (n == AME_GEO_MAX_HITS) {
+                    free(cand);
                     return n;
+                }
             }
         }
     }
+    free(cand);
     return n;
 }
