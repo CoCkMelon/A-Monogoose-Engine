@@ -19,7 +19,9 @@ int app_init(void) {
     if (!in_bind_key(AME_ACT_CONFIRM, AME_KEY_SPACE) || !in_bind_key(AME_ACT_CANCEL, AME_KEY_ESCAPE))
         return 1;
     if (text_init(true) < 0) return 1;   /* true: nearest sampling, crisp px */
-    hud_pass = rp_pass_create(&(ame_rp_pass_desc){ .kind = AME_RP_PASS_TEXTURED, .order = -1 });
+    /* order sorts ASCENDING and pass 0 sits at AME_RP_ORDER_DEFAULT (1000): a
+     * HUD above the world needs > 1000. This was -1: drawn FIRST, underneath. */
+    hud_pass = rp_pass_create(&(ame_rp_pass_desc){ .kind = AME_RP_PASS_TEXTURED, .order = AME_RP_ORDER_DEFAULT + 100 });
     app_resize(rd.width, rd.height);
     return 0;
 }

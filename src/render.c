@@ -111,7 +111,11 @@
     X(DEPTHFUNC, DepthFunc)         X(BLENDFUNC, BlendFunc)                     \
     X(DEPTHMASK, DepthMask)         X(CULLFACE, CullFace)                       \
     X(CLEARCOLOR, ClearColor)       X(CLEAR, Clear) X(VIEWPORT, Viewport)       \
+    X(CLEARDEPTH, ClearDepthf)  /* GLES3 has NO glClearDepth (double):\
+                                    * WebGL2 and the Android NDK reject it,\
+                                    * which is how this got caught */          \
     X(READPIXELS, ReadPixels)       X(GETERROR, GetError)                       \
+    X(GETBOOLEANV, GetBooleanv)     X(GETFLOATV, GetFloatv)                     \
     X(GETSTRING, GetString)         X(DELETETEXTURES, DeleteTextures)           \
     X(DELETEBUFFERS, DeleteBuffers) X(DELETEVERTEXARRAYS, DeleteVertexArrays)   \
     X(DELETEPROGRAM, DeleteProgram) X(PIXELSTOREI, PixelStorei)           \
@@ -327,6 +331,11 @@ typedef struct {
      * >= 0 == an app-owned render target (rp_render_target) */
     int target;
     int blend, depth, cull;   /* AME_RP_*_INHERIT == 0 == pre-existing behaviour */
+    /* AME_RP_CLEAR_*: INHERIT (0) == this pass clears nothing. Applied on the
+     * bind (bind_pass_target), where the viewport is the target's size. */
+    int clear;
+    float clear_color[4];
+    float clear_depth;
     /* this pass's span of the sorted batch (computed per frame) */
     int span_first, span_count;
 } rp_pass;
@@ -370,6 +379,7 @@ typedef struct {
      * the restore rule needs to know whether the frame's own GL state has to
      * come back mid-frame */
     int frame_fbo_pass;
+    bool feedback_logged; /* one report per session, not per frame */
 
     /* offscreen scene target + post compose (the POST pass module) */
     GLuint scene_fbo, scene_tex, scene_depth_rb;
@@ -914,6 +924,24 @@ static int pass_create_inner(int kind, int order, int src, const char *vs,
     return h;
 }
 
+void rp_pass_clear(int pass, int clear, const float *color, float depth) {
+    if (pass < 0 || pass >= S.pass_count) {
+        ame_set_error(AME_ERR_PASS_KIND, "rp_pass_clear: unknown pass handle");
+        return;
+    }
+    if (clear < AME_RP_CLEAR_INHERIT || clear > AME_RP_CLEAR_ALL) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_pass_clear: clear must be 0..4");
+        return;
+    }
+    S.passes[pass].clear = clear;
+    if (color)
+        for (int i = 0; i < 4; i++)
+            S.passes[pass].clear_color[i] = color[i];
+    if (depth >= 0.0f)
+        S.passes[pass].clear_depth = depth;
+}
+
 void rp_pass_target(int pass, int target) {
     if (pass < 0 || pass >= S.pass_count) {
         ame_set_error(AME_ERR_PASS_KIND, "rp_pass_target: unknown pass handle");
@@ -963,6 +991,18 @@ int rp_pass_create(const ame_rp_pass_desc *desc) {
     if (desc->target != 0 || (desc->target == 0 && S.target_fbo
                               && S.target_fbo[0]))
         S.passes[h].target = desc->target;
+    /* clears: INHERIT (0) == "this pass clears nothing", which is what every
+     * pass did before the field existed. A zeroed descriptor therefore stays
+     * byte-identical, and the clear_COLOR/clear_DEPTH values are only read
+     * when the mode asks for them. */
+    S.passes[h].clear = AME_RP_CLEAR_INHERIT;
+    S.passes[h].clear_depth = 1.0f;
+    if (desc->clear != AME_RP_CLEAR_INHERIT) {
+        S.passes[h].clear = (int)desc->clear;
+        for (int ci = 0; ci < 4; ci++)
+            S.passes[h].clear_color[ci] = desc->clear_color[ci];
+        S.passes[h].clear_depth = desc->clear_depth;
+    }
     if (h >= 0) {
         S.passes[h].blend = (int)desc->blend;
         S.passes[h].depth = (int)desc->depth;
@@ -2015,9 +2055,78 @@ static void bind_pass_target(int h) {
         S.frame_fbo_pass = -1;
         return;
     }
+    /* FEEDBACK GUARD. The header used to claim rp_pass_target refused this at
+     * creation; it cannot, because whether a pass samples its own target
+     * depends on what the app pushes, not on the descriptor. The check has to
+     * happen here, where the span is known - and it has to DEGRADE, because
+     * the alternative is a driver-dependent draw into an attachment that is
+     * being sampled (silent UB on desktop, INVALID_OPERATION on WebGL).
+     * Drawing to the window instead is a visible frame plus one loud error,
+     * rather than pixels nobody can explain. */
+    {
+        bool self_sample = false;
+        for (int i = P->span_first; i < P->span_first + P->span_count; i++) {
+            if (S.batch.q_tex[S.batch.q_order[i]] == want) {
+                self_sample = true;
+                break;
+            }
+        }
+        if (self_sample) {
+            if (!S.feedback_logged) {
+                ame_set_errorf(AME_ERR_GL_FRAMEBUFFER,
+                               "pass %d draws into render target %d while "
+                               "sampling it - undefined in GL (a feedback "
+                               "loop). The pass draws to the window instead.",
+                               h, want);
+                S.feedback_logged = true;
+            }
+            glBindFramebuffer(GL_FRAMEBUFFER,
+                              S.post_pass >= 0 ? S.scene_fbo
+                                               : (GLuint)S.present_fbo);
+            glViewport(0, 0, S.vw, S.vh);
+            return;
+        }
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, S.target_fbo[want]);
     glViewport(0, 0, S.tex_w[want], S.tex_h[want]);
     S.frame_fbo_pass = want;
+
+    /* THE CLEAR, on the bind. Only for an app target: the frame's own target
+     * was already cleared by rp_begin_frame, and clearing it mid-frame would
+     * wipe passes that already drew.
+     *
+     * GL state notes, both of which bit during development:
+     *  - glClear RESPECTS the depth mask, and pass_state_apply may have left
+     *    it FALSE (DEPTH_READ). Depth bits are forced writable around the
+     *    clear and the pass's own mask is restored after it, not coerced.
+     *  - glClearDepth is the one piece of clear state the engine did not
+     *    already load; it is saved/restored around the call for the same
+     *    reason as the colour. */
+    if (P->clear == AME_RP_CLEAR_COLOR || P->clear == AME_RP_CLEAR_DEPTH
+        || P->clear == AME_RP_CLEAR_ALL) {
+        GLboolean had_mask = GL_TRUE;
+        GLfloat had_depth = 1.0f;
+        glGetBooleanv(GL_DEPTH_WRITEMASK, &had_mask);
+        glGetFloatv(GL_DEPTH_CLEAR_VALUE, &had_depth);
+        glDepthMask(GL_TRUE);
+        if (P->clear != AME_RP_CLEAR_DEPTH) {
+            glClearColor(P->clear_color[0], P->clear_color[1],
+                         P->clear_color[2], P->clear_color[3]);
+        }
+        if (P->clear != AME_RP_CLEAR_COLOR)
+            glClearDepthf(P->clear_depth);
+        GLbitfield bits = 0;
+        if (P->clear != AME_RP_CLEAR_DEPTH) bits |= GL_COLOR_BUFFER_BIT;
+        if (P->clear != AME_RP_CLEAR_COLOR) bits |= GL_DEPTH_BUFFER_BIT;
+        glClear(bits);
+        /* restore everything: the frame's colour, the pass's mask, the depth
+         * clear value. A leaked clear colour is the exact class of bug the
+         * per-pass blend work already found once. */
+        glClearColor(S.live.clear[0], S.live.clear[1], S.live.clear[2],
+                     S.live.clear[3]);
+        glClearDepthf(had_depth);
+        glDepthMask(had_mask);
+    }
 }
 
 void rp_end_frame(void) {

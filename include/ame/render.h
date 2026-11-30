@@ -152,6 +152,34 @@ typedef enum {
                                  * so a sorted blend layer stops occluding itself */
 } ame_rp_depth;
 
+/* CLEARS, per pass, and they are EXPLICIT and OPTIONAL.
+ *
+ * INHERIT (0) is what every pass does today: the pass clears NOTHING. The
+ * frame's own target is still cleared once by rp_begin_frame, exactly as
+ * before, so a zeroed descriptor - and therefore every app that predates this
+ * field - behaves identically.
+ *
+ * The reason a pass needs to say so: rp_begin_frame clears ONE framebuffer,
+ * the frame's own. A render target (rp_render_target) is never cleared by
+ * anyone, so a target drawn every frame accumulated over the previous frame's
+ * pixels (measured: an 8x8 quad over three frames left 960 px of the previous
+ * content untouched). And "keep what is there" is a legitimate mode too - a
+ * decal layer, a tracer buffer, a paint surface - so the answer is not
+ * "always clear" but a per-pass choice.
+ *
+ * Clear happens when the pass BINDS its target, not at frame begin: that is
+ * the first moment the viewport is the target's size, and it makes "clear
+ * then draw" one instruction with no ordering rule to remember. A pass that
+ * clears and then draws nothing still clears. */
+typedef enum {
+    AME_RP_CLEAR_INHERIT = 0, /* pre-existing: this pass clears nothing */
+    AME_RP_CLEAR_NONE    = 1, /* explicit alias for INHERIT, reads better in
+                               * a long descriptor where all six are written */
+    AME_RP_CLEAR_COLOR   = 2, /* colour -> .clear_color */
+    AME_RP_CLEAR_DEPTH   = 3, /* depth -> .clear_depth */
+    AME_RP_CLEAR_ALL     = 4, /* both */
+} ame_rp_clear;
+
 typedef struct {
     int kind;            /* AME_RP_PASS_* (required) */
     int order;           /* draw order, ascending (default 0) */
@@ -187,7 +215,8 @@ typedef struct {
      * pass cannot leak blending into its neighbours. */
     ame_rp_blend blend;      /* AME_RP_BLEND_*   (0 == inherit) */
     ame_rp_depth depth;      /* AME_RP_DEPTH_*   (0 == inherit) */
-    /* cull: 0 == inherit (the engine never culls today, so inherit is "off"),
+    
+/* cull: 0 == inherit (the engine never culls today, so inherit is "off"),
      * 1 == cull back faces, 2 == cull front faces. Mirrored geometry and
      * single-sided decals both need it. */
     int     cull;
@@ -198,6 +227,16 @@ typedef struct {
      * Draw order is unchanged - the pass runs at its .order, so a target
      * pass with a low order is finished before a later pass samples it. */
     int     target;
+    /* see ame_rp_clear. 0 (a zeroed descriptor) == INHERIT == clears nothing,
+     * so this field is additive and the compat argument holds by value. */
+    ame_rp_clear clear;
+    /* read ONLY when clear is COLOR or ALL. RGBA, 0..1. The default for a
+     * zeroed descriptor is transparent black, which is the right clearing for
+     * a target that is composited, and unusual for a scene - so a scene pass
+     * should say its colour rather than rely on the zero. */
+    float   clear_color[4];
+    /* read ONLY when clear is DEPTH or ALL; 0..1 */
+    float   clear_depth;
 } ame_rp_pass_desc;
 
 /* --- app-owned render targets ---------------------------------------------
@@ -275,6 +314,11 @@ void rp_pass_view(int pass, const float *view);
  * logs once, because the alternative - a stale GL name - is a driver-defined
  * draw into a deleted framebuffer. */
 void rp_pass_target(int pass, int target);
+
+/* change a pass's clear mode after creation. `clear` takes an ame_rp_clear;
+ * color is NULL to leave the colour unchanged, and depth < 0 to leave depth
+ * unchanged. Same values as the descriptor. */
+void rp_pass_clear(int pass, int clear, const float *color, float depth);
 
 /* select the pass subsequent pushes target (default: pass 0). Pushes to
  * SHADOW/POST or invalid handles are ignored (current pass kept). */
