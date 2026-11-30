@@ -2778,6 +2778,36 @@ static void bind_pass_target(int h) {
     }
 }
 
+/* An empty pass still clears its app target (render.h:172-173), but
+ * bind_pass_target() clears where the pass stands in DRAW ORDER, so a
+ * higher-.order empty pass sharing a target would erase what a lower-.order pass
+ * had just rendered into it. Measured without this guard: the #37 clear-depth
+ * regression case read 0 px where its own DEPTH_OFF control read 23660, because
+ * `tested` (order 10) and `off` (order 11) share one target and only one of them
+ * is fed per frame - a normal way to write an A/B control, and an app that
+ * alternates two passes into one target loses the frame the same way.
+ * So: skip the clear when an earlier pass in THIS frame's draw sequence already
+ * drew into or cleared the same target. A lone empty clearing pass - the case
+ * this behaviour was added for - has no earlier pass on that target and still
+ * clears. span_count is reset for every pass before the draw loop runs, so the
+ * scan reads this frame's state, and S.draw_count <= AME_RP_PASS_MAX_HARD (64)
+ * bounds it without needing any new persistent state. Scope: the draw loop only;
+ * the shadow compose block above draws through S.passes[src] and is not
+ * considered here. */
+static bool target_touched_earlier(int di, int target) {
+    for (int dj = 0; dj < di; dj++) {
+        const rp_pass *Q = &S.passes[S.draw_seq[dj]];
+        if (Q->target != target)
+            continue;
+        if (Q->span_count > 0
+            || Q->clear == AME_RP_CLEAR_COLOR
+            || Q->clear == AME_RP_CLEAR_DEPTH
+            || Q->clear == AME_RP_CLEAR_ALL)
+            return true;
+    }
+    return false;
+}
+
 void rp_end_frame(void) {
     if (!S.inited) {
         ame_set_error(AME_ERR_NOT_INITIALIZED,
@@ -2950,7 +2980,8 @@ void rp_end_frame(void) {
             if (P->target > 0
                 && (P->clear == AME_RP_CLEAR_COLOR
                     || P->clear == AME_RP_CLEAR_DEPTH
-                    || P->clear == AME_RP_CLEAR_ALL)) {
+                    || P->clear == AME_RP_CLEAR_ALL)
+                && !target_touched_earlier(di, P->target)) {
                 bind_pass_target(h);
             }
             continue;
