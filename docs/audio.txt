@@ -90,3 +90,38 @@ CENSUS (S1, tests-only surface)
   audio_shutdown, audio_render, audio_load_wav, audio_load_opus_mem,
   audio_voice_active): platform bootstraps (src/app_sdl.c, src/app_web.c),
   offline mixer tests, and S23/S26 decoded SFX/voice playback.
+
+THE COMMAND RING LENGTH IS THE APP'S (caps ruling)
+  AME_AUDIO_CMD_CAP (128) is the DEFAULT, not a limit: 128 x 56 bytes is 7 KB
+  (measured, sizeof ame_aucmd), a comfortable margin at 60 Hz and a hard wall
+  for an app that queues a burst of SFX in one frame. The old answer was "recompile the engine".
+
+      audio_init(rate, ch);          the default 128, unchanged
+      audio_init_cap(rate, ch, n);   n commands, 0 = default
+      audio_cmd_capacity();          what is in force
+
+  This ring is SPSC - the logic thread writes, the audio callback reads - so
+  two rules decide the shape, and both are about threads, not storage:
+
+  1. THE LENGTH IS FIXED WHILE THE RING IS LIVE. The producer computes
+     tail % cap and the consumer head % cap. Change cap under them and the two
+     ends address DIFFERENT SLOTS for the same index: silent, driver-timing
+     dependent audio corruption, the kind that reproduces once a week. There is
+     deliberately no mid-session resize; audio_init_cap is the only way, and it
+     detaches the device first.
+
+  2. THE STORAGE IS NEVER FREED WHILE A CALLBACK COULD HOLD IT. The default
+     ring is inline in the engine's state, so it has no lifetime of its own; a
+     grown ring is allocated in init and freed only in audio_shutdown(), after
+     audio_detach_sdl(). init and shutdown are the only functions that touch it.
+
+  A REFUSED init_cap (negative, or past the 4M-command / 224 MB ceiling) leaves
+  the ring exactly as it was and returns false: the app keeps running on the
+  size it already had rather than failing to start. A ring deeper than the
+  frames between two callbacks can carry is not a fix for lost commands - it
+  is the same bug with a later deadline.
+
+  Overflow policy is unchanged at every size: drop-NEWEST at the producer,
+  counted in audio_dropped_cmds(). (The event queue drops OLDEST because a
+  stale overlap transition is worse than a lost one; an audio command that
+  arrives late is worth nothing, so dropping it is the honest answer.)

@@ -20,7 +20,35 @@ extern "C" {
 #endif
 
 #define AME_AUDIO_VOICES 32
-#define AME_AUDIO_CMD_CAP 128
+/* THE COMMAND RING LENGTH IS THE APP'S (caps ruling).
+ *
+ * AME_AUDIO_CMD_CAP is the DEFAULT and nothing else: 128 commands x 56 bytes is
+ * 7 KB (measured), a comfortable margin at 60 Hz and a hard wall for an app
+ * that queues a burst of SFX in one frame. The old answer was "recompile the
+ * engine".
+ *
+ *   audio_init(rate, ch)         the default 128, unchanged behaviour
+ *   audio_init_cap(rate, ch, n)  n commands; 0 means the default
+ *
+ * The ring is SPSC and the audio device callback reads it while the logic
+ * thread writes, so TWO RULES decide the shape:
+ *
+ *   1. THE LENGTH IS FIXED WHILE THE RING IS LIVE. It is chosen once, in init,
+ *      before any thread consumes. There is deliberately no mid-session
+ *      resize: the producer indexes with `tail % cap` and the consumer with
+ *      `head % cap`, so changing cap under them sends a producer and consumer
+ *      to different slots for the same index - silent, driver-timing-dependent
+ *      audio corruption. Growing a live ring is not worth that.
+ *   2. THE STORAGE IS NEVER RELEASED WHILE A CALLBACK COULD HOLD IT. The
+ *      default ring is inline in the engine's state, so it has no lifetime of
+ *      its own; a grown ring is allocated in init and freed only in
+ *      audio_shutdown(), after the device is detached. That is why init and
+ *      shutdown are the only two functions that touch it.
+ *
+ * A SHRINKING init (or audio_shutdown + init with a smaller n) drops whatever
+ * was still queued - commands are per-frame and the ring is drained every
+ * callback, so that is the same thing a frame boundary does. */
+#define AME_AUDIO_CMD_CAP 128      /* the DEFAULT command ring length */
 
 typedef enum {
     AME_WAVE_SINE = 0,
@@ -71,6 +99,12 @@ typedef struct {
 /* Init the mixer for headless/testing. rate in Hz (48000 typical), channels
  * 1 or 2. Deterministic for a fixed rate+schedule. */
 void audio_init(int sample_rate, int channels);
+/* init with an explicit command-ring length. n = 0 means the default.
+ * Returns false (previous state intact, error set) for a negative or absurd n;
+ * the app keeps running on the default ring rather than failing to start. */
+bool audio_init_cap(int sample_rate, int channels, int n);
+/* the command ring length in force */
+int audio_cmd_capacity(void);
 void audio_shutdown(void);
 
 /* Attach to a real SDL audio device (engine app calls this on desktop).
