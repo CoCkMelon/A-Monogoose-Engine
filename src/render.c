@@ -111,7 +111,7 @@
     X(DEPTHFUNC, DepthFunc)         X(BLENDFUNC, BlendFunc)                     \
     X(DEPTHMASK, DepthMask)         X(CULLFACE, CullFace)                       \
     X(CLEARCOLOR, ClearColor)       X(CLEAR, Clear) X(VIEWPORT, Viewport)       \
-    X(CLEARDEPTH, ClearDepthf)  /* GLES3 has NO glClearDepth (double):\
+    X(CLEARDEPTHF, ClearDepthf) /* GLES3 has NO glClearDepth (double):\
                                     * WebGL2 and the Android NDK reject it,\
                                     * which is how this got caught */          \
     X(READPIXELS, ReadPixels)       X(GETERROR, GetError)                       \
