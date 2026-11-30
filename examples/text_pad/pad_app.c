@@ -1209,9 +1209,9 @@ static void publish(void) {
     char disp_name[40];
     size_t fn_len = strlen(file_name);
     if (fn_len <= 36)
-        snprintf(disp_name, sizeof disp_name, "%s", file_name);
+        snprintf(disp_name, sizeof disp_name, "%.36s", file_name);
     else
-        snprintf(disp_name, sizeof disp_name, "...%s", file_name + (fn_len - 33));
+        snprintf(disp_name, sizeof disp_name, "...%.33s", file_name + (fn_len - 33));
     snprintf(pub.status, sizeof pub.status,
              "%s%s   Ln %d/%d, Col %d%s",
              disp_name, modified ? " *" : "",
@@ -2051,7 +2051,7 @@ int app_render(void) {
      * otherwise show a dedicated 100% opaque banner above the status/find bar
      * so warnings like unsaved changes are always fully readable. */
     bool show_notice_banner = false;
-    char left_status[480];
+    char left_status[512];
     if (cur.notice[0] && !cur.quit_armed) {
         snprintf(left_status, sizeof left_status, "%s   %s",
                  cur.status, cur.notice);
