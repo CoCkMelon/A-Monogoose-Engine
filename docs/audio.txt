@@ -125,3 +125,11 @@ THE COMMAND RING LENGTH IS THE APP'S (caps ruling)
   counted in audio_dropped_cmds(). (The event queue drops OLDEST because a
   stale overlap transition is worse than a lost one; an audio command that
   arrives late is worth nothing, so dropping it is the honest answer.)
+
+OCCLUSION MATERIAL TABLE FOLLOWS THE GEOMETRY WORLD SIZE
+  ame_audio_ray_material() stores shapes 0..255 inline and grows a heap
+  extension on demand for higher shape indices (default 1024-shape worlds or
+  custom ame_geo_init(n) worlds up to AME_GEO_MAX_STATIC_CAP). Before this fix,
+  the table stopped at 256 and silently dropped materials on shapes >= 256,
+  making walls in large worlds fall back to cfg->occlusion_db (or 0 dB).
+  ame_audio_ray_reset() detaches all materials and frees the heap extension.

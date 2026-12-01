@@ -10,24 +10,85 @@
 #include "ame/ame.h"
 #include "ame/geometry.h"
 
-#define AME_AURAY_SHAPES 256
+#define AME_AURAY_INLINE 256
 
-static ame_acoustic_material g_mat[AME_AURAY_SHAPES];
-static bool g_mat_set[AME_AURAY_SHAPES];
+typedef struct {
+    ame_acoustic_material mat;
+    bool set;
+} auray_slot;
+
+static ame_acoustic_material g_inline_mat[AME_AURAY_INLINE];
+static bool g_inline_set[AME_AURAY_INLINE];
+static auray_slot *g_ext;
+static int g_ext_cap;
+
+static const ame_acoustic_material *auray_mat_get(int shape) {
+    if (shape < 0)
+        return NULL;
+    if (shape < AME_AURAY_INLINE)
+        return g_inline_set[shape] ? &g_inline_mat[shape] : NULL;
+    int idx = shape - AME_AURAY_INLINE;
+    if (idx < g_ext_cap && g_ext[idx].set)
+        return &g_ext[idx].mat;
+    return NULL;
+}
 
 void ame_audio_ray_reset(void) {
-    memset(g_mat_set, 0, sizeof g_mat_set);
+    memset(g_inline_set, 0, sizeof g_inline_set);
+    free(g_ext);
+    g_ext = NULL;
+    g_ext_cap = 0;
 }
 
 void ame_audio_ray_material(int shape, const ame_acoustic_material *mat) {
-    if (shape < 0 || shape >= AME_AURAY_SHAPES)
+    if (shape < 0 || shape >= AME_GEO_MAX_STATIC_CAP) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "ame_audio_ray_material: shape %d out of range (0..%d)",
+                       shape, AME_GEO_MAX_STATIC_CAP - 1);
+        ame_log(AME_LOG_WARN,
+                "audio_ray: shape %d out of range (0..%d) - material ignored",
+                shape, AME_GEO_MAX_STATIC_CAP - 1);
         return;
-    if (mat) {
-        g_mat[shape] = *mat;
-        g_mat_set[shape] = true;
-    } else {
-        g_mat_set[shape] = false;
     }
+    if (shape < AME_AURAY_INLINE) {
+        if (mat) {
+            g_inline_mat[shape] = *mat;
+            g_inline_set[shape] = true;
+        } else {
+            g_inline_set[shape] = false;
+        }
+        return;
+    }
+    int idx = shape - AME_AURAY_INLINE;
+    if (!mat) {
+        if (idx < g_ext_cap)
+            g_ext[idx].set = false;
+        return;
+    }
+    if (idx >= g_ext_cap) {
+        int max_ext = AME_GEO_MAX_STATIC_CAP - AME_AURAY_INLINE;
+        int want = g_ext_cap > 0 ? g_ext_cap : AME_AURAY_INLINE;
+        while (want <= idx && want < max_ext)
+            want = want <= max_ext / 2 ? want * 2 : max_ext;
+        if (want <= idx)
+            want = idx + 1;
+        auray_slot *grown = realloc(g_ext, sizeof *grown * (size_t)want);
+        if (!grown) {
+            ame_set_errorf(AME_ERR_OUT_OF_MEMORY,
+                           "ame_audio_ray_material: no memory for %d shapes",
+                           AME_AURAY_INLINE + want);
+            ame_log(AME_LOG_WARN,
+                    "audio_ray: no memory for material table (%d shapes)",
+                    AME_AURAY_INLINE + want);
+            return;
+        }
+        memset(grown + g_ext_cap, 0,
+               sizeof *grown * (size_t)(want - g_ext_cap));
+        g_ext = grown;
+        g_ext_cap = want;
+    }
+    g_ext[idx].mat = *mat;
+    g_ext[idx].set = true;
 }
 
 static float db_to_linear(float db) {
@@ -150,9 +211,10 @@ bool ame_audio_ray_compute(const ame_audio_ray_cfg *cfg, float *out_l,
             if (!ame_geo_ray_shape(shape, r, &h) || h.t >= dist * 0.999f)
                 continue; /* not crossed by the segment */
             float add_db = 0.0f, mono = 0.0f;
-            if (shape < AME_AURAY_SHAPES && g_mat_set[shape]) {
-                add_db = g_mat[shape].transmission_loss_db;
-                mono = g_mat[shape].mono_collapse;
+            const ame_acoustic_material *sm = auray_mat_get(shape);
+            if (sm) {
+                add_db = sm->transmission_loss_db;
+                mono = sm->mono_collapse;
             } else if (cfg->occlusion_db > 0.0f) {
                 add_db = cfg->occlusion_db; /* fallback, as A-Mongoose */
                 mono = 0.3f;
