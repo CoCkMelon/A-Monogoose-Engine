@@ -160,9 +160,15 @@ PARTICLE POOL CAPACITY: THE APP'S (caps ruling)
   moment anyone writes `ame_particles p;` inside a function, and immovable for
   an app that wants 20k sparks.
 
+      pt_init(&p)          INITIALISE - reads nothing, so it is defined on any
+                           memory. `ame_particles p = {0};` is equivalent
       pt_reserve(&p, n)    attach room for n particles (heap); 0 detaches
       pt_free(&p)          release (the struct is the caller's)
-      pt_copy(&dst, &src)  DEEP copy - a plain struct copy aliases a heap
+      pt_reset(&p)         empty a pool that is ALREADY DEFINED; keeps a heap it
+                           owns. Not an initialiser - see below
+      pt_copy(&dst, &src)  DEEP copy - a plain struct copy aliases a heap. False,
+                           dst untouched, if src->count is out of range
+      pt_capacity(&p)      capacity in force: the reserved n, or AME_PT_MAX
       pt_field_ptr(&p, PT_F_PX)  the array for one field, inline or heap
       pt_colors(&p, 0|1)         c0 or c1, [i][k] rgba
 
@@ -178,6 +184,35 @@ PARTICLE POOL CAPACITY: THE APP'S (caps ruling)
   arrays, and still is for every app that never reserves. Once p owns a heap,
   a plain struct copy gives two structs pointing at ONE buffer: writes through
   either appear in both, and two frees are a double free. Use pt_copy().
+
+  INITIALISING IS NOT pt_reset'S JOB. pt_reset must read p->tag to tell a pool
+  that owns a heap from one that does not, so it needs a pool that is already
+  defined; on an uninitialised `ame_particles p;` that read is undefined
+  behaviour, and not theoretically so. The struct is 98 KB with tag/heap/cap in
+  its TAIL, so two pools declared at the same frame depth share a tag slot.
+  Measured at -O0: a prior pool that was pt_reserve()'d and not pt_free()'d left
+  tag == PT_TAG and a live pointer in that slot, the next pool's pt_reset took the
+  "owns a heap" branch and skipped its memset, and the new pool then accepted 8 of
+  2048 spawns and wrote them through the INHERITED pointer - pt_field_ptr(PX)[0]
+  read 100.0 while p.px[0] stayed 0.0. Freeing the first pool first, the control,
+  gave 2048 of 2048. So: start a pool with pt_init() or `= {0}`, and use pt_reset
+  only to empty a pool that already exists. No ASan/UBSan/TSan run can see the bad
+  read - only MSan instruments indeterminate memory - which is why the contract
+  belongs here rather than in a sanitizer expectation.
+
+  pt_copy BOUNDS ITS COUNT. It refuses when src->count is outside
+  0..pt_capacity(src), leaving dst untouched including its capacity, so a bad copy
+  cannot reallocate the destination. Without that check the twelve memcpys size
+  themselves from src->count alone and a count that never came from pt_spawn or
+  pt_step is copied verbatim: measured with count 116391984 - a value an
+  uninitialised Release stack actually held for a pool - SIGSEGV in Debug -O0 and
+  in Release -O3, ASan memcpy-param-overlap, 465567936 bytes memcpy'd out of a
+  98328-byte struct. count -1 wraps to (size_t)(-1) * 4 and ASan reports
+  negative-size-param. Copying a pool onto itself returns true and changes
+  nothing: identical memcpy arguments are UB by restrict, but benign here and
+  invisible to ASan/UBSan - the same binary's ASan does report memcpy-param-overlap
+  for the out-of-range case, so that silence is a property of the input and not a
+  missing check.
 
   pt_spawn returns false at the cap - visible, never a silent overflow - at
   every size. Above roughly 20k particles a bigger scalar array stops being

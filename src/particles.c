@@ -143,8 +143,33 @@ bool pt_copy(ame_particles *dst, const ame_particles *src) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT, "pt_copy: NULL pool");
         return false;
     }
+    /* Self-copy: every memcpy below would get identical dst and src, which the
+     * restrict qualifiers on memcpy make undefined. It happens to be harmless
+     * in practice and no sanitiser in CI flags it (measured: ASan/UBSan silent,
+     * while the same binary's ASan DOES report memcpy-param-overlap for the
+     * out-of-range case below), so it is answered explicitly rather than left
+     * to the implementation. */
+    if (dst == src)
+        return true;
     pt_view s, d;
     int src_cap = pt_cap(src);
+    /* Bound the copy by the SOURCE's capacity before touching dst. Without this
+     * the twelve memcpys below size themselves from src->count alone, and a
+     * count that never came from pt_spawn/pt_step is copied verbatim:
+     * measured with count = 116391984 (a value an uninitialised Release stack
+     * actually held for a pool) -> SIGSEGV in Debug -O0 and Release -O3, and
+     * ASan memcpy-param-overlap, from a 465567936-byte memcpy out of a
+     * 98328-byte struct. count = -1 wraps to (size_t)(-1) * 4 and ASan reports
+     * negative-size-param. Refusing here also leaves dst untouched, including
+     * its capacity, so a bad copy cannot reallocate the destination. */
+    if (src->count < 0 || src->count > src_cap) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "pt_copy: source count %d is outside 0..%d, so the "
+                       "pool is corrupt or was never initialised (use "
+                       "pt_init before pt_reset/pt_spawn)",
+                       src->count, src_cap);
+        return false;
+    }
     /* dst keeps its own capacity when it already has one that is big enough;
      * otherwise it takes the source's (which may be the inline default) */
     if (pt_cap(dst) < src_cap) {
@@ -173,6 +198,14 @@ bool pt_copy(ame_particles *dst, const ame_particles *src) {
     return true;
 }
 
+/* How many particles this pool can hold: the reserved capacity when it owns a
+ * heap, AME_PT_MAX otherwise. pt_cap() has always answered this internally but
+ * is static, so an app that wanted to bound-check its own count had to
+ * replicate the tag/heap/cap gate - i.e. depend on what PT_TAG means. */
+int pt_capacity(const ame_particles *p) {
+    return p ? pt_cap(p) : 0;
+}
+
 const float *pt_field_ptr(const ame_particles *p, pt_field f) {
     if (!p || f < PT_F_PX || f > PT_F_SIZE1)
         return NULL;
@@ -191,20 +224,44 @@ const uint8_t (*pt_colors(const ame_particles *p, int which))[4] {
     return which ? (const uint8_t (*)[4])v.c1 : (const uint8_t (*)[4])v.c0;
 }
 
+/* The INITIALISER, and the only safe way to start a pool that was not
+ * zero-initialised at its declaration. Reads nothing, so it is defined
+ * behaviour on any memory - unlike pt_reset(), which must read p->tag to tell
+ * "owns a heap" from "owns nothing" and therefore needs a defined pool.
+ *
+ * `ame_particles p = { 0 };` and `memset(&p, 0, sizeof p);` are equivalent and
+ * both fine; this exists so the 98 KB struct has one obvious entry point and so
+ * the contract is in the header rather than in a comment at each call site.
+ * Does NOT free a heap the pool already owns - that is pt_free(). */
+void pt_init(ame_particles *p) {
+    if (!p)
+        return;
+    memset(p, 0, sizeof *p);
+}
+
 void pt_reset(ame_particles *p) {
-    /* pt_reset IS THE INITIALISER, because that is how it is used: apps (and
-     * tests/test_particles.c) write `ame_particles p; pt_reset(&p);` on an
-     * UNINITIALISED struct. Before the pool could be reserved that was
-     * complete - count was the only field that mattered. Now heap/cap/tag
-     * exist, and leaving them as stack garbage would make pt_cap() depend on
-     * whatever was in that memory (it compares tag against PT_TAG, so a
-     * lucky stack could route spawns through a garbage pointer).
+    /* PRECONDITION: p is already defined - pt_init()'d, zero-initialised
+     * (`ame_particles p = { 0 };` or a memset), or previously passed through
+     * pt_reset()/pt_free(). pt_reset is NOT an initialiser and cannot be one:
+     * the branch below reads p->tag to decide, and reading an indeterminate
+     * value is undefined behaviour that no amount of cleverness in this
+     * function can define away.
      *
-     * So: if the tag is not ours, this is a pool that was never reserved and
-     * has never been touched - initialise the whole struct, which is defined
-     * behaviour for every caller and costs nothing for a pool that is already
-     * in use. If the tag IS ours the pool owns a heap, and emptying must not
-     * free it (pt_free does that), so only count is reset. */
+     * Why that matters concretely. ame_particles is 98 KB with tag/heap/cap in
+     * its TAIL, so two pools declared at the same frame depth put their tag
+     * words in the SAME stack slot. Measured at -O0: a prior pool that was
+     * pt_reserve()'d and not pt_free()'d leaves tag == PT_TAG plus a live
+     * pointer there, the next pool's pt_reset() takes the branch below, skips
+     * the memset, and the new pool silently inherits the old one's heap block
+     * and capacity - 8 of 2048 spawns accepted, written through the inherited
+     * pointer instead of its own inline arrays. Freeing the first pool first
+     * (the control) gives 2048 of 2048. Use pt_init() to start a pool.
+     *
+     * Given a DEFINED pool the behaviour is unchanged and is what the tests
+     * assert: if the tag is not ours the pool owns no heap, so zeroing the
+     * whole struct is free and harmless; if the tag IS ours the pool owns a
+     * heap and emptying must not free it (pt_free does that), so only count is
+     * reset. */
     if (p->tag != PT_TAG)
         memset(p, 0, sizeof *p);
     p->count = 0;
