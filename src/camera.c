@@ -24,6 +24,19 @@ static ame_camera cam_reject(ame_camera c, const char *why) {
     return c;
 }
 
+/* Only check fields used by this kind: ortho ignores pos.z/look/up. A
+ * finite zero or parallel perspective up stays valid (look_at repairs it). */
+static bool cam_fields_finite(ame_cam_kind kind, ame_v3 pos, ame_v3 look,
+                              ame_v3 up, float zn, float zf) {
+    if (!isfinite(pos.x) || !isfinite(pos.y) || !isfinite(zn) || !isfinite(zf))
+        return false;
+    if (kind == AME_CAM_PERSP3D)
+        return isfinite(pos.z) && isfinite(look.x) && isfinite(look.y)
+            && isfinite(look.z) && isfinite(up.x) && isfinite(up.y)
+            && isfinite(up.z);
+    return true;
+}
+
 ame_camera camera_make(const ame_cam_desc *d) {
     ame_camera c;
     memset(&c, 0, sizeof c);
@@ -36,12 +49,14 @@ ame_camera camera_make(const ame_cam_desc *d) {
         return cam_reject(c, "camera viewport needs vw/vh > 0");
     if (d->zoom < 1)
         return cam_reject(c, "camera zoom must be >= 1 (the mappings divide by it)");
+    if (!cam_fields_finite(d->kind, d->pos, d->look, d->up, d->zn, d->zf))
+        return cam_reject(c, "camera: used position, depth and perspective vectors must be finite");
     if (!(d->zf > d->zn))
         return cam_reject(c, "camera depth range needs zf > zn");
     if (d->kind == AME_CAM_PERSP3D) {
         if (!(d->fov_deg > 0.0f && d->fov_deg < 180.0f))
             return cam_reject(c, "perspective fov_deg must be in (0, 180) degrees");
-        /* .up is deliberately NOT validated. Settled in PR #17 and re-affirmed
+        /* Zero or parallel .up is deliberately NOT rejected. Settled in PR #17 and re-affirmed
          * here: ame_m4_look_at substitutes a fallback axis when up is zero OR
          * parallel to the forward vector (math.h:186-195), and
          * camera_screen_ray mirrors that rule, so a straight-down camera and a
@@ -153,6 +168,10 @@ static bool cam_usable(const ame_camera *c) {
                       "camera: needs a real kind, vw/vh > 0 and zoom >= 1 to divide by");
         return false;
     }
+    if (!cam_fields_finite(c->kind, c->pos, c->look, c->up, c->zn, c->zf)) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT, "camera: used position, depth and perspective vectors must be finite");
+        return false;
+    }
     if (c->kind == AME_CAM_PERSP3D
         && !(c->fov_y > 0.0f && c->fov_y < (float)AME_PI)) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT,
@@ -166,7 +185,7 @@ static bool cam_usable(const ame_camera *c) {
                       "direction normalises to zeros and collapses vp)");
         return false;
     }
-    /* up is deliberately NOT checked here. A zero or f-parallel up does not
+    /* A finite zero or f-parallel up is deliberately allowed. It does not
      * degenerate anything: ame_m4_look_at substitutes a fallback axis
      * (math.h:186-195) and cam_ray_up mirrors it, so both paths agree and a
      * top-down camera with the world-up convention keeps working. Rejecting

@@ -536,5 +536,76 @@ int main(void) {
     }
 
     UT_OK();
+
+    UT_CASE("non-finite camera inputs are rejected; unused 2D fields stay unused");
+    {
+        ame_cam_desc base3 = {
+            .kind = AME_CAM_PERSP3D, .pos = {0,3,4}, .look = {0,0,0},
+            .up = {0,1,0}, .fov_deg = 50, .zn = 0.1f, .zf = 100,
+            .zoom = 1, .snap = 0, .vw = 1280, .vh = 720,
+        };
+        ame_cam_desc base2 = {
+            .kind = AME_CAM_ORTHO2D, .pos = {0,0,0}, .look = {0,0,0},
+            .up = {0,0,0}, .fov_deg = 0, .zn = -1, .zf = 1,
+            .zoom = 1, .snap = 0, .vw = 1280, .vh = 720,
+        };
+        const float invalid[] = {NAN, INFINITY, -INFINITY};
+        /* Use explicit pointers to actual members, not pointer arithmetic across
+         * struct members (the C language does not make those an array). */
+        for (int kind = 0; kind < 2; kind++) {
+            for (int field = 0; field < (kind ? 11 : 4); field++) {
+                for (int j = 0; j < 3; j++) {
+                    ame_cam_desc d = kind ? base3 : base2;
+                    float *p3[] = {&d.pos.x, &d.pos.y, &d.pos.z,
+                                   &d.look.x, &d.look.y, &d.look.z,
+                                   &d.up.x, &d.up.y, &d.up.z, &d.zn, &d.zf};
+                    float *p2[] = {&d.pos.x, &d.pos.y, &d.zn, &d.zf};
+                    *(kind ? p3[field] : p2[field]) = invalid[j];
+                    ame_clear_error();
+                    ame_camera bad = camera_make(&d);
+                    UT_ASSERTF(bad.kind == AME_CAM_INVALID,
+                               "kind %d field %d invalid value %d accepted", kind, field, j);
+                    UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                               "kind %d field %d invalid value %d lacked error", kind, field, j);
+                    for (int k = 0; k < 16; k++)
+                        UT_ASSERTF(bad.vp.m[k] == 0 && bad.vp_inv.m[k] == 0,
+                                   "rejection retained matrix data");
+                }
+            }
+        }
+        /* A zero or parallel up works via the existing fallback; unused 2D
+         * fields have never influenced a mapping and must not become required. */
+        base3.up = ame_v3_(0, 0, 0);
+        ame_clear_error();
+        ame_camera zero_up = camera_make(&base3);
+        UT_ASSERT(zero_up.kind == AME_CAM_PERSP3D);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_OK);
+        base2.pos.z = NAN; base2.look = ame_v3_(NAN, NAN, NAN);
+        base2.up = ame_v3_(NAN, NAN, NAN); base2.fov_deg = NAN;
+        ame_clear_error();
+        ame_camera unused = camera_make(&base2);
+        UT_ASSERT(unused.kind == AME_CAM_ORTHO2D);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_OK);
+        float xy[2]; camera_screen_y_down_to_world_y_up(&unused, 0, 0, xy);
+        UT_ASSERT(isfinite(xy[0]) && isfinite(xy[1]));
+    }
+    UT_OK();
+
+    UT_CASE("queries refuse a camera whose used fields became non-finite");
+    {
+        ame_cam_desc d = {
+            .kind = AME_CAM_PERSP3D, .pos = {0,3,4}, .look = {0,0,0},
+            .up = {0,1,0}, .fov_deg = 50, .zn = 0.1f, .zf = 100,
+            .zoom = 1, .snap = 0, .vw = 1280, .vh = 720,
+        };
+        ame_camera c = camera_make(&d);
+        c.look.x = NAN; /* cameras should be read-only; guards handle bad values */
+        float o[3] = {1,1,1}, r[3] = {1,1,1};
+        ame_clear_error(); camera_screen_ray(&c, 100, 100, o, r);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        UT_ASSERT(o[0] == 0 && o[1] == 0 && o[2] == 0);
+        UT_ASSERT(r[0] == 0 && r[1] == 0 && r[2] == 0);
+    }
+    UT_OK();
     return ut_done("test_camera");
 }
