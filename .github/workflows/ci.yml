@@ -572,8 +572,102 @@ jobs:
           # has no compiler or ABI guard). The runner answered it in one pass
           # once the step printed the resolved paths, ran Test-Path, listed the
           # prefix and passed --debug-find.
-          cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang "-DCMAKE_PREFIX_PATH=$env:RUNNER_TEMP/sdl-prefix" "-DSDL3_DIR=$env:RUNNER_TEMP/sdl-prefix/cmake" -DAME_BUILD_EXAMPLES=OFF -DAME_BUILD_TESTS=OFF -DAME_BUILD_BENCHES=OFF -DAME_BUILD_ASYNCINPUT_GAME=OFF -DAME_FONT_FROM_COMMITTED=ON -DCMAKE_BUILD_TYPE=Debug
+          cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang "-DCMAKE_PREFIX_PATH=$env:RUNNER_TEMP/sdl-prefix" "-DSDL3_DIR=$env:RUNNER_TEMP/sdl-prefix/cmake" -DAME_BUILD_EXAMPLES=OFF -DAME_BUILD_TESTS=ON -DAME_BUILD_BENCHES=OFF -DAME_BUILD_ASYNCINPUT_GAME=OFF -DAME_FONT_FROM_COMMITTED=ON -DCMAKE_BUILD_TYPE=Debug
           cmake --build build
+      # Tests were OFF here while the job was only claiming "the C23 sources
+      # compile under MSVC's clang". That claim is kept, and the portable
+      # suites now RUN as well: this is a NATIVE runner, so running them costs
+      # one step, and a defect that depends on this platform's libm or codegen
+      # stops being invisible. GL suites are excluded by name, not luck -
+      # tests/CMakeLists.txt registers them only under `if(UNIX AND NOT APPLE)`
+      # with EGL present, so none reach this runner.
+      # AME_FONT_FROM_COMMITTED is what makes test_text available without a
+      # host FreeType; it is already ON for the same reason.
+      # ctest's own report is not enough to debug a hang: when it kills a test
+      # it prints "***Timeout" and nothing else, because the killed process's
+      # stdout never reaches the log. test_snap did not even emit main()'s
+      # banner, so it dies before or during startup and every later ctest run
+      # tells us the same nothing.
+      #
+      # This step runs each suite DIRECTLY, redirecting to a file, and prints
+      # that file whatever happens - finished, crashed or timed out. A file
+      # survives the kill where a pipe does not.
+      # A shared SDL3 on Windows is found through PATH, and nowhere else: the
+      # loader does not consult CMAKE_PREFIX_PATH, and there is no rpath on PE.
+      # On Linux the build tree's rpath covers this, which is why the same
+      # configuration works there and gives STATUS_DLL_NOT_FOUND here.
+      - name: SDL3 runtime on PATH
+        shell: pwsh
+        run: |
+          $bin = "$env:RUNNER_TEMP/sdl-prefix/bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+          Copy-Item "$bin/SDL3.dll" -Destination build/ -Force
+      - name: pre-flight (capture suite output even when the suite hangs)
+        shell: pwsh
+        timeout-minutes: 8
+        continue-on-error: true
+        run: |
+          # WHICH DLL IS MISSING, asked rather than guessed. snap and audio_ray
+          # exit 0xC0000135 (STATUS_DLL_NOT_FOUND) with no output at all, which
+          # means they die in the loader before main(). dumpbin lists what each
+          # exe imports; Test-Path says whether it is findable next to the exe.
+          foreach ($exe in @("tests/test_snap.exe","tests/test_audio_ray.exe")) {
+            $p2 = "build/" + $exe
+            if (Test-Path $p2) {
+              Write-Host "=== depends: $exe ==="
+              dumpbin /dependents $p2 2>$null | Select-String -Pattern '\.dll' | ForEach-Object {
+                $dll = ($_.ToString().Trim())
+                $side = Test-Path ("build/" + $dll)
+                Write-Host ("  {0,-28} beside-exe: {1}" -f $dll, $side)
+              }
+            }
+          }
+          Write-Host "=== SDL3.dll locations ==="
+          Get-ChildItem -Path $env:RUNNER_TEMP -Filter SDL3.dll -Recurse -ErrorAction SilentlyContinue |
+            Select-Object -First 5 FullName | Format-Table -AutoSize | Out-String | Write-Host
+          Write-Host "=== PATH ===`n$env:PATH"
+          New-Item -ItemType Directory -Force -Path pre | Out-Null
+          Push-Location build
+          $suites = @("tests/test_snap.exe", "tests/test_audio_ray.exe", "tests/test_particles.exe", "tests/test_math.exe")
+          foreach ($s in $suites) {
+            $log = "../pre/" + ((Split-Path $s -Leaf) -replace '\.exe$','') + ".out"
+            Write-Host "=== $s ==="
+            $p = Start-Process -FilePath $s -NoNewWindow -PassThru `
+                   -RedirectStandardOutput $log -RedirectStandardError ($log + ".err")
+            if (-not $p.WaitForExit(240000)) {
+              Write-Host "TIMED OUT after 240s - killing"
+              $p.Kill()
+            }
+            Write-Host "--- stdout ---"
+            if (Test-Path $log) { Get-Content $log }
+            Write-Host "--- stderr ---"
+            if (Test-Path ($log + ".err")) { Get-Content ($log + ".err") }
+            Write-Host "--- exit: $($p.ExitCode) ---"
+          }
+          Pop-Location
+      - name: ctest (portable suites; GL suites are Linux-EGL only)
+        shell: pwsh
+        # Bounded on purpose. A hanging job on a runner is unreadable: GitHub
+        # only serves the log once the job ENDS, so "still in ctest after 25
+        # minutes" tells you nothing about WHICH test. timeout-minutes makes
+        # the step fail and publish its output instead, which is how the
+        # culprit gets named. --timeout alone was not enough: it is ctest's
+        # per-test limit, and with ~20 suites every one of them stalling still
+        # adds up past half an hour.
+        timeout-minutes: 15
+        run: |
+          # --timeout is not tidiness: without it a hanging suite burns the
+          # runner's full 6-hour limit and reports nothing, which is exactly
+          # what the first run of this step did on the Windows runner. With it,
+          # ctest names the suite and moves on to the next one, so one bad test
+          # fails the job with a name instead of stalling it silently.
+          # --timeout 300 is ctest's PER-TEST limit, generous against observed
+          # times (the slowest suite, mem_net, is ~7s on Linux).
+          ctest --test-dir build --output-on-failure --timeout 300
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $n = (ctest --test-dir build -N | Select-String 'Total Tests: (\d+)').Matches.Groups[1].Value
+          Write-Host "Windows ran $n suite(s)"
+          if ([int]$n -le 0) { Write-Error "::error::Windows ran no tests"; exit 1 }
 
   macos:
     name: macOS (Clang C23 compile)
@@ -598,15 +692,34 @@ jobs:
             -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdl-prefix"
           cmake --build "$RUNNER_TEMP/sdl3/build"
           cmake --install "$RUNNER_TEMP/sdl3/build"
-      - name: configure + compile engine
+      - name: configure + compile engine (+ tests)
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/sdl-prefix" \
-            -DAME_BUILD_EXAMPLES=OFF -DAME_BUILD_TESTS=OFF \
+            -DAME_BUILD_EXAMPLES=OFF -DAME_BUILD_TESTS=ON \
             -DAME_BUILD_BENCHES=OFF -DAME_BUILD_ASYNCINPUT_GAME=OFF \
             -DCMAKE_BUILD_TYPE=Debug
           cmake --build build
+      # This job used to compile and stop, so a defect that depends on this
+      # platform's libm or codegen had no way to be seen: #83 only surfaced
+      # because a Release build happened to be in the matrix, and it took an
+      # hour to find for that reason. The CPU/logic suites are portable by
+      # construction (tests/CMakeLists.txt gates every GL suite behind
+      # `if(UNIX AND NOT APPLE)` + EGL), so on macOS ctest runs the portable
+      # half natively and skips the EGL half BY NAME, not by accident.
+      # The floor below is the point: macOS must run >0 suites. If a future
+      # edit turns the tests off again, or every suite becomes GL-gated, this
+      # fails instead of reporting a green build that tested nothing.
+      - name: ctest (portable suites; GL suites are Linux-EGL only)
+        timeout-minutes: 15
+        run: |
+          # see the Windows step: a per-test timeout makes a hang a named
+          # failure rather than a stalled runner.
+          ctest --test-dir build --output-on-failure --timeout 300
+          n=$(ctest --test-dir build -N | sed -n 's/.*Total Tests: //p')
+          echo "macOS ran $n suite(s)"
+          [ "$n" -gt 0 ] || { echo "::error::macOS ran no tests"; exit 1; }
 
   web:
     name: web (Emscripten C23 compile)

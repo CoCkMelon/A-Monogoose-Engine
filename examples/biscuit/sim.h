@@ -14,11 +14,36 @@
 
 #include <ame/ame.h>
 
-#include <pthread.h>
+/* A spinlock, not a pthread mutex and not an SDL one:
+ *  - pthread_mutex_t does not exist on Windows (this broke the native Windows
+ *    build of test_biscuit_sim);
+ *  - SDL_CreateMutex would violate the project's own boundary rule - the
+ *    "game-side SDL boundary gate" in ci.yml fails the build if ANY .c under
+ *    examples/ mentions SDL_ at all, and game code must stay engine-shaped.
+ * <stdatomic.h> is standard C23, needs no platform code and no extra link, and
+ * matches the engine's existing locking precedent (src/error.c and src/text.c
+ * both guard with atomic_flag). The critical sections here are a handful of
+ * field writes with no calls into SDL, audio or GL inside them, so spinning is
+ * appropriate - this is not a wait-on-IO lock. */
+#include <stdatomic.h>
 #include <stdint.h>
 
+/* The whole sim locks through these two, so the platform move is one line at
+ * each of the 30 call sites instead of a per-site #ifdef. Both take the flag by
+ * pointer and tolerate NULL so a call before sim_ensure() stays a no-op rather
+ * than a crash - the same behaviour the old `if (m)` guard gave. */
+static inline void bf_lock(atomic_flag *f) {
+    if (f)
+        while (atomic_flag_test_and_set_explicit(f, memory_order_acquire))
+            ; /* spin: critical sections are short field writes only */
+}
+static inline void bf_unlock(atomic_flag *f) {
+    if (f)
+        atomic_flag_clear_explicit(f, memory_order_release);
+}
+
 typedef struct BfSim {
-    pthread_mutex_t mu;
+    atomic_flag mu;
     int inited;
     int input_ok;
     int mode;

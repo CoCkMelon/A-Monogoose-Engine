@@ -11,8 +11,8 @@
 
 /* backend-thread writer for the soak: only in_on_* calls, exactly what
  * SDL/asyncinput threads do; TSan validates the atomic protocol. */
-#include <pthread.h>
-static void *utest_soak_writer(void *arg) {
+#include <SDL3/SDL_thread.h>
+static int utest_soak_writer(void *arg) {
     (void)arg;
     for (long i = 0; i < 4000; i++) {
         in_on_gamepad_button(0, AME_GP_A, (i & 1) != 0);
@@ -26,13 +26,13 @@ static void *utest_soak_writer(void *arg) {
         if ((i & 7) == 4)
             in_on_device_remove(AME_DEV_GAMEPAD, 1);
     }
-    return NULL;
+    return 0;
 }
-static pthread_t g_soak_th;
+static SDL_Thread *g_soak_th;
 static void utest_soak_start(void) {
-    pthread_create(&g_soak_th, NULL, utest_soak_writer, NULL);
+    g_soak_th = SDL_CreateThread(utest_soak_writer, "input-soak", NULL);
 }
-static void utest_soak_stop(void) { pthread_join(g_soak_th, NULL); }
+static void utest_soak_stop(void) { SDL_WaitThread(g_soak_th, NULL); }
 
 static void utest_soak_start(void);
 static void utest_soak_stop(void);

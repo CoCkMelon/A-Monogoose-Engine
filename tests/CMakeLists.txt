@@ -3,6 +3,30 @@
 # it draws through is gone - is not built and not registered. A test that
 # cannot link is worse than no test: ctest reports it as a failure of something
 # else entirely. AME_ABSENT_COMPONENTS is computed once, before this directory.
+# STACK SIZE, MSVC ONLY. Windows gives a thread 1 MB of stack by default and
+# Linux gives 8 MB, so portable test code that holds two of something large is
+# fine on one and a stack overflow on the other. test_particles legitimately
+# holds two ame_particles (82 KB each, inline SoA arrays by design - the caps
+# ruling says the pool size belongs to the caller) and died with
+# 0xC00000FD STATUS_STACK_OVERFLOW at -O0 where Linux is comfortable.
+# Matching the platform norm rather than shrinking the test keeps the suite
+# testing the inline-array path, which is the shipped default.
+#
+# Gated on WIN32 AND NOT MINGW, not on MSVC: the native Windows job compiles
+# with clang.exe (clang-style flags, -std=c23), so CMake's MSVC variable is
+# FALSE there and an MSVC gate does nothing - the first attempt at this fix
+# silently skipped the option and the suite still overflowed. WIN32 && !MINGW
+# is the same condition the job's own SDL3/khronos branches use. MinGW is
+# excluded because its gcc drivers do not take a /STACK the same way and the
+# cross job does not run tests.
+# -Xlinker, not the bare flag: clang.exe consumes /STACK:8388608 as an INPUT
+# FILE and fails with "no such file or directory: '/STACK:8388608'" (observed
+# on the runner). The rest of this job's link line already spells linker
+# options that way (/MANIFEST:EMBED, /subsystem:console are all -Xlinker).
+if(WIN32 AND NOT MINGW)
+    add_link_options(-Xlinker /STACK:8388608)
+endif()
+
 function(ame_test_needs out)
     foreach(dep ${ARGN})
         if(dep IN_LIST AME_ABSENT_COMPONENTS)
@@ -20,10 +44,14 @@ endfunction()
 # dimension-agnostic suites
 add_executable(test_math   test_math.c)
 target_link_libraries(test_math PRIVATE ame)
-# snapshot seqlock: real threads (TSan target) - needs pthreads
+# snapshot seqlock: real threads (TSan target). Threads are SDL's, not raw
+# pthreads: the native Windows job has no pthread.h, and SDL3 is already a
+# PUBLIC dependency of every ame_*d target, so SDL_CreateThread is the portable
+# spelling of "run this on another thread". find_package(Threads) STAYS because
+# test_events and test_biscuit_sim still link it for the TSan job's sake.
 find_package(Threads REQUIRED)
 add_executable(test_snap   test_snap.c)
-target_link_libraries(test_snap PRIVATE ame Threads::Threads)
+target_link_libraries(test_snap PRIVATE ame)
 add_executable(test_fs     test_fs.c)
 target_link_libraries(test_fs   PRIVATE ame)
 add_executable(test_pool   test_pool.c)
@@ -61,7 +89,7 @@ add_test(NAME geo2d  COMMAND test_geometry_2d)
 add_test(NAME geo3d  COMMAND test_geometry_3d)
 
 add_executable(test_input test_input.c)
-target_link_libraries(test_input PRIVATE ame::3d Threads::Threads)
+target_link_libraries(test_input PRIVATE ame::3d)
 add_executable(test_error test_error.c)
 target_link_libraries(test_error PRIVATE ame::3d)
 add_executable(test_audio test_audio.c)
@@ -90,20 +118,39 @@ add_test(NAME mem_config COMMAND test_mem_config)
 # sessions play a REAL server process ($<TARGET_FILE:mem_server>) to a
 # verified winner, one client drops mid-game, a rejoining client gets a
 # mid-game STATE snapshot and the game resumes to completion.
-add_executable(test_mem_net test_mem_net.c
-    ${CMAKE_SOURCE_DIR}/examples/memory_game/mem_sim.c
-    ${CMAKE_SOURCE_DIR}/examples/memory_game/mem_net.c)
-target_include_directories(test_mem_net PRIVATE
-    ${CMAKE_SOURCE_DIR}/examples/memory_game)
-target_link_libraries(test_mem_net PRIVATE ame::3d)
-target_compile_options(test_mem_net PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+# NOT WIN32: this suite FORKS mem_server, signals it with SIGTERM and reaps it
+# with waitpid - POSIX process control the Win32 API does not offer in the same
+# shape. mem_server is POSIX-only for the same reason (a windows server is later
+# work), so on Windows there is neither a server to play nor a way to script
+# one. The engine's netcode still COMPILES there - mem_net.c is portable by
+# design and that is what the Windows job checks - only this harness does not.
+if(NOT WIN32)
+    add_executable(test_mem_net test_mem_net.c
+        ${CMAKE_SOURCE_DIR}/examples/memory_game/mem_sim.c
+        ${CMAKE_SOURCE_DIR}/examples/memory_game/mem_net.c)
+    target_include_directories(test_mem_net PRIVATE
+        ${CMAKE_SOURCE_DIR}/examples/memory_game)
+    target_link_libraries(test_mem_net PRIVATE ame::3d)
+    target_compile_options(test_mem_net PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+endif()
+
 # mem_server comes from the memory_game example, which is SKIPPED when render
 # is absent. Registering the test anyway fails at GENERATE time with "No target
 # mem_server" - a message that names neither the switch nor the module.
 # mem_server is built by the top level ONLY when examples are off; otherwise it
 # comes from the memory_game example. Either way, if render is absent the
 # example is skipped and there is no server to play.
-if("render" IN_LIST AME_ABSENT_COMPONENTS AND NOT AME_MEM_SERVER_INTERNAL)
+if(WIN32)
+    # Registered rather than omitted, with the reason printed at configure
+    # time: a suite that silently disappears from the count is how netcode
+    # coverage vanishes without anyone noticing.
+    message(STATUS "tests: 'mem_net' SKIPPED on Windows - it forks mem_server "
+                   "and signals it (POSIX process control); the netcode itself "
+                   "still compiles and is built here")
+    add_test(NAME mem_net COMMAND ${CMAKE_COMMAND} -E echo
+        "mem_net skipped: forks a POSIX server process")
+    set_tests_properties(mem_net PROPERTIES DISABLED TRUE)
+elseif("render" IN_LIST AME_ABSENT_COMPONENTS AND NOT AME_MEM_SERVER_INTERNAL)
     message(STATUS "tests: skipping 'mem_net' - it plays the memory_game "
                    "server, which is absent because render is OFF")
 else()

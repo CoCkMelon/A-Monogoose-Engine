@@ -9,7 +9,15 @@
 #ifdef _WIN32
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
-#  include <sys/types.h> /* mingw: ssize_t */
+/* NOT <sys/types.h> for ssize_t: MinGW has that type, MSVC's clang does not,
+ * which is why the native Windows CI job - whose whole point is compiling the
+ * real sources with MSVC's clang - failed here with "use of undeclared
+ * identifier 'ssize_t'" the moment tests were switched on. The comment used
+ * to say this file "cross-compiles for the Windows CI job"; that was true of
+ * the MinGW cross job only, and it hid the gap. Winsock's send/recv return
+ * int, so int is not a narrowing here - it is the actual signature. */
+typedef int mem_ssize_t;
+typedef int mem_socklen_t; /* Winsock writes the SO_ERROR length as int* */
 #  define MEM_NOSIGNAL 0
 #  define MEM_SOCKOPT_IN(p)  ((const char *)(p))
 #  define MEM_SOCKOPT_OUT(p) ((char *)(p))
@@ -56,6 +64,8 @@ static void mem_wsa_once(void)
 #  define MEM_EINTR    EINTR
 #  define MEM_EAGAIN   EAGAIN
 #  define MEM_EINPROGRESS EINPROGRESS
+typedef ssize_t mem_ssize_t;
+typedef socklen_t mem_socklen_t;
 static int mem_sock_errno(void) { return errno; }
 static void mem_close(int fd) { close(fd); }
 static int mem_poll(struct pollfd *p, unsigned long n, int ms)
@@ -142,7 +152,7 @@ int mem_net_connect(const char *host, uint16_t port, int timeout_ms) {
         return -1;
     }
     int err = 0;
-    socklen_t el = sizeof err;
+    mem_socklen_t el = sizeof err;
     getsockopt(fd, SOL_SOCKET, SO_ERROR, MEM_SOCKOPT_OUT(&err), &el);
     if (err != 0) {
         mem_close(fd);
@@ -163,7 +173,7 @@ int mem_net_send(int fd, uint8_t type, uint8_t a, uint8_t b, uint8_t c,
     const uint8_t *buf = hdr;
     uint16_t n = 6;
     while (sent < n) {
-        ssize_t w = send(fd, MEM_SEND_BUF(buf + sent), n - sent, MEM_NOSIGNAL);
+        mem_ssize_t w = send(fd, MEM_SEND_BUF(buf + sent), n - sent, MEM_NOSIGNAL);
         if (w > 0) {
             sent += (size_t)w;
         } else if (w < 0 && (mem_sock_errno() == MEM_EAGAIN)) {
@@ -180,7 +190,7 @@ int mem_net_send(int fd, uint8_t type, uint8_t a, uint8_t b, uint8_t c,
     buf = payload;
     n = len;
     while (sent < n) {
-        ssize_t w = send(fd, MEM_SEND_BUF(buf + sent), n - sent, MEM_NOSIGNAL);
+        mem_ssize_t w = send(fd, MEM_SEND_BUF(buf + sent), n - sent, MEM_NOSIGNAL);
         if (w > 0) {
             sent += (size_t)w;
         } else if (w < 0 && (mem_sock_errno() == MEM_EAGAIN)) {
@@ -220,7 +230,7 @@ int mem_net_rx_step(mem_net_rx *rx, int fd, mem_msgv *out) {
                 return 1;
             }
         }
-        ssize_t r = recv(fd, MEM_RECV_BUF(rx->buf + rx->have),
+        mem_ssize_t r = recv(fd, MEM_RECV_BUF(rx->buf + rx->have),
                          sizeof rx->buf - rx->have, 0);
         if (r > 0) {
             rx->have += (unsigned)r;

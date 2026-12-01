@@ -14,6 +14,27 @@ set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
+# MSVC's CRT marks the C standard library's own functions - getenv, fopen,
+# freopen, sscanf, strcpy - as deprecated, and this project builds with -Werror.
+# That turns every ordinary use of the standard library into a hard error on
+# Windows and nowhere else.
+#
+# Silenced ONCE here rather than file by file. The alternative is _dupenv_s /
+# fopen_s / sscanf_s variants, which do not exist off Windows, so "fixing" them
+# per call site would fork parsing and file handling code per platform to
+# satisfy a warning that is not describing a defect: the deprecation is about
+# optional bounds-checked replacements, and the call sites use fixed,
+# locally-sized buffers.
+#
+# This is deliberately the narrowest form: it affects the Microsoft CRT's
+# deprecation of ITS OWN interfaces and nothing else. -Werror stays on, and the
+# engine's own warnings are unaffected. Discovered by switching the native
+# Windows job's tests on, which compiled ~140 translation units that had never
+# been built with this toolchain before.
+if(WIN32)
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+endif()
+
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "build type" FORCE)
 endif()
@@ -390,6 +411,21 @@ function(ame_components_for dim)
         target_link_libraries(ame_comp_render_${dim}d PRIVATE ame_font)
         if(ANDROID)
             target_link_libraries(ame_comp_render_${dim}d PUBLIC GLESv3)
+        elseif(APPLE)
+            # Same shape as the Android line above, and missing until now.
+            # On Apple, render.c takes the AME_GL_DIRECT path and includes
+            # <OpenGL/gl3.h>, whose entry points LINK rather than resolve
+            # through the runtime loader table (see the __APPLE__ block at the
+            # top of render.c, which says in as many words that they "LINK
+            # directly against -framework OpenGL" - but nothing was ever
+            # adding that framework). Invisible while the macOS job was
+            # compile-only, since no link was attempted:
+            #   Undefined symbols for architecture arm64:
+            #     "_glActiveTexture", referenced from: _rp_init in render.c.o
+            # Any app or test that pulled in the renderer on macOS could not
+            # link. Found by switching that job's tests on, not by a macOS user.
+            find_library(AME_OPENGL_FRAMEWORK OpenGL REQUIRED)
+            target_link_libraries(ame_comp_render_${dim}d PUBLIC ${AME_OPENGL_FRAMEWORK})
         endif()
     endif()
     # text: layout + the atlas. Needs core AND render (rp_load_texture,
@@ -758,7 +794,14 @@ endfunction()
 # (AME_BUILD_EXAMPLES=OFF) the tiny pure-POSIX server is built here so
 # the test suite never depends on the examples toggle (external review
 # finding: tests-enabled + examples-disabled used to fail at configure).
-if(AME_BUILD_TESTS AND NOT AME_BUILD_EXAMPLES)
+# NOT WIN32: mem_server is a host-side POSIX daemon (poll/getsockopt socklen_t
+# idiom throughout), and the examples/ CMakeLists already keeps it out of
+# Windows builds. Building it here regardless broke the native Windows job the
+# moment tests were switched on there - mem_net.c is portable enough to LINK on
+# Windows, but a windows server is explicitly later work, so the right answer is
+# to not build one rather than to make this daemon pretend to be portable.
+# tests/CMakeLists.txt turns this absence into a registered skip.
+if(AME_BUILD_TESTS AND NOT AME_BUILD_EXAMPLES AND NOT WIN32)
     add_executable(mem_server
         examples/memory_game/mem_server.c
         examples/memory_game/mem_sim.c

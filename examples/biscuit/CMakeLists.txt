@@ -30,7 +30,10 @@ endif()
 target_include_directories(biscuit PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/render)
-target_link_libraries(biscuit PRIVATE ame::2d ame_comp_audio_2d ame_font Threads::Threads)
+# Threads::Threads dropped: sim.h used to lock a raw pthread_mutex_t and now
+# locks an SDL_Mutex, which comes with ame::2d. Keeping the link would hide the
+# next accidental pthread dependency on a platform that has no pthreads.
+target_link_libraries(biscuit PRIVATE ame::2d ame_comp_audio_2d ame_font)
 target_compile_definitions(biscuit PRIVATE AME_INPUT_SDL=1)
 # dev path: the level OBJ straight from the source tree, so editing the
 # export + hot reload needs no recompile and no rebake (levels.txt)
