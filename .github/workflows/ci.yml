@@ -572,8 +572,25 @@ jobs:
           # has no compiler or ABI guard). The runner answered it in one pass
           # once the step printed the resolved paths, ran Test-Path, listed the
           # prefix and passed --debug-find.
-          cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang "-DCMAKE_PREFIX_PATH=$env:RUNNER_TEMP/sdl-prefix" "-DSDL3_DIR=$env:RUNNER_TEMP/sdl-prefix/cmake" -DAME_BUILD_EXAMPLES=OFF -DAME_BUILD_TESTS=OFF -DAME_BUILD_BENCHES=OFF -DAME_BUILD_ASYNCINPUT_GAME=OFF -DAME_FONT_FROM_COMMITTED=ON -DCMAKE_BUILD_TYPE=Debug
+          cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang "-DCMAKE_PREFIX_PATH=$env:RUNNER_TEMP/sdl-prefix" "-DSDL3_DIR=$env:RUNNER_TEMP/sdl-prefix/cmake" -DAME_BUILD_EXAMPLES=OFF -DAME_BUILD_TESTS=ON -DAME_BUILD_BENCHES=OFF -DAME_BUILD_ASYNCINPUT_GAME=OFF -DAME_FONT_FROM_COMMITTED=ON -DCMAKE_BUILD_TYPE=Debug
           cmake --build build
+      # Tests were OFF here while the job was only claiming "the C23 sources
+      # compile under MSVC's clang". That claim is kept, and the portable
+      # suites now RUN as well: this is a NATIVE runner, so running them costs
+      # one step, and a defect that depends on this platform's libm or codegen
+      # stops being invisible. GL suites are excluded by name, not luck -
+      # tests/CMakeLists.txt registers them only under `if(UNIX AND NOT APPLE)`
+      # with EGL present, so none reach this runner.
+      # AME_FONT_FROM_COMMITTED is what makes test_text available without a
+      # host FreeType; it is already ON for the same reason.
+      - name: ctest (portable suites; GL suites are Linux-EGL only)
+        shell: pwsh
+        run: |
+          ctest --test-dir build --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $n = (ctest --test-dir build -N | Select-String 'Total Tests: (\d+)').Matches.Groups[1].Value
+          Write-Host "Windows ran $n suite(s)"
+          if ([int]$n -le 0) { Write-Error "::error::Windows ran no tests"; exit 1 }
 
   macos:
     name: macOS (Clang C23 compile)
@@ -598,15 +615,31 @@ jobs:
             -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdl-prefix"
           cmake --build "$RUNNER_TEMP/sdl3/build"
           cmake --install "$RUNNER_TEMP/sdl3/build"
-      - name: configure + compile engine
+      - name: configure + compile engine (+ tests)
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/sdl-prefix" \
-            -DAME_BUILD_EXAMPLES=OFF -DAME_BUILD_TESTS=OFF \
+            -DAME_BUILD_EXAMPLES=OFF -DAME_BUILD_TESTS=ON \
             -DAME_BUILD_BENCHES=OFF -DAME_BUILD_ASYNCINPUT_GAME=OFF \
             -DCMAKE_BUILD_TYPE=Debug
           cmake --build build
+      # This job used to compile and stop, so a defect that depends on this
+      # platform's libm or codegen had no way to be seen: #83 only surfaced
+      # because a Release build happened to be in the matrix, and it took an
+      # hour to find for that reason. The CPU/logic suites are portable by
+      # construction (tests/CMakeLists.txt gates every GL suite behind
+      # `if(UNIX AND NOT APPLE)` + EGL), so on macOS ctest runs the portable
+      # half natively and skips the EGL half BY NAME, not by accident.
+      # The floor below is the point: macOS must run >0 suites. If a future
+      # edit turns the tests off again, or every suite becomes GL-gated, this
+      # fails instead of reporting a green build that tested nothing.
+      - name: ctest (portable suites; GL suites are Linux-EGL only)
+        run: |
+          ctest --test-dir build --output-on-failure
+          n=$(ctest --test-dir build -N | sed -n 's/.*Total Tests: //p')
+          echo "macOS ran $n suite(s)"
+          [ "$n" -gt 0 ] || { echo "::error::macOS ran no tests"; exit 1; }
 
   web:
     name: web (Emscripten C23 compile)
