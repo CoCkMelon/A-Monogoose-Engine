@@ -752,10 +752,6 @@ int rp_render_target(const ame_rp_target_desc *desc) {
     if (kind == AME_RP_TARGET_COLOR && desc->depth)
         kind = AME_RP_TARGET_COLOR_DEPTH;
 
-    GLint prev_fb, prev_tex, prev_rb;
-    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fb);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
-
     /* HANDLE 0 IS RESERVED. Registry slot 0 is the engine's 1x1 white
      * texture (rp_init loads it), so an APP resource never occupies 0 and a
      * zeroed pass descriptor can mean "the window" without a sentinel
@@ -769,9 +765,14 @@ int rp_render_target(const ame_rp_target_desc *desc) {
                       "full (raise .max_textures)");
         return -1;
     }
-    S.tex_count = id + 1;
-    glGenTextures(1, &S.tex[id]);
+    GLint prev_fb, prev_active, prev_tex, prev_rb;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fb);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active);
     glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+    glGetIntegerv(GL_RENDERBUFFER_BINDING, &prev_rb);
+
+    glGenTextures(1, &S.tex[id]);
     glBindTexture(GL_TEXTURE_2D, S.tex[id]);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
                     desc->nearest ? GL_NEAREST : GL_LINEAR);
@@ -820,9 +821,10 @@ int rp_render_target(const ame_rp_target_desc *desc) {
         glDrawBuffers(1, &col);
     }
     GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    glGetIntegerv(GL_RENDERBUFFER_BINDING, &prev_rb);
+    glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)prev_rb);
     glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fb);
     glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
+    glActiveTexture((GLenum)prev_active);
     if (st != GL_FRAMEBUFFER_COMPLETE) {
         ame_set_errorf(AME_ERR_GL_FRAMEBUFFER,
                        "render target framebuffer is incomplete (0x%x)",
@@ -838,11 +840,12 @@ int rp_render_target(const ame_rp_target_desc *desc) {
     if (kind != AME_RP_TARGET_DEPTH_ONLY)
         S.tex_comps[id] = 4;
     S.target_kind[id] = kind;
+    S.tex_count = id + 1;
     return id;
 }
 
 void rp_free_render_target(int target) {
-    if (!S.inited || target < 0 || target >= S.tex_count)
+    if (!S.inited || target <= 0 || target >= S.tex_count)
         return;
     /* A pass still naming a freed target must NOT keep a GL name that no
      * longer exists: deleting the FBO and drawing into it again is a
@@ -855,6 +858,14 @@ void rp_free_render_target(int target) {
             S.passes[h].feedback_target = -1; /* the pairing is gone */
             reset_any = true;
         }
+        for (int u = 0; u < RP_PASS_SAMPLERS; u++) {
+            if (S.passes[h].sampler[u] == target)
+                S.passes[h].sampler[u] = -1;
+        }
+    }
+    if (S.present_target == target) {
+        S.present_target = 0;
+        S.present_active = false;
     }
     if (reset_any)
         LOGD("ame rp: render target %d freed while a pass still used it - "
@@ -871,6 +882,11 @@ void rp_free_render_target(int target) {
         glDeleteTextures(1, &S.tex[target]);
         S.tex[target] = 0;
     }
+    if (target < S.target_cap)
+        S.target_kind[target] = AME_RP_TARGET_COLOR;
+    S.tex_w[target] = 0;
+    S.tex_h[target] = 0;
+    S.tex_comps[target] = 0;
 }
 
 int rp_render_target_kind(int target) {
@@ -881,7 +897,7 @@ int rp_render_target_kind(int target) {
 }
 
 bool rp_render_target_size(int target, int *w, int *h) {
-    if (!S.inited || target < 0 || target >= S.target_cap
+    if (!S.inited || target <= 0 || target >= S.target_cap
         || !S.target_fbo[target])
         return false;
     if (w) *w = S.tex_w[target];
@@ -1047,7 +1063,12 @@ static int pass_create_inner(int kind, int order, int src, const char *vs,
 }
 
 void rp_pass_sampler(int pass, int unit, int tex) {
-    if (pass < 0 || pass >= S.pass_count) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before setting pass samplers");
+        return;
+    }
+    if (pass < 0 || pass >= S.pass_count || !S.passes[pass].used) {
         ame_set_error(AME_ERR_PASS_KIND, "rp_pass_sampler: unknown pass handle");
         return;
     }
@@ -1114,11 +1135,18 @@ void rp_present_target(int target, int mode) {
 }
 
 int rp_presented_frames(void) {
+    if (!S.inited)
+        return 0;
     return S.presented_frames;
 }
 
 void rp_pass_depthfunc(int pass, int func) {
-    if (pass < 0 || pass >= S.pass_count) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before setting pass depth compare");
+        return;
+    }
+    if (pass < 0 || pass >= S.pass_count || !S.passes[pass].used) {
         ame_set_error(AME_ERR_PASS_KIND,
                       "rp_pass_depthfunc: unknown pass handle");
         return;
@@ -1135,7 +1163,7 @@ void rp_pass_depthfunc(int pass, int func) {
 }
 
 int rp_pass_sampler_ref(int pass, int unit) {
-    if (pass < 0 || pass >= S.pass_count)
+    if (!S.inited || pass < 0 || pass >= S.pass_count || !S.passes[pass].used)
         return -1;
     if (unit < RP_SAMPLER_BASE || unit >= RP_SAMPLER_BASE + RP_PASS_SAMPLERS)
         return -1;
@@ -1143,6 +1171,11 @@ int rp_pass_sampler_ref(int pass, int unit) {
 }
 
 void rp_pass_clear(int pass, int clear, const float *color, float depth) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before setting pass clear");
+        return;
+    }
     if (pass < 0 || pass >= S.pass_count) {
         ame_set_error(AME_ERR_PASS_KIND, "rp_pass_clear: unknown pass handle");
         return;
@@ -1183,7 +1216,47 @@ void rp_pass_clear(int pass, int clear, const float *color, float depth) {
         S.passes[pass].clear_depth = depth;
 }
 
+static void apply_blend_mode(int blend) {
+    switch (blend) {
+    case AME_RP_BLEND_NONE:
+        glDisable(GL_BLEND);
+        break;
+    case AME_RP_BLEND_ALPHA:
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        break;
+    case AME_RP_BLEND_ADD:
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+        break;
+    case AME_RP_BLEND_MULT:
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_DST_COLOR, GL_ZERO);
+        break;
+    default:
+        break;
+    }
+}
+
+static void restore_frame_blend_state(void) {
+    if (S.frame_blend != -1) {
+        if (S.frame_blend == AME_RP_BLEND_INHERIT)
+            apply_blend_mode(S.live.blend ? AME_RP_BLEND_ALPHA
+                                          : AME_RP_BLEND_NONE);
+        else
+            apply_blend_mode(S.frame_blend);
+    } else {
+        apply_blend_mode(S.live.blend ? AME_RP_BLEND_ALPHA
+                                      : AME_RP_BLEND_NONE);
+    }
+}
+
 void rp_pass_target(int pass, int target) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before setting pass targets");
+        return;
+    }
     if (pass < 0 || pass >= S.pass_count) {
         ame_set_error(AME_ERR_PASS_KIND, "rp_pass_target: unknown pass handle");
         return;
@@ -1208,53 +1281,35 @@ int rp_pass_create(const ame_rp_pass_desc *desc) {
         ame_set_error(AME_ERR_NOT_INITIALIZED, "call rp_init before creating passes");
         return -1;
     }
-    int h = pass_create_inner(desc->kind, desc->order, desc->src,
-                              desc->vs_src, desc->fs_src);
-    /* validate the per-pass enums HERE rather than at draw time: a bad blend
-     * mode that only misbehaves mid-frame is a debugging session, and the
-     * descriptor is the last point where the caller's intent is visible. */
-    if (h < 0) return h;
+    /* Validate per-pass enums BEFORE pass_create_inner allocates a pass slot
+     * and compiles GL shaders; otherwise invalid state leaks a pass handle
+     * and GPU program on failure. */
     if ((int)desc->blend < AME_RP_BLEND_INHERIT || (int)desc->blend > AME_RP_BLEND_MULT
         || (int)desc->depth < AME_RP_DEPTH_INHERIT || (int)desc->depth > AME_RP_DEPTH_READ
-        || desc->cull < 0 || desc->cull > 2) {
+        || desc->cull < 0 || desc->cull > 2
+        || (int)desc->clear < AME_RP_CLEAR_INHERIT || (int)desc->clear > AME_RP_CLEAR_ALL
+        || (int)desc->depthfunc < AME_RP_DEPTHFUNC_INHERIT
+        || (int)desc->depthfunc > AME_RP_DEPTHFUNC_ALWAYS) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT,
-                      "rp_pass_create: blend must be 0..4, depth 0..3, cull 0..2");
+                      "rp_pass_create: blend 0..4, depth 0..3, cull 0..2, clear 0..4, depthfunc 0..4");
         return -1;
     }
-    if (desc && desc->view) {
+    int h = pass_create_inner(desc->kind, desc->order, desc->src,
+                              desc->vs_src, desc->fs_src);
+    if (h < 0) return h;
+    if (desc->view) {
         S.passes[h].own_view = true;
         memcpy(S.passes[h].view, desc->view, sizeof S.passes[h].view);
     }
-    /* .target defaults to 0 in a zeroed descriptor, and 0 is a VALID target
-     * handle (the first app one). That is the same trap .blend/.depth have,
-     * solved by making the "not set" value negative: rp_pass_create treats
-     * 0 as "unset" only when no target 0 exists, so an app that asks for
-     * target 0 after creating it gets it, and an app that never mentions
-     * targets keeps drawing to the window. */
-    /* target <= 0 == the window, unconditionally. The previous version asked
-     * "is 0 set?" only when no target 0 existed, which made the meaning of an
-     * OMITTED field depend on whether the app had created a target yet. With
-     * handle 0 reserved for the window, the zeroed struct is correct and no
-     * sentinel is needed. */
+    /* target <= 0 == the window, unconditionally. With handle 0 reserved for
+     * the window, the zeroed struct is correct and no sentinel is needed. */
     S.passes[h].target = desc->target > 0 ? desc->target : -1;
     /* clears: INHERIT (0) == "this pass clears nothing", which is what every
      * pass did before the field existed. A zeroed descriptor therefore stays
-     * byte-identical, and the clear_COLOR/clear_DEPTH values are only read
+     * byte-identical, and the clear_color/clear_depth values are only read
      * when the mode asks for them. */
     for (int i = 0; i < RP_PASS_SAMPLERS; i++)
         S.passes[h].sampler[i] = -1;
-    /* range-check the new field the same way as the others: a value outside
-     * the enum is an app bug, and silently treating it as INHERIT would make
-     * it look like the depth compare simply does not work */
-    if ((int)desc->depthfunc < AME_RP_DEPTHFUNC_INHERIT
-        || (int)desc->depthfunc > AME_RP_DEPTHFUNC_ALWAYS) {
-        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
-                       "pass depthfunc %d is not 0..%d", (int)desc->depthfunc,
-                       AME_RP_DEPTHFUNC_ALWAYS);
-        S.pass_count--;
-        pass_teardown(h);
-        return -1;
-    }
     S.passes[h].depthfunc = (int)desc->depthfunc;
     S.passes[h].clear = AME_RP_CLEAR_INHERIT;
     S.passes[h].clear_depth = 1.0f;
@@ -1265,17 +1320,20 @@ int rp_pass_create(const ame_rp_pass_desc *desc) {
             S.passes[h].clear_color[ci] = desc->clear_color[ci];
         S.passes[h].clear_depth = desc->clear_depth;
     }
-    if (h >= 0) {
-        S.passes[h].blend = (int)desc->blend;
-        S.passes[h].depth = (int)desc->depth;
-        S.passes[h].cull = desc->cull;
-    }
+    S.passes[h].blend = (int)desc->blend;
+    S.passes[h].depth = (int)desc->depth;
+    S.passes[h].cull = desc->cull;
     return h;
 }
 
 /* Change a pass's blend/depth/cull after creation. -1 leaves a field alone,
  * so a caller can change one thing without restating the other two. */
 void rp_pass_state(int pass, int blend, int depth, int cull) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before setting pass state");
+        return;
+    }
     if (pass < 0 || pass >= S.pass_count || !S.passes[pass].used) {
         ame_set_error(AME_ERR_PASS_KIND, "rp_pass_state: unknown pass handle");
         return;
@@ -1285,19 +1343,24 @@ void rp_pass_state(int pass, int blend, int depth, int cull) {
                       "rp_pass_state: this pass kind draws no geometry");
         return;
     }
-    if (blend >= AME_RP_BLEND_INHERIT && blend <= AME_RP_BLEND_MULT)
-        S.passes[pass].blend = blend;
-    else if (blend != -1) {
+    if (blend != -1 && (blend < AME_RP_BLEND_INHERIT || blend > AME_RP_BLEND_MULT)) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT, "rp_pass_state: bad blend");
         return;
     }
-    if (depth >= AME_RP_DEPTH_INHERIT && depth <= AME_RP_DEPTH_READ)
-        S.passes[pass].depth = depth;
-    else if (depth != -1) {
+    if (depth != -1 && (depth < AME_RP_DEPTH_INHERIT || depth > AME_RP_DEPTH_READ)) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT, "rp_pass_state: bad depth");
         return;
     }
-    if (cull >= -1 && cull <= 2) S.passes[pass].cull = cull < 0 ? S.passes[pass].cull : cull;
+    if (cull != -1 && (cull < 0 || cull > 2)) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT, "rp_pass_state: bad cull");
+        return;
+    }
+    if (blend != -1)
+        S.passes[pass].blend = blend;
+    if (depth != -1)
+        S.passes[pass].depth = depth;
+    if (cull != -1)
+        S.passes[pass].cull = cull;
 }
 
 void rp_frame_clear(const float rgba[4]) {
@@ -1347,6 +1410,11 @@ void rp_frame_clear_mode(int clear) {
 }
 
 void rp_frame_depth(bool on) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before setting frame depth");
+        return;
+    }
     S.live.depth_test = on;
     if (on)
         glEnable(GL_DEPTH_TEST);
@@ -1355,6 +1423,11 @@ void rp_frame_depth(bool on) {
 }
 
 void rp_frame_blend(int blend) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before setting frame blend");
+        return;
+    }
     if (blend == -1)
         return;
     if (blend < AME_RP_BLEND_INHERIT || blend > AME_RP_BLEND_MULT) {
@@ -1365,22 +1438,7 @@ void rp_frame_blend(int blend) {
     /* applied immediately so the caller does not have to think about when:
      * the next pass's draw picks it up, and pass_state_restore restores to it
      * rather than to the descriptor value. */
-    switch (blend) {
-    case AME_RP_BLEND_NONE: glDisable(GL_BLEND); break;
-    case AME_RP_BLEND_ALPHA:
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        break;
-    case AME_RP_BLEND_ADD:
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
-        break;
-    case AME_RP_BLEND_MULT:
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_DST_COLOR, GL_ZERO);
-        break;
-    default: break;
-    }
+    restore_frame_blend_state();
 }
 
 /* Replace a pass's projection after creation. NULL hands the pass back to the
@@ -1388,6 +1446,11 @@ void rp_frame_blend(int blend) {
  * whose view nobody reads is a silent no-op - the same reasoning as the
  * rp_set_camera guard. */
 void rp_pass_view(int pass, const float *view) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before setting pass view");
+        return;
+    }
     if (pass < 0 || pass >= S.pass_count || !S.passes[pass].used) {
         ame_set_error(AME_ERR_PASS_KIND, "rp_pass_view: unknown pass handle");
         return;
@@ -1407,6 +1470,11 @@ void rp_pass_view(int pass, const float *view) {
 }
 
 void rp_pass_begin(const ame_rp_pass_frame *sel) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before beginning a pass");
+        return;
+    }
     if (!sel || sel->pass < 0 || sel->pass >= S.pass_count) {
         ame_set_error(AME_ERR_PASS_KIND, "invalid render pass selection");
         return;
@@ -1429,6 +1497,10 @@ static bool cam_is_installed(const ame_camera *c) {
             return true;
     return false;
 }
+
+static void rp_shutdown_resources(void);
+static int load_texture_inner(const uint8_t *pixels, int w, int h, int comps,
+                              bool nearest_sampling);
 
 ame_error_code rp_init(const ame_rp_desc *desc) {
     ame_clear_error();
@@ -1481,33 +1553,27 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
         }
     }
 
-    /* --- the app's caps: validated here, allocated once -----------------
-     * All-zero (the historical descriptor) means the documented defaults, so
-     * an unchanged app allocates exactly what it used to and stays
-     * byte-identical. These checks sit with every other descriptor check, so a
-     * bad cap costs nothing: no GL was loaded, no shader compiled, nothing to
-     * unwind. The arithmetic that follows from them (S.pages, the table
-     * allocations) happens once GL is up, next to the batch buffers. */
-    S.pass_cap  = desc->max_passes   > 0 ? desc->max_passes   : RP_PASS_MAX_DEFAULT;
-    S.tex_cap   = desc->max_textures > 0 ? desc->max_textures : RP_TEX_MAX;
-    S.layer_cap = desc->max_layers   > 0 ? desc->max_layers   : RP_LAYERS;
-    if (S.pass_cap > AME_RP_PASS_MAX_HARD) {
+    /* --- the app's caps: validated into locals before touching S -------- */
+    int pass_cap  = desc->max_passes   > 0 ? desc->max_passes   : RP_PASS_MAX_DEFAULT;
+    int tex_cap   = desc->max_textures > 0 ? desc->max_textures : RP_TEX_MAX;
+    int layer_cap = desc->max_layers   > 0 ? desc->max_layers   : RP_LAYERS;
+    if (pass_cap > AME_RP_PASS_MAX_HARD) {
         ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
                        "rp_init: max_passes %d exceeds the hard limit %d "
                        "(pass handles are stored in one byte of the draw "
-                       "sequence)", S.pass_cap, AME_RP_PASS_MAX_HARD);
+                       "sequence)", pass_cap, AME_RP_PASS_MAX_HARD);
         return ame_last_error_code();
     }
-    if (S.layer_cap > RP_LAYERS) {
+    if (layer_cap > RP_LAYERS) {
         ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
                        "rp_init: max_layers %d exceeds %d - a layer is packed "
                        "into ONE BYTE of the sort key, and a silently merged "
                        "layer means sprites in the wrong order with no error "
                        "anywhere. Raising this needs a wider key.",
-                       S.layer_cap, RP_LAYERS);
+                       layer_cap, RP_LAYERS);
         return ame_last_error_code();
     }
-    if (S.tex_cap > 65535) {   /* q_tex is uint16_t */
+    if (tex_cap > 65535) {   /* q_tex is uint16_t */
         ame_set_error(AME_ERR_INVALID_ARGUMENT,
                       "rp_init: max_textures must fit in 16 bits");
         return ame_last_error_code();
@@ -1517,14 +1583,14 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
      * product before allocating instead of letting a plausible-looking
      * max_layers turn a 640 KB workspace into 12 GB and an OOM at startup. */
     {
-        long long buckets = (long long)S.pass_cap * S.tex_cap * S.layer_cap;
+        long long buckets = (long long)pass_cap * tex_cap * layer_cap;
         if (buckets > RP_BUCKET_CAP) {
             ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
                            "rp_init: max_passes %d x max_textures %d x "
                            "max_layers %d = %lld sort buckets exceeds the "
                            "budget of %lld (the workspace is 4 bytes per "
-                           "bucket, and it is reset per frame)", S.pass_cap,
-                           S.tex_cap, S.layer_cap, buckets,
+                           "bucket, and it is reset per frame)", pass_cap,
+                           tex_cap, layer_cap, buckets,
                            (long long)RP_BUCKET_CAP);
             return ame_last_error_code();
         }
@@ -1537,6 +1603,10 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     }
     g_loader_consumed = true; /* the loader has done its job: late calls are
                                * no longer meaningful until a shutdown */
+
+    S.pass_cap  = pass_cap;
+    S.tex_cap   = tex_cap;
+    S.layer_cap = layer_cap;
 
     /* ORDER-1 defect found by CI on this very change: dropping `S.desc = *desc`
      * also dropped these three, because that one statement was doing double
@@ -1597,17 +1667,22 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     if (!S.passes || !S.draw_seq || !S.tex || !S.tex_w || !S.tex_h
         || !S.tex_comps || !S.target_fbo || !S.target_depth
         || !S.target_kind) {
+        rp_shutdown_resources();
         ame_set_error(AME_ERR_OUT_OF_MEMORY,
                       "rp_init: could not allocate the pass/texture tables");
-        return ame_last_error_code();
+        return AME_ERR_OUT_OF_MEMORY;
     }
 
     /* pass 0: the default branchless textured pass (the UI pass) */
     if (pass_create_inner(AME_RP_PASS_TEXTURED, AME_RP_ORDER_DEFAULT, 0,
                           NULL, NULL) != 0) {
-        if (ame_last_error_code() == AME_ERR_OK)
-            ame_set_error(AME_ERR_SHADER_COMPILE, "default textured pass failed");
-        return ame_last_error_code();
+        ame_error_code err = ame_last_error_code();
+        rp_shutdown_resources();
+        if (err == AME_ERR_OK) {
+            err = AME_ERR_SHADER_COMPILE;
+            ame_set_error(err, "default textured pass failed");
+        }
+        return err;
     }
 
     /* batch buffers: allocated ONCE (setup), rewritten in place (hot) */
@@ -1626,9 +1701,9 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     if (!S.batch.verts || !S.batch.idx || !S.batch.q_pass || !S.batch.q_tex
         || !S.batch.q_layer || !S.batch.q_key || !S.batch.q_order
         || !S.batch.counts || !S.batch.starts || !S.batch.touched) {
-        rp_free_batch();
+        rp_shutdown_resources();
         ame_set_error(AME_ERR_OUT_OF_MEMORY, "render batch allocation failed");
-        return ame_last_error_code();
+        return AME_ERR_OUT_OF_MEMORY;
     }
     memset(S.batch.counts, 0, sizeof(uint32_t) * (size_t)S.batch.bucket_count);
     for (int i = 0; i < S.batch.quad_cap * 6; i += 6) {
@@ -1687,8 +1762,11 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
 
     /* white 1x1 texture = id 0 (always) */
     uint8_t white[4] = { 255, 255, 255, 255 };
-    if (rp_load_texture(white, 1, 1, 4, true) < 0)
-        return ame_last_error_code();   /* the texture loader already set it */
+    if (load_texture_inner(white, 1, 1, 4, true) < 0) {
+        ame_error_code err = ame_last_error_code();
+        rp_shutdown_resources();
+        return err;
+    }
 
     /* unit 1 always holds a COMPLETE texture (an unsatisfied sampler is
      * undefined on llvmpipe, even unsampled): a 1x1 dummy until a
@@ -1707,17 +1785,21 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
         glActiveTexture((GLenum)prev);
     }
 
-    rp_viewport(S.vw, S.vh);
     S.inited = true;
+    rp_viewport(S.vw, S.vh);
     S.draws = S.quads = 0;
     return AME_ERR_OK;
 }
 
-void rp_shutdown(void) {
-    if (!S.inited)
-        return;
+static void rp_shutdown_resources(void) {
+    for (int i = 0; i < S.target_cap; i++) {
+        if (S.target_depth && S.target_depth[i])
+            glDeleteRenderbuffers(1, &S.target_depth[i]);
+        if (S.target_fbo && S.target_fbo[i])
+            glDeleteFramebuffers(1, &S.target_fbo[i]);
+    }
     for (int i = 0; i < S.tex_count; i++)
-        if (S.tex[i])
+        if (S.tex && S.tex[i])
             glDeleteTextures(1, &S.tex[i]);
     if (S.unit1_dummy)
         glDeleteTextures(1, &S.unit1_dummy);
@@ -1725,7 +1807,7 @@ void rp_shutdown(void) {
     if (S.ibo) glDeleteBuffers(1, &S.ibo);
     if (S.vao) glDeleteVertexArrays(1, &S.vao);
     for (int h = 0; h < S.pass_count; h++)
-        if (S.passes[h].prog)
+        if (S.passes && S.passes[h].prog)
             glDeleteProgram(S.passes[h].prog);
     scene_target_free();
     shadow_target_free();
@@ -1734,22 +1816,30 @@ void rp_shutdown(void) {
     rp_free_batch();
     /* the app-sized tables (rp_init allocates, rp_shutdown releases; a
      * rp_shutdown without a matching init frees NULL, which is fine) */
-    free(S.passes);     S.passes = NULL;
-    free(S.draw_seq);   S.draw_seq = NULL;
-    free(S.tex);        S.tex = NULL;
+    free(S.passes);       S.passes = NULL;
+    free(S.draw_seq);     S.draw_seq = NULL;
+    free(S.tex);          S.tex = NULL;
     free(S.target_fbo);   S.target_fbo = NULL;
     free(S.target_depth); S.target_depth = NULL;
     free(S.target_kind);  S.target_kind = NULL;
     S.target_cap = 0;
-    free(S.tex_w);      S.tex_w = NULL;
-    free(S.tex_h);      S.tex_h = NULL;
-    free(S.tex_comps);  S.tex_comps = NULL;
+    free(S.tex_w);        S.tex_w = NULL;
+    free(S.tex_h);        S.tex_h = NULL;
+    free(S.tex_comps);    S.tex_comps = NULL;
     memset(&S, 0, sizeof S);
     g_loader_consumed = false; /* a new loader may be installed for the next
                                 * init: this is the supported restart path */
 }
 
+void rp_shutdown(void) {
+    if (!S.inited)
+        return;
+    rp_shutdown_resources();
+}
+
 void rp_viewport(int w, int h) {
+    if (!S.inited)
+        return;
     if (w > 0 && h > 0) {
         S.vw = w;
         S.vh = h;
@@ -1764,6 +1854,11 @@ void rp_viewport(int w, int h) {
  * cannot project anything, which is the worst of both answers. Refuse it and
  * say so; the previous camera (if any) stays installed. */
 void rp_set_camera(const ame_camera *cam) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before setting a camera");
+        return;
+    }
     if (!cam) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT, "rp_set_camera: camera is NULL");
         return;
@@ -1789,6 +1884,8 @@ bool rp_has_camera(void) {
 }
 
 const char *rp_gl_renderer(void) {
+    if (!S.inited)
+        return NULL;
     return (const char *)glGetString(GL_RENDERER);
 }
 
@@ -1811,8 +1908,8 @@ static uint8_t *expand_a8_to_rgba(const uint8_t *a8, int w, int h) {
     return out;
 }
 
-int rp_load_texture(const uint8_t *pixels, int w, int h, int comps,
-                    bool nearest_sampling) {
+static int load_texture_inner(const uint8_t *pixels, int w, int h, int comps,
+                              bool nearest_sampling) {
     if (!pixels || w <= 0 || h <= 0) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT,
                       "texture pixels and dimensions are required");
@@ -1858,7 +1955,22 @@ int rp_load_texture(const uint8_t *pixels, int w, int h, int comps,
     return id;
 }
 
+int rp_load_texture(const uint8_t *pixels, int w, int h, int comps,
+                    bool nearest_sampling) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before loading textures");
+        return -1;
+    }
+    return load_texture_inner(pixels, w, h, comps, nearest_sampling);
+}
+
 int rp_load_texture_file(const char *path, bool nearest_sampling) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before loading textures");
+        return -1;
+    }
     if (!path || !path[0]) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT, "texture path is empty");
         return -1;
@@ -1877,6 +1989,11 @@ int rp_load_texture_file(const char *path, bool nearest_sampling) {
 }
 
 bool rp_texture_size(int id, int *w, int *h) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before querying texture size");
+        return false;
+    }
     if (id < 0 || id >= S.tex_count || !S.tex[id]) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT, "invalid texture id");
         return false;
@@ -1892,19 +2009,33 @@ void rp_free_texture(int id) {
     /* slot 0 is the engine's white texture, not the app's to free: freeing it
      * would leave every sprite pushed with .tex = 0 drawing an empty handle,
      * and 0 is the value a zeroed sprite carries. */
-    if (id <= 0 || id >= S.tex_count || !S.tex[id])
+    if (!S.inited || id <= 0 || id >= S.tex_count)
+        return;
+    if (id < S.target_cap && (S.target_fbo[id] || S.target_depth[id])) {
+        rp_free_render_target(id);
+        return;
+    }
+    if (!S.tex[id])
         return;
     /* A DEPTH_ONLY target's texture and its renderbuffer both hang off the
      * framebuffer, and rp_render_target deleted the fbo already; the texture
      * is still ours to delete here, and the kind slot must not outlive it or
      * a recycled id inherits "this is a depth map". */
+    for (int h = 0; h < S.pass_count; h++) {
+        for (int u = 0; u < RP_PASS_SAMPLERS; u++) {
+            if (S.passes[h].sampler[u] == id)
+                S.passes[h].sampler[u] = -1;
+        }
+    }
     glDeleteTextures(1, &S.tex[id]);
     S.tex[id] = 0;
     if (id < S.target_cap) {
         S.target_kind[id] = AME_RP_TARGET_COLOR;
         S.target_fbo[id] = 0;
-        S.tex_comps[id] = 4;
     }
+    S.tex_w[id] = 0;
+    S.tex_h[id] = 0;
+    S.tex_comps[id] = 0;
 }
 
 /* Update an existing texture IN PLACE (same id, same dims/format) -
@@ -1913,6 +2044,11 @@ void rp_free_texture(int id) {
  * draws one quad through the normal batch). Returns false on id/dim
  * mismatch (never reallocates behind the caller's back). */
 bool rp_update_texture(int id, const uint8_t *pixels, int w, int h, int comps) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before updating textures");
+        return false;
+    }
     if (id < 0 || id >= S.tex_count || !S.tex[id] || !pixels) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT, "invalid texture update");
         return false;
@@ -1949,7 +2085,8 @@ static uint8_t col_byte(float c) {
 }
 
 static uint8_t layer_clamp(float layer) {
-    return (uint8_t)(layer < 0 ? 0 : layer > 255 ? 255 : layer);
+    int max_l = S.layer_cap > 0 ? S.layer_cap - 1 : 0;
+    return (uint8_t)(layer < 0 ? 0 : layer > max_l ? max_l : layer);
 }
 
 static bool push_quad_common(int tex,
@@ -1958,6 +2095,11 @@ static bool push_quad_common(int tex,
                              float u0, float v0, float u1, float v1,
                              const float tint[4], float layer,
                              bool dsdf_text) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before pushing geometry");
+        return false;
+    }
     /* ORDER-1: no camera, no draw. Refusing HERE covers rp_push_quad,
      * rp_push_tri, rp_push_sprite, rp_push_sprite_screen, rp_push_mesh and
      * ame_text_draw in one place instead of six that can drift apart - the
@@ -1967,6 +2109,11 @@ static bool push_quad_common(int tex,
      * Refusing BEFORE the capacity check matters: a no-camera frame would
      * otherwise fill the batch and report AME_ERR_BATCH_FULL, which points
      * the caller at the wrong defect entirely. */
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before pushing geometry");
+        return false;
+    }
     if (!cam_ok_for_draw("render"))
         return false;
     if (S.batch.quad_count >= S.batch.quad_cap) {
@@ -2034,6 +2181,11 @@ static bool push_quad_common(int tex,
 }
 
 void rp_push_tri(const ame_rp_tri *t) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before pushing geometry");
+        return;
+    }
     if (!t)
         return;
     /* p3 = p0 makes the second index triangle degenerate (zero area) */
@@ -2042,6 +2194,11 @@ void rp_push_tri(const ame_rp_tri *t) {
 }
 
 void rp_push_quad(const ame_rp_quad *q) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before pushing geometry");
+        return;
+    }
     if (!q)
         return;
     push_quad_common(q->tex, q->p0, q->p1, q->p2, q->p3, q->u0, q->v0,
@@ -2052,6 +2209,11 @@ void rp_push_quad(const ame_rp_quad *q) {
  * (nrm.y=1, unlit). The ONLY path that can set the marker - regular
  * quads/sprites/tris can never collide with it. */
 void rp_push_text_quad(const ame_rp_quad *q) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before pushing geometry");
+        return;
+    }
     if (!q)
         return;
     push_quad_common(q->tex, q->p0, q->p1, q->p2, q->p3, q->u0, q->v0,
@@ -2064,6 +2226,11 @@ void rp_push_text_quad(const ame_rp_quad *q) {
  * TOP: the v pair is therefore handed over swapped for the y-down atlas
  * convention, which is what keeps every texture upright after the flip. */
 void rp_push_sprite(const ame_rp_sprite *s) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before pushing geometry");
+        return;
+    }
     if (!s)
         return;
     /* z: an explicit world depth wins; 0 keeps the old layer-derived nudge.
@@ -2100,6 +2267,11 @@ void rp_push_sprite(const ame_rp_sprite *s) {
  * conversion to world_y_up happens here, once, using the current camera
  * (coords.txt rule 2). Screen-space code never sees a world y. */
 void rp_push_sprite_screen(const ame_rp_sprite *s) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before pushing geometry");
+        return;
+    }
     if (!s)
         return;
     float ox, oy;   /* world_y_up px of the view's TOP-LEFT */
@@ -2173,6 +2345,11 @@ static void shadow_target_free(void) {
 }
 
 void rp_shadow(const ame_rp_shadow *s) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before configuring shadow");
+        return;
+    }
     if (!s || s->extent <= 0.0f) {
         S.shadow_on = false;
         return;
@@ -2194,11 +2371,20 @@ void rp_shadow(const ame_rp_shadow *s) {
     S.shadow_on = true;
 }
 
-void rp_shadow_off(void) { S.shadow_on = false; }
+void rp_shadow_off(void) {
+    if (!S.inited)
+        return;
+    S.shadow_on = false;
+}
 
 /* --- frame ------------------------------------------------------------------- */
 
 void rp_begin_frame(void) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before beginning a frame");
+        return;
+    }
     /* per-frame, like every other frame-scoped fact in this file: "did the
      * present blit run" is a question about THIS frame, and a monotonic
      * counter would answer a different one (an #8 test caught that). */
@@ -2371,24 +2557,8 @@ static GLenum gl_depthfunc(int f) {
 
 static void pass_state_apply(int h) {
     const rp_pass *P = &S.passes[h];
-    if (P->blend != AME_RP_BLEND_INHERIT) {
-        switch (P->blend) {
-        case AME_RP_BLEND_NONE: glDisable(GL_BLEND); break;
-        case AME_RP_BLEND_ALPHA:
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            break;
-        case AME_RP_BLEND_ADD:
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE);   /* premultiplied additive */
-            break;
-        case AME_RP_BLEND_MULT:
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_DST_COLOR, GL_ZERO);
-            break;
-        default: break;
-        }
-    }
+    if (P->blend != AME_RP_BLEND_INHERIT)
+        apply_blend_mode(P->blend);
     if (P->depth != AME_RP_DEPTH_INHERIT) {
         switch (P->depth) {
         case AME_RP_DEPTH_OFF:
@@ -2413,14 +2583,8 @@ static void pass_state_apply(int h) {
 
 static void pass_state_restore(int h) {
     const rp_pass *P = &S.passes[h];
-    if (P->blend != AME_RP_BLEND_INHERIT) {
-        if (S.live.blend) {
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        } else {
-            glDisable(GL_BLEND);
-        }
-    }
+    if (P->blend != AME_RP_BLEND_INHERIT)
+        restore_frame_blend_state();
     if (P->depth != AME_RP_DEPTH_INHERIT) {
         if (S.live.depth_test) {
             glEnable(GL_DEPTH_TEST);
@@ -2531,10 +2695,20 @@ static void bind_pass_target(int h) {
      * rather than pixels nobody can explain. */
     {
         bool self_sample = false;
-        for (int i = P->span_first; i < P->span_first + P->span_count; i++) {
-            if (S.batch.q_tex[S.batch.q_order[i]] == want) {
-                self_sample = true;
-                break;
+        if (P->span_count > 0) {
+            for (int i = P->span_first; i < P->span_first + P->span_count; i++) {
+                if (S.batch.q_tex[S.batch.q_order[i]] == want) {
+                    self_sample = true;
+                    break;
+                }
+            }
+            if (!self_sample) {
+                for (int u = 0; u < RP_PASS_SAMPLERS; u++) {
+                    if (P->sampler[u] == want) {
+                        self_sample = true;
+                        break;
+                    }
+                }
             }
         }
         if (self_sample) {
@@ -2604,14 +2778,62 @@ static void bind_pass_target(int h) {
     }
 }
 
+/* An empty pass still clears its app target (render.h:172-173), but
+ * bind_pass_target() clears where the pass stands in DRAW ORDER, so a
+ * higher-.order empty pass sharing a target would erase what a lower-.order pass
+ * had just rendered into it. Measured without this guard: the #37 clear-depth
+ * regression case read 0 px where its own DEPTH_OFF control read 23660, because
+ * `tested` (order 10) and `off` (order 11) share one target and only one of them
+ * is fed per frame - a normal way to write an A/B control, and an app that
+ * alternates two passes into one target loses the frame the same way.
+ * So: skip the clear when an earlier pass in THIS frame's draw sequence already
+ * drew into or cleared the same target. A lone empty clearing pass - the case
+ * this behaviour was added for - has no earlier pass on that target and still
+ * clears. span_count is reset for every pass before the draw loop runs, so the
+ * scan reads this frame's state, and S.draw_count <= AME_RP_PASS_MAX_HARD (64)
+ * bounds it without needing any new persistent state. Scope: the draw loop only;
+ * the shadow compose block above draws through S.passes[src] and is not
+ * considered here. */
+static bool target_touched_earlier(int di, int target) {
+    for (int dj = 0; dj < di; dj++) {
+        const rp_pass *Q = &S.passes[S.draw_seq[dj]];
+        if (Q->target != target)
+            continue;
+        if (Q->span_count > 0
+            || Q->clear == AME_RP_CLEAR_COLOR
+            || Q->clear == AME_RP_CLEAR_DEPTH
+            || Q->clear == AME_RP_CLEAR_ALL)
+            return true;
+    }
+    return false;
+}
+
 void rp_end_frame(void) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before ending a frame");
+        return;
+    }
     int n = S.batch.quad_count;
-    if (n == 0 && S.post_pass < 0)
-        return; /* nothing to do; BUT with a post pass we must still compose
-                 * (an empty frame is the clear color + effects, and the
-                 * scene target must NEVER stay bound past this call:
-                 * the next begin_frame would capture IT as the compose
-                 * target and feed the frame back into itself) */
+    bool has_empty_clear = false;
+    for (int di = 0; di < S.draw_count; di++) {
+        const rp_pass *P = &S.passes[S.draw_seq[di]];
+        if (P->target > 0
+            && (P->clear == AME_RP_CLEAR_COLOR
+                || P->clear == AME_RP_CLEAR_DEPTH
+                || P->clear == AME_RP_CLEAR_ALL)) {
+            has_empty_clear = true;
+            break;
+        }
+    }
+    if (n == 0 && S.post_pass < 0 && !has_empty_clear)
+        return; /* nothing to do; BUT with a post pass or target clear we must
+                 * still run (an empty pass that clears an app target still
+                 * clears, and the scene target must NEVER stay bound past this
+                 * call) */
+
+    for (int h = 0; h < S.pass_count; h++)
+        S.passes[h].span_first = S.passes[h].span_count = 0;
 
     if (n > 0) {
     /* counting sort quads by key = pass*8192 + tex*256 + layer (stable).
@@ -2686,8 +2908,6 @@ void rp_end_frame(void) {
 
     /* per-pass spans: order[] is pass-major, so each pass owns one
      * contiguous span of the uploaded batch */
-    for (int h = 0; h < S.pass_count; h++)
-        S.passes[h].span_first = S.passes[h].span_count = 0;
     {
         int i = 0;
         while (i < n) {
@@ -2738,8 +2958,7 @@ void rp_end_frame(void) {
             draw_span(S.passes[src].span_first, S.passes[src].span_count);
             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
             glDepthFunc((GLenum)prev_depthfunc);
-            if (S.live.blend)
-                glEnable(GL_BLEND);
+            restore_frame_blend_state();
             if (!S.live.depth_test)
                 glDisable(GL_DEPTH_TEST);
             /* re-arm the shadow sampler for the main passes below */
@@ -2751,17 +2970,27 @@ void rp_end_frame(void) {
             S.shadow_armed = true;
         }
     }
-    /* draw every non-empty pass in draw order (ranges grouped by texture) */
+    }
+    /* draw every non-empty pass in draw order (ranges grouped by texture), and
+     * still clear any empty pass whose app target asked for a clear */
     for (int di = 0; di < S.draw_count; di++) {
         int h = S.draw_seq[di];
-        if (S.passes[h].span_count == 0)
+        const rp_pass *P = &S.passes[h];
+        if (P->span_count == 0) {
+            if (P->target > 0
+                && (P->clear == AME_RP_CLEAR_COLOR
+                    || P->clear == AME_RP_CLEAR_DEPTH
+                    || P->clear == AME_RP_CLEAR_ALL)
+                && !target_touched_earlier(di, P->target)) {
+                bind_pass_target(h);
+            }
             continue;
+        }
         bind_pass_target(h);
         pass_arm(h);
         pass_state_apply(h);
-        draw_span(S.passes[h].span_first, S.passes[h].span_count);
+        draw_span(P->span_first, P->span_count);
         pass_state_restore(h);
-    }
     }
     S.quads = n;
     /* every pass has drawn: put the frame's own target back, whatever the
@@ -2794,8 +3023,7 @@ void rp_end_frame(void) {
         glUseProgram(S.passes[0].prog);
         if (S.live.depth_test)
             glEnable(GL_DEPTH_TEST);
-        if (S.live.blend)
-            glEnable(GL_BLEND);
+        restore_frame_blend_state();
     }
     /* PRESENT THE FRAME FROM AN APP TARGET (audit #8).
      *
@@ -2828,11 +3056,18 @@ void rp_end_frame(void) {
 }
 
 int rp_push_mesh(const ame_rp_mesh *m) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before pushing meshes");
+        return 0;
+    }
     if (!m || !m->verts || !m->idx || m->idx_count < 3 || m->vert_count <= 0) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT,
                       "mesh requires vertices, indices, and at least one triangle");
         return 0;
     }
+    if (!cam_ok_for_draw("render"))
+        return 0;
     int tex = m->tex;
     if (tex < 0 || tex >= S.tex_count)
         tex = 0;
@@ -2915,7 +3150,7 @@ int rp_push_mesh(const ame_rp_mesh *m) {
 /* --- post pass uniforms ----------------------------------------------------- */
 
 void rp_post(const ame_rp_post *p) {
-    if (!p)
+    if (!S.inited || !p)
         return;
     S.post_tint[0] = p->tint[0];
     S.post_tint[1] = p->tint[1];
@@ -2927,6 +3162,13 @@ void rp_post(const ame_rp_post *p) {
  * px_y_down caller means by "the window's (0,0)"). Lower-left lives in
  * camera_world_origin_y_up. */
 void rp_screen_origin_y_up(float *ox, float *oy) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before querying screen origin");
+        if (ox) *ox = 0.0f;
+        if (oy) *oy = 0.0f;
+        return;
+    }
     /* The canonical mapping is the ORTHO2D one: world_y_up px of the view's
      * top-left corner. On a PERSP3D camera there is no such corner - the view
      * is a frustum, and what "the window's (0,0)" means depends on the depth
@@ -2957,6 +3199,11 @@ void rp_screen_origin_y_up(float *ox, float *oy) {
 }
 
 bool rp_read_pixels(uint8_t *rgba_out, int w, int h) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before reading pixels");
+        return false;
+    }
     if (!rgba_out || w <= 0 || h <= 0) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT,
                       "readback requires an output buffer and positive dimensions");

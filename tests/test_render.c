@@ -3820,6 +3820,374 @@ ame_rp_desc d_restore = {
         ame_log_close();
         remove(lp);
     }
+
+    UT_CASE("foundation: layer_clamp respects max_layers < 256 (ASan/UBSan)");
+    {
+        rp_shutdown();
+        ame_camera c2 = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { (float)W * 0.5f, (float)H * 0.5f, 0.0f },
+            .zn = -1000.0f, .zf = 1000.0f, .zoom = 1, .snap = 1,
+        });
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                                           .max_quads = 64, .cam = c2,
+                                           .depth_test = false, .blend = false,
+                                           .clear = { 0, 0, 0, 1 },
+                                           .max_layers = 4 }) == AME_ERR_OK,
+                   "init with max_layers=4 failed: %s", ame_last_error());
+        rp_begin_frame();
+        ame_rp_sprite sp = {
+            .tex = rp_white_texture(),
+            .x = 0, .y = 0, .w = 32, .h = 32,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 },
+            .layer = 200.0f, /* exceeds max_layers=4; must clamp to 3 */
+        };
+        rp_push_sprite(&sp);
+        sp.layer = -10.0f;
+        rp_push_sprite(&sp);
+        rp_end_frame();
+        UT_ASSERT(rp_quads_last_frame() == 2);
+    }
+
+    UT_CASE("foundation: failed rp_init leaves caps clean and guards reject uninit");
+    {
+        rp_shutdown();
+        ame_clear_error();
+        /* refused at init; no camera needed, nothing is drawn */
+        UT_ASSERT(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                                          .max_quads = 64,
+                                          .depth_test = false, .blend = false,
+                                          .clear = { 0, 0, 0, 0 },
+                                          .max_layers = 999 })
+                      == AME_ERR_INVALID_ARGUMENT);
+        UT_ASSERT(rp_caps()->layers == 0);
+        UT_ASSERT(rp_caps()->passes == 0);
+        UT_ASSERT(rp_caps()->textures == 0);
+
+        ame_camera c2 = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { (float)W * 0.5f, (float)H * 0.5f, 0.0f },
+            .zn = -1000.0f, .zf = 1000.0f, .zoom = 1, .snap = 1,
+        });
+        ame_clear_error();
+        rp_set_camera(&c2);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_NOT_INITIALIZED);
+
+        ame_clear_error();
+        rp_begin_frame();
+        UT_ASSERT(ame_last_error_code() == AME_ERR_NOT_INITIALIZED);
+
+        ame_clear_error();
+        rp_end_frame();
+        UT_ASSERT(ame_last_error_code() == AME_ERR_NOT_INITIALIZED);
+
+        ame_clear_error();
+        rp_frame_blend(AME_RP_BLEND_ADD);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_NOT_INITIALIZED);
+
+        ame_clear_error();
+        ame_rp_quad q = {
+            .p0 = { 0, 0, 0 }, .p1 = { 10, 0, 0 },
+            .p2 = { 10, 10, 0 }, .p3 = { 0, 10, 0 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 },
+        };
+        rp_push_quad(&q);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_NOT_INITIALIZED);
+
+        ame_clear_error();
+        rp_push_text_quad(&q);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_NOT_INITIALIZED);
+
+        ame_clear_error();
+        ame_rp_tri tr = {
+            .p0 = { 0, 0, 0 }, .p1 = { 10, 0, 0 }, .p2 = { 0, 10, 0 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 },
+        };
+        rp_push_tri(&tr);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_NOT_INITIALIZED);
+
+        ame_clear_error();
+        ame_rp_sprite sp_u = {
+            .x = 0, .y = 0, .w = 10, .h = 10,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 },
+        };
+        rp_push_sprite(&sp_u);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_NOT_INITIALIZED);
+
+        ame_clear_error();
+        rp_push_sprite_screen(&sp_u);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_NOT_INITIALIZED);
+
+        uint8_t px_uninit[4] = { 0 };
+        ame_clear_error();
+        UT_ASSERT(!rp_read_pixels(px_uninit, 1, 1));
+        UT_ASSERT(ame_last_error_code() == AME_ERR_NOT_INITIALIZED);
+    }
+
+    UT_CASE("foundation: pass_create and pass_state validate before mutating");
+    {
+        ame_camera c2 = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { (float)W * 0.5f, (float)H * 0.5f, 0.0f },
+            .zn = -1000.0f, .zf = 1000.0f, .zoom = 1, .snap = 1,
+        });
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                                           .max_quads = 64, .cam = c2,
+                                           .depth_test = false, .blend = true,
+                                           .clear = { 0, 0, 0, 1 },
+                                           .max_passes = 2 }) == AME_ERR_OK,
+                   "init with max_passes=2 failed: %s", ame_last_error());
+        /* Bad blend must fail BEFORE consuming the remaining pass slot. */
+        ame_clear_error();
+        int bad = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED,
+            .order = 10,
+            .blend = (ame_rp_blend)99,
+        });
+        UT_ASSERT(bad < 0);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+
+        /* Pass slot 1 must still be available. */
+        int p1 = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED,
+            .order = 10,
+            .blend = AME_RP_BLEND_ADD,
+        });
+        UT_ASSERTF(p1 == 1, "failed pass_create leaked a slot (got %d)", p1);
+
+        /* Invalid cull must fail without partially updating blend/depth. */
+        ame_clear_error();
+        rp_pass_state(p1, AME_RP_BLEND_NONE, AME_RP_DEPTH_OFF, 99);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+    }
+
+    UT_CASE("foundation: frame_blend survives pass_state_restore across passes");
+    {
+        ame_camera c2 = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { (float)W * 0.5f, (float)H * 0.5f, 0.0f },
+            .zn = -1000.0f, .zf = 1000.0f, .zoom = 1, .snap = 1,
+        });
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                                           .max_quads = 64, .cam = c2,
+                                           .depth_test = false, .blend = false,
+                                           .clear = { 0, 0, 0, 1 } }) == AME_ERR_OK,
+                   "init failed: %s", ame_last_error());
+        int p_none = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED,
+            .order = 10,
+            .blend = AME_RP_BLEND_NONE,
+        });
+        int p_inherit = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED,
+            .order = 20,
+            .blend = AME_RP_BLEND_INHERIT,
+        });
+        UT_ASSERT(p_none >= 0 && p_inherit >= 0);
+
+        rp_begin_frame();
+        rp_frame_blend(AME_RP_BLEND_ADD);
+        /* Draw a 0.5-alpha green quad in p_none (drawn over black clear) then
+         * a 0.5-alpha red quad in p_inherit (inherits rp_frame_blend = ADD).
+         * If pass_state_restore(p_none) wrongly reverted to S.live.blend=false,
+         * p_inherit would overwrite green with red instead of adding them. */
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = p_none });
+        rp_push_sprite(&(ame_rp_sprite){
+            .tex = rp_white_texture(),
+            .x = 16, .y = 16, .w = 32, .h = 32,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 0.0f, 0.5f, 0.0f, 1.0f },
+        });
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = p_inherit });
+        rp_push_sprite(&(ame_rp_sprite){
+            .tex = rp_white_texture(),
+            .x = 16, .y = 16, .w = 32, .h = 32,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 0.5f, 0.0f, 0.0f, 1.0f },
+        });
+        rp_end_frame();
+        UT_ASSERT(rp_read_pixels(px, W, H));
+        const uint8_t *mid = &px[((H - 32) * W + 32) * 4];
+        UT_ASSERTF(mid[0] >= 120 && mid[1] >= 120,
+                   "rp_frame_blend(ADD) lost after pass_state_restore: rgb=(%u,%u,%u)",
+                   mid[0], mid[1], mid[2]);
+    }
+
+    UT_CASE("foundation: render_target restores GL bindings and rp_free_texture delegates");
+    {
+        PFNGLACTIVETEXTUREPROC glActiveTexture_ =
+            (void *)eglGetProcAddress("glActiveTexture");
+        PFNGLGETINTEGERVPROC glGetIntegerv_ =
+            (void *)eglGetProcAddress("glGetIntegerv");
+        PFNGLDELETERENDERBUFFERSPROC glDeleteRenderbuffers_ =
+            (void *)eglGetProcAddress("glDeleteRenderbuffers");
+        GLuint dummy_rb = 0;
+        glGenRenderbuffers_(1, &dummy_rb);
+        glActiveTexture_(GL_TEXTURE0 + 2);
+        glBindRenderbuffer_(GL_RENDERBUFFER, dummy_rb);
+
+        int tgt = rp_render_target(&(ame_rp_target_desc){
+            .width = 32, .height = 32, .depth = true,
+        });
+        UT_ASSERT(tgt >= 0);
+
+        GLint active_after = 0, rb_after = 0;
+        glGetIntegerv_(GL_ACTIVE_TEXTURE, &active_after);
+        glGetIntegerv_(GL_RENDERBUFFER_BINDING, &rb_after);
+        UT_ASSERTF(active_after == GL_TEXTURE0 + 2,
+                   "GL_ACTIVE_TEXTURE clobbered: 0x%x", active_after);
+        UT_ASSERTF((GLuint)rb_after == dummy_rb,
+                   "GL_RENDERBUFFER_BINDING clobbered: %d vs %u", rb_after, dummy_rb);
+
+        glBindRenderbuffer_(GL_RENDERBUFFER, 0);
+        glActiveTexture_(GL_TEXTURE0);
+        glDeleteRenderbuffers_(1, &dummy_rb);
+
+        rp_free_texture(tgt);
+        UT_ASSERT(!rp_render_target_size(tgt, NULL, NULL));
+    }
+
+    UT_CASE("foundation: empty clear pass on target clears even with 0 quads");
+    {
+        rp_shutdown();
+        ame_camera c5 = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { (float)W * 0.5f, (float)H * 0.5f, 0.0f },
+            .zn = -100.0f, .zf = 100.0f, .zoom = 1.0f,
+        });
+        UT_ASSERT(rp_init(&(ame_rp_desc){
+            .width = W, .height = H, .max_quads = 256,
+            .depth_test = false, .blend = false,
+            .clear = { 0.0f, 0.0f, 0.0f, 1.0f },
+            .cam = c5, .max_passes = 8, .max_textures = 8,
+        }) == AME_ERR_OK);
+
+        int rt = rp_render_target(&(ame_rp_target_desc){
+            .width = 64, .height = 64,
+        });
+        UT_ASSERT(rt > 0);
+
+        /* Frame 1: fill target red */
+        int p_draw = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 0, .target = rt,
+            .clear = AME_RP_CLEAR_COLOR,
+            .clear_color = { 1.0f, 0.0f, 0.0f, 1.0f },
+        });
+        UT_ASSERT(p_draw >= 0);
+        rp_begin_frame();
+        rp_end_frame();
+
+        /* Change clear color to green and submit an EMPTY frame (0 quads) */
+        const float green[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
+        rp_pass_clear(p_draw, AME_RP_CLEAR_COLOR, green, -1.0f);
+        rp_begin_frame();
+        rp_end_frame();
+
+        /* Sample rt onto the window in a later pass; must read green */
+        int p_blit = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 1,
+        });
+        UT_ASSERT(p_blit >= 0);
+        rp_pass_clear(p_draw, AME_RP_CLEAR_NONE, NULL, -1.0f);
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = p_blit });
+        rp_push_sprite(&(ame_rp_sprite){
+            .tex = rt, .x = 0.0f, .y = 0.0f,
+            .w = (float)W, .h = (float)H,
+            .u0 = 0.0f, .v0 = 0.0f, .u1 = 1.0f, .v1 = 1.0f,
+            .tint = { 1, 1, 1, 1 },
+        });
+        rp_end_frame();
+        static uint8_t px[W * H * 4];
+        rp_read_pixels(px, W, H);
+        int ci = ((H / 2) * W + (W / 2)) * 4;
+        UT_ASSERTF(px[ci + 1] > 240 && px[ci] < 10,
+                   "empty clear pass did not clear target green: %u,%u,%u",
+                   px[ci], px[ci + 1], px[ci + 2]);
+    }
+
+    UT_CASE("foundation: free target clears sampler refs, present_target, and sampler feedback");
+    {
+        rp_shutdown();
+        ame_camera c6 = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { (float)W * 0.5f, (float)H * 0.5f, 0.0f },
+            .zn = -100.0f, .zf = 100.0f, .zoom = 1.0f,
+        });
+        UT_ASSERT(rp_init(&(ame_rp_desc){
+            .width = W, .height = H, .max_quads = 256,
+            .depth_test = false, .blend = false,
+            .clear = { 0.1f, 0.2f, 0.3f, 1.0f },
+            .cam = c6, .max_passes = 8, .max_textures = 8,
+        }) == AME_ERR_OK);
+
+        int rt = rp_render_target(&(ame_rp_target_desc){
+            .width = W, .height = H,
+        });
+        UT_ASSERT(rt > 0);
+        static const char *vs =
+            "layout(location=0) in vec3 a_pos;\n"
+            "layout(location=1) in vec2 a_uv;\n"
+            "layout(location=2) in vec4 a_col;\n"
+            "uniform mat4 u_vp;\n"
+            "out vec2 v_uv;\n"
+            "void main(){ v_uv=a_uv; gl_Position=u_vp*vec4(a_pos,1.0); }\n";
+        static const char *fs =
+            "in vec2 v_uv; uniform sampler2D u_tex; uniform sampler2D u_extra;\n"
+            "out vec4 o_col;\n"
+            "void main(){ o_col=texture(u_extra,v_uv)+vec4(0.0)*texture(u_tex,v_uv); }\n";
+        int cp = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_CUSTOM, .order = 0, .target = rt,
+            .vs_src = vs, .fs_src = fs,
+        });
+        UT_ASSERT(cp >= 0);
+        rp_pass_sampler(cp, 2, rt);
+        UT_ASSERT(rp_pass_sampler_ref(cp, 2) == rt);
+
+        /* Drawing with app sampler unit 2 bound to own target triggers feedback guard */
+        ame_clear_error();
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = cp });
+        rp_push_sprite(&(ame_rp_sprite){
+            .tex = 0, .x = 0.0f, .y = 0.0f,
+            .w = 16.0f, .h = 16.0f,
+            .u0 = 0.0f, .v0 = 0.0f, .u1 = 1.0f, .v1 = 1.0f,
+            .tint = { 1, 1, 1, 1 },
+        });
+        rp_end_frame();
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_GL_FRAMEBUFFER,
+                   "app sampler self-sample did not trigger feedback guard (got %d)",
+                   ame_last_error_code());
+
+        /* Freeing rt while present_target & pass sampler reference it clears both */
+        rp_present_target(rt, AME_RP_PRESENT_DIRECT);
+        rp_free_render_target(rt);
+        UT_ASSERT(rp_pass_sampler_ref(cp, 2) == -1);
+        rp_begin_frame();
+        rp_end_frame();
+        UT_ASSERT(rp_presented_frames() == 0);
+    }
+
+    UT_CASE("foundation: pre-init guards on frame_depth/sampler/depthfunc");
+    {
+        rp_shutdown();
+        ame_clear_error();
+        rp_frame_depth(false);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_NOT_INITIALIZED);
+        ame_clear_error();
+        rp_pass_sampler(0, 2, 0);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_NOT_INITIALIZED);
+        ame_clear_error();
+        rp_pass_depthfunc(0, AME_RP_DEPTHFUNC_LESS);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_NOT_INITIALIZED);
+        UT_ASSERT(rp_pass_sampler_ref(0, 2) == -1);
+        UT_ASSERT(rp_presented_frames() == 0);
+    }
+
     rp_shutdown();
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroyContext(dpy, ctx);
