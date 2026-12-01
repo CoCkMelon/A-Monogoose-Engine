@@ -1,0 +1,38 @@
+# valgrind suppressions for the "uninitialised reads" CI job.
+#
+# Scope: UNINITIALISED VALUES ONLY (--leak-check=no, --errors-for-leak-kinds=none).
+# Leaks are LSan's job in the ASan job; this file exists for the bug class that
+# LSan and ASan both missed twice:
+#
+#   #83  ame_rp_sprite (tilemap.c)  uninitialised .z/.rot
+#   #90  ame_text_layout (text.c)   uninitialised .el_tag/.el_heap
+#
+# Both were real, both changed behaviour at -O2 and above, and both were found
+# by valgrind --track-origins=yes naming the allocation. Nothing was suppressed
+# to make them go away; the engines were fixed.
+#
+# The entries below are DRIVER frames only (mesa/llvmpipe/libEGL), the same
+# policy tools/lsan_suppressions.txt already applies: a software rasteriser
+# reports uninitialised bytes in its own tile machinery, which says nothing
+# about engine code, and suppressing it keeps engine frames visible.
+#
+# If a NEW suppression is ever needed, the comment must say which engine bug it
+# is hiding and what was measured. "It was noisy" is not a reason.
+{
+   mesa_llvmpipe_uninit_in_driver
+   Memcheck:Cond
+   ...
+   obj:*/libgallium*.so*
+}
+{
+   mesa_llvmpipe_uninit_in_driver_2
+   Memcheck:Value8
+   ...
+   obj:*/libgallium*.so*
+}
+{
+   libegl_uninit_in_driver
+   Memcheck:Cond
+   ...
+   obj:*/libEGL*.so*
+}
