@@ -317,7 +317,6 @@ TWO THINGS THE SLICE ALREADY TAUGHT:
     must name it - which is exactly the point of the split, and why the
     umbrella cannot stay the thing that silently supplies everything.
 
-NEXT SLICES (in dependency order, each one a separate change):
-  geometry (needs nothing; 966 lines; 6997 checks already prove its
-  contract) -> text (+ ame_font) -> render (the big one, 3338 lines, and
-  the only real consumer of camera) -> input/events/particles/tilemap/mesh.
+NEXT SLICES (remaining umbrella modules):
+  input/events/particles/tilemap/mesh (geometry, camera, render and text
+  are now carved out above).
