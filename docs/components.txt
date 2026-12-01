@@ -178,7 +178,8 @@ PARTICLE POOL CAPACITY: THE APP'S (caps ruling)
   every field - px, py and pz all read the same float. It was written, it
   compiled, and it survived a review; only a test that compared the three
   values caught it. The heap is therefore addressed BY NAME through
-  pt_field_ptr(), where the compiler checks the field.
+  pt_field_ptr() / pt_colors(), where the compiler checks the field (the
+  obsolete PT_EL() header prose was removed in favour of pt_field_ptr()).
 
   COPYING: `ame_particles q = p;` is a safe value copy while p uses the inline
   arrays, and still is for every app that never reserves. Once p owns a heap,

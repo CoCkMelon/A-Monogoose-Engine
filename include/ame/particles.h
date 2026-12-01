@@ -32,18 +32,17 @@ extern "C" {
  *
  * Same shape as the text cap (#48), because the storage is the caller's:
  *
- *   p->px[] etc.          the inline 2048. Every existing app works unchanged
- *                         and pays one branch.
+ *   p->px[] etc.          the inline 2048. Existing inline-only callers work
+ *                         unchanged.
+ *   pt_init(&p)           initialise any pool (zeroes state without reading).
  *   pt_reserve(&p, n)     attach room for n particles (heap). 0 detaches.
  *   pt_free(&p)           release the heap (the struct itself is yours).
- *   PT_EL(t, p, arr, i)   READ a field through this when you reserve.
+ *   pt_field_ptr(&p, f)   read/write a scalar field array (inline or heap).
+ *   pt_colors(&p, 0|1)    read/write c0 or c1 rgba arrays (inline or heap).
  *
- * PT_EL is a two-operand ternary, so it costs nothing on the default path
- * (p->heap is NULL) - and, like text_el(), it is NOT an lvalue: `PT_EL(...) = x`
- * does not compile. That is fine for readers (an app inspecting or drawing a
- * pool); the engine's own writers go through an internal packed view. If you
- * need to write to a reserved pool, use pt_spawn/pt_step, or attach storage
- * with pt_reserve and keep your own arrays.
+ * See "READING A RESERVED POOL" below for why there is no PT_EL() macro and
+ * why pt_field_ptr() / pt_colors() must be used instead of touching the
+ * inline arrays once pt_reserve() is active.
  *
  * COPYING IS THE TRAP. `ame_particles q = p;` was a safe value copy before
  * this and still is for every app that does not reserve. Once p owns a heap,
@@ -62,8 +61,9 @@ extern "C" {
 
 typedef struct {
     /* SoA hot state (spec data.txt: fixed pools, SoA preferred).
-     * These are the INLINE default; when .heap is live the arrays above are
-     * unused and every access must go through PT_EL. */
+     * These are the INLINE default; when .heap is live (tag == PT_TAG) the
+     * arrays above are unused and every access must go through
+     * pt_field_ptr() / pt_colors(). */
     float px[AME_PT_MAX], py[AME_PT_MAX], pz[AME_PT_MAX];
     float vx[AME_PT_MAX], vy[AME_PT_MAX], vz[AME_PT_MAX];
     float life[AME_PT_MAX];  /* seconds remaining               */
@@ -73,9 +73,9 @@ typedef struct {
     uint8_t c0[AME_PT_MAX][4]; /* rgba at spawn                 */
     uint8_t c1[AME_PT_MAX][4]; /* rgba at death                 */
     int count;               /* alive particles (dense front)    */
-    /* App-owned storage attached by pt_reserve(). Tag-gated like the text
-     * layout (#48): callers declare these structs uninitialised, so a bare
-     * pointer would be garbage on entry. */
+    /* App-owned storage attached by pt_reserve(). Tag-gated so pt_reset()
+     * preserves a live heap across resets (start pools with pt_init() or
+     * `= {0}`; never call pt_reset() on uninitialised memory). */
     void *heap;
     int   cap;               /* capacity in force; 0 == the inline 2048 */
     uint32_t tag;            /* PT_TAG when .heap is live */
