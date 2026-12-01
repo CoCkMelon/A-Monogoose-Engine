@@ -4,12 +4,20 @@
 # A-Monogoose examples did).
 
 # default build: SDL input backend (works everywhere, incl. CI)
+# the umbrella is "everything present"; name what the SOURCE actually uses
+# so the app is skipped with a reason when a component is AME_WITH_*=OFF
+set(AME_APP_NEEDS_COMPONENTS render text)
 ame_add_app(memory_game
     mem_sim.c
     mem_net.c
     mem_config.c
     mem_app.c
     ${AME_BOOTSTRAP_SRC})
+if(AME_ADD_APP_SKIPPED)
+    # this build has no renderer; nothing below may run against a target that
+    # does not exist
+    return()
+endif()
 target_link_libraries(memory_game PRIVATE ame::3d ame_comp_audio_3d ame_comp_geometry_3d ame_font)
 target_compile_definitions(memory_game PRIVATE AME_INPUT_SDL=1)
 target_include_directories(memory_game PRIVATE ${CMAKE_SOURCE_DIR}/external/stb)

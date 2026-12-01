@@ -5,6 +5,9 @@
 # template for games: gameplay/ sim vs render/ vs entities/.
 
 find_package(Threads REQUIRED)
+# the umbrella is "everything present"; name what the SOURCE actually uses
+# so the app is skipped with a reason when a component is AME_WITH_*=OFF
+set(AME_APP_NEEDS_COMPONENTS render text)
 ame_add_app(biscuit
     abilities.c
     app.c
@@ -21,6 +24,9 @@ ame_add_app(biscuit
     entities/human.c
     render/pipeline.c
     ${AME_BOOTSTRAP_SRC})
+if(AME_ADD_APP_SKIPPED)
+    return()
+endif()
 target_include_directories(biscuit PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/render)

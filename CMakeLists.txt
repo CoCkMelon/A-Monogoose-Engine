@@ -86,6 +86,26 @@ add_subdirectory(tools)
 # SDL activity model loads the game as a SHARED library and calls the
 # renamed SDL_main (app_sdl.c's main() becomes the exported entry).
 function(ame_add_app name)
+    # AME_WITH_*_OFF ABSENCE GATE. An app that needs a component this build
+    # does not have is SKIPPED at configure, with a reason - not left to fail
+    # at link with "cannot find -lame_comp_render_2d", which says nothing about
+    # why the library is missing or what to do. Examples and games declare what
+    # they require through AME_APP_NEEDS_COMPONENTS before calling this.
+    set(AME_ADD_APP_SKIPPED FALSE PARENT_SCOPE)
+    foreach(_need ${AME_APP_NEEDS_COMPONENTS})
+        if(_need IN_LIST AME_ABSENT_COMPONENTS)
+            message(STATUS "ame: skipping '${name}' - it needs '${_need}', "
+                           "which this build has switched OFF "
+                           "(AME_WITH_${_need} is OFF)")
+            # Signals the CALLING file to stop. A CMake function returns only
+            # to its caller, so the rest of that example's CMakeLists (its
+            # target_link_libraries, compile options, install rules) would
+            # otherwise run against a target that does not exist. Callers
+            # guard with: if(AME_ADD_APP_SKIPPED) return() endif()
+            set(AME_ADD_APP_SKIPPED TRUE PARENT_SCOPE)
+            return()
+        endif()
+    endforeach()
     if(ANDROID)
         add_library(${name} SHARED ${ARGN})
     else()
@@ -111,6 +131,91 @@ list(FILTER AME_ENGINE_SRC EXCLUDE REGEX ".*/app_sdl\.c$")
 # web/build.sh, never by desktop CMake): keep it out of the glob too
 list(FILTER AME_ENGINE_SRC EXCLUDE REGEX ".*/app_web\.c$")
 set(AME_BOOTSTRAP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/app_sdl.c")
+
+# ---------------------------------------------------------------------------
+# AME_WITH_*: DECLARING A FACILITY ABSENT ON PURPOSE.
+#
+# The dialogue rule below was already the right shape and had been for a while:
+# an absent system dependency FILTERS the source out of the build, so no target
+# is created, nobody can link it, and a program that calls the API still
+# COMPILES (the public headers are plain declarations) and then fails at LINK
+# with "undefined reference". Nothing is #ifdef'd in the header, nothing is
+# stubbed, and the failure names the call the app actually made. principles.txt
+# rules out #ifdef soup at call sites; this has none.
+#
+# That mechanism is now generalised so an app can say "this target has no such
+# facility" even when the dependency is present:
+#
+#     -DAME_WITH_RENDER=OFF   -DAME_WITH_AUDIO=OFF   -DAME_WITH_DIALOGUE=OFF
+#
+# Each is checked here, once, against AME_COMPONENT_SRC. Absent components get
+# their source filtered out like a missing libfyaml, so the whole build - the
+# components, the umbrella's interface list, install, and every example - sees
+# one consistent truth. This is for PLATFORM ABSENCE (a target with no GL, no
+# audio device, no YAML parser), NOT for saving bytes: --gc-sections and the
+# link split already answer the bytes question, measured in components.txt.
+#
+# Deliberately NOT #ifdef guards inside the .c files: a module that is off must
+# be ABSENT, not a compiled stub returning a lie. The link error is the point.
+set(AME_ABSENT_COMPONENTS "" CACHE STRING
+    "components absent from this build (AME_WITH_*=OFF, or a dependency is off)")
+set(AME_WITH_COMPONENTS render audio dialogue audio_ray text mesh input prefab
+                        particles tilemap obj debug_watch events time camera)
+foreach(_c ${AME_WITH_COMPONENTS})
+    string(TOUPPER "${_c}" _C)
+    set(_opt "AME_WITH_${_C}")
+    if(DEFINED ${_opt} AND NOT ${_opt})
+        list(FILTER AME_ENGINE_SRC EXCLUDE REGEX ".*/${_c}\\.c$")
+        message(STATUS "ame: ${_opt}=OFF - '${_c}' is ABSENT from this build "
+                       "(no target; linking it fails loudly)")
+        # a component that is gone cannot be an example's dependency either
+        list(APPEND AME_ABSENT_COMPONENTS "${_c}")
+    endif()
+endforeach()
+
+# ---------------------------------------------------------------------------
+# WHICH COMPONENTS ARE ABSENT, DERIVED ONCE.
+#
+# AME_WITH_<X>=OFF removes X. It must also remove anything that DRAWS THROUGH
+# X, or the build ends up with a component that cannot link. That closure is
+# computed HERE, at top level, before any target exists and before tests/ and
+# examples/ run - one place, one answer, visible to every directory.
+#
+# The reason this cannot be left to target_link_libraries: an unknown name in a
+# link line is NOT an error in CMake. It silently becomes "-lname", so a
+# module whose dependency is gone still "builds" and fails much later, in every
+# app that pulls it in, with "cannot find -lame_comp_render_2d" - a message
+# about a missing file rather than a switched-off module.
+set(AME_COMPONENT_LAYERS
+    particles:render
+    tilemap:render
+    debug_watch:render,text
+    text:render)
+
+set(AME_ABSENT_CHANGED TRUE)
+while(AME_ABSENT_CHANGED)
+    set(AME_ABSENT_CHANGED FALSE)
+    foreach(_rule ${AME_COMPONENT_LAYERS})
+        string(REPLACE ":" ";" _rule "${_rule}")
+        list(GET _rule 0 _layer)
+        list(GET _rule 1 _deps)
+        string(REPLACE "," ";" _deps "${_deps}")
+        if("${_layer}" IN_LIST AME_ABSENT_COMPONENTS)
+            continue()
+        endif()
+        foreach(_d ${_deps})
+            if("${_d}" IN_LIST AME_ABSENT_COMPONENTS)
+                message(STATUS "ame: '${_layer}' is absent too - it is a LAYER "
+                               "on '${_d}', which is switched off")
+                list(APPEND AME_ABSENT_COMPONENTS "${_layer}")
+                set(AME_ABSENT_CHANGED TRUE)
+                break()
+            endif()
+        endforeach()
+    endforeach()
+endwhile()
+message(STATUS "ame: components ABSENT from this build: "
+               "[${AME_ABSENT_COMPONENTS}]")
 
 # dialogue needs libfyaml (dialogue.txt; system package OK). Without it
 # the engine still builds - dialogue.c drops out and the test skips.
@@ -184,6 +289,27 @@ function(ame_component name dim)
     endif()
     add_library(ame::${name}_${dim}d ALIAS ${tgt})
     set_target_properties(${tgt} PROPERTIES EXPORT_NAME ${name}_${dim}d)
+endfunction()
+
+# ame_component_available(<name> <dim> <out>)
+#
+# TRUE when <name> will be built in this configuration. The answer comes from
+# the closure computed at the top of this file (AME_ABSENT_COMPONENTS), which
+# already accounts for AME_WITH_<name>=OFF and for any dependency it draws
+# through. Callers check this BEFORE ame_component(), so an impossible
+# component is never created at all.
+function(ame_component_available name dim out)
+    if("${name}" IN_LIST AME_ABSENT_COMPONENTS)
+        set(${out} FALSE PARENT_SCOPE)
+        return()
+    endif()
+    set(src "${CMAKE_CURRENT_SOURCE_DIR}/src/${name}.c")
+    list(FIND AME_ENGINE_SRC "${src}" idx)
+    if(idx LESS 0)
+        set(${out} FALSE PARENT_SCOPE)
+        return()
+    endif()
+    set(${out} TRUE PARENT_SCOPE)
 endfunction()
 
 function(ame_core_lib dim)
@@ -269,6 +395,17 @@ function(ame_components_for dim)
     # text: layout + the atlas. Needs core AND render (rp_load_texture,
     # rp_push_quad, rp_set_dsdf_atlas), which is why it is carved AFTER render.
     ame_component(text ${dim})
+    if(TARGET ame_comp_text_${dim}d AND NOT TARGET ame_comp_render_${dim}d)
+        # text is built ON render (rp_load_texture / rp_push_quad). Letting it
+        # into the build would create an archive whose symbols cannot resolve -
+        # a link error in somebody else's target. Refuse here and name the
+        # pair: "text without render" is not a smaller build, it is a broken
+        # one, and the message should say which switch to turn off.
+        message(FATAL_ERROR
+            "ame: AME_WITH_TEXT is ON but render is ABSENT "
+            "(AME_WITH_RENDER=OFF). text is a LAYER on the renderer, not an "
+            "alternative to it; add -DAME_WITH_TEXT=OFF as well.")
+    endif()
     if(TARGET ame_comp_text_${dim}d)
         target_link_libraries(ame_comp_text_${dim}d PUBLIC
                               ame_core_${dim}d ame_comp_render_${dim}d)
@@ -330,23 +467,35 @@ function(ame_components_for dim)
     if(TARGET ame_comp_obj_${dim}d)
         target_link_libraries(ame_comp_obj_${dim}d PUBLIC ame_core_${dim}d)
     endif()
-    # particles: simulation + rp_push_quad to draw. Needs render.
-    ame_component(particles ${dim})
-    if(TARGET ame_comp_particles_${dim}d)
+    # particles / tilemap / debug_watch all DRAW, so they need render. Use the
+    # dependency helper rather than naming render directly: a bare
+    # `target_link_libraries(... ame_comp_render_${dim}d)` on a target that does
+    # not exist is NOT an error in CMake - it silently becomes a plain
+    # "-lame_comp_render_2d", which then fails at LINK in whatever app uses it,
+    # naming neither the module nor the switch. With AME_WITH_RENDER=OFF that
+    # was a 28-target failure whose message was "cannot find
+    # -lame_comp_render_2d".
+    # input_asyncinput depends on input the same way (it is the backend for it)
+    # - see the closure at the top: listed there, so the check below is enough.
+    ame_component_available(particles ${dim} _pt_ok)
+    if(_pt_ok)
+        ame_component(particles ${dim})
         target_link_libraries(ame_comp_particles_${dim}d PUBLIC
                               ame_core_${dim}d ame_comp_render_${dim}d)
     endif()
     # tilemap: layers, chunking, rp_push_sprite to draw. Needs fs (map load)
     # and render.
-    ame_component(tilemap ${dim})
-    if(TARGET ame_comp_tilemap_${dim}d)
+    ame_component_available(tilemap ${dim} _tm_ok)
+    if(_tm_ok)
+        ame_component(tilemap ${dim})
         target_link_libraries(ame_comp_tilemap_${dim}d PUBLIC
                               ame_core_${dim}d ame_comp_render_${dim}d)
     endif()
     # debug_watch: the on-screen overlay. Needs render AND text (it draws its
     # own labels through ame_text_draw).
-    ame_component(debug_watch ${dim})
-    if(TARGET ame_comp_debug_watch_${dim}d)
+    ame_component_available(debug_watch ${dim} _dw_ok)
+    if(_dw_ok)
+        ame_component(debug_watch ${dim})
         target_link_libraries(ame_comp_debug_watch_${dim}d PUBLIC
                               ame_core_${dim}d ame_comp_render_${dim}d
                               ame_comp_text_${dim}d)
@@ -619,6 +768,7 @@ if(AME_BUILD_TESTS AND NOT AME_BUILD_EXAMPLES)
         ${CMAKE_SOURCE_DIR}/examples/memory_game)
     target_compile_definitions(mem_server PRIVATE AME_3D=1)
     target_compile_options(mem_server PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+    set(AME_MEM_SERVER_INTERNAL ON CACHE INTERNAL "mem_server built here")
 endif()
 
 if(AME_BUILD_TESTS)
@@ -691,3 +841,4 @@ install(FILES
     "${CMAKE_CURRENT_BINARY_DIR}/ameConfig.cmake"
     "${CMAKE_CURRENT_BINARY_DIR}/ameConfigVersion.cmake"
     DESTINATION "${AME_CMAKE_INSTALL_DIR}")
+

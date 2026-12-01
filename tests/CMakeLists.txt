@@ -1,23 +1,41 @@
+# --- ABSENCE GATE (see the AME_WITH_* block in the top-level CMakeLists) ---
+# A suite whose module this build switched off - directly or because a module
+# it draws through is gone - is not built and not registered. A test that
+# cannot link is worse than no test: ctest reports it as a failure of something
+# else entirely. AME_ABSENT_COMPONENTS is computed once, before this directory.
+function(ame_test_needs out)
+    foreach(dep ${ARGN})
+        if(dep IN_LIST AME_ABSENT_COMPONENTS)
+            set(${out} FALSE PARENT_SCOPE)
+            return()
+        endif()
+    endforeach()
+    set(${out} TRUE PARENT_SCOPE)
+endfunction()
+
 # tests — each suite is a small standalone binary; logic tests run headless
 # on every CI job; render/GL tests run under headless GL where available.
 # Tests build in BOTH dimensions where dimension matters (build.txt).
 
 # dimension-agnostic suites
 add_executable(test_math   test_math.c)
+target_link_libraries(test_math PRIVATE ame)
 # snapshot seqlock: real threads (TSan target) - needs pthreads
 find_package(Threads REQUIRED)
 add_executable(test_snap   test_snap.c)
 target_link_libraries(test_snap PRIVATE ame Threads::Threads)
 add_executable(test_fs     test_fs.c)
-add_executable(test_pool   test_pool.c)
-add_executable(test_particles test_particles.c)
-add_executable(test_audio_ray test_audio_ray.c)
-target_link_libraries(test_math PRIVATE ame)
-target_link_libraries(test_pool PRIVATE ame)
 target_link_libraries(test_fs   PRIVATE ame)
-target_link_libraries(test_particles PRIVATE ame)
+add_executable(test_pool   test_pool.c)
+target_link_libraries(test_pool PRIVATE ame)
+add_executable(test_audio_ray test_audio_ray.c)
 target_link_libraries(test_audio_ray PRIVATE ame::2d)
 target_compile_definitions(test_audio_ray PRIVATE AME_2D=1)
+ame_test_needs(_ok_particles particles)
+if(_ok_particles)
+    add_executable(test_particles test_particles.c)
+    target_link_libraries(test_particles PRIVATE ame)
+endif()
 
 add_executable(test_camera test_camera.c)
 target_link_libraries(test_camera PRIVATE ame::3d)
@@ -35,7 +53,9 @@ add_test(NAME math   COMMAND test_math)
 add_test(NAME snap   COMMAND test_snap)
 add_test(NAME pool   COMMAND test_pool)
 add_test(NAME fs     COMMAND test_fs)
-add_test(NAME particles COMMAND test_particles)
+if(_ok_particles)
+    add_test(NAME particles COMMAND test_particles)
+endif()
 add_test(NAME audio_ray COMMAND test_audio_ray)
 add_test(NAME geo2d  COMMAND test_geometry_2d)
 add_test(NAME geo3d  COMMAND test_geometry_3d)
@@ -77,13 +97,27 @@ target_include_directories(test_mem_net PRIVATE
     ${CMAKE_SOURCE_DIR}/examples/memory_game)
 target_link_libraries(test_mem_net PRIVATE ame::3d)
 target_compile_options(test_mem_net PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
-add_test(NAME mem_net COMMAND test_mem_net $<TARGET_FILE:mem_server>)
-set_tests_properties(mem_net PROPERTIES TIMEOUT 180)
+# mem_server comes from the memory_game example, which is SKIPPED when render
+# is absent. Registering the test anyway fails at GENERATE time with "No target
+# mem_server" - a message that names neither the switch nor the module.
+# mem_server is built by the top level ONLY when examples are off; otherwise it
+# comes from the memory_game example. Either way, if render is absent the
+# example is skipped and there is no server to play.
+if("render" IN_LIST AME_ABSENT_COMPONENTS AND NOT AME_MEM_SERVER_INTERNAL)
+    message(STATUS "tests: skipping 'mem_net' - it plays the memory_game "
+                   "server, which is absent because render is OFF")
+else()
+    add_test(NAME mem_net COMMAND test_mem_net $<TARGET_FILE:mem_server>)
+    set_tests_properties(mem_net PROPERTIES TIMEOUT 180)
+endif()
 
 # text layout (pure CPU; glyph metrics from the baked atlas)
+ame_test_needs(_ok_text text)
+if(_ok_text)
 add_executable(test_text test_text.c)
 target_link_libraries(test_text PRIVATE ame::3d ame_font)
 add_test(NAME text COMMAND test_text)
+endif()
 
 # runtime OBJ reader (levels.txt dev path): CPU-only; asserts the
 # dual-path contract by memcmp against the assimp2c-baked cube
@@ -113,10 +147,13 @@ add_test(NAME coords COMMAND test_coords)
 # module coverage that was MISSING until now (measured 2026-11-17: both
 # src/tilemap.c and src/events.c shipped with zero tests). Both are pure
 # CPU/logic-thread suites: the tilemap DRAW half stays in test_render_2d.
+ame_test_needs(_ok_tilemap tilemap)
+if(_ok_tilemap)
 add_executable(test_tilemap test_tilemap.c)
 target_link_libraries(test_tilemap PRIVATE ame::2d)
 target_compile_definitions(test_tilemap PRIVATE AME_2D=1)
 add_test(NAME tilemap COMMAND test_tilemap)
+endif()
 
 add_executable(test_events test_events.c)
 target_link_libraries(test_events PRIVATE ame::2d Threads::Threads)
@@ -124,9 +161,12 @@ target_compile_definitions(test_events PRIVATE AME_2D=1)
 add_test(NAME events COMMAND test_events)
 
 # v1 debug overlay registry (watch list -> trunk text at draw time)
+ame_test_needs(_ok_debug_watch debug_watch)
+if(_ok_debug_watch)
 add_executable(test_debug_watch test_debug_watch.c)
 target_link_libraries(test_debug_watch PRIVATE ame::3d)
 add_test(NAME debug_watch COMMAND test_debug_watch)
+endif()
 
 # Biscuit Fuel sim on trunk (GL-free): level via OBJ marker names ->
 # prefab, drive, burn fuel, win. The render half is the headless
@@ -157,7 +197,8 @@ add_test(NAME biscuit_sim COMMAND test_biscuit_sim)
 if(UNIX AND NOT APPLE)
     find_path(AME_EGL_INCLUDE_DIR EGL/egl.h)
     find_library(AME_EGL_LIBRARY NAMES EGL)
-    if(AME_EGL_INCLUDE_DIR AND AME_EGL_LIBRARY)
+    ame_test_needs(_ok_render render)
+    if(AME_EGL_INCLUDE_DIR AND AME_EGL_LIBRARY AND _ok_render)
         add_executable(test_render test_render.c)
         target_link_libraries(test_render PRIVATE ame::3d ame_font
             ${AME_EGL_LIBRARY})
@@ -259,12 +300,17 @@ endif()
 # editor caret contract - compiled from the REAL app source (not a
 # replica): two-ways law (drawn caret == pen where a new symbol
 # lands; caret left of new ink), determinism, midpoint hit-tests.
-add_executable(test_editor_geom
-    ${CMAKE_SOURCE_DIR}/examples/text_editor/ed_app.c
-    app_services_stub.c)
-target_compile_definitions(test_editor_geom PRIVATE
-    AME_2D=1 AME_INPUT_SDL=1 AME_ED_SELFTEST=1)
-target_link_libraries(test_editor_geom PRIVATE ame::2d ame_font)
-target_compile_options(test_editor_geom PRIVATE
-    -Wall -Wextra -Werror -ffp-contract=off)
-add_test(NAME editor_geom COMMAND test_editor_geom)
+# it is compiled from the editor's own source, so it needs whatever the editor
+# needs (text, and text needs render)
+ame_test_needs(_ok_editor text render)
+if(_ok_editor)
+    add_executable(test_editor_geom
+        ${CMAKE_SOURCE_DIR}/examples/text_editor/ed_app.c
+        app_services_stub.c)
+    target_compile_definitions(test_editor_geom PRIVATE
+        AME_2D=1 AME_INPUT_SDL=1 AME_ED_SELFTEST=1)
+    target_link_libraries(test_editor_geom PRIVATE ame::2d ame_font)
+    target_compile_options(test_editor_geom PRIVATE
+        -Wall -Wextra -Werror -ffp-contract=off)
+    add_test(NAME editor_geom COMMAND test_editor_geom)
+endif()

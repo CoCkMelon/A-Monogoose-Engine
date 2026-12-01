@@ -12,6 +12,12 @@
 # Both are Release-optimised (-O3) even in Debug configures so numbers
 # are comparable; FP flags stay pinned (-ffp-contract=off).
 
+# bench_core times the text layout too, so it needs text (and therefore
+# render). Same ABSENCE rule as the tests: skip, do not build something that
+# cannot link.
+if("text" IN_LIST AME_ABSENT_COMPONENTS)
+    message(STATUS "benches: skipping 'bench_core' - AME_WITH_TEXT=OFF")
+else()
 add_executable(bench_core bench_core.c
     ${CMAKE_SOURCE_DIR}/examples/memory_game/mem_sim.c)
 target_include_directories(bench_core PRIVATE
@@ -19,11 +25,18 @@ target_include_directories(bench_core PRIVATE
 target_link_libraries(bench_core PRIVATE ame::3d ame_font)
 target_compile_definitions(bench_core PRIVATE AME_3D=1)
 target_compile_options(bench_core PRIVATE -O3 -ffp-contract=off -Wall -Wextra -Werror)
+endif()
 
 add_executable(bench_render_sort bench_render_sort.c)
 target_compile_options(bench_render_sort PRIVATE -O3 -ffp-contract=off -Wall -Wextra -Werror)
 
 # `ctest -R bench` runs them (they always "pass"; output is the table).
-add_test(NAME bench_core COMMAND bench_core)
+if(NOT "text" IN_LIST AME_ABSENT_COMPONENTS)
+    add_test(NAME bench_core COMMAND bench_core)
+endif()
 add_test(NAME bench_render_sort COMMAND bench_render_sort)
-set_tests_properties(bench_core bench_render_sort PROPERTIES LABELS "bench")
+set(_bench_tests bench_render_sort)
+if(NOT "text" IN_LIST AME_ABSENT_COMPONENTS)
+    list(APPEND _bench_tests bench_core)
+endif()
+set_tests_properties(${_bench_tests} PROPERTIES LABELS "bench")
