@@ -16,7 +16,7 @@ target_link_libraries(test_math PRIVATE ame)
 target_link_libraries(test_pool PRIVATE ame)
 target_link_libraries(test_fs   PRIVATE ame)
 target_link_libraries(test_particles PRIVATE ame)
-target_link_libraries(test_audio_ray PRIVATE ame::2d)
+target_link_libraries(test_audio_ray PRIVATE ame::audio_ray_2d ame::audio_2d)
 target_compile_definitions(test_audio_ray PRIVATE AME_2D=1)
 
 add_executable(test_camera test_camera.c)
@@ -24,10 +24,11 @@ target_link_libraries(test_camera PRIVATE ame::3d)
 target_compile_definitions(test_camera PRIVATE SDL_MAIN_HANDLED=1)
 add_test(NAME camera COMMAND test_camera)
 
-# dimension-specific suites: built once per dimension
+# dimension-specific suites: built once per dimension; linking geometry
+# directly proves the component works standalone without the umbrella.
 foreach(dim 2 3)
     add_executable(test_geometry_${dim}d test_geometry.c)
-    target_link_libraries(test_geometry_${dim}d PRIVATE ame::${dim}d)
+    target_link_libraries(test_geometry_${dim}d PRIVATE ame::geometry_${dim}d)
     target_compile_definitions(test_geometry_${dim}d PRIVATE AME_${dim}D=1)
 endforeach()
 

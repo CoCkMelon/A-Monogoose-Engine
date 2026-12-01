@@ -157,7 +157,7 @@ ame_require_dep("${FYAML_FOUND}" "libfyaml"
 # both are needed the moment audio leaves the umbrella (undefined ame_set_errorf
 # / ame_fs_fopen in a game that linked audio alone).
 set(AME_CORE_SRC error fs)
-set(AME_COMPONENT_SRC audio audio_ray)
+set(AME_COMPONENT_SRC audio audio_ray geometry)
 
 function(ame_component name dim)
     set(src "${CMAKE_CURRENT_SOURCE_DIR}/src/${name}.c")
@@ -175,6 +175,10 @@ function(ame_component name dim)
     target_link_libraries(${tgt} PUBLIC ${AME_SDL3_LINK})
     if(UNIX AND NOT APPLE)
         target_link_libraries(${tgt} PUBLIC m)
+    endif()
+    if(AME_ENABLE_ASAN)
+        target_compile_options(${tgt} PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(${tgt} PUBLIC -fsanitize=address,undefined)
     endif()
     add_library(ame::${name}_${dim}d ALIAS ${tgt})
     set_target_properties(${tgt} PROPERTIES EXPORT_NAME ${name}_${dim}d)
@@ -203,12 +207,16 @@ function(ame_core_lib dim)
     if(UNIX AND NOT APPLE)
         target_link_libraries(${tgt} PUBLIC m)
     endif()
+    if(AME_ENABLE_ASAN)
+        target_compile_options(${tgt} PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(${tgt} PUBLIC -fsanitize=address,undefined)
+    endif()
     add_library(ame::core_${dim}d ALIAS ${tgt})
     set_target_properties(${tgt} PROPERTIES EXPORT_NAME core_${dim}d)
 endfunction()
 
 function(ame_components_for dim)
-    # audio: the device + command ring + decode. Self-contained except fs.
+    # audio: the device + command ring + decode. Self-contained except core.
     ame_component(audio ${dim})
     if(TARGET ame_comp_audio_${dim}d)
         target_link_libraries(ame_comp_audio_${dim}d PUBLIC ame_core_${dim}d)
@@ -218,13 +226,18 @@ function(ame_components_for dim)
         target_include_directories(ame_comp_audio_${dim}d PRIVATE ${OPUSFILE_INCLUDE_DIRS})
         target_link_libraries(ame_comp_audio_${dim}d PRIVATE ${OPUSFILE_LIBRARIES})
     endif()
-    # audio_ray: occlusion. Needs geometry's broadphase, which is still part of
-    # the umbrella, so it links the umbrella back until geometry is carved out
-    # too. Stated here so the cycle is visible rather than implied.
+    # geometry: AABB/sphere/capsule/segment/ray + broadphase grid + OBB.
+    # Needs only core (ame_set_error*).
+    ame_component(geometry ${dim})
+    if(TARGET ame_comp_geometry_${dim}d)
+        target_link_libraries(ame_comp_geometry_${dim}d PUBLIC ame_core_${dim}d)
+    endif()
+    # audio_ray: occlusion. Needs core (errors/logging) and geometry's
+    # broadphase/raycast - no longer depends on the umbrella at all.
     ame_component(audio_ray ${dim})
     if(TARGET ame_comp_audio_ray_${dim}d)
         target_link_libraries(ame_comp_audio_ray_${dim}d
-                              PUBLIC ame_core_${dim}d ame_${dim}d)
+                              PUBLIC ame_core_${dim}d ame_comp_geometry_${dim}d)
     endif()
 endfunction()
 
@@ -323,9 +336,8 @@ ame_dim_lib(2)
 ame_dim_lib(3)
 add_library(ame ALIAS ame_${AME_DIM}d)
 
-# Components are created AFTER the umbrella targets exist (audio_ray links the
-# umbrella until geometry is carved out), then linked back INTO it, so ame::2d /
-# ame::3d keep meaning "everything" for existing games.
+# Components are linked back INTO the umbrella so ame::2d / ame::3d keep meaning
+# "everything" for existing games.
 foreach(dim 2 3)
     ame_core_lib(${dim})
     if(TARGET ame_core_${dim}d)
@@ -334,6 +346,9 @@ foreach(dim 2 3)
     ame_components_for(${dim})
     if(TARGET ame_comp_audio_${dim}d)
         target_link_libraries(ame_${dim}d PUBLIC ame_comp_audio_${dim}d)
+    endif()
+    if(TARGET ame_comp_geometry_${dim}d)
+        target_link_libraries(ame_${dim}d PUBLIC ame_comp_geometry_${dim}d)
     endif()
     if(TARGET ame_comp_audio_ray_${dim}d)
         target_link_libraries(ame_${dim}d PUBLIC ame_comp_audio_ray_${dim}d)

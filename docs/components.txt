@@ -235,15 +235,16 @@ state (the error slot, an audio ring) and whichever copy the linker picked
 first winning. This is the one trap in the Allegro model and it is worth a
 build-system guard if it ever bites.
 
-WHAT EXISTS TODAY (vertical slice 1 - audio, proving the pattern)
-  ame::core_2d / ame::core_3d    error + fs. The substrate EVERY component
-                                 sits on; always linked, never optional.
-  ame::audio_2d / ame::audio_3d  device, command ring, synth, decode.
-                                 Needs: core.
-  ame::audio_ray_2d/_3d          occlusion. Needs: core, and geometry (which
-                                 is still umbrella-resident, so it links the
-                                 umbrella back until geometry is carved out).
-  ame::2d / ame::3d              the umbrella: everything above, linked.
+WHAT EXISTS TODAY (slice 1 = audio, slice 2 = geometry)
+  ame::core_2d / ame::core_3d      error + fs. The substrate EVERY component
+                                   sits on; always linked, never optional.
+  ame::audio_2d / ame::audio_3d    device, command ring, synth, decode.
+                                   Needs: core.
+  ame::geometry_2d / _3d           AABB/sphere/capsule/segment/ray, broadphase
+                                   grid, OBB. Needs: core.
+  ame::audio_ray_2d/_3d            occlusion. Needs: core + geometry (the
+                                   umbrella cycle from slice 1 is gone).
+  ame::2d / ame::3d                the umbrella: everything above, linked.
 
 PER DIMENSION EVEN WHEN THE MODULE IS DIMENSION-AGNOSTIC. ame.h REQUIRES
 exactly one of AME_2D/AME_3D in every translation unit, so a component is
@@ -253,21 +254,23 @@ grows dimension-dependent code working unchanged.
 
 THE PROOF IS A TARGET, NOT A PROMISE: examples/component_audio links
 ame_comp_audio_2d + core and NOTHING else - no renderer, no geometry, no
-text - and it is a console tool, not a window. If audio.c ever starts
-calling the renderer, or the umbrella becomes required, that target stops
-linking. That is the regression test for this whole model.
+text - and it is a console tool, not a window. Likewise test_geometry_2d/_3d
+link ONLY ame::geometry_{2,3}d + core, and test_audio_ray links ONLY
+ame::audio_ray_2d + ame::audio_2d (+ geometry + core), with zero umbrella.
+If any of those modules ever starts calling the renderer, or the umbrella
+becomes required, those targets stop linking. That is the regression test for
+this whole model.
 
-TWO THINGS THE SLICE ALREADY TAUGHT:
-  - audio is NOT self-contained. It needs the diagnostic slot (error) and
-    the file reader (fs). "Self-contained except fs" was wrong, and the
-    only reason it was caught is that a game linked audio WITHOUT the
-    umbrella and the linker listed every missing symbol.
+TWO THINGS THE FIRST SLICES ALREADY TAUGHT:
+  - audio and geometry are NOT self-contained. Both need the diagnostic slot
+    (error), and audio also needs the file reader (fs). "Self-contained except
+    fs" was wrong, and the only reason it was caught is that a game linked a
+    component WITHOUT the umbrella and the linker listed every missing symbol.
   - linking a missing component does not fail where you expect. libame_2d.a
-    has never been asked for audio symbols, so a game linking ONLY audio
-    must name it - which is exactly the point of the split, and why the
-    umbrella cannot stay the thing that silently supplies everything.
+    has never been asked for audio or geometry symbols, so a game linking ONLY
+    one component must name it - which is exactly the point of the split, and
+    why the umbrella cannot stay the thing that silently supplies everything.
 
 NEXT SLICES (in dependency order, each one a separate change):
-  geometry (needs nothing; 966 lines; 6997 checks already prove its
-  contract) -> text (+ ame_font) -> render (the big one, 3338 lines, and
-  the only real consumer of camera) -> input/events/particles/tilemap/mesh.
+  text (+ ame_font) -> render (the big one, 3338 lines, and the only real
+  consumer of camera) -> input/events/particles/tilemap/mesh.
