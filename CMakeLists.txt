@@ -157,7 +157,9 @@ ame_require_dep("${FYAML_FOUND}" "libfyaml"
 # both are needed the moment audio leaves the umbrella (undefined ame_set_errorf
 # / ame_fs_fopen in a game that linked audio alone).
 set(AME_CORE_SRC error fs)
-set(AME_COMPONENT_SRC audio audio_ray geometry camera render text)
+set(AME_COMPONENT_SRC audio audio_ray geometry camera render text
+                       time events prefab input input_asyncinput mesh
+                       particles tilemap debug_watch dialogue obj)
 
 function(ame_component name dim)
     set(src "${CMAKE_CURRENT_SOURCE_DIR}/src/${name}.c")
@@ -273,6 +275,88 @@ function(ame_components_for dim)
         target_link_libraries(ame_comp_audio_ray_${dim}d PUBLIC
                               ame_core_${dim}d ame_comp_geometry_${dim}d)
     endif()
+    # ---- leaf modules: nothing but core (or a single named edge) -----------
+    # Every one of these was verified by reading its call sites, and every one
+    # is now verified by the LINKER on each build: a missing edge shows up as an
+    # undefined reference instead of resolving quietly out of the archive.
+    #
+    # time: fixed-step accumulator, frame dt. Pure arithmetic, no state deps.
+    ame_component(time ${dim})
+    if(TARGET ame_comp_time_${dim}d)
+        target_link_libraries(ame_comp_time_${dim}d PUBLIC ame_core_${dim}d)
+    endif()
+    # events: the queue. Needs core only. NOTE it does NOT depend on time -
+    # timestamps are carried in the event struct, not read from the clock, so
+    # an event-only tool does not drag the frame loop in.
+    ame_component(events ${dim})
+    if(TARGET ame_comp_events_${dim}d)
+        target_link_libraries(ame_comp_events_${dim}d PUBLIC ame_core_${dim}d)
+    endif()
+    # prefab: entity assembly + spawn. Needs core only (it reads no files: the
+    # caller parses, prefab builds the entities).
+    ame_component(prefab ${dim})
+    if(TARGET ame_comp_prefab_${dim}d)
+        target_link_libraries(ame_comp_prefab_${dim}d PUBLIC ame_core_${dim}d)
+    endif()
+    # input: the device model, bindings, edges and axes. Self-contained - the
+    # in_on_* entry points live here, which is what lets the SDL bootstrap call
+    # input without input calling SDL.
+    ame_component(input ${dim})
+    if(TARGET ame_comp_input_${dim}d)
+        target_link_libraries(ame_comp_input_${dim}d PUBLIC ame_core_${dim}d)
+    endif()
+    # input_asyncinput: the optional backend. Needs input (in_on_key /
+    # in_on_mouse_*), which is a REAL edge now that input is a component.
+    ame_component(input_asyncinput ${dim})
+    if(TARGET ame_comp_input_asyncinput_${dim}d)
+        target_link_libraries(ame_comp_input_asyncinput_${dim}d PUBLIC
+                              ame_core_${dim}d ame_comp_input_${dim}d)
+    endif()
+    # mesh: vertex/index buffers, CPU only - no GL here, the renderer uploads.
+    ame_component(mesh ${dim})
+    if(TARGET ame_comp_mesh_${dim}d)
+        target_link_libraries(ame_comp_mesh_${dim}d PUBLIC ame_core_${dim}d)
+    endif()
+    # obj: the OBJ loader. Needs fs to read the file (the one leaf that does).
+    ame_component(obj ${dim})
+    if(TARGET ame_comp_obj_${dim}d)
+        target_link_libraries(ame_comp_obj_${dim}d PUBLIC ame_core_${dim}d)
+    endif()
+    # particles: simulation + rp_push_quad to draw. Needs render.
+    ame_component(particles ${dim})
+    if(TARGET ame_comp_particles_${dim}d)
+        target_link_libraries(ame_comp_particles_${dim}d PUBLIC
+                              ame_core_${dim}d ame_comp_render_${dim}d)
+    endif()
+    # tilemap: layers, chunking, rp_push_sprite to draw. Needs fs (map load)
+    # and render.
+    ame_component(tilemap ${dim})
+    if(TARGET ame_comp_tilemap_${dim}d)
+        target_link_libraries(ame_comp_tilemap_${dim}d PUBLIC
+                              ame_core_${dim}d ame_comp_render_${dim}d)
+    endif()
+    # debug_watch: the on-screen overlay. Needs render AND text (it draws its
+    # own labels through ame_text_draw).
+    ame_component(debug_watch ${dim})
+    if(TARGET ame_comp_debug_watch_${dim}d)
+        target_link_libraries(ame_comp_debug_watch_${dim}d PUBLIC
+                              ame_core_${dim}d ame_comp_render_${dim}d
+                              ame_comp_text_${dim}d)
+    endif()
+    # dialogue: YAML scripts via libfyaml. The ONLY component with a system
+    # dependency, and it is PRIVATE - so linking dialogue does not impose
+    # -lfyaml on anyone, and a game that does not link it never sees the lib.
+    # (Absent libfyaml, ame_component() returns early and there is no target.)
+    ame_component(dialogue ${dim})
+    if(TARGET ame_comp_dialogue_${dim}d)
+        target_link_libraries(ame_comp_dialogue_${dim}d PUBLIC ame_core_${dim}d)
+        if(FYAML_FOUND)
+            target_include_directories(ame_comp_dialogue_${dim}d PRIVATE
+                ${FYAML_INCLUDE_DIRS})
+            target_link_libraries(ame_comp_dialogue_${dim}d PRIVATE
+                ${FYAML_LIBRARIES})
+        endif()
+    endif()
 endfunction()
 
 function(ame_dim_lib dim)
@@ -284,6 +368,37 @@ function(ame_dim_lib dim)
         list(REMOVE_ITEM AME_UMBRELLA_SRC
              "${CMAKE_CURRENT_SOURCE_DIR}/src/${c}.c")
     endforeach()
+
+    # AME_UMBRELLA_SRC is EMPTY at this point, and that is the goal state of
+    # the link split, not a mistake: every src/*.c is either a component or
+    # core, so the umbrella has nothing of its own left to compile. It is now
+    # purely a LAZY LINK AGGREGATE - "ame::2d means everything" - implemented
+    # as INTERFACE because a static library with no sources is an error.
+    #
+    # Consequence worth knowing: the umbrella can no longer carry per-target
+    # build machinery of its own (an include path, a compile define). Anything
+    # a source needs must live on the component that compiles it - which is the
+    # D12 lesson from #69, now enforced by the structure instead of remembered.
+    if(NOT AME_UMBRELLA_SRC)
+        add_library(ame_${dim}d INTERFACE)
+        target_include_directories(ame_${dim}d INTERFACE
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:include>)
+        target_link_libraries(ame_${dim}d INTERFACE ${AME_SDL3_LINK})
+        if(ANDROID)
+            target_link_libraries(ame_${dim}d INTERFACE GLESv3)
+        endif()
+        if(UNIX AND NOT APPLE)
+            target_link_libraries(ame_${dim}d INTERFACE m)
+        endif()
+        if(AME_ENABLE_ASAN)
+            target_compile_options(ame_${dim}d INTERFACE -fsanitize=address,undefined -fno-omit-frame-pointer)
+            target_link_options(ame_${dim}d INTERFACE -fsanitize=address,undefined)
+        endif()
+        add_library(ame::${dim}d ALIAS ame_${dim}d)
+        set_target_properties(ame_${dim}d PROPERTIES EXPORT_NAME ${dim}d)
+        return()
+    endif()
 
     add_library(ame_${dim}d STATIC ${AME_UMBRELLA_SRC})
     target_include_directories(ame_${dim}d PUBLIC
@@ -370,33 +485,44 @@ ame_dim_lib(2)
 ame_dim_lib(3)
 add_library(ame ALIAS ame_${AME_DIM}d)
 
-# Components are created AFTER the umbrella targets exist (audio_ray links the
-# umbrella until geometry is carved out), then linked back INTO it, so ame::2d /
-# ame::3d keep meaning "everything" for existing games.
+# Components are created AFTER the umbrella targets exist, then linked back
+# INTO it, so ame::2d / ame::3d keep meaning "everything" for existing games.
+#
+# LINK KW: the umbrella is INTERFACE now (it compiles nothing), and an
+# INTERFACE library accepts only INTERFACE link entries. Selecting the keyword
+# once here keeps the accumulation below identical for both shapes - rather
+# than a PUBLIC umbrella branch that silently drifts from the INTERFACE one.
+set(AME_UMBRELLA_LINKKW INTERFACE)
 foreach(dim 2 3)
     ame_core_lib(${dim})
     if(TARGET ame_core_${dim}d)
-        target_link_libraries(ame_${dim}d PUBLIC ame_core_${dim}d)
+        target_link_libraries(ame_${dim}d ${AME_UMBRELLA_LINKKW} ame_core_${dim}d)
     endif()
     ame_components_for(${dim})
     if(TARGET ame_comp_audio_${dim}d)
-        target_link_libraries(ame_${dim}d PUBLIC ame_comp_audio_${dim}d)
+        target_link_libraries(ame_${dim}d ${AME_UMBRELLA_LINKKW} ame_comp_audio_${dim}d)
     endif()
     if(TARGET ame_comp_audio_ray_${dim}d)
-        target_link_libraries(ame_${dim}d PUBLIC ame_comp_audio_ray_${dim}d)
+        target_link_libraries(ame_${dim}d ${AME_UMBRELLA_LINKKW} ame_comp_audio_ray_${dim}d)
     endif()
     if(TARGET ame_comp_geometry_${dim}d)
-        target_link_libraries(ame_${dim}d PUBLIC ame_comp_geometry_${dim}d)
+        target_link_libraries(ame_${dim}d ${AME_UMBRELLA_LINKKW} ame_comp_geometry_${dim}d)
     endif()
     if(TARGET ame_comp_camera_${dim}d)
-        target_link_libraries(ame_${dim}d PUBLIC ame_comp_camera_${dim}d)
+        target_link_libraries(ame_${dim}d ${AME_UMBRELLA_LINKKW} ame_comp_camera_${dim}d)
     endif()
     if(TARGET ame_comp_render_${dim}d)
-        target_link_libraries(ame_${dim}d PUBLIC ame_comp_render_${dim}d)
+        target_link_libraries(ame_${dim}d ${AME_UMBRELLA_LINKKW} ame_comp_render_${dim}d)
     endif()
     if(TARGET ame_comp_text_${dim}d)
-        target_link_libraries(ame_${dim}d PUBLIC ame_comp_text_${dim}d)
+        target_link_libraries(ame_${dim}d ${AME_UMBRELLA_LINKKW} ame_comp_text_${dim}d)
     endif()
+    # the leaf modules, same rule: umbrella links them, they never link it
+    foreach(c ${AME_COMPONENT_SRC})
+        if(TARGET ame_comp_${c}_${dim}d)
+            target_link_libraries(ame_${dim}d ${AME_UMBRELLA_LINKKW} ame_comp_${c}_${dim}d)
+        endif()
+    endforeach()
 endforeach()
 
 # Optional compiled desktop bootstrap for installed/out-of-tree games.  The

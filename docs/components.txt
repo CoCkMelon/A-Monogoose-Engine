@@ -235,25 +235,49 @@ state (the error slot, an audio ring) and whichever copy the linker picked
 first winning. This is the one trap in the Allegro model and it is worth a
 build-system guard if it ever bites.
 
-WHAT EXISTS TODAY (slices 1-4: audio, geometry, camera+render, text)
-  ame::core_2d / ame::core_3d    error + fs. The substrate EVERY component
-                                 sits on; always linked, never optional.
-  ame::audio_2d / ame::audio_3d  device, command ring, synth, decode.
-                                 Needs: core.
-  ame::geometry_2d/_3d           shapes, broadphase, queries. Needs: core,
-                                 and NOTHING else - it does not touch fs,
-                                 render, input or SDL. A geometry-only binary
-                                 links ZERO SDL symbols and does not need the
-                                 platform layer at all.
-  ame::audio_ray_2d/_3d          occlusion. Needs: core + geometry. (It used
-                                 to link the whole umbrella back; now it names
-                                 the geometry component, so the dependency is
-                                 real and a new one would fail the link.)
-  ame::camera_2d/_3d             validation + the kind-blind queries. Needs core.
-  ame::render_2d/_3d             the 3338-line renderer. Needs core + camera
-                                 (+ ame_font for the atlas it installs).
-  ame::text_2d/_3d               layout + glyph atlas. Needs core + render.
-  ame::2d / ame::3d              the umbrella: everything above, linked.
+WHAT EXISTS TODAY (COMPLETE: every src/*.c is a component or core)
+  ame::core_2d / _3d       error + fs. The substrate. Always linked.
+  ame::audio_2d / _3d      device, ring, synth, decode.   -> core
+  ame::geometry_2d / _3d   shapes, broadphase, queries.   -> core
+  ame::camera_2d / _3d     validation + queries.          -> core
+  ame::render_2d / _3d     the renderer.                  -> core, camera
+  ame::text_2d / _3d       layout + glyph atlas.          -> core, render
+  ame::audio_ray_2d / _3d  occlusion.                     -> core, geometry
+  ame::time_2d / _3d       fixed-step clock.              -> core
+  ame::events_2d / _3d     the queue.                     -> core
+  ame::prefab_2d / _3d     entity assembly.               -> core
+  ame::input_2d / _3d      device model, bindings.        -> core
+  ame::input_asyncinput_2d -> core, input
+  ame::mesh_2d / _3d       vertex buffers, CPU only.      -> core
+  ame::obj_2d / _3d        OBJ loader.                    -> core (fs)
+  ame::particles_2d / _3d  simulation.                    -> core, render
+  ame::tilemap_2d / _3d    layers + chunking.             -> core, render
+  ame::debug_watch_2d/_3d  on-screen overlay.             -> core, render, text
+  ame::dialogue_2d / _3d   YAML scripts.                  -> core (+libfyaml
+                                                             PRIVATE)
+  ame::2d / ame::3d        THE UMBRELLA. Now an INTERFACE library: it
+                           compiles nothing and exists only as a lazy
+                           aggregate meaning "everything".
+
+THE UMBRELLA IS NOW EMPTY, AND THAT IS THE FINISHED STATE OF THE LINK SPLIT
+Once every source belongs to a component, AME_UMBRELLA_SRC is empty and a
+STATIC library with no sources is a CMake error. So ame_2d/ame_3d became
+INTERFACE targets. Three consequences:
+
+ 1. The umbrella can no longer carry build machinery of its own. Anything a
+    source needs must live on the component that compiles it. That is the D12
+    lesson from #69 turned into structure instead of memory - the class of bug
+    where a per-target include path goes stale when the source moves is now
+    impossible to reintroduce.
+ 2. THE DUPLICATE-ARCHIVE TRAP IS GONE. In slice 1, naming ame::2d AND
+    ame::audio_2d in one target linked libame_2d.a plus libame_comp_audio_2d.a
+    and silently kept the first definition. Now the umbrella IS the components,
+    so naming both is harmless: verified in an out-of-tree project, one
+    definition of ame_time_init, not two.
+ 3. Component DEPENDENCIES are real edges. audio_ray -> geometry,
+    debug_watch -> text -> render -> camera. None of them route through the
+    umbrella any more, so a new dependency fails the link instead of resolving
+    out of the archive.
 
 THE ORDER WAS NOT THE PLANNED ORDER, AND THE INCLUDE GRAPH DECIDED IT.
 The plan said text before render. It is the other way round: text.c calls
