@@ -583,6 +583,39 @@ jobs:
       # with EGL present, so none reach this runner.
       # AME_FONT_FROM_COMMITTED is what makes test_text available without a
       # host FreeType; it is already ON for the same reason.
+      # ctest's own report is not enough to debug a hang: when it kills a test
+      # it prints "***Timeout" and nothing else, because the killed process's
+      # stdout never reaches the log. test_snap did not even emit main()'s
+      # banner, so it dies before or during startup and every later ctest run
+      # tells us the same nothing.
+      #
+      # This step runs each suite DIRECTLY, redirecting to a file, and prints
+      # that file whatever happens - finished, crashed or timed out. A file
+      # survives the kill where a pipe does not.
+      - name: pre-flight (capture suite output even when the suite hangs)
+        shell: pwsh
+        timeout-minutes: 8
+        continue-on-error: true
+        run: |
+          New-Item -ItemType Directory -Force -Path pre | Out-Null
+          Push-Location build
+          $suites = @("tests/test_snap.exe", "tests/test_audio_ray.exe", "tests/test_particles.exe", "tests/test_math.exe")
+          foreach ($s in $suites) {
+            $log = "../pre/" + ((Split-Path $s -Leaf) -replace '\.exe$','') + ".out"
+            Write-Host "=== $s ==="
+            $p = Start-Process -FilePath $s -NoNewWindow -PassThru `
+                   -RedirectStandardOutput $log -RedirectStandardError ($log + ".err")
+            if (-not $p.WaitForExit(240000)) {
+              Write-Host "TIMED OUT after 240s - killing"
+              $p.Kill()
+            }
+            Write-Host "--- stdout ---"
+            if (Test-Path $log) { Get-Content $log }
+            Write-Host "--- stderr ---"
+            if (Test-Path ($log + ".err")) { Get-Content ($log + ".err") }
+            Write-Host "--- exit: $($p.ExitCode) ---"
+          }
+          Pop-Location
       - name: ctest (portable suites; GL suites are Linux-EGL only)
         shell: pwsh
         # Bounded on purpose. A hanging job on a runner is unreadable: GitHub
