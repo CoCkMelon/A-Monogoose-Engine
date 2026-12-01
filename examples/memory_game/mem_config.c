@@ -1,4 +1,12 @@
 /* memory_game — launch configuration implementation (pure libc). */
+/* Must precede every header: MSVC deprecates getenv/sscanf under -Werror and
+ * this file uses both for exactly what they are for (reading launch config).
+ * Replacing them with _dupenv_s/sscanf_s would fork the code per platform for
+ * no gain - the deprecation is about optional bounds-checking, not about a
+ * defect, and the buffers here are fixed and sized locally. */
+#ifdef _WIN32
+#  define _CRT_SECURE_NO_WARNINGS 1
+#endif
 #include "mem_config.h"
 
 #include <stdio.h>

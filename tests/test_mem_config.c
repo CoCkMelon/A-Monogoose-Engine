@@ -110,7 +110,7 @@ int main(void) {
     UT_CASE("AME_FAKE_MOUSE pair / garbage ignored");
     clear_env();
     {
-        setenv("AME_FAKE_MOUSE", "640,360", 1);
+        set_env("AME_FAKE_MOUSE", "640,360");
         mem_config c;
         mem_config_from_env(&c);
         UT_ASSERT(c.fakemouse.present);
