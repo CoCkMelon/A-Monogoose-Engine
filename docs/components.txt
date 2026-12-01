@@ -235,7 +235,7 @@ state (the error slot, an audio ring) and whichever copy the linker picked
 first winning. This is the one trap in the Allegro model and it is worth a
 build-system guard if it ever bites.
 
-WHAT EXISTS TODAY (slices 1-2: audio, then geometry)
+WHAT EXISTS TODAY (slices 1-4: audio, geometry, camera+render, text)
   ame::core_2d / ame::core_3d    error + fs. The substrate EVERY component
                                  sits on; always linked, never optional.
   ame::audio_2d / ame::audio_3d  device, command ring, synth, decode.
@@ -249,7 +249,23 @@ WHAT EXISTS TODAY (slices 1-2: audio, then geometry)
                                  to link the whole umbrella back; now it names
                                  the geometry component, so the dependency is
                                  real and a new one would fail the link.)
+  ame::camera_2d/_3d             validation + the kind-blind queries. Needs core.
+  ame::render_2d/_3d             the 3338-line renderer. Needs core + camera
+                                 (+ ame_font for the atlas it installs).
+  ame::text_2d/_3d               layout + glyph atlas. Needs core + render.
   ame::2d / ame::3d              the umbrella: everything above, linked.
+
+THE ORDER WAS NOT THE PLANNED ORDER, AND THE INCLUDE GRAPH DECIDED IT.
+The plan said text before render. It is the other way round: text.c calls
+rp_load_texture / rp_push_quad / rp_set_dsdf_atlas / rp_init, while render.c
+never calls ame_text_*. Carving text first would have needed the umbrella
+back-link that this split exists to remove.
+
+render ALSO needed camera, and only the LINKER said so: a grep for "camera_"
+in render.c misses it because the call is camera_world_top_left_y_up (the
+y-up/y-down screen-origin path, used once). Recorded in CMake as a real edge.
+The lesson is not "grep better" - it is that the link is the authority on
+dependencies, which is precisely why the split is worth having.
 
 PER DIMENSION EVEN WHEN THE MODULE IS DIMENSION-AGNOSTIC. ame.h REQUIRES
 exactly one of AME_2D/AME_3D in every translation unit, so a component is

@@ -157,7 +157,7 @@ ame_require_dep("${FYAML_FOUND}" "libfyaml"
 # both are needed the moment audio leaves the umbrella (undefined ame_set_errorf
 # / ame_fs_fopen in a game that linked audio alone).
 set(AME_CORE_SRC error fs)
-set(AME_COMPONENT_SRC audio audio_ray geometry)
+set(AME_COMPONENT_SRC audio audio_ray geometry camera render text)
 
 function(ame_component name dim)
     set(src "${CMAKE_CURRENT_SOURCE_DIR}/src/${name}.c")
@@ -223,6 +223,35 @@ function(ame_components_for dim)
     ame_component(geometry ${dim})
     if(TARGET ame_comp_geometry_${dim}d)
         target_link_libraries(ame_comp_geometry_${dim}d PUBLIC ame_core_${dim}d)
+    endif()
+    # camera: validation + the four kind-blind queries. Needs only core.
+    ame_component(camera ${dim})
+    if(TARGET ame_comp_camera_${dim}d)
+        target_link_libraries(ame_comp_camera_${dim}d PUBLIC ame_core_${dim}d)
+    endif()
+    # render: 3338 lines, and dependencies only on core + the GL platform.
+    # NOTE the ordering this proves: text.c calls rp_* , render.c never calls
+    # ame_text_*, so RENDER HAD TO BE CARVED BEFORE TEXT. The plan said the
+    # reverse; the include graph said otherwise.
+    ame_component(render ${dim})
+    if(TARGET ame_comp_render_${dim}d)
+        # render DOES call camera (camera_world_top_left_y_up, for the
+        # y-up/y-down screen-origin path). A grep for "camera_" in render.c
+        # missed it; the LINK found it. Recorded so the edge is visible.
+        target_link_libraries(ame_comp_render_${dim}d
+                              PUBLIC ame_core_${dim}d ame_comp_camera_${dim}d)
+        target_link_libraries(ame_comp_render_${dim}d PRIVATE ame_font)
+        if(ANDROID)
+            target_link_libraries(ame_comp_render_${dim}d PUBLIC GLESv3)
+        endif()
+    endif()
+    # text: layout + the atlas. Needs core AND render (rp_load_texture,
+    # rp_push_quad, rp_set_dsdf_atlas), which is why it is carved AFTER render.
+    ame_component(text ${dim})
+    if(TARGET ame_comp_text_${dim}d)
+        target_link_libraries(ame_comp_text_${dim}d PUBLIC
+                              ame_core_${dim}d ame_comp_render_${dim}d)
+        target_link_libraries(ame_comp_text_${dim}d PRIVATE ame_font)
     endif()
     # audio_ray: occlusion. Needs geometry's broadphase - now a REAL component,
     # so it links that instead of the whole umbrella. The umbrella back-link
@@ -347,6 +376,15 @@ foreach(dim 2 3)
     endif()
     if(TARGET ame_comp_geometry_${dim}d)
         target_link_libraries(ame_${dim}d PUBLIC ame_comp_geometry_${dim}d)
+    endif()
+    if(TARGET ame_comp_camera_${dim}d)
+        target_link_libraries(ame_${dim}d PUBLIC ame_comp_camera_${dim}d)
+    endif()
+    if(TARGET ame_comp_render_${dim}d)
+        target_link_libraries(ame_${dim}d PUBLIC ame_comp_render_${dim}d)
+    endif()
+    if(TARGET ame_comp_text_${dim}d)
+        target_link_libraries(ame_${dim}d PUBLIC ame_comp_text_${dim}d)
     endif()
 endforeach()
 
