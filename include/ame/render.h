@@ -259,14 +259,30 @@ typedef struct {
      * pass with a low order is finished before a later pass samples it. */
     int     target;
     /* see ame_rp_clear. 0 (a zeroed descriptor) == INHERIT == clears nothing,
-     * so this field is additive and the compat argument holds by value. */
+     * so this field is additive and the compat argument holds by value.
+     * INHERIT is also what a pass that draws to the WINDOW wants: any other mode
+     * there is REFUSED by rp_pass_create(), because a pass clear is applied on
+     * the target bind and the window is already cleared by rp_begin_frame - so
+     * the fields would be stored and never read. For the window use
+     * rp_frame_clear() / rp_frame_clear_mode(), or ame_rp_desc.clear at init;
+     * rp_pass_clear() has refused the same combination since #43. */
     ame_rp_clear clear;
     /* read ONLY when clear is COLOR or ALL. RGBA, 0..1. The default for a
      * zeroed descriptor is transparent black, which is the right clearing for
      * a target that is composited, and unusual for a scene - so a scene pass
      * should say its colour rather than rely on the zero. */
     float   clear_color[4];
-    /* read ONLY when clear is DEPTH or ALL; 0..1 */
+    /* read ONLY when clear is DEPTH or ALL; 0..1. ZERO MEANS THE DOCUMENTED
+     * DEFAULT, 1.0 - the same ruling as .max_passes/.max_textures/.max_layers
+     * above, and the value rp_pass_create() seeds before reading this field.
+     *
+     * That ruling is load-bearing rather than cosmetic. A designated initialiser
+     * that names .clear but not .clear_depth leaves 0.0, and clearing a depth
+     * buffer to 0.0 with the default GL_LEQUAL means nothing depth-tested ever
+     * draws again: measured, a DEPTH_TEST pass into a COLOR_DEPTH target drew
+     * 0 of 40960 px with .clear_depth omitted and 23660 with 1.0, with no error
+     * and no log either way. To clear to EXACTLY 0.0 (reversed-Z) use the door
+     * that can express it: rp_pass_clear(pass, AME_RP_CLEAR_DEPTH, NULL, 0.0f). */
     float   clear_depth;
     /* the depth COMPARE for this pass (see ame_rp_depthfunc). 0 == inherit ==
      * GL_LEQUAL, so a zeroed descriptor is unchanged. Meaningless with

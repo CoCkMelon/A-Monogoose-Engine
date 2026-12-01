@@ -4188,6 +4188,259 @@ ame_rp_desc d_restore = {
         UT_ASSERT(rp_presented_frames() == 0);
     }
 
+
+    UT_CASE("rp_pass_create refuses a pass clear on a WINDOW pass at CREATE");
+    {
+        /* The descriptor door for the defect #43 closed in the setter. A pass
+         * clear is applied on the target bind, and the window is already
+         * cleared by rp_begin_frame, so on a window pass these fields were
+         * stored and never read: measured at 9cb1ab3, .clear = AME_RP_CLEAR_COLOR
+         * with a green .clear_color returned `handle 1 err=0` and left 0 of
+         * 40960 px green, while the frame's own .clear set green gave 40960. */
+        rp_shutdown();
+        ame_camera oc = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
+            .zoom = 1, .snap = 0 });
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                .max_quads = 1024, .depth_test = false, .blend = false,
+                .clear = { 0, 0, 0, 1 }, .cam = oc,
+                .max_passes = 8, .max_textures = 8 }) == AME_ERR_OK,
+                   "rp_init failed: %s", ame_last_error());
+        /* (i) every mode that asks for a clear is refused */
+        int modes[4] = { AME_RP_CLEAR_NONE, AME_RP_CLEAR_COLOR,
+                         AME_RP_CLEAR_DEPTH, AME_RP_CLEAR_ALL };
+        for (int i = 0; i < 4; i++) {
+            ame_clear_error();
+            int h = rp_pass_create(&(ame_rp_pass_desc){
+                .kind = AME_RP_PASS_TEXTURED, .order = 10,
+                .clear = modes[i], .clear_color = { 0, 1, 0, 1 },
+                .clear_depth = 1.0f });
+            UT_ASSERTF(h < 0,
+                       "a WINDOW pass with .clear=%d must be refused at create, "
+                       "got handle %d - the fields would be stored and never read",
+                       modes[i], h);
+            UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                       ".clear=%d on a window pass refused for the wrong reason: "
+                       "%d (%s)", modes[i], ame_last_error_code(),
+                       ame_error_name(ame_last_error_code()));
+        }
+        /* (iv) and the refusals must NOT have consumed pass slots. Calibrated
+         * rather than hardcoded: rp_init creates the default pass 0, so the
+         * number of app creates that fit is .max_passes - 1 here (measured: 7 of
+         * 8). Measure it on a fresh init with no refusals, then again after four
+         * refusals. If the window-pass check ran AFTER pass_create_inner(), each
+         * refusal would leak a slot and a GL program and the second number would
+         * be lower - that is Finding D's shape, where 8 refusals exhausted the
+         * pool and the next VALID create failed with AME_ERR_PASS_LIMIT. */
+        int fit_without = 0, fit_after = 0;
+        for (int which = 0; which < 2; which++) {
+            rp_shutdown();
+            UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                    .max_quads = 1024, .depth_test = false, .blend = false,
+                    .clear = { 0, 0, 0, 1 }, .cam = oc,
+                    .max_passes = 8, .max_textures = 8 }) == AME_ERR_OK,
+                       "rp_init failed");
+            if (which == 1) {
+                for (int i = 0; i < 4; i++) {
+                    ame_clear_error();
+                    int r = rp_pass_create(&(ame_rp_pass_desc){
+                        .kind = AME_RP_PASS_TEXTURED, .order = 10,
+                        .clear = AME_RP_CLEAR_COLOR,
+                        .clear_color = { 0, 1, 0, 1 }, .clear_depth = 1.0f });
+                    UT_ASSERTF(r < 0, "the refusal itself must refuse");
+                }
+            }
+            int filled = 0;
+            for (int i = 0; i < 8; i++) {
+                ame_clear_error();
+                if (rp_pass_create(&(ame_rp_pass_desc){
+                        .kind = AME_RP_PASS_TEXTURED, .order = 20 + i }) >= 0)
+                    filled++;
+            }
+            if (which == 0) fit_without = filled; else fit_after = filled;
+        }
+        UT_ASSERTF(fit_without > 0,
+                   "no valid create fit at all (%d), so this control cannot "
+                   "detect a leak", fit_without);
+        UT_ASSERTF(fit_after == fit_without,
+                   "4 refused creates leaked pass slots: %d valid creates fit "
+                   "after the refusals vs %d without, so the window-pass check "
+                   "is running AFTER pass_create_inner() (last error %d %s)",
+                   fit_after, fit_without, ame_last_error_code(),
+                   ame_error_name(ame_last_error_code()));
+        rp_shutdown();
+
+        /* (ii) INHERIT - the zeroed default - stays accepted on a window pass */
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                .max_quads = 1024, .depth_test = false, .blend = false,
+                    .clear = { 0, 0, 0, 1 }, .cam = oc,
+                .max_passes = 8, .max_textures = 8 }) == AME_ERR_OK,
+                   "rp_init failed");
+        ame_clear_error();
+        int win = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 10 });
+        UT_ASSERTF(win >= 0,
+                   "a window pass with .clear = INHERIT (the zeroed descriptor) "
+                   "must be accepted, got %d (%s)", win, ame_last_error());
+
+        /* (iii) the same clear fields on a pass WITH a target are accepted and
+         * honoured - the refusal is about the window, not about clearing */
+        int tgt = rp_render_target(&(ame_rp_target_desc){ .width = 64,
+                                                          .height = 64 });
+        UT_ASSERTF(tgt > 0, "target creation failed: %s", ame_last_error());
+        ame_m4 v64 = ame_m4_ortho_px_y_up(64, 64, -1000, 1000);
+        ame_clear_error();
+        int tp = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 11, .view = v64.m,
+            .target = tgt, .clear = AME_RP_CLEAR_COLOR,
+            .clear_color = { 0, 1, 0, 1 } });
+        UT_ASSERTF(tp >= 0,
+                   "a pass WITH a .target must be allowed to clear, got %d (%s)",
+                   tp, ame_last_error());
+        /* The clearing pass must be fed: on trunk an EMPTY pass does not clear
+         * at all (render.h:172-173 claims it does; that gap is what #47 fixes
+         * and it is not this case's subject). So one frame, a small sprite into
+         * the target so tp is non-empty, then a blit of the target to the
+         * window. The sprite covers 8x8 of the 64x64 target, so if the pass
+         * clear is honoured the window comes back overwhelmingly green. */
+        int blit = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 900,
+            .view = ame_m4_ortho_px_y_up((float)W, (float)H, -1000, 1000).m });
+        UT_ASSERTF(blit >= 0, "blit pass creation failed");
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = tp });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = rp_white_texture(), .x = 4,
+            .y = 4, .w = 8, .h = 8, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = blit });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = tgt, .x = 0, .y = 0,
+            .w = (float)W, .h = (float)H, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        rp_read_pixels(px, W, H);
+        int green = 0;
+        for (int i = 0; i < W * H; i++)
+            if (px[i*4+1] > 200 && px[i*4] < 60 && px[i*4+2] < 60) green++;
+        UT_ASSERTF(green > W * H / 2,
+                   "the target pass's clear was not honoured: only %d of %d px "
+                   "are green, so refusing the window case would be hiding a "
+                   "second bug rather than fixing one", green, W * H);
+    }
+
+    UT_CASE("an omitted .clear_depth means the documented default 1.0");
+    {
+        /* `S.passes[h].clear_depth = 1.0f` was already the seed, and the
+         * descriptor's zero then overwrote it. Measured at 9cb1ab3 with a
+         * COLOR_DEPTH target, a DEPTH_TEST pass and the default GL_LEQUAL:
+         * omitted => 0 of 40960 px, explicit 1.0 => 23660, .clear=COLOR only
+         * => 0. The sprite's .z = 500 under ortho(-1000,1000) is fragment depth
+         * 0.75, which is what makes 0.0 and 0.5 both fail and 1.0 pass. */
+        int lit[3] = { -1, -1, -1 };
+        for (int v = 0; v < 3; v++) {
+            rp_shutdown();
+            ame_camera oc = camera_make(&(ame_cam_desc){
+                .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+                .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
+                .zoom = 1, .snap = 0 });
+            UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                    .max_quads = 1024, .depth_test = false, .blend = false,
+                    .clear = { 0, 0, 0, 1 }, .cam = oc,
+                    .max_passes = 8, .max_textures = 8 }) == AME_ERR_OK,
+                       "rp_init failed");
+            int tgt = rp_render_target(&(ame_rp_target_desc){ .width = 64,
+                .height = 64, .depth = true,
+                .kind = AME_RP_TARGET_COLOR_DEPTH });
+            UT_ASSERTF(tgt > 0, "target creation failed: %s", ame_last_error());
+            ame_m4 v64 = ame_m4_ortho_px_y_up(64, 64, -1000, 1000);
+            ame_m4 vWH = ame_m4_ortho_px_y_up((float)W, (float)H, -1000, 1000);
+            ame_rp_pass_desc d = { .kind = AME_RP_PASS_TEXTURED, .order = 10,
+                .view = v64.m, .target = tgt, .depth = AME_RP_DEPTH_TEST,
+                .clear = AME_RP_CLEAR_ALL, .clear_color = { 0, 0, 0, 1 } };
+            if (v == 1) d.clear_depth = 1.0f;   /* the control that must draw */
+            if (v == 2) d.clear_depth = 0.5f;   /* must still be HONOURED */
+            int p = rp_pass_create(&d);
+            int show = rp_pass_create(&(ame_rp_pass_desc){
+                .kind = AME_RP_PASS_TEXTURED, .order = 2000, .view = vWH.m });
+            UT_ASSERTF(p >= 0 && show >= 0, "pass creation failed: %s",
+                       ame_last_error());
+            rp_begin_frame();
+            rp_pass_begin(&(ame_rp_pass_frame){ .pass = p });
+            rp_push_sprite(&(ame_rp_sprite){ .tex = rp_white_texture(), .x = 8,
+                .y = 8, .w = 48, .h = 48, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                .tint = { 1, 1, 1, 1 }, .layer = 0, .z = 500.0f });
+            rp_pass_begin(&(ame_rp_pass_frame){ .pass = show });
+            rp_push_sprite(&(ame_rp_sprite){ .tex = tgt, .x = 0, .y = 0,
+                .w = (float)W, .h = (float)H, .u0 = 0, .v0 = 0, .u1 = 1,
+                .v1 = 1, .tint = { 1, 1, 1, 1 }, .layer = 0 });
+            rp_end_frame();
+            rp_read_pixels(px, W, H);
+            lit[v] = 0;
+            for (int i = 0; i < W * H; i++)
+                if (px[i*4] > 60 || px[i*4+1] > 60 || px[i*4+2] > 60) lit[v]++;
+        }
+        UT_ASSERTF(lit[1] > 0,
+                   "the explicit clear_depth 1.0 control drew %d px, so this "
+                   "case cannot tell a fix from a pass that never draws", lit[1]);
+        UT_ASSERTF(lit[0] == lit[1],
+                   "an omitted .clear_depth must behave exactly like the "
+                   "documented default 1.0: omitted drew %d px, explicit 1.0 "
+                   "drew %d", lit[0], lit[1]);
+        UT_ASSERTF(lit[2] == 0,
+                   "clear_depth 0.5 must still be HONOURED - fragment depth is "
+                   "0.75 here, so LEQUAL 0.5 draws nothing. %d px means the fix "
+                   "hardcoded 1.0 instead of defaulting the zero", lit[2]);
+
+        /* the escape hatch: rp_pass_clear CAN express exactly 0.0, because its
+         * `depth >= 0.0f` test has a real sentinel (depth < 0 == leave alone) */
+        rp_shutdown();
+        ame_camera oc2 = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
+            .zoom = 1, .snap = 0 });
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                .max_quads = 1024, .depth_test = false, .blend = false,
+                .clear = { 0, 0, 0, 1 }, .cam = oc2,
+                .max_passes = 8, .max_textures = 8 }) == AME_ERR_OK,
+                   "rp_init failed");
+        int tgt2 = rp_render_target(&(ame_rp_target_desc){ .width = 64,
+            .height = 64, .depth = true, .kind = AME_RP_TARGET_COLOR_DEPTH });
+        ame_m4 v64b = ame_m4_ortho_px_y_up(64, 64, -1000, 1000);
+        ame_m4 vWHb = ame_m4_ortho_px_y_up((float)W, (float)H, -1000, 1000);
+        int p2 = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 10, .view = v64b.m,
+            .target = tgt2, .depth = AME_RP_DEPTH_TEST,
+            .clear = AME_RP_CLEAR_ALL, .clear_color = { 0, 0, 0, 1 },
+            .clear_depth = 1.0f });
+        int show2 = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 2000, .view = vWHb.m });
+        UT_ASSERTF(p2 >= 0 && show2 >= 0 && tgt2 > 0, "setup failed");
+        ame_clear_error();
+        rp_pass_clear(p2, AME_RP_CLEAR_ALL, NULL, 0.0f);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_OK,
+                   "rp_pass_clear must still accept an explicit 0.0 depth on a "
+                   "pass WITH a target: %d (%s)", ame_last_error_code(),
+                   ame_error_name(ame_last_error_code()));
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = p2 });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = rp_white_texture(), .x = 8,
+            .y = 8, .w = 48, .h = 48, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0, .z = 500.0f });
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = show2 });
+        rp_push_sprite(&(ame_rp_sprite){ .tex = tgt2, .x = 0, .y = 0,
+            .w = (float)W, .h = (float)H, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        rp_read_pixels(px, W, H);
+        int zero_lit = 0;
+        for (int i = 0; i < W * H; i++)
+            if (px[i*4] > 60 || px[i*4+1] > 60 || px[i*4+2] > 60) zero_lit++;
+        UT_ASSERTF(zero_lit == 0,
+                   "an explicit 0.0 through rp_pass_clear must still clear to "
+                   "0.0 and draw nothing (fragment depth 0.75), got %d px - the "
+                   "escape hatch would be broken", zero_lit);
+    }
+
     rp_shutdown();
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroyContext(dpy, ctx);
