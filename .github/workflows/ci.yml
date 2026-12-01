@@ -592,11 +592,40 @@ jobs:
       # This step runs each suite DIRECTLY, redirecting to a file, and prints
       # that file whatever happens - finished, crashed or timed out. A file
       # survives the kill where a pipe does not.
+      # A shared SDL3 on Windows is found through PATH, and nowhere else: the
+      # loader does not consult CMAKE_PREFIX_PATH, and there is no rpath on PE.
+      # On Linux the build tree's rpath covers this, which is why the same
+      # configuration works there and gives STATUS_DLL_NOT_FOUND here.
+      - name: SDL3 runtime on PATH
+        shell: pwsh
+        run: |
+          $bin = "$env:RUNNER_TEMP/sdl-prefix/bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+          Copy-Item "$bin/SDL3.dll" -Destination build/ -Force
       - name: pre-flight (capture suite output even when the suite hangs)
         shell: pwsh
         timeout-minutes: 8
         continue-on-error: true
         run: |
+          # WHICH DLL IS MISSING, asked rather than guessed. snap and audio_ray
+          # exit 0xC0000135 (STATUS_DLL_NOT_FOUND) with no output at all, which
+          # means they die in the loader before main(). dumpbin lists what each
+          # exe imports; Test-Path says whether it is findable next to the exe.
+          foreach ($exe in @("tests/test_snap.exe","tests/test_audio_ray.exe")) {
+            $p2 = "build/" + $exe
+            if (Test-Path $p2) {
+              Write-Host "=== depends: $exe ==="
+              dumpbin /dependents $p2 2>$null | Select-String -Pattern '\.dll' | ForEach-Object {
+                $dll = ($_.ToString().Trim())
+                $side = Test-Path ("build/" + $dll)
+                Write-Host ("  {0,-28} beside-exe: {1}" -f $dll, $side)
+              }
+            }
+          }
+          Write-Host "=== SDL3.dll locations ==="
+          Get-ChildItem -Path $env:RUNNER_TEMP -Filter SDL3.dll -Recurse -ErrorAction SilentlyContinue |
+            Select-Object -First 5 FullName | Format-Table -AutoSize | Out-String | Write-Host
+          Write-Host "=== PATH ===`n$env:PATH"
           New-Item -ItemType Directory -Force -Path pre | Out-Null
           Push-Location build
           $suites = @("tests/test_snap.exe", "tests/test_audio_ray.exe", "tests/test_particles.exe", "tests/test_math.exe")
