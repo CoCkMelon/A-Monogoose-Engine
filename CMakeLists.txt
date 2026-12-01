@@ -390,6 +390,21 @@ function(ame_components_for dim)
         target_link_libraries(ame_comp_render_${dim}d PRIVATE ame_font)
         if(ANDROID)
             target_link_libraries(ame_comp_render_${dim}d PUBLIC GLESv3)
+        elseif(APPLE)
+            # Same shape as the Android line above, and missing until now.
+            # On Apple, render.c takes the AME_GL_DIRECT path and includes
+            # <OpenGL/gl3.h>, whose entry points LINK rather than resolve
+            # through the runtime loader table (see the __APPLE__ block at the
+            # top of render.c, which says in as many words that they "LINK
+            # directly against -framework OpenGL" - but nothing was ever
+            # adding that framework). Invisible while the macOS job was
+            # compile-only, since no link was attempted:
+            #   Undefined symbols for architecture arm64:
+            #     "_glActiveTexture", referenced from: _rp_init in render.c.o
+            # Any app or test that pulled in the renderer on macOS could not
+            # link. Found by switching that job's tests on, not by a macOS user.
+            find_library(AME_OPENGL_FRAMEWORK OpenGL REQUIRED)
+            target_link_libraries(ame_comp_render_${dim}d PUBLIC ${AME_OPENGL_FRAMEWORK})
         endif()
     endif()
     # text: layout + the atlas. Needs core AND render (rp_load_texture,
