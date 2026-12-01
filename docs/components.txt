@@ -317,6 +317,51 @@ TWO THINGS THE SLICE ALREADY TAUGHT:
     must name it - which is exactly the point of the split, and why the
     umbrella cannot stay the thing that silently supplies everything.
 
-NEXT SLICES (remaining umbrella modules):
-  input/events/particles/tilemap/mesh (geometry, camera, render and text
-  are now carved out above).
+THE SPLIT IS COMPLETE. Every src/*.c is a component (time, events, prefab,
+input, input_asyncinput, mesh, obj, particles, tilemap, debug_watch, dialogue
+joined the six above). AME_UMBRELLA_SRC is empty and ame_2d/ame_3d are
+INTERFACE libraries that compile nothing and mean "everything".
+
+=====================================================================
+IS COMPILE-OUT (AME_WITH_*=OFF) WORTH DOING? MEASURED, NOT ARGUED.
+=====================================================================
+Measured on linux x86-64 Debug, r23, after the split completed:
+
+  memory_game (links everything, 19 modules)      10072568 B
+  render-only probe (ame::render_2d)                438984 B
+  component_audio (audio + core)                     86096 B
+  component_geometry (geometry + core)               82184 B
+
+THE LINK SPLIT ALREADY DELIVERS THE COST MODEL. A render-only binary is
+439 KB - 4.4% of the everything binary - and contains ZERO atlas symbols.
+Nobody who declines text pays the 9.3 MB glyph atlas; they only pay it if
+they reference glyph data. `nm` confirms it: 0 atlas symbols in the probe,
+2 in memory_game.
+
+  The 9.3 MB is the font atlas (font_atlas 1.0 MB + _dsdf 3.8 MB +
+  _hires 4.0 MB). It is DATA, not code, so it was always per-object
+  collectable - the split did not have to earn that part.
+
+SO WHAT WOULD AME_WITH_*=OFF ACTUALLY BUY?
+  - DEAD CODE ZEROING, BUT ALREADY BOUGHT. Static archives do not link
+    unreferenced members. A module you never call costs nothing.
+  - PER-OBJECT COLLECTABILITY. Every component is currently ONE source =
+    ONE object (ar t shows members=1 for each). So referencing any symbol
+    in a module pulls the WHOLE module. In a 511 KB object like render.c.o
+    that is coarse: a game using 3 render calls carries the other 3300
+    lines. Compile-out cuts at module granularity, which is NOT finer than
+    what you already have - it is the SAME granularity. The real lever for
+    this is -ffunction-sections + --gc-sections, which needs no #ifdef.
+  - COMPILE TIME. Real but modest, and measurable before committing.
+  - PLATFORM ABSENCE, NOT SIZE. This is the honest case for compile-out:
+    a platform that CANNOT provide a module (no GL, no audio device, no
+    libfyaml) should not be forced to compile a stub of it. That is a
+    correctness argument, not a bytes argument, and only ~3 modules have
+    such a story today (render/GL, audio device, dialogue/libfyaml).
+
+RECOMMENDATION: do not write AME_WITH_*_OFF guards for size. Try
+-ffunction-sections/-ffdata-sections + --gc-sections first (a build flag,
+zero source churn, and it composes with the split instead of duplicating
+it). Reserve AME_WITH_* for the three modules with a genuine
+"this platform has no such facility" story, where the alternative is a
+lying stub. Numbers above are the baseline to beat.
