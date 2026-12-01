@@ -29,6 +29,17 @@
 #include <time.h>
 #include <unistd.h>
 
+/* macOS: _POSIX_C_SOURCE above HIDES INADDR_LOOPBACK. Apple's <netinet/in.h>
+ * exposes it only when the BSD extensions are visible, and defining the strict
+ * POSIX macro switches them off - so clang said "use of undeclared identifier
+ * 'INADDR_LOOPBACK'" on macOS while the SAME source compiled on Linux and
+ * would have failed on Windows too. Re-including the header cannot help (the
+ * include guard has already fired), so name the constant here. The value is
+ * the standard 127.0.0.1, which is what htonl() is then applied to. */
+#ifndef INADDR_LOOPBACK
+#  define INADDR_LOOPBACK 0x7f000001UL
+#endif
+
 typedef struct {
     int fd;
     mem_net_rx rx;

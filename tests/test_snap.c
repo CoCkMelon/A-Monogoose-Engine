@@ -10,6 +10,7 @@
 #include "utest.h"
 #include <ame/ame.h>
 #include <SDL3/SDL_thread.h>
+#include <SDL3/SDL_timer.h>
 #include <string.h>
 #include <time.h>
 
@@ -38,8 +39,8 @@ static int writer_fn(void *unused) {
             w.pos[i] = (float)((uint64_t)n * 7u + (uint64_t)i);
         w.seq_end = n;
         snap_t_publish(&S, &w);
-        struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000 }; /* ~1 MHz worst case */
-        nanosleep(&ts, NULL);
+        SDL_DelayNS(1000); /* ~1 MHz worst case; SDL, not nanosleep, so this
+                            * suite builds where there is no POSIX timer API */
     }
     return 0;
 }
@@ -79,8 +80,7 @@ int main(void) {
     wr  = SDL_CreateThread(writer_fn, "snap-wr", NULL);
     rd0 = SDL_CreateThread(reader_fn, "snap-rd0", NULL);
     rd1 = SDL_CreateThread(reader_fn, "snap-rd1", NULL);
-    struct timespec ts = { .tv_sec = 0, .tv_nsec = 300 * 1000 * 1000 };
-    nanosleep(&ts, NULL);
+    SDL_Delay(300);
     atomic_store(&g_stop, 1);
     SDL_WaitThread(wr, NULL);
     SDL_WaitThread(rd0, NULL);

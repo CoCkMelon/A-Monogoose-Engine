@@ -94,35 +94,41 @@ add_test(NAME mem_config COMMAND test_mem_config)
 # sessions play a REAL server process ($<TARGET_FILE:mem_server>) to a
 # verified winner, one client drops mid-game, a rejoining client gets a
 # mid-game STATE snapshot and the game resumes to completion.
-add_executable(test_mem_net test_mem_net.c
-    ${CMAKE_SOURCE_DIR}/examples/memory_game/mem_sim.c
-    ${CMAKE_SOURCE_DIR}/examples/memory_game/mem_net.c)
-target_include_directories(test_mem_net PRIVATE
-    ${CMAKE_SOURCE_DIR}/examples/memory_game)
-target_link_libraries(test_mem_net PRIVATE ame::3d)
-target_compile_options(test_mem_net PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+# NOT WIN32: this suite FORKS mem_server, signals it with SIGTERM and reaps it
+# with waitpid - POSIX process control the Win32 API does not offer in the same
+# shape. mem_server is POSIX-only for the same reason (a windows server is later
+# work), so on Windows there is neither a server to play nor a way to script
+# one. The engine's netcode still COMPILES there - mem_net.c is portable by
+# design and that is what the Windows job checks - only this harness does not.
+if(NOT WIN32)
+    add_executable(test_mem_net test_mem_net.c
+        ${CMAKE_SOURCE_DIR}/examples/memory_game/mem_sim.c
+        ${CMAKE_SOURCE_DIR}/examples/memory_game/mem_net.c)
+    target_include_directories(test_mem_net PRIVATE
+        ${CMAKE_SOURCE_DIR}/examples/memory_game)
+    target_link_libraries(test_mem_net PRIVATE ame::3d)
+    target_compile_options(test_mem_net PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+endif()
+
 # mem_server comes from the memory_game example, which is SKIPPED when render
 # is absent. Registering the test anyway fails at GENERATE time with "No target
 # mem_server" - a message that names neither the switch nor the module.
 # mem_server is built by the top level ONLY when examples are off; otherwise it
 # comes from the memory_game example. Either way, if render is absent the
 # example is skipped and there is no server to play.
-if("render" IN_LIST AME_ABSENT_COMPONENTS AND NOT AME_MEM_SERVER_INTERNAL)
+if(WIN32)
+    # Registered rather than omitted, with the reason printed at configure
+    # time: a suite that silently disappears from the count is how netcode
+    # coverage vanishes without anyone noticing.
+    message(STATUS "tests: 'mem_net' SKIPPED on Windows - it forks mem_server "
+                   "and signals it (POSIX process control); the netcode itself "
+                   "still compiles and is built here")
+    add_test(NAME mem_net COMMAND ${CMAKE_COMMAND} -E echo
+        "mem_net skipped: forks a POSIX server process")
+    set_tests_properties(mem_net PROPERTIES DISABLED TRUE)
+elseif("render" IN_LIST AME_ABSENT_COMPONENTS AND NOT AME_MEM_SERVER_INTERNAL)
     message(STATUS "tests: skipping 'mem_net' - it plays the memory_game "
                    "server, which is absent because render is OFF")
-elseif(AME_MEM_SERVER_UNAVAILABLE)
-    # Windows (native). mem_server is a POSIX daemon; a windows server is
-    # later work, so there is nothing to play. Registering the test against a
-    # target that does not exist fails at GENERATE time with "No target
-    # mem_server" - a message that names neither the reason nor the platform.
-    # Registered as a skip, WITH a reason: an absent test must say why it is
-    # absent, or the suite count silently shrinks and nobody notices that
-    # netcode has no coverage on this platform.
-    message(STATUS "tests: 'mem_net' SKIPPED on Windows - mem_server is a "
-                   "POSIX daemon (see the AME_MEM_SERVER_UNAVAILABLE comment)")
-    add_test(NAME mem_net COMMAND ${CMAKE_COMMAND} -E echo
-        "mem_net skipped: mem_server is POSIX-only; no windows server yet")
-    set_tests_properties(mem_net PROPERTIES SKIP_RETURN_CODE 0 DISABLED TRUE)
 else()
     add_test(NAME mem_net COMMAND test_mem_net $<TARGET_FILE:mem_server>)
     set_tests_properties(mem_net PROPERTIES TIMEOUT 180)
