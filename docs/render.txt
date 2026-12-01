@@ -341,7 +341,9 @@ The rules, all of them deliberate:
     would be a second, redundant mechanism with its own sign error.
   - rp_free_render_target (NOT rp_free_texture) frees it, and resets any
     pass still naming it back to the window - the alternative is drawing
-    into a deleted framebuffer, which no driver reports.
+    into a deleted framebuffer, which no driver reports. Either entry point
+    returns the registry slot, so the handle can be reused by a later
+    create; rp_free_texture on a target delegates here.
 
 A TARGET CAN BE DEPTH-ONLY, AND THAT IS WHAT MADE MULTI-LIGHT EXPRESSIBLE
 ame_rp_target_desc.kind picks what the target contains:
@@ -545,7 +547,19 @@ The per-frame vertex buffer is hot state: one owned buffer, updated in
 place, not wrapped in per-draw objects.
 
 TEXTURES
-Small integer ids into a static texture registry loaded once.
+Small integer ids into a static texture registry. Ids come from the LOWEST
+FREE SLOT, so freeing a texture or a render target returns its slot and a later
+load can be handed the same id: what bounds an app is how many it holds at once,
+not how many it has ever loaded. Before this, S.tex_count only ever grew and
+neither free path reclaimed, so the ceiling counted cumulative creates -
+measured with .max_textures = 8, seven create+free cycles exhausted the registry
+with AME_ERR_TEXTURE_LIMIT while not one texture was live, and twelve creates
+that were never freed hit the same wall at the same count. rp_caps() gained
+live_textures, the number of slots in use right now, which is the only way an
+app can tell those two apart. The cost of reuse, stated plainly because it is a
+behaviour change: an id an app kept across a free can now name a LATER resource
+rather than being refused (before, rp_texture_size() returned false for it and
+the push path refused it). Cache ids only while the resource is live.
 No creating textures per frame, no leaks. comps == 1 uploads as
 COVERAGE (white RGB + coverage alpha, CPU-expanded); comps 3/4 are
 RGB/RGBA.
