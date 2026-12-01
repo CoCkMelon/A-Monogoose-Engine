@@ -287,6 +287,90 @@ jobs:
           LSAN_OPTIONS=suppressions=$GITHUB_WORKSPACE/tools/lsan_suppressions.txt \
             ctest --test-dir build --output-on-failure
 
+  valgrind-uninit:
+    name: "linux (valgrind: uninitialised reads)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 cmake ninja-build valgrind libegl1 \
+            libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev libxxf86vm-dev libxss-dev libxtst-dev libfreetype-dev libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
+      - name: SDL3 from source (pinned release; noble has no libsdl3-dev)
+        run: |
+          git clone --depth 1 --branch release-3.4.16 \
+            https://github.com/libsdl-org/SDL.git /tmp/sdl3
+          cmake -S /tmp/sdl3 -B /tmp/sdl3/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF
+          cmake --build /tmp/sdl3/build
+          sudo cmake --install /tmp/sdl3/build
+          rm -rf /tmp/sdl3
+      - name: build (Debug - valgrind wants symbols)
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang-19 \
+            -DCMAKE_BUILD_TYPE=Debug -DAME_REQUIRE_OPTIONAL_DEPS=ON
+          cmake --build build
+      # WHY THIS JOB EXISTS, measured twice:
+      #   #83  ame_rp_sprite in tilemap.c carried uninitialised .z/.rot
+      #   #90  ame_text_layout read .el_tag/.el_heap before any writer
+      # Both were real; both changed rendered output or control flow; NEITHER
+      # was caught by ASan/UBSan (separate job) or by any compiler warning.
+      # valgrind --track-origins=yes named the exact line in one run each time.
+      # #83 cost an hour of bisecting optimisation levels first; #90 took one
+      # valgrind pass because the tool names the ORIGIN allocation.
+      #
+      # --error-exitcode makes valgrind's exit status meaningful, and
+      # --track-origins is what says WHERE the garbage came from rather than
+      # only where it was read.
+      # THE COMMAND LINES COME FROM CTEST, not from guessing. `ctest
+      # --show-only=json-v1` gives each suite's exact argv, including the helper
+      # binary paths that test_app_hooks needs; running suites bare by name
+      # would silently turn a usage error into a clean-looking pass.
+      #
+      # A PATH shim does NOT work here: CMake records the absolute path to each
+      # test binary, so nothing in PATH is ever consulted.
+      - name: valgrind every suite, fail on uninitialised values
+        run: |
+          ctest --test-dir build --show-only=json-v1 > /tmp/tests.json
+          export LIBGL_ALWAYS_SOFTWARE=1 SDL_VIDEODRIVER=offscreen \
+                 SDL_AUDIO_DRIVER=dummy
+          VG="valgrind --track-origins=yes --error-exitcode=99 \
+              --errors-for-leak-kinds=none --leak-check=no \
+              --suppressions=$GITHUB_WORKSPACE/tools/valgrind_suppressions.txt"
+          total=0; bad=0
+          python3 - > /tmp/cmds.txt <<'PYEOF'
+          import json
+          d = json.load(open('/tmp/tests.json'))
+          for t in d['tests']:
+              if t.get('name', '') in ('bench_core', 'bench_render_sort'):
+                  continue
+              cmd = ' '.join(t['command']).replace('"', '\\"')
+              print('%s\t%s' % (t['name'], cmd))
+          PYEOF
+          while IFS=$(printf '\t') read -r name cmd; do
+            [ -z "$name" ] && continue
+            total=$((total + 1))
+            out=$(eval "$VG $cmd" 2>&1)
+            rc=$?
+            if [ $rc -eq 99 ]; then
+              bad=$((bad + 1))
+              echo "::error::valgrind found uninitialised reads in $name"
+              echo "$out" | grep -A6 'Conditional jump\|Invalid ' | head -40
+            elif [ $rc -ne 0 ]; then
+              bad=$((bad + 1))
+              echo "::error::$name exited $rc under valgrind"
+              echo "$out" | tail -20
+            fi
+          done < /tmp/cmds.txt
+          echo "valgrind swept $total suites, $bad with problems"
+          # A suite that silently disappeared must not read as a pass.
+          [ "$total" -ge 20 ] || { echo "::error::only $total suites swept"; exit 1; }
+          exit $bad
+
   package:
     name: linux (package stage-0 unit, deploy.txt)
     runs-on: ubuntu-latest
