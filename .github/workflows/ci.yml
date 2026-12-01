@@ -585,6 +585,14 @@ jobs:
       # host FreeType; it is already ON for the same reason.
       - name: ctest (portable suites; GL suites are Linux-EGL only)
         shell: pwsh
+        # Bounded on purpose. A hanging job on a runner is unreadable: GitHub
+        # only serves the log once the job ENDS, so "still in ctest after 25
+        # minutes" tells you nothing about WHICH test. timeout-minutes makes
+        # the step fail and publish its output instead, which is how the
+        # culprit gets named. --timeout alone was not enough: it is ctest's
+        # per-test limit, and with ~20 suites every one of them stalling still
+        # adds up past half an hour.
+        timeout-minutes: 15
         run: |
           # --timeout is not tidiness: without it a hanging suite burns the
           # runner's full 6-hour limit and reports nothing, which is exactly
