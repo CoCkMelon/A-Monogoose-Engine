@@ -59,9 +59,9 @@ typedef enum {
  * ame_loop_defaults() so an app can copy and change one number. */
 typedef struct {
     ame_loop_mode mode;
-    double hz;         /* FIXED: steps per second (<=0 = 1000) */
+    double hz;         /* FIXED: <=0 or non-finite = 1000; (0,1) = 1 Hz */
     int    max_steps;  /* FIXED: per-wake gate (<=0 = 4) */
-    double hitch_max;  /* both: clamp one real dt (<=0 = 0.25 s) */
+    double hitch_max;  /* both: <=0 or non-finite = 0.25 s */
 } ame_loop_desc;
 
 /* FIXED, 1000 Hz, gate 4 steps, hitch clamp 0.25 s. */
@@ -81,7 +81,7 @@ typedef struct {
     double unscaled_time;  /* wall clock as fed in, seconds */
     float  scale;          /* sim time scale, 0 = paused */
     uint64_t frame;        /* steps committed */
-    uint64_t dropped;      /* steps the gate discarded */
+    uint64_t dropped;      /* steps discarded, saturates at UINT64_MAX */
     uint64_t wakes;        /* plan() calls */
 } ame_time;
 
@@ -89,10 +89,11 @@ typedef struct {
 void ame_time_init(ame_time *t);
 /* Apply a policy (NULL = defaults). Keeps scale/clock state. */
 void ame_time_configure(ame_time *t, const ame_loop_desc *d);
-void ame_time_set_scale(ame_time *t, float scale);   /* <0 clamps to 0 */
+void ame_time_set_scale(ame_time *t, float scale);   /* <0 or non-finite -> 0 */
 
 /* Feed wall-clock time since the last call; returns how many steps to run
- * NOW (0..max_steps), and sets t->delta to the dt each of them uses. Call
+ * NOW (0..max_steps), and sets t->delta to the dt each of them uses.
+ * Negative or non-finite real_dt is treated as zero. Call
  * ame_time_commit() once per step actually run. */
 int  ame_time_plan(ame_time *t, double real_dt);
 /* Finish one planned step: advances the sim clock by t->delta, frame++.

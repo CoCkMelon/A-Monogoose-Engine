@@ -60,6 +60,11 @@ STEP POLICY (declared by the app; fixed 1000 Hz is the recommendation)
               free on a modern CPU; 60/120/240 Hz are legitimate choices
               for a heavy 3D game or a slow target. The engine decides
               HOW MANY steps run per wake; it never changes dt.
+              For hz <= 0 or non-finite the rate defaults to 1000 Hz;
+              a positive rate below 1 Hz is floored to 1 Hz. A non-finite
+              hitch_max uses the 0.25 s default, a non-finite scale pauses,
+              and non-finite elapsed time is treated as zero. The dropped
+              step counter saturates at UINT64_MAX rather than wrapping.
     VARIABLE  return (ame_loop_desc){ .mode = AME_LOOP_VARIABLE };
               One step per rendered frame, dt = measured frame dt clamped
               by hitch_max. For programs with no simulation clock to

@@ -5,6 +5,8 @@
  * see in a running game: exactly-due steps, the overload gate, pause/scale
  * semantics, variable mode, and long-run drift. */
 #include <stdio.h>
+#include <float.h>
+#include <limits.h>
 
 #include <ame/time.h>
 
@@ -231,5 +233,101 @@ int main(void) {
     UT_ASSERT(t.delta > 0.019 && t.delta < 0.021);
     UT_OK();
 
+    UT_CASE("non-finite settings and elapsed time take safe defaults");
+    {
+        const double invalid[] = { NAN, INFINITY, -INFINITY };
+        for (int i = 0; i < 3; i++) {
+            ame_loop_desc cfg = ame_loop_defaults();
+            cfg.hz = invalid[i]; cfg.hitch_max = invalid[i];
+            ame_time_init(&t); ame_time_configure(&t, &cfg);
+            UT_ASSERT(t.step == 1.0 / AME_TIME_DEFAULT_HZ);
+            UT_ASSERT(t.hitch_max == AME_TIME_DEFAULT_HITCH_MAX);
+            double wall = t.unscaled_time;
+            UT_ASSERT(ame_time_plan(&t, invalid[i]) == 0);
+            UT_ASSERT(t.unscaled_time == wall);
+            UT_ASSERT(t.unscaled_delta == 0.0);
+            UT_ASSERT(isfinite(t.acc));
+            ame_time_set_scale(&t, (float)invalid[i]);
+            UT_ASSERT(t.scale == 0.0f);
+            UT_ASSERT(ame_time_paused(&t));
+            UT_ASSERT(ame_time_plan(&t, 0.1) == 0);
+            UT_ASSERT(t.acc == 0.0);
+            cfg.mode = AME_LOOP_VARIABLE;
+            ame_time_init(&t); ame_time_configure(&t, &cfg);
+            UT_ASSERT(ame_time_plan(&t, invalid[i]) == 0);
+            UT_ASSERT(t.unscaled_time == 0 && t.delta == 0);
+            ame_time_set_scale(&t, (float)invalid[i]);
+            UT_ASSERT(ame_time_plan(&t, 0.1) == 0);
+            UT_ASSERT(t.scale == 0.0f);
+        }
+    }
+    UT_OK();
+
+    UT_CASE("large finite due count gates before conversion and counts drops");
+    {
+        ame_loop_desc cfg = ame_loop_defaults(); cfg.hz = 1e12;
+        ame_time_init(&t); ame_time_configure(&t, &cfg);
+        UT_ASSERT(ame_time_plan(&t, 0.1) == 4);
+        UT_ASSERT(t.dropped == UINT64_C(99999999996));
+        UT_ASSERT(t.acc == 0.0 && t.delta == t.step);
+        UT_ASSERT(ame_time_plan(&t, 0.1) == 4);
+        UT_ASSERT(t.dropped == UINT64_C(199999999992));
+    }
+    UT_OK();
+
+    UT_CASE("drop counter saturates without wrapping, including at 2^64");
+    {
+        ame_loop_desc cfg = { .mode = AME_LOOP_FIXED, .hz = 1,
+                              .max_steps = 4, .hitch_max = 0x1p64 };
+        ame_time_init(&t); ame_time_configure(&t, &cfg);
+        UT_ASSERT(ame_time_plan(&t, 0x1p64) == 4);
+        UT_ASSERT(t.dropped == UINT64_MAX - 3);
+        UT_ASSERT(ame_time_plan(&t, 10) == 4);
+        UT_ASSERT(t.dropped == UINT64_MAX);
+        UT_ASSERT(ame_time_plan(&t, 10) == 4);
+        UT_ASSERT(t.dropped == UINT64_MAX);
+        ame_time_init(&t); ame_time_configure(&t, &cfg);
+        t.dropped = UINT64_MAX - 10;
+        UT_ASSERT(ame_time_plan(&t, 10) == 4);
+        UT_ASSERT(t.dropped == UINT64_MAX - 4);
+        UT_ASSERT(ame_time_plan(&t, 10) == 4);
+        UT_ASSERT(t.dropped == UINT64_MAX);
+        /* Largest double below 2^64, and a representable double above it
+         * whose dropped count still fits when the cap is large enough. */
+        cfg.max_steps = 8192; cfg.hitch_max = 0x1.0000000000002p64;
+        ame_time_init(&t); ame_time_configure(&t, &cfg);
+        UT_ASSERT(ame_time_plan(&t, 0x1.fffffffffffffp63) == 8192);
+        UT_ASSERT(t.dropped == UINT64_MAX - UINT64_C(10239));
+        ame_time_init(&t); ame_time_configure(&t, &cfg);
+        UT_ASSERT(ame_time_plan(&t, 0x1.0000000000001p64) == 8192);
+        UT_ASSERT(t.dropped == UINT64_MAX - UINT64_C(4095));
+        ame_time_init(&t); ame_time_configure(&t, &cfg);
+        UT_ASSERT(ame_time_plan(&t, 0x1.0000000000002p64) == 8192);
+        UT_ASSERT(t.dropped == UINT64_MAX);
+    }
+    UT_OK();
+
+    UT_CASE("INT_MAX step cap is checked without signed overflow");
+    {
+        ame_loop_desc cfg = { .mode = AME_LOOP_FIXED, .hz = 1,
+                              .max_steps = INT_MAX, .hitch_max = 0x1p32 };
+        ame_time_init(&t); ame_time_configure(&t, &cfg);
+        UT_ASSERT(ame_time_plan(&t, (double)INT_MAX) == INT_MAX);
+        UT_ASSERT(t.dropped == 0);
+        UT_ASSERT(ame_time_plan(&t, (double)INT_MAX + 1.0) == INT_MAX);
+        UT_ASSERT(t.dropped == 1);
+    }
+    UT_OK();
+
+    UT_CASE("finite inputs whose due count overflows double still gate safely");
+    {
+        ame_loop_desc cfg = { .mode = AME_LOOP_FIXED, .hz = DBL_MAX,
+                              .max_steps = 4, .hitch_max = DBL_MAX };
+        ame_time_init(&t); ame_time_configure(&t, &cfg);
+        UT_ASSERT(ame_time_plan(&t, DBL_MAX) == 4);
+        UT_ASSERT(t.dropped == UINT64_MAX);
+        UT_ASSERT(t.acc == 0.0);
+    }
+    UT_OK();
     return ut_done("time");
 }
