@@ -8,7 +8,7 @@
 static void draw(const char *txt, float x, float y, float scale,
                  const float tint[4], float layer, int align, int vw)
 {
-    ame_text_layout l;
+    ame_text_layout l = { 0 };
     if (text_layout(txt, 0, align, scale, AME_FONT_PIXEL , &l) < 0)
         return;
     if (align == AME_TEXT_ALIGN_C)

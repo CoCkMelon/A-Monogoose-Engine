@@ -183,7 +183,7 @@ bool ame_debug_watch_size(float scale, float *w, float *h)
         *w = 0.0f;
     if (h)
         *h = 0.0f;
-    ame_text_layout ln, lv;
+    ame_text_layout ln = { 0 }, lv = { 0 };
     if (watch_layout(scale, &ln, &lv) == 0)
         return false;
     if (w)
@@ -197,7 +197,7 @@ int ame_debug_watch_draw(float x, float y, const ame_debug_watch_style *st)
 {
     if (!st)
         return 0;
-    ame_text_layout ln, lv;
+    ame_text_layout ln = { 0 }, lv = { 0 };
     int n = watch_layout(st->scale, &ln, &lv);
     if (n == 0)
         return 0;

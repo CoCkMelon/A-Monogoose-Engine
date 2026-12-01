@@ -365,7 +365,7 @@ static uint64_t last_click_step;
 static float last_click_x, last_click_y;
 static int click_streak;
 static pad_geom logic_geom;
-static ame_text_layout logic_btn_lay;
+static ame_text_layout logic_btn_lay = { 0 };
 static char file_name[512];
 static char drop_armed_path[512];
 static char msg[160];
@@ -1726,9 +1726,9 @@ void app_resize(int w, int h) {
 static pad_snap_t cur;
 static pad_geom draw_geom;
 static uint32_t draw_rev = 0xFFFFFFFFu;
-static ame_text_layout status_lay;
-static ame_text_layout notice_lay;
-static ame_text_layout btn_lay;
+static ame_text_layout status_lay = { 0 };
+static ame_text_layout notice_lay = { 0 };
+static ame_text_layout btn_lay = { 0 };
 
 /* Layout `src` truncated with "..." if needed so it fits within `max_w` px. */
 static void layout_fitted(const char *src, float max_w, int face,
@@ -1757,9 +1757,9 @@ static void layout_fitted(const char *src, float max_w, int face,
     }
     text_layout_plain("", 0.0f, AME_TEXT_ALIGN_L, 1.0f, face, out);
 }
-static ame_text_layout find_lay;
-static ame_text_layout find_cnt_lay;
-static ame_text_layout num_lay;
+static ame_text_layout find_lay = { 0 };
+static ame_text_layout find_cnt_lay = { 0 };
+static ame_text_layout num_lay = { 0 };
 static double blink_t0;
 
 int app_render(void) {

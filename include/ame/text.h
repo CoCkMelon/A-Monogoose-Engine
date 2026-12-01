@@ -88,13 +88,19 @@ typedef struct {
     /* App-owned storage, attached by text_layout_reserve(). When the TAG
      * matches, it REPLACES el[] and every read must go through text_el().
      *
-     * The tag is not paranoia. Every caller in the tree declares an
-     * ame_text_layout UNINITIALISED (`ame_text_layout l;` on the stack) and
-     * text_layout has always been free to leave unknown fields alone, so a
-     * plain `el_heap` pointer here was garbage on entry: the first layout then
-     * wrote elements through it and segfaulted. Requiring zero-initialisation
-     * would silently break every existing app, so the heap is used only when
-     * a value that reserve() itself set is present. */
+     * The tag is not paranoia. text_layout has always been free to leave
+     * unknown fields alone, so a plain `el_heap` here was garbage on entry and
+     * the first layout wrote elements through it and segfaulted. The heap is
+     * therefore used only when a value that reserve() itself set is present.
+     *
+     * CALLERS MUST ZERO-INITIALISE: `ame_text_layout l = { 0 };`
+     *
+     * This used to say the opposite - that zero-initialisation would break
+     * existing apps, so the fields were left to stack garbage - and that
+     * advice cost 165 conditional jumps on uninitialised values in text.c
+     * alone (measured by valgrind). `el_tag` is READ to decide which array to
+     * use, and reading an indeterminate value is UB even when the branch it
+     * feeds gives the right answer. The zero is free, the UB is not. */
     ame_txt_el  *el_heap;
     int          el_cap;   /* heap capacity; 0 == use the inline el[] */
     uint32_t     el_tag;   /* AME_TXT_EL_TAG when el_heap is live */
@@ -120,11 +126,18 @@ typedef struct {
 
 /* the element array in use: the heap when reserve() was called, else the
  * inline one. A no-op branch on the default path. */
+/* The TAG decides, alone. Reading `l->el_heap` to test whether it is set is
+ * UB on the inline path: the documented calling convention is a bare
+ * `ame_text_layout l;` on the stack, so on that path el_heap holds whatever
+ * was there before. reserve() writes the tag only after it has a live heap, so
+ * tag == TAG already implies a non-NULL pointer. Same bug shape as cap_of() in
+ * text.c - 165 uninitialised conditional jumps were measured from these two
+ * expressions. */
 static inline ame_txt_el *text_el(ame_text_layout *l) {
-    return l->el_tag == AME_TXT_EL_TAG && l->el_heap ? l->el_heap : l->el;
+    return l->el_tag == AME_TXT_EL_TAG ? l->el_heap : l->el;
 }
 static inline const ame_txt_el *text_el_c(const ame_text_layout *l) {
-    return l->el_tag == AME_TXT_EL_TAG && l->el_heap ? l->el_heap : l->el;
+    return l->el_tag == AME_TXT_EL_TAG ? l->el_heap : l->el;
 }
 
 /* Attach room for `capacity` elements (heap), or detach with 0 and go back to

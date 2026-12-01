@@ -334,7 +334,7 @@ ame_rp_desc d = {
     UT_ASSERTF(g_lit >= 0, "lit pass creation failed");
 
     UT_CASE("single pass: 3D quad + world text draws");
-    ame_text_layout hello;
+    ame_text_layout hello = { 0 };
     UT_ASSERT(text_init(true) >= 0);
     int ng = text_layout("Hello ame-next", 0, AME_TEXT_ALIGN_C, 1.0f, AME_FONT_PIXEL , &hello);
     UT_ASSERT(ng > 0);
@@ -568,7 +568,7 @@ ame_rp_desc d = {
     UT_CASE("hires smooth text: mass, AA band, determinism, face switch");
     {
         UT_ASSERT(text_init_hires() >= 0);
-        ame_text_layout lg;
+        ame_text_layout lg = { 0 };
         text_layout("Ag", 0, 0, 2.0f, AME_FONT_PIXEL , &lg); /* active-face metrics */
         const float white[4] = { 1, 1, 1, 1 };
         /* lay the string on the table plane like the card faces do */
@@ -768,7 +768,7 @@ ame_rp_desc d = {
          * PIXELS. This is the ratchet that catches any constant-offset
          * regression the algebraic two-ways test is blind to. */
         {
-            ame_text_layout lpc;
+            ame_text_layout lpc = { 0 };
             text_layout("Aj", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL , &lpc);
             const float OX = 40, OY = 40;
             for (int k = 0; k <= lpc.count; k++) {
@@ -1223,7 +1223,7 @@ ame_rp_desc d_restore = {
             .zn = -1000.0f, .zf = 1000.0f, .zoom = 1, .snap = 1,
         });
         rp_set_camera(&cam2);
-        ame_text_layout f;
+        ame_text_layout f = { 0 };
         text_layout("F", 0, AME_TEXT_ALIGN_L, 4.0f, AME_FONT_PIXEL , &f);
         rp_begin_frame();
         ame_text_draw(&(ame_text_draw_arg){
@@ -1249,7 +1249,7 @@ ame_rp_desc d_restore = {
             .zn = -1000.0f, .zf = 1000.0f, .zoom = 1, .snap = 1,
         });
         rp_set_camera(&cam2);
-        ame_text_layout f;
+        ame_text_layout f = { 0 };
         text_layout("F", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL , &f);
         /* raw glyph px x4 via the pose; the ortho camera centers world 0,0, so
          * anchor at the view's TOP-left (rp_screen_origin_y_up, world_y_up) and
@@ -1302,7 +1302,7 @@ ame_rp_desc d_restore = {
             0, 0, 0, 0,
             t.x, t.y, t.z, 1,
         };
-        ame_text_layout f;
+        ame_text_layout f = { 0 };
         text_layout("F", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL , &f);
         rp_begin_frame();
         ame_text_draw(&(ame_text_draw_arg){
