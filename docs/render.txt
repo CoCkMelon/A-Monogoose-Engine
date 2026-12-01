@@ -280,8 +280,10 @@ a target drawn by a later pass (it would wipe an earlier pass's pixels) and
 clearing on the bind makes "clear then draw" one instruction with no ordering
 rule to remember. Only app targets are cleared this way: the frame's own
 target was already cleared at begin_frame and clearing it mid-frame would
-erase passes that have already drawn. A pass with no quads is SKIPPED, so it
-does not clear either - the clear belongs to a pass that draws.
+erase passes that have already drawn. A lone empty pass that asks to clear
+an app target still clears it (even with 0 quads), unless an earlier pass in
+the same frame already drew into or cleared that target; an empty pass with
+no clear is skipped.
 
 TWO GL DETAILS THAT BIT DURING DEVELOPMENT, both handled in the code:
 glClear RESPECTS the depth mask, and a per-pass DEPTH_READ may have left it
