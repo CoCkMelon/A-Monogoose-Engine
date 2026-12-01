@@ -11,7 +11,15 @@
 # 0xC00000FD STATUS_STACK_OVERFLOW at -O0 where Linux is comfortable.
 # Matching the platform norm rather than shrinking the test keeps the suite
 # testing the inline-array path, which is the shipped default.
-if(MSVC)
+#
+# Gated on WIN32 AND NOT MINGW, not on MSVC: the native Windows job compiles
+# with clang.exe (clang-style flags, -std=c23), so CMake's MSVC variable is
+# FALSE there and an MSVC gate does nothing - the first attempt at this fix
+# silently skipped the option and the suite still overflowed. WIN32 && !MINGW
+# is the same condition the job's own SDL3/khronos branches use. MinGW is
+# excluded because its gcc drivers do not take a /STACK the same way and the
+# cross job does not run tests.
+if(WIN32 AND NOT MINGW)
     add_link_options(/STACK:8388608)
 endif()
 
