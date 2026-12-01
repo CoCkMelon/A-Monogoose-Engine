@@ -126,6 +126,26 @@ jobs:
             -DAME_REQUIRE_OPTIONAL_DEPS=ON
           cmake --build build-rel
 
+      # THE RELEASE BUILD ABOVE COMPILED BUT NEVER RAN A TEST, and that gap hid
+      # a real defect: tilemap.c built an ame_rp_sprite field-by-field and never
+      # assigned .z/.rot, so a random stack value sent tiles down the ROTATION
+      # path. -O1/-Og left zeros there and Debug passed; -O2 and up vectorised
+      # the caller and put non-zero bytes there, so test_render_2d failed "the
+      # snapped camera moves pixels" in Release and RelWithDebInfo - the
+      # project's own DEFAULT build type - while every CI job stayed green,
+      # because the only ctest run is the Debug one.
+      #
+      # An optimisation-level-only bug is exactly what a Debug-only test matrix
+      # is structurally blind to. This step is the regression test for the
+      # CLASS, not just for that one struct: it re-runs the suites at the
+      # optimisation level users actually ship.
+      - name: ctest in Release (the level users ship, -O3)
+        run: |
+          cd build-rel
+          SDL_VIDEODRIVER=offscreen SDL_AUDIO_DRIVER=dummy \
+          LIBGL_ALWAYS_SOFTWARE=1 \
+            ctest --output-on-failure
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:

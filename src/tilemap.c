@@ -258,19 +258,37 @@ int ame_tilemap_draw(const ame_tilemap *tm, int tex, float ox, float oy,
                 } else {
                     gid_tint(gid, tint);
                 }
-                ame_rp_sprite sp;
-                sp.tex = tex;
-                sp.x = ox + (float)x * tw;
-                /* ingest: Tiled rows run DOWN from row 0 (the top row as
-                 * authored); world is world_y_up, so a row's rect sits BELOW
-                 * oy and its y anchor (lower-left) is the row's LOW edge. */
-                sp.y = oy - (float)(y + 1) * th;
-                sp.w = tw;
-                sp.h = th;
-                sp.u0 = u0; sp.v0 = v0; sp.u1 = u1; sp.v1 = v1;
-                sp.tint[0] = tint[0]; sp.tint[1] = tint[1];
-                sp.tint[2] = tint[2]; sp.tint[3] = tint[3];
-                sp.layer = layer_z + (float)l;
+                /* DESIGNATED INIT, not field-by-field assignment. This used
+                 * to be `ame_rp_sprite sp;` with every field assigned EXCEPT
+                 * .z and .rot, which were added to the struct later - so a
+                 * tile sprite carried two uninitialised floats into
+                 * rp_push_sprite. rot is read as `s->rot != 0.0f`, so random
+                 * stack bytes silently sent the quad down the ROTATION path
+                 * and the tilemap rendered rotated by garbage.
+                 *
+                 * It cost a Release-only failure in test_render_2d: -O2 and
+                 * up vectorised the caller and put non-zero bytes there, -O1
+                 * and -Og happened to leave zeros, and Debug passed because
+                 * its stack layout differed. The symptom was "the snapped
+                 * camera moves pixels", which is nowhere near the cause.
+                 *
+                 * `= { ... }` zero-fills every field this line does not name,
+                 * so the NEXT field added to ame_rp_sprite defaults to 0 here
+                 * instead of becoming the next mystery. */
+                ame_rp_sprite sp = {
+                    .tex = tex,
+                    .x = ox + (float)x * tw,
+                    /* ingest: Tiled rows run DOWN from row 0 (the top row as
+                     * authored); world is world_y_up, so a row's rect sits
+                     * BELOW oy and its y anchor (lower-left) is the row's LOW
+                     * edge. */
+                    .y = oy - (float)(y + 1) * th,
+                    .w = tw,
+                    .h = th,
+                    .u0 = u0, .v0 = v0, .u1 = u1, .v1 = v1,
+                    .tint = { tint[0], tint[1], tint[2], tint[3] },
+                    .layer = layer_z + (float)l,
+                };
                 rp_push_sprite(&sp);
                 pushed++;
             }
