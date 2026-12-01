@@ -20,10 +20,14 @@ endfunction()
 # dimension-agnostic suites
 add_executable(test_math   test_math.c)
 target_link_libraries(test_math PRIVATE ame)
-# snapshot seqlock: real threads (TSan target) - needs pthreads
+# snapshot seqlock: real threads (TSan target). Threads are SDL's, not raw
+# pthreads: the native Windows job has no pthread.h, and SDL3 is already a
+# PUBLIC dependency of every ame_*d target, so SDL_CreateThread is the portable
+# spelling of "run this on another thread". find_package(Threads) STAYS because
+# test_events and test_biscuit_sim still link it for the TSan job's sake.
 find_package(Threads REQUIRED)
 add_executable(test_snap   test_snap.c)
-target_link_libraries(test_snap PRIVATE ame Threads::Threads)
+target_link_libraries(test_snap PRIVATE ame)
 add_executable(test_fs     test_fs.c)
 target_link_libraries(test_fs   PRIVATE ame)
 add_executable(test_pool   test_pool.c)
@@ -61,7 +65,7 @@ add_test(NAME geo2d  COMMAND test_geometry_2d)
 add_test(NAME geo3d  COMMAND test_geometry_3d)
 
 add_executable(test_input test_input.c)
-target_link_libraries(test_input PRIVATE ame::3d Threads::Threads)
+target_link_libraries(test_input PRIVATE ame::3d)
 add_executable(test_error test_error.c)
 target_link_libraries(test_error PRIVATE ame::3d)
 add_executable(test_audio test_audio.c)
