@@ -99,9 +99,22 @@ int main(void) {
         mem_config c;
         mem_config_from_env(&c);
         UT_ASSERT(!c.autoplay.enabled);
-        set_env("AME_AUTOPLAY", ""); /* empty still enables (old rule) */
+        /* The rule is "the variable is PRESENT", not "it has a value".
+         * A non-empty value proves that portably, so it leads. */
+        set_env("AME_AUTOPLAY", "1");
         mem_config_from_env(&c);
         UT_ASSERT(c.autoplay.enabled);
+#ifndef _WIN32
+        /* Empty-but-present, which is the rule's sharpest edge, and cannot be
+         * expressed on Windows: _putenv_s(name, "") DELETES the variable
+         * rather than setting it empty, so "present with no value" does not
+         * exist for the CRT and `set AME_AUTOPLAY=` clears it too. That is a
+         * limit of the harness on that platform, not of mem_config - which is
+         * why the guard is here and the engine keeps one code path. */
+        set_env("AME_AUTOPLAY", "");
+        mem_config_from_env(&c);
+        UT_ASSERT(c.autoplay.enabled);
+#endif
     }
 
     UT_CASE("AME_FAKE_MOUSE pair / garbage ignored");

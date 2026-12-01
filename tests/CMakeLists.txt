@@ -3,6 +3,18 @@
 # it draws through is gone - is not built and not registered. A test that
 # cannot link is worse than no test: ctest reports it as a failure of something
 # else entirely. AME_ABSENT_COMPONENTS is computed once, before this directory.
+# STACK SIZE, MSVC ONLY. Windows gives a thread 1 MB of stack by default and
+# Linux gives 8 MB, so portable test code that holds two of something large is
+# fine on one and a stack overflow on the other. test_particles legitimately
+# holds two ame_particles (82 KB each, inline SoA arrays by design - the caps
+# ruling says the pool size belongs to the caller) and died with
+# 0xC00000FD STATUS_STACK_OVERFLOW at -O0 where Linux is comfortable.
+# Matching the platform norm rather than shrinking the test keeps the suite
+# testing the inline-array path, which is the shipped default.
+if(MSVC)
+    add_link_options(/STACK:8388608)
+endif()
+
 function(ame_test_needs out)
     foreach(dep ${ARGN})
         if(dep IN_LIST AME_ABSENT_COMPONENTS)
