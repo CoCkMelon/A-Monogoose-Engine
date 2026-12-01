@@ -157,7 +157,7 @@ ame_require_dep("${FYAML_FOUND}" "libfyaml"
 # both are needed the moment audio leaves the umbrella (undefined ame_set_errorf
 # / ame_fs_fopen in a game that linked audio alone).
 set(AME_CORE_SRC error fs)
-set(AME_COMPONENT_SRC audio audio_ray)
+set(AME_COMPONENT_SRC audio audio_ray geometry)
 
 function(ame_component name dim)
     set(src "${CMAKE_CURRENT_SOURCE_DIR}/src/${name}.c")
@@ -218,13 +218,20 @@ function(ame_components_for dim)
         target_include_directories(ame_comp_audio_${dim}d PRIVATE ${OPUSFILE_INCLUDE_DIRS})
         target_link_libraries(ame_comp_audio_${dim}d PRIVATE ${OPUSFILE_LIBRARIES})
     endif()
-    # audio_ray: occlusion. Needs geometry's broadphase, which is still part of
-    # the umbrella, so it links the umbrella back until geometry is carved out
-    # too. Stated here so the cycle is visible rather than implied.
+    # geometry: shapes, broadphase, queries. Needs core (its refusals set a
+    # diagnostic) and NOTHING else - it does not touch fs, render or input.
+    ame_component(geometry ${dim})
+    if(TARGET ame_comp_geometry_${dim}d)
+        target_link_libraries(ame_comp_geometry_${dim}d PUBLIC ame_core_${dim}d)
+    endif()
+    # audio_ray: occlusion. Needs geometry's broadphase - now a REAL component,
+    # so it links that instead of the whole umbrella. The umbrella back-link
+    # this used to need is gone; if audio_ray grows another dependency the
+    # link will say so.
     ame_component(audio_ray ${dim})
     if(TARGET ame_comp_audio_ray_${dim}d)
-        target_link_libraries(ame_comp_audio_ray_${dim}d
-                              PUBLIC ame_core_${dim}d ame_${dim}d)
+        target_link_libraries(ame_comp_audio_ray_${dim}d PUBLIC
+                              ame_core_${dim}d ame_comp_geometry_${dim}d)
     endif()
 endfunction()
 
@@ -337,6 +344,9 @@ foreach(dim 2 3)
     endif()
     if(TARGET ame_comp_audio_ray_${dim}d)
         target_link_libraries(ame_${dim}d PUBLIC ame_comp_audio_ray_${dim}d)
+    endif()
+    if(TARGET ame_comp_geometry_${dim}d)
+        target_link_libraries(ame_${dim}d PUBLIC ame_comp_geometry_${dim}d)
     endif()
 endforeach()
 

@@ -1,4 +1,5 @@
 add_subdirectory(component_audio)
+add_subdirectory(component_geometry)
 add_subdirectory(memory_game)
 add_subdirectory(audio_pan)
 add_subdirectory(audio_opus)

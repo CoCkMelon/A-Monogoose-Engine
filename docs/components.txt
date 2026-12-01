@@ -235,14 +235,20 @@ state (the error slot, an audio ring) and whichever copy the linker picked
 first winning. This is the one trap in the Allegro model and it is worth a
 build-system guard if it ever bites.
 
-WHAT EXISTS TODAY (vertical slice 1 - audio, proving the pattern)
+WHAT EXISTS TODAY (slices 1-2: audio, then geometry)
   ame::core_2d / ame::core_3d    error + fs. The substrate EVERY component
                                  sits on; always linked, never optional.
   ame::audio_2d / ame::audio_3d  device, command ring, synth, decode.
                                  Needs: core.
-  ame::audio_ray_2d/_3d          occlusion. Needs: core, and geometry (which
-                                 is still umbrella-resident, so it links the
-                                 umbrella back until geometry is carved out).
+  ame::geometry_2d/_3d           shapes, broadphase, queries. Needs: core,
+                                 and NOTHING else - it does not touch fs,
+                                 render, input or SDL. A geometry-only binary
+                                 links ZERO SDL symbols and does not need the
+                                 platform layer at all.
+  ame::audio_ray_2d/_3d          occlusion. Needs: core + geometry. (It used
+                                 to link the whole umbrella back; now it names
+                                 the geometry component, so the dependency is
+                                 real and a new one would fail the link.)
   ame::2d / ame::3d              the umbrella: everything above, linked.
 
 PER DIMENSION EVEN WHEN THE MODULE IS DIMENSION-AGNOSTIC. ame.h REQUIRES
@@ -251,11 +257,15 @@ compiled inside a dimension like everything else. This costs nothing (each
 source was already compiled twice) and it keeps a component that later
 grows dimension-dependent code working unchanged.
 
-THE PROOF IS A TARGET, NOT A PROMISE: examples/component_audio links
-ame_comp_audio_2d + core and NOTHING else - no renderer, no geometry, no
-text - and it is a console tool, not a window. If audio.c ever starts
-calling the renderer, or the umbrella becomes required, that target stops
-linking. That is the regression test for this whole model.
+THE PROOF IS A TARGET, NOT A PROMISE. Two of them, both console tools:
+  examples/component_audio     audio + core, nothing else.
+  examples/component_geometry  geometry + core, nothing else - and the
+                               resulting binary contains no SDL symbol at all,
+                               which is a stronger statement than "no
+                               renderer": the module needs no platform layer.
+If a component ever starts calling the renderer, or the umbrella becomes
+required, those targets stop linking. That is the regression test for this
+whole model.
 
 TWO THINGS THE SLICE ALREADY TAUGHT:
   - audio is NOT self-contained. It needs the diagnostic slot (error) and
