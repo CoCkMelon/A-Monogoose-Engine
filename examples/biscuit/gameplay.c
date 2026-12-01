@@ -19,7 +19,6 @@
 
 #include <math.h>
 
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,7 +28,7 @@ BfSim G;
 void sim_ensure(void)
 {
     if (G.inited) return;
-    pthread_mutex_init(&G.mu, NULL);
+    G.mu = SDL_CreateMutex();
     G.inited = 1;
     G.input_ok = 1;
 }
@@ -202,7 +201,7 @@ void bf_reset(uint32_t seed)
 {
     (void)seed;
     sim_ensure();
-    pthread_mutex_lock(&G.mu);
+    bf_lock(G.mu);
     car_init(&G.car, G.wheel);
     human_init(&G.human);
     G.mode = BF_MODE_CAR;
@@ -215,63 +214,63 @@ void bf_reset(uint32_t seed)
     G.cam_x = G.car.x;
     G.cam_y = G.car.y + 0.6f;
     bf_cues_clear();
-    pthread_mutex_unlock(&G.mu);
+    bf_unlock(G.mu);
 }
 
 void bf_set_input_ok(int ok)
 {
     sim_ensure();
-    pthread_mutex_lock(&G.mu);
+    bf_lock(G.mu);
     G.input_ok = ok;
-    pthread_mutex_unlock(&G.mu);
+    bf_unlock(G.mu);
 }
 
 void bf_skip_dialogue(void)
 {
     sim_ensure();
-    pthread_mutex_lock(&G.mu);
+    bf_lock(G.mu);
     dialogue_manager_skip();
-    pthread_mutex_unlock(&G.mu);
+    bf_unlock(G.mu);
 }
 
 void bf_hold_accel(int dir)
 {
     sim_ensure();
-    pthread_mutex_lock(&G.mu);
+    bf_lock(G.mu);
     G.accel = dir < 0 ? -1 : (dir > 0 ? 1 : 0);
-    pthread_mutex_unlock(&G.mu);
+    bf_unlock(G.mu);
 }
 
 void bf_hold_yaw(int dir)
 {
     sim_ensure();
-    pthread_mutex_lock(&G.mu);
+    bf_lock(G.mu);
     G.yaw = dir < 0 ? -1 : (dir > 0 ? 1 : 0);
-    pthread_mutex_unlock(&G.mu);
+    bf_unlock(G.mu);
 }
 
 void bf_hold_move(int dir)
 {
     sim_ensure();
-    pthread_mutex_lock(&G.mu);
+    bf_lock(G.mu);
     G.move = dir < 0 ? -1 : (dir > 0 ? 1 : 0);
-    pthread_mutex_unlock(&G.mu);
+    bf_unlock(G.mu);
 }
 
 void bf_hold_boost(int down)
 {
     sim_ensure();
-    pthread_mutex_lock(&G.mu);
+    bf_lock(G.mu);
     G.boost = down ? 1 : 0;
-    pthread_mutex_unlock(&G.mu);
+    bf_unlock(G.mu);
 }
 
 void bf_request_jump(void)
 {
     sim_ensure();
-    pthread_mutex_lock(&G.mu);
+    bf_lock(G.mu);
     if (dialogue_is_active()) {
-        pthread_mutex_unlock(&G.mu);
+        bf_unlock(G.mu);
         return;
     }
     if (G.mode == BF_MODE_HUMAN && human_try_jump(&G.human))
@@ -279,15 +278,15 @@ void bf_request_jump(void)
     else if (G.mode == BF_MODE_CAR && ability_get_car_jump()
              && car_try_hop(&G.car, G.wheel))
         sim_push_ev(BF_EV_JUMP, G.car.x, G.car.y);
-    pthread_mutex_unlock(&G.mu);
+    bf_unlock(G.mu);
 }
 
 void bf_request_switch(void)
 {
     sim_ensure();
-    pthread_mutex_lock(&G.mu);
+    bf_lock(G.mu);
     if (dialogue_is_active()) {
-        pthread_mutex_unlock(&G.mu);
+        bf_unlock(G.mu);
         return;
     }
     float dx = G.human.x - G.car.x, dy = G.human.y - G.car.y;
@@ -305,7 +304,7 @@ void bf_request_switch(void)
         G.mode = BF_MODE_CAR;
         sim_push_ev(BF_EV_SWITCH, G.car.x, G.car.y);
     }
-    pthread_mutex_unlock(&G.mu);
+    bf_unlock(G.mu);
 }
 
 void bf_request_restart(void)
@@ -316,17 +315,17 @@ void bf_request_restart(void)
 void bf_request_advance(void)
 {
     sim_ensure();
-    pthread_mutex_lock(&G.mu);
+    bf_lock(G.mu);
     dialogue_manager_advance();
-    pthread_mutex_unlock(&G.mu);
+    bf_unlock(G.mu);
 }
 
 void bf_teleport(float x, float y)
 {
     sim_ensure();
-    pthread_mutex_lock(&G.mu);
+    bf_lock(G.mu);
     sim_teleport_unlocked(x, y);
-    pthread_mutex_unlock(&G.mu);
+    bf_unlock(G.mu);
 }
 
 void bf_tick(float dt, double now_s)
@@ -335,7 +334,7 @@ void bf_tick(float dt, double now_s)
     sim_ensure();
     if (dt < 0.0f) dt = 0.0f;
     if (dt > 0.05f) dt = 0.05f;
-    pthread_mutex_lock(&G.mu);
+    bf_lock(G.mu);
     int n = (int)(dt / APP_FIXED_DT) + 1;
     if (n < 1) n = 1;
     if (n > APP_MAX_SUBSTEPS) n = APP_MAX_SUBSTEPS;
@@ -350,14 +349,14 @@ void bf_tick(float dt, double now_s)
     float ty = driving ? G.car.y : G.human.y;
     G.cam_x += (tx - G.cam_x) * ame_clampf(1.0f - expf(-dt * 6.0f), 0.0f, 1.0f);
     G.cam_y += ((ty + 0.7f) - G.cam_y) * ame_clampf(1.0f - expf(-dt * 6.0f), 0.0f, 1.0f);
-    pthread_mutex_unlock(&G.mu);
+    bf_unlock(G.mu);
 }
 
 void bf_snapshot(BfSnap *out)
 {
     if (!out) return;
     sim_ensure();
-    pthread_mutex_lock(&G.mu);
+    bf_lock(G.mu);
     memset(out, 0, sizeof(*out));
     out->mode = G.mode;
     out->car_x = G.car.x; out->car_y = G.car.y; out->car_a = G.car.a;
@@ -428,7 +427,7 @@ void bf_snapshot(BfSnap *out)
         out->spawn[i].y = G.spawn_pt_y[i];
         out->spawn[i].active = (i == G.spawn_i);
     }
-    pthread_mutex_unlock(&G.mu);
+    bf_unlock(G.mu);
 }
 
 static void bmp16(FILE *f, unsigned v)

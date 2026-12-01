@@ -14,11 +14,17 @@
 
 #include <ame/ame.h>
 
-#include <pthread.h>
+#include <SDL3/SDL_mutex.h> /* portable mutex: MSVC has no pthread.h, and SDL3 is
+                              * already a public dependency of ame::2d here */
 #include <stdint.h>
 
+/* The whole sim locks through these two, so the pthread -> SDL move is one
+ * line each at 30 call sites instead of a per-site #ifdef. */
+static inline void bf_lock(SDL_Mutex *m) { if (m) SDL_LockMutex(m); }
+static inline void bf_unlock(SDL_Mutex *m) { if (m) SDL_UnlockMutex(m); }
+
 typedef struct BfSim {
-    pthread_mutex_t mu;
+    SDL_Mutex *mu;
     int inited;
     int input_ok;
     int mode;
