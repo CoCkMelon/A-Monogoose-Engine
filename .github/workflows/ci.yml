@@ -650,6 +650,7 @@ jobs:
       # edit turns the tests off again, or every suite becomes GL-gated, this
       # fails instead of reporting a green build that tested nothing.
       - name: ctest (portable suites; GL suites are Linux-EGL only)
+        timeout-minutes: 15
         run: |
           # see the Windows step: a per-test timeout makes a hang a named
           # failure rather than a stalled runner.
