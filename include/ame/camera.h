@@ -55,8 +55,10 @@ typedef struct {
  * renders and picks correctly (settled in PR #17, asserted in test_camera.c).
  *
  * Validation is all-or-nothing and happens before any arithmetic: kind must
- * be ORTHO2D or PERSP3D, vw/vh > 0, zoom >= 1, zf > zn, and for PERSP3D
- * fov_deg in (0, 180) with look != pos. Used floating-point fields must be
+ * be ORTHO2D or PERSP3D, vw/vh > 0, zoom >= 1, zf > zn; ORTHO2D also
+ * requires zoom <= vw and zoom <= vh (integer world-view dimensions stay
+ * nonzero); PERSP3D requires fov_deg in (0, 180) with look != pos.
+ * Used floating-point fields must be
  * finite: pos.x/y and zn/zf for both kinds; additionally pos.z and all look/up
  * components for PERSP3D. Unused 2D pos.z/look/up/fov_deg are not checked.
  * A finite zero or view-parallel .up remains accepted (see above).
@@ -75,7 +77,7 @@ typedef struct {
     ame_v3 up;           /* 3D only: e.g. (0,1,0); zero is tolerated */
     float  fov_deg;      /* 3D only: vertical FOV in DEGREES, (0,180) */
     float  zn, zf;       /* depth range; zf > zn */
-    int    zoom;         /* 2D: integer zoom steps, >= 1 */
+    int    zoom;         /* >= 1; 2D must also be <= vw and <= vh */
     int    snap;         /* 2D: snap the view to whole pixels */
     int    vw, vh;       /* viewport px, both > 0 */
 } ame_cam_desc;
