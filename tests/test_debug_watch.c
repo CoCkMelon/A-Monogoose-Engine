@@ -105,6 +105,22 @@ int main(void)
         UT_ASSERT(ame_debug_watch_count() == 2);
         UT_ASSERT(strcmp(ame_debug_watch_name(s1), ok1) == 0);
         UT_ASSERT(strcmp(ame_debug_watch_name(s2), ok2) == 0);
+
+        /* An over-length name sharing a 23-char prefix with an EXISTING watch
+         * is ALSO refused rather than clipping onto and overwriting `s1`. */
+        char longer[64];
+        memset(longer, 'q', sizeof longer);
+        longer[AME_DEBUG_NAME_MAX - 1] = 'X';
+        longer[AME_DEBUG_NAME_MAX] = '\0';
+        ame_clear_error();
+        UT_ASSERTF(ame_debug_watch(longer, &b) < 0,
+                   "over-length name must not clip onto existing prefix slot");
+        UT_ASSERTF(strstr(ame_last_error_detail(),
+                          "AME_DEBUG_NAME_MAX") != NULL,
+                   "prefix-colliding over-length refusal must name limit: '%s'",
+                   ame_last_error_detail());
+        UT_ASSERT(ame_debug_watch_count() == 2);
+        UT_ASSERT(strcmp(ame_debug_watch_name(s1), ok1) == 0);
         UT_OK();
     }
 
@@ -125,6 +141,19 @@ int main(void)
                    != NULL,
                    "a full table must name the cap: '%s'",
                    ame_last_error_detail());
+        /* and an over-length name when full still reports AME_DEBUG_NAME_MAX
+         * rather than blaming table capacity */
+        {
+            char big[64];
+            memset(big, 'z', sizeof big);
+            big[AME_DEBUG_NAME_MAX + 4] = '\0';
+            ame_clear_error();
+            UT_ASSERT(ame_debug_watch(big, &v) < 0);
+            UT_ASSERTF(strstr(ame_last_error_detail(),
+                              "AME_DEBUG_NAME_MAX") != NULL,
+                       "over-length name on full table must name length cap: '%s'",
+                       ame_last_error_detail());
+        }
         /* and it must not have clobbered a live row */
         UT_ASSERT(ame_debug_watch_count() == AME_DEBUG_WATCH_MAX);
         UT_ASSERT(ame_debug_watch_name(AME_DEBUG_WATCH_MAX) == NULL);
