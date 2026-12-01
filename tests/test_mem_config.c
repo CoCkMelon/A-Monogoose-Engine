@@ -2,16 +2,13 @@
  * setenv-driven, no SDL/GL/window. Proves the extraction kept every
  * default and every parse rule (these mirror the old inline code in
  * mem_app.c, now in one testable place). */
-/* Must precede EVERY header in the TU, hence first line of the file. */
-#ifdef _WIN32
-#  define _CRT_SECURE_NO_WARNINGS 1
-#endif
 #define _POSIX_C_SOURCE 200809L /* setenv/unsetenv under strict C23 */
 /* setenv/unsetenv are POSIX; the Windows CRT spells them _putenv_s, which
  * REPLACES the whole assignment as one "NAME=value" string and removes a
  * variable when given "". MSVC also deprecates getenv under -Werror, hence
- * _CRT_SECURE_NO_WARNINGS above. Wrapped rather than #ifdef'd at every call
- * site so the test bodies stay readable and platform-neutral. */
+ * _CRT_SECURE_NO_WARNINGS (set globally for WIN32 in the top-level
+ * CMakeLists). Wrapped rather than #ifdef'd at every call site so the test
+ * bodies stay readable and platform-neutral. */
 #include "utest.h"
 
 #include <stdlib.h>

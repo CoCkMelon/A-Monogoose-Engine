@@ -14,6 +14,27 @@ set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
+# MSVC's CRT marks the C standard library's own functions - getenv, fopen,
+# freopen, sscanf, strcpy - as deprecated, and this project builds with -Werror.
+# That turns every ordinary use of the standard library into a hard error on
+# Windows and nowhere else.
+#
+# Silenced ONCE here rather than file by file. The alternative is _dupenv_s /
+# fopen_s / sscanf_s variants, which do not exist off Windows, so "fixing" them
+# per call site would fork parsing and file handling code per platform to
+# satisfy a warning that is not describing a defect: the deprecation is about
+# optional bounds-checked replacements, and the call sites use fixed,
+# locally-sized buffers.
+#
+# This is deliberately the narrowest form: it affects the Microsoft CRT's
+# deprecation of ITS OWN interfaces and nothing else. -Werror stays on, and the
+# engine's own warnings are unaffected. Discovered by switching the native
+# Windows job's tests on, which compiled ~140 translation units that had never
+# been built with this toolchain before.
+if(WIN32)
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+endif()
+
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "build type" FORCE)
 endif()
