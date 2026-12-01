@@ -1,6 +1,7 @@
 /* test_debug_watch.c - registry semantics of the v1 watch overlay.
  * Drawing itself is the headless screenshot smoke (biscuit HUD); layout is
  * CPU-only but needs the font, so keep this test GL/text-free. */
+#include "ame/ame.h"
 #include "ame/debug.h"
 #include "utest.h"
 
@@ -104,6 +105,61 @@ int main(void)
         UT_ASSERT(ame_debug_watch_count() == 2);
         UT_ASSERT(strcmp(ame_debug_watch_name(s1), ok1) == 0);
         UT_ASSERT(strcmp(ame_debug_watch_name(s2), ok2) == 0);
+        UT_OK();
+    }
+
+    UT_CASE("every refusal says why (no bare -1)");
+    {
+        static float v = 1.0f;
+        char nm[32];
+
+        /* the table filling up is the case an app hits as a level grows */
+        ame_debug_watch_clear();
+        for (int i = 0; i < AME_DEBUG_WATCH_MAX; i++) {
+            snprintf(nm, sizeof nm, "w%d", i);
+            UT_ASSERT(ame_debug_watch(nm, &v) >= 0);
+        }
+        ame_clear_error();
+        UT_ASSERT(ame_debug_watch("overflow_row", &v) < 0);
+        UT_ASSERTF(strstr(ame_last_error_detail(), "AME_DEBUG_WATCH_MAX")
+                   != NULL,
+                   "a full table must name the cap: '%s'",
+                   ame_last_error_detail());
+        /* and it must not have clobbered a live row */
+        UT_ASSERT(ame_debug_watch_count() == AME_DEBUG_WATCH_MAX);
+        UT_ASSERT(ame_debug_watch_name(AME_DEBUG_WATCH_MAX) == NULL);
+        UT_ASSERT(strcmp(ame_debug_watch_name(0), "w0") == 0);
+
+        /* a null / empty name and a missing value pointer are named too */
+        ame_debug_watch_clear();
+        ame_clear_error();
+        UT_ASSERT(ame_debug_watch(NULL, &v) < 0);
+        UT_ASSERTF(strstr(ame_last_error_detail(), "null or empty") != NULL,
+                   "'%s'", ame_last_error_detail());
+        ame_clear_error();
+        UT_ASSERT(ame_debug_watch("", &v) < 0);
+        UT_ASSERTF(ame_last_error_detail()[0] != '\0', "empty name silent");
+        ame_clear_error();
+        UT_ASSERT(ame_debug_watch("x", NULL) < 0);
+        UT_ASSERTF(strstr(ame_last_error_detail(), "value pointer") != NULL,
+                   "'%s'", ame_last_error_detail());
+
+        /* an over-long name (#59) must name the limit it broke */
+        ame_clear_error();
+        {
+            char big[64];
+            memset(big, 'z', sizeof big);
+            big[AME_DEBUG_NAME_MAX + 4] = '\0';
+            UT_ASSERT(ame_debug_watch(big, &v) < 0);
+            UT_ASSERTF(strstr(ame_last_error_detail(),
+                              "AME_DEBUG_NAME_MAX") != NULL,
+                       "an over-long name must name the cap: '%s'",
+                       ame_last_error_detail());
+        }
+        /* a SUCCESSFUL registration leaves no stale diagnostic */
+        ame_clear_error();
+        UT_ASSERT(ame_debug_watch("fine", &v) >= 0);
+        UT_ASSERT(ame_last_error_detail()[0] == '\0');
         UT_OK();
     }
 

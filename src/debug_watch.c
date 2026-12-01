@@ -78,21 +78,41 @@ static int watch_slot(const char *name)
 
 static int watch_add(const char *name, const float *f, const int *i)
 {
-    if (!name || (!f && !i))
+    /* EVERY refusal sets a diagnostic (events #60 set the precedent: a bare
+     * -1 tells the caller THAT it failed and nothing about what to change,
+     * and a debug watch is exactly where you cannot afford to guess). */
+    if (!name || !name[0]) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "ame_debug_watch: null or empty name");
         return -1;
+    }
+    if (!f && !i) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "ame_debug_watch '%s': no value pointer given", name);
+        return -1;
+    }
     /* An EXISTING watch still matches a longer name (see watch_slot), so a
      * caller passing the full string keeps working. But a NEW registration
      * whose name can only be stored by clipping is refused: it would be
      * displayed under a name that is not the one the caller asked for, and
-     * two such names would be indistinguishable in the overlay. A debug
-     * label is not worth a silent lie - return -1 and let the caller see it.
-     */
+     * two such names would be indistinguishable in the overlay. */
     int k = watch_slot(name);
-    if (k < 0)
+    if (k < 0) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "ame_debug_watch '%s': the table already holds %d "
+                       "watches (AME_DEBUG_WATCH_MAX) - this row did NOT "
+                       "register", name, AME_DEBUG_WATCH_MAX);
         return -1;
+    }
     size_t nlen = strlen(name);
-    if (nlen > AME_DEBUG_NAME_MAX - 1)
+    if (nlen > AME_DEBUG_NAME_MAX - 1) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "ame_debug_watch: name is %zu chars, the table stores "
+                       "%d (AME_DEBUG_NAME_MAX, including NUL) - it would be "
+                       "shown under a name you did not ask for, so it was "
+                       "refused instead", nlen, AME_DEBUG_NAME_MAX);
         return -1;
+    }
     memcpy(g_watch[k].name, name, nlen);
     g_watch[k].name[nlen] = '\0';
     g_watch[k].f = f;
