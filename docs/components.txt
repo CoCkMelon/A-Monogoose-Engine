@@ -365,3 +365,37 @@ zero source churn, and it composes with the split instead of duplicating
 it). Reserve AME_WITH_* for the three modules with a genuine
 "this platform has no such facility" story, where the alternative is a
 lying stub. Numbers above are the baseline to beat.
+
+---------------------------------------------------------------------
+THE FLAG WAS THEN MEASURED. RESULT: IT IS NOT WORTH ADOPTING.
+---------------------------------------------------------------------
+linux x86-64, Release (-O3), same probe source, same link line apart from the
+flags. The probe calls THREE render functions (rp_init, rp_caps, rp_shutdown)
+and no text.
+
+  partial-use probe     baseline   -ffunction-sections --gc-sections
+                        --------   -------------------------------
+  render + core only    241792 B   15968 B      15.1x SMALLER
+
+  memory_game (links all 19 components, uses all of them)
+                        13033160 B 13037256 B   0.03% LARGER
+
+So the flag does exactly what it promises - and it only pays where a program
+uses a FRACTION of a component. A game that uses its components pays nothing,
+and pays a little extra for the section table.
+
+That is not a contradiction of the link split, it is the same fact measured
+twice: static archives already do not link unreferenced MEMBERS, and a
+component is one source file, so a game that calls into render already pulls
+the whole render object either way. --gc-sections buys sub-object granularity,
+which only a rare partial user can spend.
+
+DECISION: do not add --gc-sections to the default build. It is a documented
+per-target option for the unusual consumer (a tool that wants one function out
+of a big module), not a default. Do not add AME_WITH_*_OFF for size either -
+the case for those remains PLATFORM ABSENCE (no GL, no audio device, no
+libfyaml), never bytes.
+
+Reproduce with: -ffunction-sections -fdata-sections on BOTH the library
+objects and the consumer, plus -Wl,--gc-sections at link. Flagging only the
+consumer measures nothing (it is what a first attempt got wrong).
