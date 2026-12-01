@@ -722,6 +722,61 @@ static bool scene_target_ensure(int w, int h) {
  * sample it by the id the app already holds. glGenTextures is therefore not
  * called here - the registry slot is the texture name. */
 
+/* THE REGISTRY IS A SET OF SLOTS, NOT A CURSOR. Freeing a texture or a render
+ * target returns its slot, and the next create takes the LOWEST free one, so an
+ * app that streams assets - load a level's textures, free them, load the next
+ * level's - is bounded by how many it holds at once rather than by how many it
+ * has ever held. Measured before this: with .max_textures = 8, seven
+ * create+free cycles exhausted the registry with AME_ERR_TEXTURE_LIMIT even
+ * though not one texture was live, because S.tex_count only ever grew and a
+ * freed id was never handed out again; twelve creates that were never freed hit
+ * the same wall at the same count, which is the proof that freeing reclaimed
+ * nothing.
+ *
+ * Slot 0 is the engine's 1x1 white texture: it is loaded first, while the
+ * registry is empty, and rp_free_texture(0) is ignored, so it is live for the
+ * whole session and can never be handed to an app resource.
+ *
+ * THE TRADE-OFF, stated because it is a behaviour change: an id an app kept
+ * after freeing it can now name a LATER resource instead of being refused.
+ * Before, a stale id was loud - rp_texture_size() returned false and the push
+ * path refused it (see the `tex >= S.tex_count || !S.tex[tex]` test). A caller
+ * that caches ids across a free must re-read them. */
+static bool registry_slot_live(int i) {
+    /* A DEPTH_ONLY target has no colour attachment but does have a texture and
+     * a renderbuffer, so all three have to be looked at. */
+    return S.tex[i] || S.target_fbo[i] || S.target_depth[i];
+}
+
+static int registry_live_count(void) {
+    /* Guarded so rp_caps() can be called before rp_init() without reading
+     * arrays that were never allocated. */
+    if (!S.inited || !S.tex || !S.target_fbo || !S.target_depth)
+        return 0;
+    int live = 0;
+    for (int i = 0; i < S.tex_count && i < S.tex_cap; i++)
+        if (registry_slot_live(i))
+            live++;
+    return live;
+}
+
+static int registry_alloc_from(int first) {
+    if (registry_live_count() >= S.tex_cap)
+        return -1;                     /* genuinely full: every slot is live */
+    for (int i = first; i < S.tex_count && i < S.tex_cap; i++)
+        if (!registry_slot_live(i))
+            return i;                  /* reclaim the lowest free slot */
+    if (S.tex_count < S.tex_cap) {     /* otherwise grow, by one */
+        int id = S.tex_count > first ? S.tex_count : first;
+        if (id >= S.tex_cap)
+            return -1;
+        if (id + 1 > S.tex_count)
+            S.tex_count = id + 1;      /* GROW ONLY - see the note above */
+        return id;
+    }
+    return -1;
+}
+
 int rp_render_target(const ame_rp_target_desc *desc) {
     if (!S.inited) {
         ame_set_error(AME_ERR_NOT_INITIALIZED,
@@ -758,11 +813,16 @@ int rp_render_target(const ame_rp_target_desc *desc) {
      * constant. Targets are therefore allocated from 1. S.tex_count IS the
      * texture id, so the target's handle stays equal to its texture id - one
      * namespace, no mapping table. */
-    int id = S.tex_count > 0 ? S.tex_count : 1;
-    if (id >= S.tex_cap) {
-        ame_set_error(AME_ERR_TEXTURE_LIMIT,
-                      "no room for a render target: the texture registry is "
-                      "full (raise .max_textures)");
+    int id = registry_alloc_from(1);
+    if (id < 0) {
+        ame_set_errorf(AME_ERR_TEXTURE_LIMIT,
+                       "no room for a render target: all %d texture registry "
+                       "slots hold a live texture or target (rp_caps()->"
+                       "live_textures says how many). Free one with "
+                       "rp_free_render_target() or rp_free_texture() - a freed "
+                       "slot IS reclaimed and the lowest free id is reused - or "
+                       "raise .max_textures.",
+                       S.tex_cap);
         return -1;
     }
     GLint prev_fb, prev_active, prev_tex, prev_rb;
@@ -840,7 +900,10 @@ int rp_render_target(const ame_rp_target_desc *desc) {
     if (kind != AME_RP_TARGET_DEPTH_ONLY)
         S.tex_comps[id] = 4;
     S.target_kind[id] = kind;
-    S.tex_count = id + 1;
+    if (id + 1 > S.tex_count)
+        S.tex_count = id + 1;   /* grow only: a reused low slot must not strand
+                                 * the live slots above the mark, because
+                                 * `id >= S.tex_count` is the validity test */
     return id;
 }
 
@@ -1962,8 +2025,15 @@ static int load_texture_inner(const uint8_t *pixels, int w, int h, int comps,
                        "texture has unsupported component count %d", comps);
         return -1;
     }
-    if (S.tex_count >= S.tex_cap) {
-        ame_set_error(AME_ERR_TEXTURE_LIMIT, "maximum texture registry size reached");
+    if (registry_live_count() >= S.tex_cap) {
+        ame_set_errorf(AME_ERR_TEXTURE_LIMIT,
+                       "maximum texture registry size reached: all %d slots "
+                       "hold a live texture or render target (rp_caps()->"
+                       "live_textures says how many). Free one with "
+                       "rp_free_texture() - a freed slot IS reclaimed and the "
+                       "lowest free id is reused, so an id kept across a free "
+                       "can name a later resource - or raise .max_textures.",
+                       S.tex_cap);
         return -1;
     }
     /* comps == 1 (coverage) expands to RGBA below; nothing passes 2 */
@@ -1978,7 +2048,15 @@ static int load_texture_inner(const uint8_t *pixels, int w, int h, int comps,
         }
         up = exp;
     }
-    int id = S.tex_count++;
+    /* From 0: that is how the engine's white texture gets id 0 when it is
+     * loaded into an empty registry, and slot 0 is live for the whole session
+     * afterwards, so no app texture can ever be handed it. */
+    int id = registry_alloc_from(0);
+    if (id < 0) {
+        ame_set_error(AME_ERR_TEXTURE_LIMIT, "maximum texture registry size reached");
+        free(exp);
+        return -1;
+    }
     glGenTextures(1, &S.tex[id]);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, S.tex[id]);
@@ -3271,6 +3349,11 @@ const ame_rp_caps *rp_caps(void) {
     c.passes = S.pass_cap;
     c.textures = S.tex_cap;
     c.layers = S.layer_cap;
+    /* The one field that is LIVE state rather than a ceiling, and the only way
+     * an app can tell "the registry is full" from "the registry is full of
+     * slots I already freed" - which is what made the exhaustion above silent.
+     * registry_live_count() is guarded, so this is 0 before rp_init. */
+    c.live_textures = registry_live_count();
     return &c;
 }
 

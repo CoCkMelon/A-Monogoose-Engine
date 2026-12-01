@@ -4441,6 +4441,275 @@ ame_rp_desc d_restore = {
                    "escape hatch would be broken", zero_lit);
     }
 
+
+    UT_CASE("the texture registry reclaims a freed slot");
+    {
+        /* S.tex_count used to be a cursor that only grew, and neither
+         * rp_free_texture nor rp_free_render_target reclaimed, so the ceiling
+         * counted CUMULATIVE creates rather than live ones. Measured at
+         * c8f0d53 with .max_textures = 8: 12 x (load + free) gave 7 successes
+         * and then AME_ERR_TEXTURE_LIMIT with nothing live, and 12 loads that
+         * were never freed gave the same 7 - identical, which is the proof that
+         * freeing returned the GL object but not the slot. */
+        static uint8_t tp[4 * 4 * 4];
+        for (int i = 0; i < (int)sizeof tp; i++)
+            tp[i] = (uint8_t)(i * 11 + 5);
+        rp_shutdown();
+        ame_camera oc = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
+            .zoom = 1, .snap = 0 });
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                .max_quads = 1024, .depth_test = false, .blend = false,
+                .clear = { 0, 0, 0, 1 }, .cam = oc,
+                .max_passes = 8, .max_textures = 8 }) == AME_ERR_OK,
+                   "rp_init failed: %s", ame_last_error());
+        /* slot 0 is the engine's white texture, so 7 slots are the app's */
+        int ok = 0, first_fail = -1, first_err = 0;
+        for (int i = 0; i < 12; i++) {
+            ame_clear_error();
+            int id = rp_load_texture(tp, 4, 4, 4, false);
+            if (id > 0) { ok++; rp_free_texture(id); }
+            else if (first_fail < 0) {
+                first_fail = i;
+                first_err = ame_last_error_code();
+            }
+        }
+        UT_ASSERTF(ok == 12,
+                   "create+free cycles are still bounded by CUMULATIVE creates: "
+                   "%d of 12 succeeded, first failure at i=%d err=%d (%s)",
+                   ok, first_fail, first_err, ame_error_name(first_err));
+
+        /* CONTROL: the ceiling is unchanged. Keeping them alive must still
+         * exhaust at 7, or the case above would pass by raising capacity. */
+        int kept[8];
+        int ok2 = 0, err2 = 0;
+        for (int i = 0; i < 8; i++) {
+            ame_clear_error();
+            kept[i] = rp_load_texture(tp, 4, 4, 4, false);
+            if (kept[i] > 0) ok2++;
+            else { err2 = ame_last_error_code(); break; }
+        }
+        UT_ASSERTF(ok2 == 7 && err2 == AME_ERR_TEXTURE_LIMIT,
+                   "the registry ceiling moved: %d of 8 kept loads succeeded and "
+                   "the refusal was %d (%s), expected 7 and AME_ERR_TEXTURE_LIMIT "
+                   "- reclaiming must not mean a bigger registry",
+                   ok2, err2, ame_error_name(err2));
+        /* and freeing one returns exactly one slot */
+        rp_free_texture(kept[3]);
+        ame_clear_error();
+        int again = rp_load_texture(tp, 4, 4, 4, false);
+        UT_ASSERTF(again > 0,
+                   "freeing one of 7 live textures did not return a slot: %s",
+                   ame_last_error());
+        for (int i = 0; i < 8; i++)
+            if (kept[i] > 0)
+                rp_free_texture(kept[i]);
+        rp_free_texture(again);
+    }
+
+    UT_CASE("a freed id is the lowest free slot, and a stale id can alias");
+    {
+        static uint8_t tp[4 * 4 * 4];
+        for (int i = 0; i < (int)sizeof tp; i++)
+            tp[i] = (uint8_t)(i * 13 + 7);
+        rp_shutdown();
+        ame_camera oc = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
+            .zoom = 1, .snap = 0 });
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                .max_quads = 1024, .depth_test = false, .blend = false,
+                .clear = { 0, 0, 0, 1 }, .cam = oc,
+                .max_passes = 8, .max_textures = 8 }) == AME_ERR_OK,
+                   "rp_init failed");
+        int a = rp_load_texture(tp, 4, 4, 4, false);
+        int b = rp_load_texture(tp, 4, 4, 4, false);
+        UT_ASSERTF(a > 0 && b > 0 && a != b, "two loads gave a=%d b=%d", a, b);
+        UT_ASSERTF(a != rp_white_texture(),
+                   "slot 0 is the engine's white texture and must never be "
+                   "handed to an app texture (got id %d)", a);
+        rp_free_texture(a);
+        int w1 = 0, h1 = 0;
+        UT_ASSERTF(!rp_texture_size(a, &w1, &h1),
+                   "a freed id must not report a size while it is free");
+        int c = rp_load_texture(tp, 4, 4, 4, false);
+        UT_ASSERTF(c == a,
+                   "the lowest free slot was not reused: A was %d, the next load "
+                   "got %d (B is %d and must be untouched)", a, c, b);
+        UT_ASSERTF(rp_texture_size(b, &w1, &h1) && w1 == 4 && h1 == 4,
+                   "reusing A's slot disturbed live B (%d): %dx%d", b, w1, h1);
+
+        /* THE TRADE-OFF, pinned on purpose. Reuse means an id an app kept across
+         * a free now names a LATER resource instead of being refused. That is
+         * the documented cost of reclaiming, and it is asserted here so it
+         * cannot change silently in either direction. */
+        UT_ASSERTF(rp_texture_size(a, &w1, &h1),
+                   "expected the stale id %d to alias the new texture %d - if "
+                   "this now fails, ids stopped being reused and the reclaim "
+                   "case above is passing for a different reason", a, c);
+        UT_ASSERTF(rp_update_texture(c, tp, 4, 4, 4),
+                   "a reused slot must be a fully working texture");
+
+        /* interior slots are reclaimed too, not just the tail */
+        rp_free_texture(b);
+        int d = rp_load_texture(tp, 4, 4, 4, false);
+        UT_ASSERTF(d == b, "an interior freed slot (%d) was not reused, got %d",
+                   b, d);
+        /* double free is a no-op and must not corrupt the registry */
+        rp_free_texture(d);
+        rp_free_texture(d);
+        int e = rp_load_texture(tp, 4, 4, 4, false);
+        UT_ASSERTF(e == d, "after a double free the slot was not reusable: %d", e);
+        rp_free_texture(e);
+        rp_free_texture(c);
+    }
+
+    UT_CASE("render targets reclaim registry slots too");
+    {
+        /* Targets share the registry and the cursor: rp_render_target ended with
+         * an unconditional S.tex_count = id + 1, which with reuse would SHRINK
+         * the high-water mark and strand every live slot above it, because
+         * `id >= S.tex_count` is the validity test in six places. */
+        rp_shutdown();
+        ame_camera oc = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
+            .zoom = 1, .snap = 0 });
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                .max_quads = 1024, .depth_test = false, .blend = false,
+                .clear = { 0, 0, 0, 1 }, .cam = oc,
+                .max_passes = 8, .max_textures = 8 }) == AME_ERR_OK,
+                   "rp_init failed");
+        int ok = 0, err = 0;
+        for (int i = 0; i < 12; i++) {
+            ame_clear_error();
+            int t = rp_render_target(&(ame_rp_target_desc){ .width = 16,
+                                                            .height = 16 });
+            if (t > 0) { ok++; rp_free_render_target(t); }
+            else { err = ame_last_error_code(); break; }
+        }
+        UT_ASSERTF(ok == 12,
+                   "create+free of render targets is still bounded by cumulative "
+                   "creates: %d of 12 succeeded, refusal %d (%s)", ok, err,
+                   ame_error_name(err));
+
+        /* the high-water mark must not shrink: allocate a HIGH target, keep it,
+         * free a LOW one, and check the kept one is still valid */
+        int t1 = rp_render_target(&(ame_rp_target_desc){ .width = 16, .height = 16 });
+        int t2 = rp_render_target(&(ame_rp_target_desc){ .width = 16, .height = 16 });
+        int t3 = rp_render_target(&(ame_rp_target_desc){ .width = 16, .height = 16 });
+        UT_ASSERTF(t1 > 0 && t2 > 0 && t3 > 0 && t1 < t2 && t2 < t3,
+                   "expected ascending ids, got %d %d %d", t1, t2, t3);
+        rp_free_render_target(t1);
+        int w2 = 0, h2 = 0;
+        UT_ASSERTF(rp_render_target_size(t3, &w2, &h2) && w2 == 16 && h2 == 16,
+                   "freeing a LOWER id (%d) stranded the live higher one (%d): "
+                   "size reports %dx%d - S.tex_count shrank", t1, t3, w2, h2);
+        UT_ASSERTF(rp_render_target_size(t2, &w2, &h2),
+                   "the middle target (%d) was stranded too", t2);
+        int t4 = rp_render_target(&(ame_rp_target_desc){ .width = 16, .height = 16 });
+        UT_ASSERTF(t4 == t1, "the freed target slot %d was not reused, got %d",
+                   t1, t4);
+        /* Reusing a LOW slot must not shrink the high-water mark. Note what
+         * does and does not see a shrink: rp_render_target_size/_kind bound on
+         * target_cap and still report a stranded target as alive, while
+         * rp_push_sprite, rp_free_render_target, rp_update_texture and
+         * rp_end_frame all bound on `id >= S.tex_count` - so a shrunken mark
+         * silently refuses pushes, makes frees no-ops (a real leak) and drops
+         * the target from the live count. Assert all three views. */
+        UT_ASSERTF(rp_render_target_size(t3, &w2, &h2) && w2 == 16 && h2 == 16,
+                   "target %d stopped reporting its size after slot %d was "
+                   "reused", t3, t4);
+        UT_ASSERTF(rp_render_target_size(t2, &w2, &h2) && w2 == 16,
+                   "target %d stopped reporting its size too", t2);
+        UT_ASSERTF(rp_caps()->live_textures == 4,
+                   "a live target above the high-water mark went uncounted: "
+                   "live_textures = %d, expected 4 (white + t2 %d + t3 %d + t4 "
+                   "%d). registry_live_count() iterates to S.tex_count, so this "
+                   "is what a shrunken mark looks like", rp_caps()->live_textures,
+                   t2, t3, t4);
+        /* a texture load must not steal a live TARGET's slot */
+        static uint8_t tp[4 * 4 * 4];
+        for (int i = 0; i < (int)sizeof tp; i++)
+            tp[i] = (uint8_t)(i + 1);
+        int tx = rp_load_texture(tp, 4, 4, 4, false);
+        UT_ASSERTF(tx > 0 && tx != t2 && tx != t3 && tx != t4,
+                   "a texture load took a live target's slot: tx=%d targets=%d/%d/%d",
+                   tx, t2, t3, t4);
+        rp_free_texture(tx);
+        rp_free_render_target(t2);
+        rp_free_render_target(t3);
+        rp_free_render_target(t4);
+    }
+
+    UT_CASE("rp_caps reports the LIVE registry count, not just the ceiling");
+    {
+        /* Before this, an app could not tell "the registry is full" from "the
+         * registry is full of slots I already freed" - which is exactly what
+         * made the exhaustion silent. T v5 of the measurement printed
+         * rp_caps()->textures = 8 with nothing live and no way to see it. */
+        rp_shutdown();
+        ame_camera oc = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
+            .zoom = 1, .snap = 0 });
+        const ame_rp_caps *before = rp_caps();
+        UT_ASSERTF(before && before->live_textures == 0,
+                   "rp_caps() before rp_init must report 0 live slots (the "
+                   "arrays are not allocated yet), got %d",
+                   before ? before->live_textures : -1);
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                .max_quads = 1024, .depth_test = false, .blend = false,
+                .clear = { 0, 0, 0, 1 }, .cam = oc,
+                .max_passes = 8, .max_textures = 8 }) == AME_ERR_OK,
+                   "rp_init failed");
+        const ame_rp_caps *caps = rp_caps();
+        UT_ASSERTF(caps && caps->textures == 8,
+                   "the ceiling is not what was asked for: %d",
+                   caps ? caps->textures : -1);
+        UT_ASSERTF(caps->live_textures == 1,
+                   "after rp_init only the engine's white texture is live, so "
+                   "live_textures must be 1, got %d", caps->live_textures);
+        static uint8_t tp[4 * 4 * 4];
+        for (int i = 0; i < (int)sizeof tp; i++)
+            tp[i] = (uint8_t)(i + 3);
+        int x = rp_load_texture(tp, 4, 4, 4, false);
+        int y = rp_load_texture(tp, 4, 4, 4, false);
+        UT_ASSERTF(x > 0 && y > 0, "loads failed");
+        UT_ASSERTF(rp_caps()->live_textures == 3,
+                   "two app textures plus the white one must be 3 live, got %d",
+                   rp_caps()->live_textures);
+        int t = rp_render_target(&(ame_rp_target_desc){ .width = 16, .height = 16,
+            .depth = true, .kind = AME_RP_TARGET_COLOR_DEPTH });
+        UT_ASSERTF(t > 0, "target creation failed: %s", ame_last_error());
+        UT_ASSERTF(rp_caps()->live_textures == 4,
+                   "a render target occupies a registry slot too: expected 4, "
+                   "got %d", rp_caps()->live_textures);
+        rp_free_texture(x);
+        rp_free_texture(y);
+        rp_free_render_target(t);
+        UT_ASSERTF(rp_caps()->live_textures == 1,
+                   "freeing all three must return the count to 1 (the white "
+                   "texture), got %d", rp_caps()->live_textures);
+        UT_ASSERTF(rp_caps()->live_textures <= rp_caps()->textures,
+                   "live (%d) exceeded the ceiling (%d)",
+                   rp_caps()->live_textures, rp_caps()->textures);
+        /* a DEPTH_ONLY target has no colour attachment but must still count */
+        int dz = rp_render_target(&(ame_rp_target_desc){ .width = 16, .height = 16,
+            .kind = AME_RP_TARGET_DEPTH_ONLY });
+        UT_ASSERTF(dz > 0, "depth-only target failed: %s", ame_last_error());
+        UT_ASSERTF(rp_caps()->live_textures == 2,
+                   "a DEPTH_ONLY target must count as live (it has a texture and "
+                   "a renderbuffer), got %d", rp_caps()->live_textures);
+        rp_free_render_target(dz);
+        UT_ASSERTF(rp_caps()->live_textures == 1, "freeing it must drop to 1");
+        rp_shutdown();
+        UT_ASSERTF(rp_caps()->live_textures == 0,
+                   "after rp_shutdown nothing is live, got %d",
+                   rp_caps()->live_textures);
+    }
+
     rp_shutdown();
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroyContext(dpy, ctx);
