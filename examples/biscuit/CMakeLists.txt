@@ -24,7 +24,7 @@ ame_add_app(biscuit
 target_include_directories(biscuit PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/render)
-target_link_libraries(biscuit PRIVATE ame::2d ame_font Threads::Threads)
+target_link_libraries(biscuit PRIVATE ame::2d ame_comp_audio_2d ame_font Threads::Threads)
 target_compile_definitions(biscuit PRIVATE AME_INPUT_SDL=1)
 # dev path: the level OBJ straight from the source tree, so editing the
 # export + hot reload needs no recompile and no rebake (levels.txt)

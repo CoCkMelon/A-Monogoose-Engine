@@ -219,3 +219,55 @@ PARTICLE POOL CAPACITY: THE APP'S (caps ruling)
   every size. Above roughly 20k particles a bigger scalar array stops being
   the right answer: the cost moves to quad count and fill rate, and the fix
   becomes a stride-32 particle lane rather than a number in a header.
+
+=====================================================================
+COMPONENTS ARE OPTIONAL AT LINK TIME (the Allegro model)
+=====================================================================
+A game links the subsystems it uses. The engine is no longer one archive
+that drags in everything: each subsystem is its own static library, and
+ame::2d / ame::3d remain the umbrella that links all of them, so an app
+that does not care keeps working with one line.
+
+STANDING RULE: A GAME LINKS THE UMBRELLA **OR** EXPLICIT COMPONENTS, NEVER
+BOTH. Both is not a compile error - static archives make it link - it is a
+silent duplicate: the same source compiled twice, two copies of libc-visible
+state (the error slot, an audio ring) and whichever copy the linker picked
+first winning. This is the one trap in the Allegro model and it is worth a
+build-system guard if it ever bites.
+
+WHAT EXISTS TODAY (vertical slice 1 - audio, proving the pattern)
+  ame::core_2d / ame::core_3d    error + fs. The substrate EVERY component
+                                 sits on; always linked, never optional.
+  ame::audio_2d / ame::audio_3d  device, command ring, synth, decode.
+                                 Needs: core.
+  ame::audio_ray_2d/_3d          occlusion. Needs: core, and geometry (which
+                                 is still umbrella-resident, so it links the
+                                 umbrella back until geometry is carved out).
+  ame::2d / ame::3d              the umbrella: everything above, linked.
+
+PER DIMENSION EVEN WHEN THE MODULE IS DIMENSION-AGNOSTIC. ame.h REQUIRES
+exactly one of AME_2D/AME_3D in every translation unit, so a component is
+compiled inside a dimension like everything else. This costs nothing (each
+source was already compiled twice) and it keeps a component that later
+grows dimension-dependent code working unchanged.
+
+THE PROOF IS A TARGET, NOT A PROMISE: examples/component_audio links
+ame_comp_audio_2d + core and NOTHING else - no renderer, no geometry, no
+text - and it is a console tool, not a window. If audio.c ever starts
+calling the renderer, or the umbrella becomes required, that target stops
+linking. That is the regression test for this whole model.
+
+TWO THINGS THE SLICE ALREADY TAUGHT:
+  - audio is NOT self-contained. It needs the diagnostic slot (error) and
+    the file reader (fs). "Self-contained except fs" was wrong, and the
+    only reason it was caught is that a game linked audio WITHOUT the
+    umbrella and the linker listed every missing symbol.
+  - linking a missing component does not fail where you expect. libame_2d.a
+    has never been asked for audio symbols, so a game linking ONLY audio
+    must name it - which is exactly the point of the split, and why the
+    umbrella cannot stay the thing that silently supplies everything.
+
+NEXT SLICES (in dependency order, each one a separate change):
+  geometry (needs nothing; 966 lines; 6997 checks already prove its
+  contract) -> text (+ ame_font) -> render (the big one, 3338 lines, and
+  the only real consumer of camera) -> input/events/particles/tilemap/mesh.
