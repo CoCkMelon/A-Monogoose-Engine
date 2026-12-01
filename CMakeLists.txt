@@ -126,8 +126,119 @@ ame_require_dep("${FYAML_FOUND}" "libfyaml"
     "apt install libfyaml-dev: enables the dialogue module (dialogue.c is "
     "filtered OUT of the engine sources without it) and test_dialogue")
 
+# ---------------------------------------------------------------------------
+# COMPONENTS (Allegro model): a game links only what it uses.
+#
+# The engine used to be ONE archive per dimension built from a glob of every
+# src/*.c, which makes every subsystem non-optional: a tool that wants geometry
+# and nothing else still drags in the renderer, SDL's audio device path and the
+# text atlas. Optionality here is a LINK property, not a compile switch -
+# #ifdef soup in every caller is what principles.txt rules out - so each
+# subsystem becomes its own archive and ame_2d/ame_3d remain the umbrella that
+# links all of them.
+#
+# PER DIMENSION, even for the dimension-agnostic modules (audio, events, text):
+# ame.h REQUIRES exactly one of AME_2D/AME_3D in every translation unit, so a
+# component must be compiled inside a dimension like everything else. This costs
+# nothing - the engine already compiles each source once per dimension - and it
+# means a component that later grows dim-dependent code keeps working.
+#
+# A component is created only when its source is in AME_ENGINE_SRC, so the
+# libfyaml-absent case (dialogue.c filtered out) keeps working: no source, no
+# target, and asking for a missing one fails loudly instead of linking an empty
+# archive.
+#
+# components.txt records the dependency rules; a component declares its own
+# links below rather than inheriting the umbrella's.
+# ---------------------------------------------------------------------------
+# AME_CORE_SRC: the substrate every component sits on - the diagnostic slot and
+# the file reader. Not a "feature" a game opts into, so it is always built and
+# every component links it. Carved out FIRST because the audio slice proved
+# both are needed the moment audio leaves the umbrella (undefined ame_set_errorf
+# / ame_fs_fopen in a game that linked audio alone).
+set(AME_CORE_SRC error fs)
+set(AME_COMPONENT_SRC audio audio_ray)
+
+function(ame_component name dim)
+    set(src "${CMAKE_CURRENT_SOURCE_DIR}/src/${name}.c")
+    list(FIND AME_ENGINE_SRC "${src}" idx)
+    if(idx LESS 0)
+        return()  # not in this build (optional dep missing, or filtered)
+    endif()
+    set(tgt ame_comp_${name}_${dim}d)
+    add_library(${tgt} STATIC ${src})
+    target_include_directories(${tgt} PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>)
+    target_compile_options(${tgt} PRIVATE ${AME_WARN_FLAGS} ${AME_FP_FLAGS})
+    target_compile_definitions(${tgt} PUBLIC AME_${dim}D=1)
+    target_link_libraries(${tgt} PUBLIC ${AME_SDL3_LINK})
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(${tgt} PUBLIC m)
+    endif()
+    add_library(ame::${name}_${dim}d ALIAS ${tgt})
+    set_target_properties(${tgt} PROPERTIES EXPORT_NAME ${name}_${dim}d)
+endfunction()
+
+function(ame_core_lib dim)
+    set(srcs "")
+    foreach(c ${AME_CORE_SRC})
+        set(f "${CMAKE_CURRENT_SOURCE_DIR}/src/${c}.c")
+        list(FIND AME_ENGINE_SRC "${f}" idx)
+        if(idx GREATER -1)
+            list(APPEND srcs "${f}")
+        endif()
+    endforeach()
+    if(NOT srcs)
+        return()
+    endif()
+    set(tgt ame_core_${dim}d)
+    add_library(${tgt} STATIC ${srcs})
+    target_include_directories(${tgt} PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>)
+    target_compile_options(${tgt} PRIVATE ${AME_WARN_FLAGS} ${AME_FP_FLAGS})
+    target_compile_definitions(${tgt} PUBLIC AME_${dim}D=1)
+    target_link_libraries(${tgt} PUBLIC ${AME_SDL3_LINK})
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(${tgt} PUBLIC m)
+    endif()
+    add_library(ame::core_${dim}d ALIAS ${tgt})
+    set_target_properties(${tgt} PROPERTIES EXPORT_NAME core_${dim}d)
+endfunction()
+
+function(ame_components_for dim)
+    # audio: the device + command ring + decode. Self-contained except fs.
+    ame_component(audio ${dim})
+    if(TARGET ame_comp_audio_${dim}d)
+        target_link_libraries(ame_comp_audio_${dim}d PUBLIC ame_core_${dim}d)
+    endif()
+    if(TARGET ame_comp_audio_${dim}d AND OPUSFILE_FOUND)
+        target_compile_definitions(ame_comp_audio_${dim}d PRIVATE AME_HAVE_OPUSFILE=1)
+        target_include_directories(ame_comp_audio_${dim}d PRIVATE ${OPUSFILE_INCLUDE_DIRS})
+        target_link_libraries(ame_comp_audio_${dim}d PRIVATE ${OPUSFILE_LIBRARIES})
+    endif()
+    # audio_ray: occlusion. Needs geometry's broadphase, which is still part of
+    # the umbrella, so it links the umbrella back until geometry is carved out
+    # too. Stated here so the cycle is visible rather than implied.
+    ame_component(audio_ray ${dim})
+    if(TARGET ame_comp_audio_ray_${dim}d)
+        target_link_libraries(ame_comp_audio_ray_${dim}d
+                              PUBLIC ame_core_${dim}d ame_${dim}d)
+    endif()
+endfunction()
+
 function(ame_dim_lib dim)
-    add_library(ame_${dim}d STATIC ${AME_ENGINE_SRC})
+    # The umbrella no longer carries the component sources: they are compiled
+    # once, in their own archives, and linked here. Same total work, but now a
+    # game can take one component instead of the lot.
+    set(AME_UMBRELLA_SRC ${AME_ENGINE_SRC})
+    foreach(c ${AME_COMPONENT_SRC} ${AME_CORE_SRC})
+        list(REMOVE_ITEM AME_UMBRELLA_SRC
+             "${CMAKE_CURRENT_SOURCE_DIR}/src/${c}.c")
+    endforeach()
+
+    add_library(ame_${dim}d STATIC ${AME_UMBRELLA_SRC})
     target_include_directories(ame_${dim}d PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>)
@@ -212,6 +323,23 @@ ame_dim_lib(2)
 ame_dim_lib(3)
 add_library(ame ALIAS ame_${AME_DIM}d)
 
+# Components are created AFTER the umbrella targets exist (audio_ray links the
+# umbrella until geometry is carved out), then linked back INTO it, so ame::2d /
+# ame::3d keep meaning "everything" for existing games.
+foreach(dim 2 3)
+    ame_core_lib(${dim})
+    if(TARGET ame_core_${dim}d)
+        target_link_libraries(ame_${dim}d PUBLIC ame_core_${dim}d)
+    endif()
+    ame_components_for(${dim})
+    if(TARGET ame_comp_audio_${dim}d)
+        target_link_libraries(ame_${dim}d PUBLIC ame_comp_audio_${dim}d)
+    endif()
+    if(TARGET ame_comp_audio_ray_${dim}d)
+        target_link_libraries(ame_${dim}d PUBLIC ame_comp_audio_ray_${dim}d)
+    endif()
+endforeach()
+
 # Optional compiled desktop bootstrap for installed/out-of-tree games.  The
 # in-tree examples still compile the thin source directly so their existing
 # build shape remains unchanged.
@@ -235,11 +363,8 @@ ame_bootstrap_lib(3)
 # requires it. When present, audio.c gains audio_load_opus[_mem].
 if(OPUSFILE_FOUND)
     message(STATUS "ame: opusfile ${OPUSFILE_VERSION} - opus decode enabled")
-    foreach(dim 2 3)
-        target_compile_definitions(ame_${dim}d PRIVATE AME_HAVE_OPUSFILE=1)
-        target_include_directories(ame_${dim}d PRIVATE ${OPUSFILE_INCLUDE_DIRS})
-        target_link_libraries(ame_${dim}d PRIVATE ${OPUSFILE_LIBRARIES})
-    endforeach()
+    # the definition/include/lib are applied to ame_comp_audio_<dim>d in
+    # ame_components_for(); audio.c no longer lives in the umbrella
 else()
     message(STATUS "ame: opusfile not found - opus decode stubbed (apt libopusfile-dev)")
 endif()
@@ -325,8 +450,23 @@ endif()
 # ---------------------------------------------------------------------------
 set(AME_CMAKE_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/ame")
 
+# Components install into the SAME export set: ame_2d/ame_3d link them PUBLICly,
+# so an installed game cannot consume the umbrella without them.
+set(AME_COMPONENT_TARGETS "")
+foreach(dim 2 3)
+    foreach(c ${AME_COMPONENT_SRC})
+        if(TARGET ame_comp_${c}_${dim}d)
+            list(APPEND AME_COMPONENT_TARGETS ame_comp_${c}_${dim}d)
+        endif()
+    endforeach()
+    if(TARGET ame_core_${dim}d)
+        list(APPEND AME_COMPONENT_TARGETS ame_core_${dim}d)
+    endif()
+endforeach()
+
 install(TARGETS ame_2d ame_3d ame_font
         ame_bootstrap_sdl_2d ame_bootstrap_sdl_3d
+        ${AME_COMPONENT_TARGETS}
     EXPORT ameTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"

@@ -10,7 +10,7 @@ ame_add_app(memory_game
     mem_config.c
     mem_app.c
     ${AME_BOOTSTRAP_SRC})
-target_link_libraries(memory_game PRIVATE ame::3d ame_font)
+target_link_libraries(memory_game PRIVATE ame::3d ame_comp_audio_3d ame_font)
 target_compile_definitions(memory_game PRIVATE AME_INPUT_SDL=1)
 target_include_directories(memory_game PRIVATE ${CMAKE_SOURCE_DIR}/external/stb)
 target_compile_options(memory_game PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
