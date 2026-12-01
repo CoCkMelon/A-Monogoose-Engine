@@ -903,7 +903,7 @@ int app_render(void) {
         phase_txt = s->winner == 0 ? "P1 WINS!" : "P2 WINS!";
     snprintf(line, sizeof line, "%s %d   %s   %s %d", left, s->score[0],
              phase_txt, right, s->score[1]);
-    ame_text_layout l;
+    ame_text_layout l = { 0 };
     text_layout(line, 0, AME_TEXT_ALIGN_C, 0.9f, AME_FONT_PIXEL , &l);
     float pose[16];
     billboard_pose(pose, 0, 0.55f, -td * 0.5f - 0.6f, 0.011f);
@@ -914,7 +914,7 @@ int app_render(void) {
     });
 
     if (s->winner != -2) {
-        ame_text_layout l2;
+        ame_text_layout l2 = { 0 };
         text_layout(s->online ? "click for rematch" : "click to play again",
                     0, AME_TEXT_ALIGN_C, 0.6f, AME_FONT_PIXEL , &l2);
         float pose2[16];

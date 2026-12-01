@@ -12,7 +12,7 @@ int main(void) {
     printf("=== test_text ===\n");
 
     UT_CASE("plain layout + measure");
-    ame_text_layout l;
+    ame_text_layout l = { 0 };
     int n = text_layout("Hello", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &l);
     UT_ASSERT(n == 5);
     UT_ASSERT(l.count == 5);
@@ -51,7 +51,7 @@ int main(void) {
     UT_ASSERT(w1 < w0 + 1e-3f);          /* each line narrower than the whole */
 
     UT_CASE("center align shifts right of left align");
-    ame_text_layout ll, lc;
+    ame_text_layout ll = { 0 }, lc = { 0 };
     text_layout("xy", 200, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &ll);
     text_layout("xy", 200, AME_TEXT_ALIGN_C, 1.0f, AME_FONT_PIXEL, &lc);
     UT_ASSERT(lc.el[0].x > ll.el[0].x + 40.0f);
@@ -63,7 +63,7 @@ int main(void) {
        consumer laying out line-by-line MUST terminate each line, or the
        element at its EOL column is the NEXT sub-line's first glyph at
        x~0 (the "caret too left" bug). */
-    ame_text_layout ml;
+    ame_text_layout ml = { 0 };
     n = text_layout("hi\nyo", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &ml);
     UT_ASSERT(n == 4); /* no element emitted for '\n' */
     UT_ASSERT(ml.el[2].y == text_line_h(AME_FONT_PIXEL)); /* sub-line 2 on its own row */
@@ -99,7 +99,7 @@ int main(void) {
             big[n++] = '\n';
         }
         big[n] = 0;
-        ame_text_layout many;
+        ame_text_layout many = { 0 };
         int cnt = text_layout(big, 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &many);
         UT_ASSERT(cnt == 200);
         UT_ASSERT(many.truncated & 2); /* line bookkeeping capped */
@@ -110,7 +110,7 @@ int main(void) {
 
     UT_CASE("audit P1: {/c} close tag restores the default colour");
     {
-        ame_text_layout lt;
+        ame_text_layout lt = { 0 };
         int cnt = text_layout("{c=FFD700}gold{/c} x", 0, AME_TEXT_ALIGN_L,
                               1.0f, AME_FONT_PIXEL, &lt);
         UT_ASSERT(cnt == 6); /* g o l d ' ' x - BOTH tags consumed */
@@ -123,7 +123,7 @@ int main(void) {
         static char m600[601];
         memset(m600, 'm', 600);
         m600[600] = 0;
-        ame_text_layout l600, l512;
+        ame_text_layout l600 = { 0 }, l512 = { 0 };
         text_layout(m600, 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &l600);
         text_layout(m600 + 88, 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &l512);
         UT_ASSERT(l600.count == AME_TXT_MAX_GLYPHS);
@@ -136,7 +136,7 @@ int main(void) {
 
     UT_CASE("audit P2: indentation after an explicit newline is content");
     {
-        ame_text_layout li;
+        ame_text_layout li = { 0 };
         int cnt = text_layout("a\n bc", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &li);
         UT_ASSERT(cnt == 4); /* a ' ' b c - the indent space SURVIVES */
         UT_ASSERT(li.el[1].glyph >= 0); /* the space is a real glyph */
@@ -155,7 +155,7 @@ int main(void) {
         /* ...a WRAP is only ever triggered by a non-space, which then
          * occupies pen 0 - so a wrap can never drop a leading space;
          * the offending space stays TRAILING on the previous line */
-        ame_text_layout lw;
+        ame_text_layout lw = { 0 };
         float adv_b2 = 0;
         for (int i = 0; i < ame_font_glyph_count; i++)
             if (ame_font_glyphs[i].cp == 'b')
@@ -169,7 +169,7 @@ int main(void) {
 
     UT_CASE("audit P2: TAB is modelled - invisible element, 4-space advance");
     {
-        ame_text_layout lt;
+        ame_text_layout lt = { 0 };
         int cnt = text_layout_plain("a\tb", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &lt);
         UT_ASSERT(cnt == 3);
         UT_ASSERT(lt.el[1].glyph == AME_TXT_TAB);
@@ -183,7 +183,7 @@ int main(void) {
                    "'b' pen %.1f != 4-space tab stop %.1f",
                    (double)lt.el[2].x, want);
         /* CR is consumed silently: CRLF paste == LF paste */
-        ame_text_layout lcrlf, llf;
+        ame_text_layout lcrlf = { 0 }, llf = { 0 };
         text_layout_plain("a\r\nb", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &lcrlf);
         text_layout_plain("a\nb", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &llf);
         UT_ASSERT(lcrlf.count == llf.count);
@@ -200,7 +200,7 @@ int main(void) {
         static char ms[513];
         memset(ms, 'm', 512);
         ms[512] = 0;
-        ame_text_layout lm;
+        ame_text_layout lm = { 0 };
         text_layout(ms, 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &lm);
         int flips = 0;
         for (int k = 0; k < lm.count; k++) {
@@ -214,7 +214,7 @@ int main(void) {
 
     UT_CASE("audit P1: src_byte anchors bridge bytes<->elements exactly");
     {
-        ame_text_layout la;
+        ame_text_layout la = { 0 };
         int cnt = text_layout("{c=FF0000}ab", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &la);
         UT_ASSERT(cnt == 2); /* tag consumed */
         UT_ASSERT(la.el[0].src_byte == 10); /* 'a' starts after the tag */
@@ -223,7 +223,7 @@ int main(void) {
             UT_ASSERTF(la.el[i].src_byte > la.el[i - 1].src_byte,
                        "anchors must be strictly increasing");
         /* plain entry: braces are LITERAL - 1:1 bytes<->elements */
-        ame_text_layout lp;
+        ame_text_layout lp = { 0 };
         int cp_ = text_layout_plain("{c=FF0000}ab", 0, AME_TEXT_ALIGN_L,
                                     1.0f, AME_FONT_PIXEL, &lp);
         UT_ASSERT(cp_ == 12);
@@ -269,7 +269,7 @@ int main(void) {
 
     UT_CASE("smooth face: resolved per call, grid contract still holds");
     {
-        ame_text_layout ls;
+        ame_text_layout ls = { 0 };
         /* no GL/hires atlas yet: the request RESOLVES to PIXEL. Not a
          * sticky no-op - a pure function of what is registered. */
         UT_ASSERT(text_face_resolve(AME_FONT_SMOOTH) == AME_FONT_PIXEL);
@@ -299,7 +299,7 @@ int main(void) {
 
     UT_CASE("dsdf face: resolved per call, grid contract still holds");
     {
-        ame_text_layout ld;
+        ame_text_layout ld = { 0 };
         UT_ASSERT(text_face_resolve(AME_FONT_DSDF) == AME_FONT_PIXEL);
         extern int text_test_force_dsdf(void);
         text_test_force_dsdf();
@@ -327,7 +327,7 @@ int main(void) {
          * one's face - the same class of bug as the render stamps. */
         extern int text_test_force_hires(void);
         text_test_force_hires();
-        ame_text_layout a, b, c;
+        ame_text_layout a = { 0 }, b = { 0 }, c = { 0 };
         text_layout("hello typed text", 0, AME_TEXT_ALIGN_L, 1.0f,
                     AME_FONT_SMOOTH, &a);
         text_layout("hello typed text", 0, AME_TEXT_ALIGN_L, 1.0f,
@@ -347,7 +347,7 @@ int main(void) {
     UT_CASE("grid contract: center/right alignment keeps the grid");
     float wl, wc, wr;
     text_measure("centered", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &wl, 0);
-    ame_text_layout lca, lra;
+    ame_text_layout lca = { 0 }, lra = { 0 };
     text_layout("centered", 0, AME_TEXT_ALIGN_C, 1.0f, AME_FONT_PIXEL, &lca);
     text_layout("centered", 0, AME_TEXT_ALIGN_R, 1.0f, AME_FONT_PIXEL, &lra);
     for (int i = 0; i < lca.count; i++) {
@@ -359,7 +359,7 @@ int main(void) {
     (void)wl; (void)wc; (void)wr;
 
     UT_CASE("grid contract: non-integer scale still lands on the grid");
-    ame_text_layout lsca;
+    ame_text_layout lsca = { 0 };
     n = text_layout("scale 1.15 text", 0, AME_TEXT_ALIGN_L, 1.15f, AME_FONT_PIXEL, &lsca);
     for (int i = 0; i < n; i++)
         UT_ASSERTF(lsca.el[i].x == floorf(lsca.el[i].x),
@@ -367,7 +367,7 @@ int main(void) {
 
     UT_CASE("ink box: tight glyph bounds, scale-aware");
     {
-        ame_text_layout li, l1, le;
+        ame_text_layout li = { 0 }, l1 = { 0 }, le = { 0 };
         text_layout("8", 0, AME_TEXT_ALIGN_L, 2.0f, AME_FONT_PIXEL, &li);
         UT_ASSERT(li.count == 1);
         float ih = li.ink_y1 - li.ink_y0;
@@ -476,7 +476,7 @@ int main(void) {
             big[i] = (char)('a' + (i % 26));
         big[n] = 0;
 
-        ame_text_layout l;
+        ame_text_layout l = { 0 };
         memset(&l, 0, sizeof l);
         /* without reserve: 512 stored, truncated */
         int r0 = text_layout(big, 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &l);
@@ -556,7 +556,7 @@ int main(void) {
          * and a refused allocation must zero the outputs rather than leave
          * the caller's values untouched. */
         const char *str = "measure me";
-        ame_text_layout *l = malloc(sizeof *l);
+        ame_text_layout *l = calloc(1, sizeof *l);
         UT_ASSERT(l != NULL);
         text_layout(str, 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, l);
         float w = -1, h = -1;
