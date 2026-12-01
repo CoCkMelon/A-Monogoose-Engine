@@ -116,6 +116,50 @@ int main(void) {
     utest_devices_tail();
 
     UT_OK();
+    UT_CASE("binding refusals are diagnosable (proven, not assumed)");
+    {
+        /* AME_ACTION_MAX / AME_BIND_PER_ACTION were believed honest by
+         * reading the source. This pins it: every refusal returns false AND
+         * names what was wrong, so a caller knows whether to change the
+         * action id or stop adding keys. */
+        in_reset();
+
+        ame_clear_error();
+        UT_ASSERT(!in_bind_key(AME_ACTION_MAX, 4)); /* one past the last */
+        UT_ASSERTF(strstr(ame_last_error_detail(), "out of range") != NULL,
+                   "an out-of-range action must say so: '%s'",
+                   ame_last_error_detail());
+
+        ame_clear_error();
+        UT_ASSERT(!in_bind_key(-1, 4));
+        UT_ASSERTF(ame_last_error_detail()[0] != '\0',
+                   "a negative action must say so");
+
+        ame_clear_error();
+        UT_ASSERT(!in_bind_key(AME_ACT_JUMP, AME_KEYS_MAX)); /* bad key id */
+        UT_ASSERTF(strstr(ame_last_error_detail(), "key id") != NULL,
+                   "a bad key id must say so: '%s'",
+                   ame_last_error_detail());
+
+        /* fill one action's slots, then one more must be refused AND named */
+        int n = 0;
+        for (int k = 0; k < AME_BIND_PER_ACTION; k++)
+            if (in_bind_key(AME_ACT_JUMP, 4 + k))
+                n++;
+        UT_ASSERT(n == AME_BIND_PER_ACTION);
+        ame_clear_error();
+        UT_ASSERT(!in_bind_key(AME_ACT_JUMP, 4 + AME_BIND_PER_ACTION));
+        UT_ASSERTF(strstr(ame_last_error_detail(), "binding slots") != NULL,
+                   "a full action must name the limit: '%s'",
+                   ame_last_error_detail());
+
+        /* a SUCCESSFUL bind leaves no stale diagnostic */
+        ame_clear_error();
+        UT_ASSERT(in_bind_key(AME_ACT_LEFT, 4));
+        UT_ASSERT(ame_last_error_detail()[0] == '\0');
+        UT_OK();
+    }
+
     return ut_done("test_input");
 }
 
