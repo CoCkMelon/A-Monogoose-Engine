@@ -19,8 +19,12 @@
 # is the same condition the job's own SDL3/khronos branches use. MinGW is
 # excluded because its gcc drivers do not take a /STACK the same way and the
 # cross job does not run tests.
+# -Xlinker, not the bare flag: clang.exe consumes /STACK:8388608 as an INPUT
+# FILE and fails with "no such file or directory: '/STACK:8388608'" (observed
+# on the runner). The rest of this job's link line already spells linker
+# options that way (/MANIFEST:EMBED, /subsystem:console are all -Xlinker).
 if(WIN32 AND NOT MINGW)
-    add_link_options(/STACK:8388608)
+    add_link_options(-Xlinker /STACK:8388608)
 endif()
 
 function(ame_test_needs out)
