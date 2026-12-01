@@ -238,6 +238,17 @@ function(ame_components_for dim)
         # render DOES call camera (camera_world_top_left_y_up, for the
         # y-up/y-down screen-origin path). A grep for "camera_" in render.c
         # missed it; the LINK found it. Recorded so the edge is visible.
+        #
+        # D12 LIVES HERE NOW, not only on the umbrella: native Windows with
+        # LLVM/MSVC ships no Khronos GL headers, so render.c includes the
+        # vendored ones, whose "KHR/khrplatform.h" is an ANGLE-bracket include
+        # resolved only from -I paths. Leaving this on ame_${dim}d made the
+        # windows clang job fail with 'KHR/khrplatform.h' file not found: the
+        # carve moved the source out from under the include path that worked.
+        if(WIN32 AND NOT MINGW)
+            target_include_directories(ame_comp_render_${dim}d PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/external/khronos)
+        endif()
         target_link_libraries(ame_comp_render_${dim}d
                               PUBLIC ame_core_${dim}d ame_comp_camera_${dim}d)
         target_link_libraries(ame_comp_render_${dim}d PRIVATE ame_font)
