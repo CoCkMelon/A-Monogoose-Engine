@@ -106,6 +106,19 @@ target_compile_options(test_mem_net PRIVATE -Wall -Wextra -Werror -ffp-contract=
 if("render" IN_LIST AME_ABSENT_COMPONENTS AND NOT AME_MEM_SERVER_INTERNAL)
     message(STATUS "tests: skipping 'mem_net' - it plays the memory_game "
                    "server, which is absent because render is OFF")
+elseif(AME_MEM_SERVER_UNAVAILABLE)
+    # Windows (native). mem_server is a POSIX daemon; a windows server is
+    # later work, so there is nothing to play. Registering the test against a
+    # target that does not exist fails at GENERATE time with "No target
+    # mem_server" - a message that names neither the reason nor the platform.
+    # Registered as a skip, WITH a reason: an absent test must say why it is
+    # absent, or the suite count silently shrinks and nobody notices that
+    # netcode has no coverage on this platform.
+    message(STATUS "tests: 'mem_net' SKIPPED on Windows - mem_server is a "
+                   "POSIX daemon (see the AME_MEM_SERVER_UNAVAILABLE comment)")
+    add_test(NAME mem_net COMMAND ${CMAKE_COMMAND} -E echo
+        "mem_net skipped: mem_server is POSIX-only; no windows server yet")
+    set_tests_properties(mem_net PROPERTIES SKIP_RETURN_CODE 0 DISABLED TRUE)
 else()
     add_test(NAME mem_net COMMAND test_mem_net $<TARGET_FILE:mem_server>)
     set_tests_properties(mem_net PROPERTIES TIMEOUT 180)

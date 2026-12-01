@@ -758,7 +758,15 @@ endfunction()
 # (AME_BUILD_EXAMPLES=OFF) the tiny pure-POSIX server is built here so
 # the test suite never depends on the examples toggle (external review
 # finding: tests-enabled + examples-disabled used to fail at configure).
-if(AME_BUILD_TESTS AND NOT AME_BUILD_EXAMPLES)
+# NOT WIN32: mem_server is a host-side POSIX daemon (poll/getsockopt socklen_t
+# idiom throughout), and the examples/ CMakeLists already keeps it out of
+# Windows builds. Building it here regardless broke the native Windows job the
+# moment tests were switched on there - mem_net.c is portable enough to LINK on
+# Windows, but a windows server is explicitly later work, so the right answer is
+# to not build one rather than to make this daemon pretend to be portable.
+# tests/CMakeLists.txt turns this absence into a registered skip.
+set(AME_MEM_SERVER_UNAVAILABLE OFF)
+if(AME_BUILD_TESTS AND NOT AME_BUILD_EXAMPLES AND NOT WIN32)
     add_executable(mem_server
         examples/memory_game/mem_server.c
         examples/memory_game/mem_sim.c
@@ -769,6 +777,8 @@ if(AME_BUILD_TESTS AND NOT AME_BUILD_EXAMPLES)
     target_compile_definitions(mem_server PRIVATE AME_3D=1)
     target_compile_options(mem_server PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
     set(AME_MEM_SERVER_INTERNAL ON CACHE INTERNAL "mem_server built here")
+elseif(AME_BUILD_TESTS AND NOT AME_BUILD_EXAMPLES AND WIN32)
+    set(AME_MEM_SERVER_UNAVAILABLE ON)
 endif()
 
 if(AME_BUILD_TESTS)
