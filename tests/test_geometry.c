@@ -766,6 +766,30 @@ static int t_mesh_proxy_refusal(void) {
                                            SIDE) == 0);
         ame_geo_shutdown();
     }
+#if AME_DIM == 2
+    UT_CASE("mesh proxies (2D): grid splits Y as well as X (issue #76)");
+    {
+        /* 4 corners of a 10x10 square with cells_per_axis = 4 must produce 4
+         * distinct cell proxies (not 2 vertical strips spanning y=[0,10]), and
+         * the empty center at (5,5) must NOT overlap any proxy. */
+        const float corners[4][2] = {
+            { 0.0f, 0.0f },
+            { 10.0f, 0.0f },
+            { 0.0f, 10.0f },
+            { 10.0f, 10.0f },
+        };
+        UT_ASSERT(ame_geo_init(64));
+        int added = ame_geo_add_mesh_proxies(&corners[0][0], 4, sizeof corners[0], 4);
+        UT_ASSERTF(added == 4, "expected 4 corner proxies, got %d", added);
+        ame_geo_rebuild_broadphase();
+
+        int hits[8];
+        ame_aabb center = { .c = { 5.0f, 5.0f }, .h = { 1.0f, 1.0f } };
+        int n = ame_geo_overlap_world(center, hits, 8);
+        UT_ASSERTF(n == 0, "empty center overlapped %d proxy(ies)", n);
+        ame_geo_shutdown();
+    }
+#endif
     return 0;
 }
 
