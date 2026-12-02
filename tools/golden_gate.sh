@@ -35,11 +35,18 @@
 # byte-for-byte in a clean local build using the same pinned recipe, and that
 # build agreed with all eight runner captures.
 #
-# WHAT THIS GATE DOES NOT COVER, stated so it cannot be mistaken for coverage:
-# game_shot.png and render_golden.png are NOT gated here. CI never printed a
-# hash for either, so there is no multi-run evidence for them, and pinning a
-# single observation is exactly the mistake this comment warns about. Run this
-# script locally with GOLDEN_RECORD=1 to start collecting that evidence.
+# THE OTHER TWO CAPTURES (game_shot.png, render_golden.png). These were left
+# unpinned by the first version of this gate, because CI never printed a hash
+# for either and there was therefore no evidence to pin. ci.yml now prints both
+# on every linux run, and the evidence is in:
+#
+#     run 46866052563 attempt 1 (41423b8e)  ee291510... / 3b3a6c3c...
+#     run 46866052563 attempt 2 (41423b8e)  ee291510... / 3b3a6c3c...
+#     run 46895522692         (8ab9e29a)    ee291510... / 3b3a6c3c...
+#
+# Three independent invocations, two commits, identical to the byte - and both
+# reproduce in a clean local build. That is the same bar biscuit_shot cleared.
+# They are pinned below.
 #
 # USAGE
 #   tools/golden_gate.sh <build-dir>          compare
@@ -51,6 +58,9 @@ set -u
 BUILD=${1:-build}
 REF_BISCUIT=9e27c0f1bc0bb79f679adefec10efb16
 REF_BISCUIT_SIZE=1555215
+REF_GAME=ee291510d3294bccd2f426233cf2a58d
+REF_GAME_SIZE=158842
+REF_RENDER=3b3a6c3c2981b22f8b3fedb6f517067b
 
 fails=0
 
@@ -94,20 +104,52 @@ else
     fi
 fi
 
-# --- unpinned captures: reported, never judged ------------------------------
-for pair in "game_shot.png:AME_SCREENSHOT" "render_golden.png:ctest render"; do
-    f=${pair%%:*}
-    how=${pair#*:}
-    if have "$BUILD/$f"; then
-        if [ "${GOLDEN_RECORD:-0}" = "1" ]; then
-            say "  record $f  size=$(wc -c < "$BUILD/$f" | tr -d ' ')  md5=$(md5_of "$BUILD/$f")"
-        else
-            say "  --   $f  md5=$(md5_of "$BUILD/$f")  (UNPINNED: no reference, see header)"
-        fi
+# --- game_shot.png: pinned, 3 runs -----------------------------------------
+G="$BUILD/game_shot.png"
+if ! have "$G"; then
+    say "  FAIL game_shot.png is MISSING from $BUILD"
+    say "       The smoke step runs the game headlessly and writes this; if no"
+    say "       file is here the game did not reach its screenshot frame."
+    fails=$((fails + 1))
+else
+    size=$(wc -c < "$G" | tr -d ' ')
+    sum=$(md5_of "$G")
+    if [ "${GOLDEN_RECORD:-0}" = "1" ]; then
+        say "  record game_shot.png  size=$size  md5=$sum"
+    elif [ "$size" != "$REF_GAME_SIZE" ]; then
+        say "  FAIL game_shot.png size is $size, reference is $REF_GAME_SIZE"
+        fails=$((fails + 1))
+    elif [ "$sum" != "$REF_GAME" ]; then
+        say "  FAIL game_shot.png md5 is $sum"
+        say "       reference            $REF_GAME"
+        say "       Three runner invocations and a clean local build agreed on"
+        say "       the reference (see header), so the PIXELS changed. Find the"
+        say "       change; do not re-record to make this pass."
+        fails=$((fails + 1))
     else
-        say "  --   $f  absent (not gated; produced by '$how')"
+        say "  ok   game_shot.png  $sum (size $size)"
     fi
-done
+fi
+
+# --- render_golden.png: pinned, 3 runs -------------------------------------
+R="$BUILD/render_golden.png"
+if ! have "$R"; then
+    say "  FAIL render_golden.png is MISSING from $BUILD"
+    say "       Written by 'ctest render' (WORKING_DIRECTORY is the build dir)."
+    fails=$((fails + 1))
+else
+    sum=$(md5_of "$R")
+    if [ "${GOLDEN_RECORD:-0}" = "1" ]; then
+        say "  record render_golden.png  size=$(wc -c < "$R" | tr -d ' ')  md5=$sum"
+    elif [ "$sum" != "$REF_RENDER" ]; then
+        say "  FAIL render_golden.png md5 is $sum"
+        say "       reference              $REF_RENDER"
+        say "       Same rule as above: the reference is measured, not assumed."
+        fails=$((fails + 1))
+    else
+        say "  ok   render_golden.png  $sum (size $(wc -c < "$R" | tr -d ' '))"
+    fi
+fi
 
 say ""
 if [ "$fails" -ne 0 ]; then

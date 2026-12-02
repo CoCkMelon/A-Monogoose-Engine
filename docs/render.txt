@@ -210,11 +210,13 @@ pinned recipe (AME_FIXED_FRAME_DT + AME_SEED + AME_SHOT_NOFLIP). Before
 that measurement, a red gate could not be told apart from mesa/llvmpipe
 noise, and a gate nobody can interpret gets re-run instead of read.
 
-game_shot.png and render_golden.png are still NOT gated: CI never
-printed a hash for either, so there is no multi-run evidence, and
-pinning a single observation is the mistake the old comment warned
-about. `GOLDEN_RECORD=1 tools/golden_gate.sh <build>` starts collecting
-it. Note also that the "committed reference set (9 x 1555215 B)" an
+game_shot.png and render_golden.png are gated too, on the same
+standard: CI now prints both hashes every run, and three independent
+invocations across two commits agreed byte-for-byte and reproduced in a
+clean local build before either reference was written down. All three
+captures were verified to FAIL on a one-bit pixel change - a gate is
+only worth having if it has been seen to catch the smallest regression
+it could ever face. Note also that the "committed reference set (9 x 1555215 B)" an
 earlier comment cited never existed in this repo - `git log --all --
 *.ppm` is empty - so the gate's reference lives in the script together
 with its evidence, not in an image nobody can trace.
