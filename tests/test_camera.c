@@ -607,5 +607,71 @@ int main(void) {
         UT_ASSERT(r[0] == 0 && r[1] == 0 && r[2] == 0);
     }
     UT_OK();
+    UT_CASE("ortho zoom must leave at least one world pixel in each dimension");
+    {
+        ame_cam_desc d = { .kind = AME_CAM_ORTHO2D,
+            .pos = {0,0,0}, .look = {0,0,0}, .up = {0,0,0},
+            .fov_deg = 0, .zn = -1, .zf = 1, .zoom = 1, .snap = 0,
+            .vw = 100, .vh = 50 };
+        /* Each dimension can independently become zero after integer division. */
+        const int sizes[3][3] = {{100,50,51}, {50,100,51}, {50,50,51}};
+        for (int i=0; i<3; i++) {
+            d.vw=sizes[i][0]; d.vh=sizes[i][1]; d.zoom=sizes[i][2];
+            ame_clear_error(); ame_camera bad = camera_make(&d);
+            UT_ASSERTF(bad.kind == AME_CAM_INVALID,
+                       "vw=%d vh=%d zoom=%d: zero world extent accepted",
+                       d.vw,d.vh,d.zoom);
+            UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+            for (int j=0; j<16; j++)
+                UT_ASSERT(bad.vp.m[j] == 0 && bad.vp_inv.m[j] == 0);
+        }
+        /* Equality with the smaller dimension is legal: quotient is one. */
+        d.vw=100; d.vh=50; d.zoom=50;
+        ame_clear_error(); ame_camera edge = camera_make(&d);
+        UT_ASSERT(edge.kind == AME_CAM_ORTHO2D);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_OK);
+        for (int j=0; j<16; j++)
+            UT_ASSERT(isfinite(edge.vp.m[j]) && isfinite(edge.vp_inv.m[j]));
+        UT_ASSERT(edge.vp.m[0] == 1.0f && edge.vp.m[5] == 2.0f);
+
+        /* Perspective does not build an ortho projection: retain its existing
+         * zoom behavior rather than imposing a new viewport-sized limit. */
+        d.kind=AME_CAM_PERSP3D; d.pos=ame_v3_(0,3,4); d.look=ame_v3_(0,0,0);
+        d.up=ame_v3_(0,1,0); d.fov_deg=50; d.zn=.1f; d.zf=100; d.zoom=101;
+        ame_clear_error(); ame_camera p = camera_make(&d);
+        UT_ASSERT(p.kind == AME_CAM_PERSP3D);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_OK);
+        for (int j=0; j<16; j++)
+            UT_ASSERT(isfinite(p.vp.m[j]) && isfinite(p.vp_inv.m[j]));
+    }
+    UT_OK();
+
+    UT_CASE("queries reject a malformed ortho camera with zero world extent");
+    {
+        ame_cam_desc d = { .kind=AME_CAM_ORTHO2D,
+            .pos={0,0,0}, .look={0,0,0}, .up={0,0,0}, .fov_deg=0,
+            .zn=-1, .zf=1, .zoom=1, .snap=0, .vw=100, .vh=50 };
+        ame_camera c = camera_make(&d);
+        c.zoom=51; /* value should be read-only; simulate a malformed camera */
+        float x=7, y=7, a[2]={7,7}, o[3]={7,7,7}, r[3]={7,7,7};
+        ame_clear_error(); camera_world_origin_y_up(&c,&x,&y);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        UT_ASSERT(x == 0 && y == 0);
+        x=7; y=7; ame_clear_error(); camera_world_top_left_y_up(&c,&x,&y);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        UT_ASSERT(x == 0 && y == 0);
+        ame_clear_error(); camera_screen_y_down_to_world_y_up(&c,10,20,a);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        UT_ASSERT(a[0] == 0 && a[1] == 0);
+        a[0]=7; a[1]=7; ame_clear_error();
+        camera_world_y_up_to_screen_y_down(&c,10,20,a);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        UT_ASSERT(a[0] == 0 && a[1] == 0);
+        ame_clear_error(); camera_screen_ray(&c,10,20,o,r);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        UT_ASSERT(o[0] == 0 && o[1] == 0 && o[2] == 0);
+        UT_ASSERT(r[0] == 0 && r[1] == 0 && r[2] == 0);
+    }
+    UT_OK();
     return ut_done("test_camera");
 }
