@@ -107,16 +107,20 @@ jobs:
           # Command substitution strips the trailing newline from BOTH sides
           # equally, so the comparison is exact without being brittle.
           test "$(head -c 15 biscuit_shot.ppm)" = "$(printf 'P6\n960 540\n255\n')"
-          # Print, do not yet compare. A committed reference set exists
-          # (9 x 1555215 B, set md5 0b8395f1dc5faaa941bdc8767013756d) but it was
-          # captured on a different machine than this runner, so its mesa/llvmpipe
-          # is not this one's. Comparing before knowing the runner is STABLE under
-          # the pinned recipe would turn an unmeasured environment difference into
-          # a red gate, and a red gate that cannot be told apart from a real
-          # regression gets re-run instead of read. Sequence: pin (this commit),
-          # then read the md5 this line prints across several runs, then commit a
-          # reference captured HERE if it is stable. See issue #6.
-          echo "biscuit_shot.ppm md5 $(md5sum < biscuit_shot.ppm)"
+          # COMPARE now, not just print. The sequence the old comment asked for
+          # is complete: the recipe is pinned (AME_FIXED_FRAME_DT, AME_SEED,
+          # AME_SHOT_NOFLIP), and the md5 was read across EIGHT independent linux
+          # runner invocations spanning 11 hours and two merged PRs - it was
+          # 9e27c0f1bc0bb79f679adefec10efb16 every single time. The runner is
+          # stable under this recipe, so a different hash is a code change and
+          # not an environment difference.
+          #
+          # The "committed reference set (9 x 1555215 B, set md5 0b8395f1...)"
+          # that this comment used to cite does not exist in this repo and never
+          # has: `git log --all -- *.ppm` is empty and no commit ever added one.
+          # The reference now lives in tools/golden_gate.sh WITH its evidence.
+          cd ..
+          sh tools/golden_gate.sh build
 
       - name: release build (warnings-as-errors, -O3, LTO)
         run: |
