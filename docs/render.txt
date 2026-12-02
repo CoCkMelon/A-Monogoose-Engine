@@ -198,11 +198,26 @@ inside the descriptor, which is why a mechanical migration that copied
 only the explicit overrides silently turned depth testing off AND
 cleared to transparent black instead of the dark blue-grey every
 example had shown until then. Neither CI nor review catches that
-class: ci.yml uploads build/render_golden.png, game_shot.png and
-biscuit_shot.ppm as ARTIFACTS and never compares them to a reference
-(no golden images are committed), and ctest has no pixel assertions.
-The only detector is re-capturing the 9 reference app screenshots
-headlessly and diffing them byte-for-byte against the previous tree.
+class cheaply: ci.yml uploads build/render_golden.png, game_shot.png and
+biscuit_shot.ppm as ARTIFACTS, and ctest has no pixel assertions.
+
+THAT GAP IS NOW CLOSED FOR ONE CAPTURE (tools/golden_gate.sh, issue
+#6). biscuit_shot.ppm is compared to a pinned md5 in CI and a mismatch
+fails the build. The gate was only possible because the runner was
+MEASURED stable first: the same md5 across eight independent linux
+runner invocations spanning 11 hours and two merged PRs, under the
+pinned recipe (AME_FIXED_FRAME_DT + AME_SEED + AME_SHOT_NOFLIP). Before
+that measurement, a red gate could not be told apart from mesa/llvmpipe
+noise, and a gate nobody can interpret gets re-run instead of read.
+
+game_shot.png and render_golden.png are still NOT gated: CI never
+printed a hash for either, so there is no multi-run evidence, and
+pinning a single observation is the mistake the old comment warned
+about. `GOLDEN_RECORD=1 tools/golden_gate.sh <build>` starts collecting
+it. Note also that the "committed reference set (9 x 1555215 B)" an
+earlier comment cited never existed in this repo - `git log --all --
+*.ppm` is empty - so the gate's reference lives in the script together
+with its evidence, not in an image nobody can trace.
 
 rp_init returns ame_error_code and validates the whole descriptor
 BEFORE load_gl() and before pass 0 is created, so a malformed
