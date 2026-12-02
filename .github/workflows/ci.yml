@@ -111,6 +111,14 @@ jobs:
               echo "app_$e.ppm NO BINARY at ./examples/$e/$e"
               continue
             fi
+            # SDL_VIDEODRIVER is repeated HERE and is not redundant: the line
+            # above sets it as a PREFIX on the memory_game invocation, which
+            # binds to that one command and does not survive into this loop.
+            # Without it these apps die with "SDL_Init failed: No available
+            # video device" on a headless runner - which is exactly what the
+            # first version of this loop did, and why it reported NO CAPTURE
+            # three times while the same binaries worked locally.
+            SDL_VIDEODRIVER=offscreen SDL_AUDIO_DRIVER=dummy \
             AME_WINDOW_W=320 AME_WINDOW_H=180 AME_SHOT_FRAMES=8 AME_SHOT_NOFLIP=1 \
             AME_SHOT_PPM="app_$e.ppm" \
               timeout -s KILL 60 "./examples/$e/$e" 2>&1 | tail -5 || true
