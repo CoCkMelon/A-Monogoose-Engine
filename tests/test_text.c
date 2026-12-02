@@ -577,6 +577,30 @@ int main(void) {
                    (double)wz, (double)hz);
     }
 
+    UT_CASE("truncated inline tags never read past NUL");
+    {
+        const char *cases[] = {
+            "{", "{/", "{/c", "{c", "{c=", "{c=a", "{c=12345", "{c=123456",
+            "{p", "{p=", "{p=0.5"
+        };
+        ame_text_layout *l = calloc(1, sizeof *l);
+        UT_ASSERT(l != NULL);
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            size_t len = strlen(cases[i]) + 1;
+            char *heap_s = malloc(len);
+            UT_ASSERT(heap_s != NULL);
+            if (heap_s) {
+                memcpy(heap_s, cases[i], len);
+                int cp_n = text_layout(heap_s, 0, AME_TEXT_ALIGN_L, 1.0f,
+                                       AME_FONT_PIXEL, l);
+                UT_ASSERT(cp_n == (int)(len - 1));
+                UT_ASSERT(l->count == cp_n);
+                free(heap_s);
+            }
+        }
+        free(l);
+    }
+
     UT_OK();
     return ut_done("test_text");
 }
