@@ -121,7 +121,13 @@ for r in runs:
 print(f"ci_watch: {sha[:8]}  ({len(runs)} checks)")
 for r in sorted(runs, key=lambda x: x["name"]):
     concl = r["conclusion"] if r["status"] == "completed" else r["status"]
-    mark = {"success": "ok  ", "skipped": "skip"}.get(concl, "BAD ")
+    # "pending" is its own state: printing BAD for a job that simply has not
+    # finished contradicts the summary line right below it, and a report that
+    # contradicts itself is one more thing to distrust.
+    if r["status"] != "completed":
+        mark = "wait"
+    else:
+        mark = {"success": "ok  ", "skipped": "skip"}.get(concl, "BAD ")
     line = f"  {mark} {r['name']}  [{concl}]"
     if concl == "cancelled":
         # Name the likely cause instead of leaving a bare word. A cancelled
