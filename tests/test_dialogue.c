@@ -87,7 +87,7 @@ int main(void) {
 
             UT_CASE("string parse matches file parse");
             {
-                static ame_dialogue_scene s2;
+                static ame_dialogue_scene s2, zeros;
                 char err2[128];
                 UT_ASSERT(ame_dlg_load_yaml_string(
                     "scene: x\nlines:\n  - \"one\"\n  - \"two\"\n", -1,
@@ -96,6 +96,30 @@ int main(void) {
                 UT_ASSERT(!strcmp(s2.line[1].text, "two"));
                 UT_ASSERT(!ame_dlg_load_yaml_string(
                     "scene: x\nlines: 5\n", -1, &s2, err2, sizeof err2));
+                UT_ASSERT(memcmp(&s2, &zeros, sizeof s2) == 0);
+                UT_ASSERT(err2[0] != '\0');
+
+                /* Mid-document failure (scene + speakers + 1 valid line + bad line) */
+                UT_ASSERT(!ame_dlg_load_yaml_string(
+                    "scene: bad\nspeakers:\n  G: Glitcher\nlines:\n"
+                    "  - G: \"ok\"\n  - [1, 2]\n", -1, &s2, err2, sizeof err2));
+                UT_ASSERT(memcmp(&s2, &zeros, sizeof s2) == 0);
+                UT_ASSERT(err2[0] != '\0');
+
+                /* Empty lines sequence */
+                UT_ASSERT(!ame_dlg_load_yaml_string(
+                    "scene: empty\nlines: []\n", -1, &s2, err2, sizeof err2));
+                UT_ASSERT(memcmp(&s2, &zeros, sizeof s2) == 0);
+                UT_ASSERT(err2[0] != '\0');
+
+                /* File open failure clears pre-populated scene */
+                UT_ASSERT(ame_dlg_load_yaml_string(
+                    "scene: x\nlines:\n  - \"one\"\n", -1,
+                    &s2, err2, sizeof err2));
+                UT_ASSERT(!ame_dlg_load_yaml(
+                    "/nonexistent_dlg_path.yaml", &s2, err2, sizeof err2));
+                UT_ASSERT(memcmp(&s2, &zeros, sizeof s2) == 0);
+                UT_ASSERT(err2[0] != '\0');
             }
 
             UT_CASE("ame_dlg_load_yaml resolves relative paths through ame_fs (issue #79)");
