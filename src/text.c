@@ -365,12 +365,17 @@ static int parse_tag(const char *s, uint32_t *out_color, float *out_sec,
         return 3; /* close tag: restore default colour */
     }
     if (s[1] == 'c' || s[1] == 'C') {
-        if (s[2] == '}' || s[2] == '}') { *out_len = 3; return 3; }
-        if ((s[2] == '=' || s[2] == '=') && s[3] != 0) {
+        if (s[2] == '}') { *out_len = 3; return 3; }
+        if (s[2] == '=' && s[3] != 0) {
             bool ok = true;
             uint32_t col = 0;
-            for (int i = 0; i < 6; i++)
+            for (int i = 0; i < 6; i++) {
+                if (s[3 + i] == '\0') {
+                    ok = false;
+                    break;
+                }
                 col = (col << 4) | (uint32_t)parse_hex_nibble(s[3 + i], &ok);
+            }
             if (ok && s[9] == '}') {
                 *out_color = col;
                 *out_len = 10;
