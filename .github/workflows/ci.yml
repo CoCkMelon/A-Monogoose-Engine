@@ -85,6 +85,15 @@ jobs:
           AME_SCREENSHOT=game_shot.png \
             timeout 60 ./examples/memory_game/memory_game
           test -s game_shot.png
+          # PRINT the two hashes the golden gate is still missing evidence for.
+          # game_shot.png and render_golden.png are not gated in
+          # tools/golden_gate.sh because no multi-run hash for either was ever
+          # recorded - and pinning a single observation is how the S3 regression
+          # went unnoticed for a whole stage. Reading these across several runs
+          # is the evidence needed to pin them; until then they stay ungated and
+          # this line is what makes collecting that evidence possible at all.
+          echo "game_shot.png $(md5sum < game_shot.png)"
+          [ -f render_golden.png ] && echo "render_golden.png $(md5sum < render_golden.png)"
 
       - name: headless biscuit shot (runtime OBJ level + rp_push_* + text)
         run: |
