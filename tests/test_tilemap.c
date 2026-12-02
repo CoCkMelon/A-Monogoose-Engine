@@ -187,5 +187,41 @@ int main(void) {
     UT_ASSERT(ame_tilemap_gid(&tm, 0, 0, 0) == -1);
     UT_OK();
 
+    UT_CASE("objectgroup before tilelayer does not duplicate layer (issue #78)");
+    UT_ASSERT(write_file("/tmp/ame_tm_objgrp.tmj",
+        "{\"height\":2,\"layers\":["
+        "{\"name\":\"objs\",\"type\":\"objectgroup\",\"width\":2,\"height\":2,"
+        "\"objects\":[{\"id\":1,\"name\":\"\\\"data\\\"\",\"width\":2,\"height\":2}]},"
+        "{\"name\":\"ground\",\"type\":\"tilelayer\",\"width\":2,\"height\":2,"
+        "\"data\":[7,8,9,10]}"
+        "],\"tileheight\":8,\"tilewidth\":8,\"width\":2}"));
+    UT_ASSERTF(ame_tilemap_load_tmj("/tmp/ame_tm_objgrp.tmj", &tm, err, sizeof err),
+               "load failed: %s", err);
+    UT_ASSERT(tm.layer_count == 1);
+    UT_ASSERT(ame_tilemap_gid(&tm, 0, 0, 0) == 7);
+    UT_ASSERT(ame_tilemap_gid(&tm, 0, 1, 1) == 10);
+    UT_OK();
+
+    UT_CASE("65536x65536 w*h int overflow rejected cleanly (issue #78)");
+    UT_ASSERT(write_file("/tmp/ame_tm_ovf.tmj",
+        "{\"width\":65536,\"height\":65536,\"tilewidth\":8,\"tileheight\":8,"
+        "\"layers\":[{\"width\":65536,\"height\":65536,\"data\":[1]}]}"));
+    UT_ASSERT(!ame_tilemap_load_tmj("/tmp/ame_tm_ovf.tmj", &tm, err, sizeof err));
+    UT_ASSERT(strstr(err, "header") != NULL);
+    UT_ASSERT(tm.width == 0 && tm.layer_count == 0);
+    UT_OK();
+
+    UT_CASE("layer 2 failure clears out->layer_count and out->width (issue #78)");
+    UT_ASSERT(write_file("/tmp/ame_tm_l2bad.tmj",
+        "{\"width\":2,\"height\":2,\"tilewidth\":8,\"tileheight\":8,"
+        "\"layers\":["
+        "{\"type\":\"tilelayer\",\"width\":2,\"height\":2,\"data\":[1,2,3,4]},"
+        "{\"type\":\"tilelayer\",\"width\":2,\"height\":2,\"data\":[5,6]}"
+        "]}"));
+    UT_ASSERT(!ame_tilemap_load_tmj("/tmp/ame_tm_l2bad.tmj", &tm, err, sizeof err));
+    UT_ASSERT(strstr(err, "layer 2") != NULL);
+    UT_ASSERT(tm.layer_count == 0 && tm.width == 0 && tm.height == 0);
+    UT_OK();
+
     return ut_done("tilemap");
 }

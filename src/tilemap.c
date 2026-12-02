@@ -9,15 +9,16 @@
 #include "ame/fs.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "ame/render.h"
 
-/* --- minimal JSON subset helpers (ints, int arrays, first match) ---------- */
+/* --- minimal JSON subset helpers (bounded objects, ints, int arrays) ----- */
 
-static char *read_file_all(const char *path) {
+static char *read_file_all(const char *path, size_t *len_out) {
     FILE *f = ame_fs_fopen(path, "rb");
     if (!f)
         return NULL;
@@ -43,76 +44,170 @@ static char *read_file_all(const char *path) {
         return NULL;
     }
     data[len] = '\0';
+    if (len_out)
+        *len_out = (size_t)len;
     return data;
 }
 
-static const char *json_find_key(const char *json, const char *key) {
-    char pat[128];
-    snprintf(pat, sizeof pat, "\"%s\"", key);
-    return strstr(json, pat);
+static const char *skip_ws(const char *p, const char *end) {
+    while (p < end && isspace((unsigned char)*p))
+        p++;
+    return p;
 }
 
-static bool json_int(const char *json, const char *key, int *out) {
-    const char *p = json_find_key(json, key);
-    if (!p)
-        return false;
-    p = strchr(p, ':');
-    if (!p)
-        return false;
+/* `p` points at the opening '"'. Returns pointer to the closing '"', or NULL. */
+static const char *skip_str(const char *p, const char *end) {
+    if (p >= end || *p != '"')
+        return NULL;
     p++;
-    while (*p && isspace((unsigned char)*p))
-        p++;
-    int sign = 1;
-    if (*p == '-') {
-        sign = -1;
+    while (p < end) {
+        if (*p == '\\') {
+            if (p + 1 >= end)
+                return NULL;
+            p += 2;
+            continue;
+        }
+        if (*p == '"')
+            return p;
         p++;
     }
-    long v = 0;
-    int any = 0;
-    while (*p && isdigit((unsigned char)*p)) {
-        v = v * 10 + (*p - '0');
-        p++;
-        any = 1;
+    return NULL;
+}
+
+/* `open` points at '{' or '['. Returns pointer to its matching '}' or ']'. */
+static const char *find_match(const char *open, const char *end) {
+    if (!open || open >= end)
+        return NULL;
+    char o = *open;
+    char c = (o == '{') ? '}' : (o == '[' ? ']' : '\0');
+    if (!c)
+        return NULL;
+    int depth = 0;
+    for (const char *p = open; p < end; p++) {
+        if (*p == '"') {
+            const char *s = skip_str(p, end);
+            if (!s)
+                return NULL;
+            p = s;
+        } else if (*p == o) {
+            depth++;
+        } else if (*p == c) {
+            depth--;
+            if (depth == 0)
+                return p;
+        }
     }
-    if (!any)
+    return NULL;
+}
+
+/* Find top-level `key` inside object `[obj, obj_end]`. Returns pointer right
+ * after ':' (start of value), or NULL. Never descends into nested objects or
+ * arrays, and skips string literals safely. */
+static const char *json_find_key_obj(const char *obj, const char *obj_end,
+                                     const char *key) {
+    if (!obj || !obj_end || obj >= obj_end || *obj != '{')
+        return NULL;
+    size_t klen = strlen(key);
+    int depth = 0;
+    const char *p = obj + 1;
+    while (p < obj_end) {
+        if (*p == '"') {
+            const char *s = skip_str(p, obj_end);
+            if (!s)
+                return NULL;
+            if (depth == 0 && (size_t)(s - (p + 1)) == klen
+                && memcmp(p + 1, key, klen) == 0) {
+                const char *q = skip_ws(s + 1, obj_end);
+                if (q < obj_end && *q == ':')
+                    return q + 1;
+            }
+            p = s + 1;
+        } else if (*p == '{' || *p == '[') {
+            depth++;
+            p++;
+        } else if (*p == '}' || *p == ']') {
+            if (depth == 0)
+                break;
+            depth--;
+            p++;
+        } else {
+            p++;
+        }
+    }
+    return NULL;
+}
+
+static bool parse_i64_token(const char *p, const char *end, const char **next,
+                            int64_t *out) {
+    p = skip_ws(p, end);
+    if (p >= end)
         return false;
-    *out = (int)(v * sign);
+    bool neg = false;
+    if (*p == '-') {
+        neg = true;
+        p++;
+    }
+    if (p >= end || !isdigit((unsigned char)*p))
+        return false;
+    uint64_t limit = neg ? ((uint64_t)INT64_MAX + 1u) : (uint64_t)INT64_MAX;
+    uint64_t v = 0;
+    while (p < end && isdigit((unsigned char)*p)) {
+        uint64_t d = (uint64_t)(*p - '0');
+        if (v > (limit - d) / 10u)
+            return false;
+        v = v * 10u + d;
+        p++;
+    }
+    if (next)
+        *next = p;
+    *out = neg ? (v == (uint64_t)INT64_MAX + 1u ? INT64_MIN : -(int64_t)v)
+               : (int64_t)v;
     return true;
 }
 
-/* parse the "data": [ ... ] ints of the FIRST layer object after `p` */
-static bool json_layer_data(const char *p, ame_tilemap_layer *out) {
-    const char *d = strstr(p, "\"data\"");
-    if (!d)
+static bool json_int_obj(const char *obj, const char *obj_end, const char *key,
+                         int *out) {
+    const char *p = json_find_key_obj(obj, obj_end, key);
+    if (!p)
         return false;
-    d = strchr(d, '[');
-    if (!d)
+    int64_t v = 0;
+    if (!parse_i64_token(p, obj_end, NULL, &v))
         return false;
-    d++;
+    if (v < INT_MIN || v > INT_MAX)
+        return false;
+    *out = (int)v;
+    return true;
+}
+
+/* parse the `[ ... ]` integer array value of `"data"` inside `[val, obj_end]` */
+static bool json_layer_data(const char *val, const char *obj_end,
+                            ame_tilemap_layer *out) {
+    const char *arr = skip_ws(val, obj_end);
+    if (arr >= obj_end || *arr != '[')
+        return false;
+    const char *arr_end = find_match(arr, obj_end);
+    if (!arr_end)
+        return false;
+    const char *d = arr + 1;
     int idx = 0;
-    while (*d && idx < AME_TILEMAP_MAX_TILES) {
-        while (*d && (isspace((unsigned char)*d) || *d == ','))
+    while (d < arr_end) {
+        while (d < arr_end && (isspace((unsigned char)*d) || *d == ','))
             d++;
-        if (*d == ']' || *d == '\0')
+        if (d >= arr_end)
             break;
-        int sign = 1;
-        if (*d == '-') {
-            sign = -1;
-            d++;
-        }
-        long v = 0;
-        int any = 0;
-        while (*d && isdigit((unsigned char)*d)) {
-            v = v * 10 + (*d - '0');
-            d++;
-            any = 1;
-        }
-        if (!any)
-            return false; /* malformed number */
-        out->data[idx++] = (int32_t)(v * sign);
+        if (idx >= AME_TILEMAP_MAX_TILES)
+            return false;
+        int64_t v = 0;
+        const char *nxt = NULL;
+        if (!parse_i64_token(d, arr_end, &nxt, &v))
+            return false;
+        if (v < INT32_MIN || v > (int64_t)UINT32_MAX)
+            return false;
+        out->data[idx++] = (v >= 0) ? (int32_t)(uint32_t)v : (int32_t)v;
+        d = nxt;
     }
-    if (idx != out->width * out->height)
-        return false; /* short layer */
+    if ((int64_t)idx != (int64_t)out->width * (int64_t)out->height)
+        return false; /* short or oversized layer */
     return true;
 }
 
@@ -123,17 +218,34 @@ bool ame_tilemap_load_tmj(const char *path, ame_tilemap *out, char *err,
     if (!path || !out)
         return false;
     memset(out, 0, sizeof *out);
-    char *json = read_file_all(path);
+    size_t json_len = 0;
+    char *json = read_file_all(path, &json_len);
     if (!json) {
         if (err)
             snprintf(err, err_len, "cannot read %s", path);
         return false;
     }
-    int w, h, tw, th;
-    if (!json_int(json, "width", &w) || !json_int(json, "height", &h)
-        || !json_int(json, "tilewidth", &tw)
-        || !json_int(json, "tileheight", &th) || w <= 0 || h <= 0
-        || w * h > AME_TILEMAP_MAX_TILES) {
+    const char *json_end = json + json_len;
+    const char *root = skip_ws(json, json_end);
+    const char *root_end = (root < json_end && *root == '{')
+                               ? find_match(root, json_end)
+                               : NULL;
+    if (!root_end) {
+        free(json);
+        if (err)
+            snprintf(err, err_len, "missing/invalid map header");
+        return false;
+    }
+
+    int w = 0, h = 0, tw = 0, th = 0;
+    if (!json_int_obj(root, root_end, "width", &w)
+        || !json_int_obj(root, root_end, "height", &h)
+        || !json_int_obj(root, root_end, "tilewidth", &tw)
+        || !json_int_obj(root, root_end, "tileheight", &th)
+        || w <= 0 || h <= 0
+        || (int64_t)w > AME_TILEMAP_MAX_TILES
+        || (int64_t)h > AME_TILEMAP_MAX_TILES
+        || (int64_t)w * (int64_t)h > AME_TILEMAP_MAX_TILES) {
         free(json);
         if (err)
             snprintf(err, err_len, "missing/invalid map header");
@@ -144,53 +256,75 @@ bool ame_tilemap_load_tmj(const char *path, ame_tilemap *out, char *err,
     out->tile_width = tw;
     out->tile_height = th;
 
-    /* tileset (single): firstgid/columns/tilecount keys */
+    /* tileset (single): firstgid/columns/tilecount keys in first tileset */
     int firstgid = 1, columns = 0, tilecount = 0;
-    json_int(json, "firstgid", &firstgid);
-    json_int(json, "columns", &columns);
-    json_int(json, "tilecount", &tilecount);
+    const char *ts_val = json_find_key_obj(root, root_end, "tilesets");
+    if (ts_val) {
+        const char *ts_arr = skip_ws(ts_val, root_end);
+        const char *ts_arr_end = (ts_arr < root_end && *ts_arr == '[')
+                                     ? find_match(ts_arr, root_end)
+                                     : NULL;
+        if (ts_arr_end) {
+            const char *ts_obj = skip_ws(ts_arr + 1, ts_arr_end);
+            const char *ts_end = (ts_obj < ts_arr_end && *ts_obj == '{')
+                                     ? find_match(ts_obj, ts_arr_end)
+                                     : NULL;
+            if (ts_end) {
+                json_int_obj(ts_obj, ts_end, "firstgid", &firstgid);
+                json_int_obj(ts_obj, ts_end, "columns", &columns);
+                json_int_obj(ts_obj, ts_end, "tilecount", &tilecount);
+            }
+        }
+    }
     out->tileset.firstgid = firstgid;
     out->tileset.columns = columns;
     out->tileset.tilecount = tilecount;
 
-    /* layers: walk each object inside the "layers" array */
-    const char *lp = json_find_key(json, "layers");
+    /* layers: walk each object inside the top-level "layers" array */
+    const char *lp = json_find_key_obj(root, root_end, "layers");
     if (!lp) {
         free(json);
+        memset(out, 0, sizeof *out);
         if (err)
             snprintf(err, err_len, "no layers");
         return false;
     }
-    const char *p = strchr(lp, '[');
-    if (!p) {
+    const char *arr = skip_ws(lp, root_end);
+    const char *arr_end = (arr < root_end && *arr == '[')
+                              ? find_match(arr, root_end)
+                              : NULL;
+    if (!arr_end) {
         free(json);
+        memset(out, 0, sizeof *out);
         if (err)
             snprintf(err, err_len, "layers not an array");
         return false;
     }
-    p++;
-    while (*p && out->layer_count < AME_TILEMAP_LAYERS) {
-        const char *obj = strchr(p, '{');
-        if (!obj)
+    const char *p = arr + 1;
+    while (p < arr_end && out->layer_count < AME_TILEMAP_LAYERS) {
+        while (p < arr_end && *p != '{')
+            p++;
+        if (p >= arr_end)
             break;
-        const char *obj_end = strchr(obj, '}');
+        const char *obj = p;
+        const char *obj_end = find_match(obj, arr_end);
         if (!obj_end)
             break;
-        /* layer object header: width/height BEFORE data (Tiled order) */
         int lw = 0, lh = 0;
-        json_int(obj, "width", &lw);
-        json_int(obj, "height", &lh);
-        if (lw == w && lh == h && strstr(obj, "\"data\"")) {
+        json_int_obj(obj, obj_end + 1, "width", &lw);
+        json_int_obj(obj, obj_end + 1, "height", &lh);
+        const char *data_val = json_find_key_obj(obj, obj_end + 1, "data");
+        if (lw == w && lh == h && data_val) {
             ame_tilemap_layer *layer =
                 &out->layer[out->layer_count];
             layer->width = lw;
             layer->height = lh;
-            if (!json_layer_data(obj, layer)) {
+            if (!json_layer_data(data_val, obj_end + 1, layer)) {
+                int bad_layer = out->layer_count + 1;
                 free(json);
-                out->layer_count++;
+                memset(out, 0, sizeof *out);
                 if (err)
-                    snprintf(err, err_len, "layer %d data bad",
-                             out->layer_count);
+                    snprintf(err, err_len, "layer %d data bad", bad_layer);
                 return false;
             }
             out->layer_count++;
@@ -199,6 +333,7 @@ bool ame_tilemap_load_tmj(const char *path, ame_tilemap *out, char *err,
     }
     free(json);
     if (out->layer_count == 0) {
+        memset(out, 0, sizeof *out);
         if (err)
             snprintf(err, err_len, "no tile layers parsed");
         return false;
