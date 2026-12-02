@@ -660,8 +660,12 @@ float *audio_load_opus(const char *path, int *frames_out) {
     if (!path || !frames_out)
         return NULL;
     *frames_out = 0;
+    char resolved[1024];
+    const char *p = ame_fs_read_path(path, resolved, sizeof resolved);
+    if (!p)
+        return NULL;
     int err = 0;
-    OggOpusFile *of = op_open_file(path, &err);
+    OggOpusFile *of = op_open_file(p, &err);
     if (!of)
         return NULL;
     return au_opus_decode(of, frames_out);
