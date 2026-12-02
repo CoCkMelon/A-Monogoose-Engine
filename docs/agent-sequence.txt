@@ -467,6 +467,24 @@ UPDATE after the D4c fix landed (run 44902108301): macOS got past configure
   pointers and are not deprecated at all. This is not a weakening of -Werror,
   which stays on for everything else.
  D9 macOS (found only after D2 could be reached): as above.
+
+STATUS AS OF 2026-12-02 - macOS is BACK to unverified, for a new reason.
+  From 41423b8 onward the macOS job is CANCELLED on five of the last six
+  pushes (41423b8, 8ab9e29, 0273cd9, d5b8baa, 668246e) after ~15 minutes
+  having executed ZERO steps - no log blob exists for any of them - while
+  the same commit's job passes in ~1m45s when it does get a runner
+  (474db505 and 638d63ed both succeeded with 8 steps). The workflow has no
+  concurrency group, so nothing in this repository cancels it: GitHub is
+  failing to schedule macos-latest and dropping the entry.
+  None of the D2/D9 work is invalidated - it was confirmed by real runs -
+  but it is no longer re-checked every commit, and a REGRESSION on Apple
+  would now go unseen until a run happens to get a runner.
+  The defect is upstream of step 1, so it cannot be fixed with a step
+  retry, a timeout or continue-on-error; only a separate scheduled macOS
+  workflow or a larger runner changes it. It is NOT fixed in this tree -
+  see the comment on the macos job. Reported honestly rather than absorbed:
+  the four "14/14 green" claims that preceded this note were themselves
+  wrong for exactly this reason (see tools/ci_watch.sh).
  D10 windows clang: find_package(SDL3 REQUIRED) failed although the SDL3
     install step succeeded and the log showed it writing
     D:\a\_temp\sdl-prefix\cmake\SDL3Config.cmake. THE CAUSE WAS UNQUOTED
