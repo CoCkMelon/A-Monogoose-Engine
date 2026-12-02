@@ -13,6 +13,40 @@
 #define RATE 48000
 #define TONES_FRAMES (100 * 960) /* 2 s of sine (see mkopus_sine.c) */
 
+static uint32_t ogg_crc32(const uint8_t *d, size_t n) {
+    uint32_t c = 0;
+    for (size_t i = 0; i < n; i++) {
+        c ^= (uint32_t)d[i] << 24;
+        for (int k = 0; k < 8; k++)
+            c = (c & 0x80000000u) ? (c << 1) ^ 0x04c11db7u : (c << 1);
+    }
+    return c;
+}
+
+static size_t append_ogg_page(uint8_t *dst, uint8_t htype, int64_t granule,
+                              uint32_t serial, uint32_t seq,
+                              const uint8_t *pkt, size_t len) {
+    uint8_t *p = dst;
+    memcpy(p, "OggS", 4);
+    p[4] = 0;
+    p[5] = htype;
+    for (int b = 0; b < 8; b++)
+        p[6 + b] = (uint8_t)((uint64_t)granule >> (8 * b));
+    for (int b = 0; b < 4; b++)
+        p[14 + b] = (uint8_t)(serial >> (8 * b));
+    for (int b = 0; b < 4; b++)
+        p[18 + b] = (uint8_t)(seq >> (8 * b));
+    p[22] = p[23] = p[24] = p[25] = 0;
+    p[26] = 1;
+    p[27] = (uint8_t)len;
+    memcpy(p + 28, pkt, len);
+    size_t total = 28 + len;
+    uint32_t crc = ogg_crc32(p, total);
+    for (int b = 0; b < 4; b++)
+        p[22 + b] = (uint8_t)(crc >> (8 * b));
+    return total;
+}
+
 static float out[2 * 48000 * 4]; /* render scratch */
 
 int main(void) {
@@ -96,6 +130,40 @@ int main(void) {
         UT_ASSERT(nonzero > 480 * 2); /* actually mixed */
         UT_ASSERT(!audio_voice_active(id)); /* ran to completion */
         free(pcm);
+    }
+
+    UT_CASE("downsampled 1-sample opus stream rejects 0 output frames");
+    {
+        /* 19-byte OpusHead (2 ch, preskip=312, 48k), 16-byte OpusTags,
+         * and 1 CELT 20ms stereo silence frame trimmed at granule=313 (1 sample). */
+        const uint8_t opus_head[19] = {
+            'O','p','u','s','H','e','a','d', 1, 2, 0x38, 0x01,
+            0x80, 0xbb, 0, 0, 0, 0, 0
+        };
+        const uint8_t opus_tags[16] = {
+            'O','p','u','s','T','a','g','s', 0,0,0,0, 0,0,0,0
+        };
+        const uint8_t opus_pkt[3] = { 0xfc, 0xff, 0xfe };
+        uint8_t ogg[128];
+        size_t n = 0;
+        n += append_ogg_page(ogg + n, 0x02, 0, 1, 0, opus_head, sizeof opus_head);
+        n += append_ogg_page(ogg + n, 0x00, 0, 1, 1, opus_tags, sizeof opus_tags);
+        n += append_ogg_page(ogg + n, 0x04, 313, 1, 2, opus_pkt, sizeof opus_pkt);
+
+        audio_init(RATE, 2);
+        int f = 0;
+        float *p48 = audio_load_opus_mem(ogg, n, &f);
+        UT_ASSERT(p48 != NULL);
+        UT_ASSERT(f == 1);
+        free(p48);
+
+        /* At 8 kHz mixer rate: 1 * 8000 / 48000 == 0 output frames -> NULL */
+        audio_init(8000, 2);
+        f = 99;
+        float *p8 = audio_load_opus_mem(ogg, n, &f);
+        UT_ASSERT(p8 == NULL);
+        UT_ASSERT(f == 0);
+        free(p8);
     }
 
     UT_OK();

@@ -560,6 +560,10 @@ float *audio_load_wav(const char *path, int *frames_out) {
     }
     size_t samples = data_bytes / 2; /* total 16-bit samples */
     int frames = (int)(samples / channels);
+    if (frames <= 0) {
+        fclose(f);
+        return NULL;
+    }
     int16_t *raw = malloc(data_bytes);
     if (!raw) {
         fclose(f);
@@ -634,6 +638,10 @@ static float *au_opus_decode(OggOpusFile *of, int *frames_out) {
     size_t out_frames = in_frames;
     if (S.rate > 0 && S.rate != 48000) {
         out_frames = in_frames * (size_t)S.rate / 48000u;
+        if (out_frames == 0) {
+            free(buf);
+            return NULL;
+        }
         out = (float *)malloc(out_frames * 2 * sizeof(float));
         if (!out) {
             free(buf);
