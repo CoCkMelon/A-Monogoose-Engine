@@ -85,6 +85,32 @@ jobs:
           AME_SCREENSHOT=game_shot.png \
             timeout 60 ./examples/memory_game/memory_game
           test -s game_shot.png
+          # WIDEN THE CAPTURE SET. Only memory_game and biscuit were ever
+          # captured, so a renderer change that breaks line_draw, raymarch or
+          # the text pad changed no pixels anyone looked at. AME_SHOT_PPM is
+          # ENGINE-level (src/app_sdl.c), so any app can capture without its own
+          # hook - these three were measured byte-stable across repeated local
+          # runs before being added here.
+          #
+          # 320x180, not 960x540: these are 172 kB PPMs and the gate hashes
+          # them, so the size is irrelevant to detection while the runtime is
+          # not. render_targets and tilemap_render are NOT here - both ran to
+          # the timeout without writing a capture, and adding a suite that
+          # cannot produce its artifact would only teach people to ignore a red.
+          #
+          # Hashes are PRINTED, not compared: CI stability under this recipe is
+          # the thing to measure first (see the biscuit_shot history in
+          # tools/golden_gate.sh). Pin them only after several runs agree.
+          for e in line_draw raymarch_arcade text_pad; do
+            AME_WINDOW_W=320 AME_WINDOW_H=180 AME_SHOT_FRAMES=8 AME_SHOT_NOFLIP=1 \
+            AME_SHOT_PPM="app_$e.ppm" \
+              timeout -s KILL 25 "./examples/$e/$e" >/dev/null 2>&1 || true
+            if [ -s "app_$e.ppm" ]; then
+              echo "app_$e.ppm $(md5sum < "app_$e.ppm")"
+            else
+              echo "app_$e.ppm NO CAPTURE"
+            fi
+          done
           # PRINT the two hashes the golden gate is still missing evidence for.
           # game_shot.png and render_golden.png are not gated in
           # tools/golden_gate.sh because no multi-run hash for either was ever
