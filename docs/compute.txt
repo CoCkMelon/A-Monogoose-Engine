@@ -1,0 +1,232 @@
+COMPUTE PASSES AND GPU GAME LOGIC - feasibility, measurements, proposal
+=======================================================================
+
+Status: NOT IMPLEMENTED. This document is the design and the evidence for
+why it is not a small change. Written 2026-12-02 against trunk 49eb17d.
+
+The goal, in the words of the request: "compute shaders for object transform
+and other app state mutation on GPU". Two separable things are hidden in
+that sentence, and they have very different costs:
+
+  (A) COMPUTE-DRIVEN TRANSFORM - the GPU moves vertices it already owns.
+      Vertices stop being transformed on the CPU and start being transformed
+      in a compute pass. Output is an image, so it is golden-testable.
+
+  (B) GPU-RESIDENT GAME STATE - logic (positions, collision, AI) reads and
+      writes buffers on the GPU and the CPU never sees them. Output is
+      behaviour, and behaviour is not an image.
+
+(A) is reachable behind a capability boundary, and on Linux/Windows it is
+blocked by nothing but missing implementation. (B) conflicts with the engine's
+central determinism rule and cannot be done without deciding what that rule
+means. The real limits are platform ceilings (section 1) and determinism
+(section 2); this document is mostly about those two, because they are
+decisions rather than work.
+
+
+1. THE CONTEXT: MEASURED, AND NOT THE BLOCKER I EXPECTED
+--------------------------------------------------------------------------
+
+FIRST, A CORRECTION. The obvious reading of src/app_sdl.c:383-396 is that
+this engine has a GL 3.3 context and therefore cannot reach compute. That
+reading is WRONG, and it was measured rather than argued (probe:
+tools/probes/compute_probe.c, run against the same SDL attributes the engine sets):
+
+    requested           3.3 CORE
+    GL_VERSION given    4.5 (Core Profile) Mesa 25.0.7  llvmpipe
+    GLSL                4.50
+    GL_MAJOR_VERSION    4
+    compute shader      ACCEPTED (compiled and linked)
+    4.3 core request    CREATED, version 4.5
+
+A GL version request is a MINIMUM. Drivers hand back the highest context they
+support, so on a Mesa desktop driver the engine's own 3.3 request already
+yields a 4.5 context in which compute works today. On Linux and Windows, the
+"context version" is therefore NOT what stands between this engine and a
+compute pass.
+
+What actually stands in the way, on those platforms, is that no code exists:
+no SSBO binding, no glDispatchCompute in the loader table, no emit path for
+a #version 430 shader (src/render.c:570-580 hardcodes 330 core / 300 es), and
+GL_COMPUTE_SHADER is not even DEFINED by <GLES3/gl3.h> - the compiler rejects a
+reference to it. That is ordinary implementation work, not a feasibility wall.
+
+The real walls are the two platforms whose maximum is below what compute
+needs, and neither is negotiable by asking nicely:
+
+    target      today      ceiling            compute possible?
+    ----------  ---------  -----------------  -----------------------------
+    Linux/EGL   3.3 req    driver-dependent    YES in practice (measured 4.5)
+    Windows     3.3 req    driver-dependent    YES in practice
+    macOS       3.3 req    GL 4.1 HARD CAP     NO - Apple never shipped 4.2+
+    Android     3.0 GLES   3.1 = GLES compute  only on 3.1+ hardware, and
+                                              ONLY if the request is raised
+                                              from 3.0 to 3.1
+    web/WebGL2  GLES 3.0   no compute at all   NO - WebGL2 is capped at
+                                              GLES 3.0 by spec
+
+So: compute is reachable on the two platforms where it matters least for
+image correctness, and unreachable on two where this engine ships builds
+every commit (web and android) plus one it has partially dropped already
+(macOS, issue #114).
+
+The consequence is that compute cannot be a default. It has to be an
+optional capability that is absent - not merely slow - where the platform
+cannot supply it. That is the same shape as the component split, and it
+should be decided the same way: as an explicit capability, not as a quiet
+minimum-version bump that silently excludes hardware.
+
+Note the Android row carefully: the request is 3.0 today (src/app_sdl.c:383),
+so even a GLES 3.1 device would give a 3.0 context until that line changes.
+Raising it is small, but it changes the minimum spec for every Android user
+and belongs in the app's configuration, not a default.
+
+
+2. THE DETERMINISM RULE IS THE OTHER BLOCKER
+--------------------------------------------------------------------------
+
+The engine's contract, restated in docs/loop.txt and in the golden gate:
+AME_FIXED_FRAME_DT + AME_SEED make a run byte-reproducible, and
+tools/golden_gate.sh enforces it on five captures. That contract is what
+makes a regression detectable at all - and it was hard-won: four merged PRs
+claimed green when a cancelled job was being counted as a pass (#114), and
+the gate exists because a silent depth-clear defect survived a whole stage
+with nothing looking at pixels.
+
+Compute-driven TRANSFORM does not threaten this. The GPU writes vertices,
+the vertices become pixels, the pixels are hashed. Same input, same buffer,
+same image - deterministic in exactly the way the current gate understands,
+provided buffer contents and dispatch dimensions are fixed. This is
+(apparently) the good case, and it is testable with the gate that already
+exists.
+
+GPU-resident LOGIC does threaten it. If positions are mutated by a compute
+pass, then:
+
+  - the CPU cannot read them without a synchronous readback, which stalls
+    the pipeline and defeats the point of putting them there;
+  - collision, ordering and spawn decisions depend on floating-point results
+    produced by a driver-specific shader compiler, on a device-specific FP
+    pipeline;
+  - the same seed produces different behaviour on two GPUs, and there is no
+    golden image that catches it, because behaviour is not a pixel;
+  - replay, save/restore and netcode all lose their reference point.
+
+The engine's whole testing story - ctest comparing values, the golden gate
+comparing bytes, TSan/ASan/valgrind comparing memory - assumes the CPU can
+observe state. Move state to the GPU and every one of those instruments stops
+being able to see it. That is a bigger change than a compute pass; it is a
+change to what "correct" means.
+
+
+3. WHAT IS ACTUALLY CHEAP, AND WHY IT MAY BE ENOUGH
+--------------------------------------------------------------------------
+
+Worth measuring before writing any GL 4.3 code, because the request may
+already be satisfied by a different mechanism.
+
+Object transforms are already applied per-instance on the GPU today, in the
+vertex shader - the CPU multiplies a model matrix into each vertex at
+src/render.c:3219-3245 and uploads the result. That is CPU work whose only
+purpose is to feed a shader. The alternative requires NO 4.3 and NO compute:
+
+    - one static VBO per mesh (uploaded once, never re-uploaded);
+    - transform + tint + layer as per-instance attributes;
+    - glDrawElementsInstanced (GL 3.1+, already available; glVertexAttribDivisor
+      is 3.3 core, which the engine already requires).
+
+That removes the per-vertex CPU transform loop entirely, keeps the matrix
+maths in the vertex shader where it belongs, and needs neither SSBOs nor a
+version bump. It is the standard answer before compute enters the picture,
+and for static geometry it is usually as fast.
+
+The honest ordering is therefore:
+    1. measure whether the CPU transform loop is actually a cost at the
+       batch sizes this engine reaches (the gate already reports frame
+       timing via the loop summary);
+    2. if it is, instanced attributes fix it with no spec risk;
+    3. compute only for what instancing cannot do - GPU-side simulation,
+       skinning, particle integration, culling.
+
+STEP 1 IS NOW MEASURED. tools/probes/transform_bench.c reproduces the transform
+loop's arithmetic exactly (same column-major layout, same 4 verts per quad,
+same multiply-add order) and times it on this machine:
+
+    quads      verts     time/frame    share of a 16.67 ms budget
+    --------  --------  ------------  --------------------------
+     1,000       4,000      46.5 us          0.3 %
+     5,000      20,000     206.6 us          1.2 %
+    20,000      80,000     788.3 us          4.7 %
+   100,000     400,000   3,789.7 us         22.7 %
+
+The engine's default batch capacity is .max_quads = 8192
+(include/ame/render.h:44,77), which lands between the first two rows: about
+0.3-1.2 % of a 60 fps frame. At the default, moving this loop to the GPU
+buys roughly a third of a millisecond.
+
+Caveats, stated because the number is easy to over-read: this is one machine,
+-O2, and it measures the ARITHMETIC only - not the memory traffic of writing
+the vertices, and not what a compute pass costs in dispatch and synchronisation
+to do the same work. The GPU is not free just because it is the GPU.
+
+Conclusion: at the batch sizes this engine is built for, the CPU transform
+loop is NOT the bottleneck, and (A) is an optimisation with a small ceiling.
+The honest reason to want compute is (B) - logic that genuinely cannot run on
+the CPU at these counts - or content that goes far past .max_quads. Neither has
+been demonstrated to exist in this project yet.
+
+
+4. PROPOSAL IF COMPUTE IS STILL WANTED
+--------------------------------------------------------------------------
+
+Take it in the same shape as every other capability here - optional,
+detectable, and absent without cost:
+
+  - a runtime capability, e.g. ame_rp_caps()->compute, true only when the
+    context actually reports ARB_compute_shader / GLES 3.1. Applications
+    query it; they never assume it.
+  - the compute API gated behind AME_WITH_COMPUTE, absent from the build
+    when the platform cannot supply it - the same rule already used for
+    compile-out (compile-out exists ONLY for platform absence).
+  - a GL 4.3 context requested only when the app opts in, because raising
+    the minimum context is a decision that must be visible in the app's own
+    configuration, not a default that quietly excludes hardware.
+  - the first pass implementing (A) only: compute writes a vertex buffer,
+    the existing draw path reads it, and the result is pinned with
+    tools/golden_gate.sh on the existing apps. That makes the new code
+    subject to the gate from its first commit rather than after it.
+  - (B) - GPU-resident logic - explicitly out of scope until there is an
+    answer to section 2. Any attempt to move collision or spawn logic to
+    the GPU without that answer will pass every test in this repository by
+    making them unable to see the state they test.
+
+Sequence, if approved: context/capability plumbing + a 4.3-only smoke app
+behind the capability, then (A), then revisit (B).
+
+
+5. OPEN QUESTIONS TO SETTLE BEFORE CODE
+--------------------------------------------------------------------------
+
+  Q1  Is macOS allowed to drop out of the compute path? It must, if compute
+      is a hard requirement, because Apple caps at GL 4.1 (issue #114 is
+      about that platform already). If the answer is "compute must work
+      everywhere", the answer is WebGPU, not compute shaders, and that is a
+      different project.
+
+  Q2  Is web allowed to drop out? WebGL2 cannot do compute at all. A web
+      build that has no GPU transform while the desktop build does is a
+      behaviour difference between platforms - acceptable only if the app
+      treats the capability as optional, which is why section 4 makes it one.
+
+  Q2b On Linux and Windows, no version bump is needed in practice (measured
+      4.5 from a 3.3 request), so the question is not "may we raise the
+      minimum" but "may we DETECT and use compute when it is there" - which
+      costs nothing and excludes nobody.
+
+  Q3  Does the determinism rule (section 2) extend to GPU state, and if so
+      how is it tested? Until that is answered, (B) stays behind (A).
+
+  Q4  Has the CPU transform loop actually been measured as a cost at real
+      batch sizes? If not, section 3 comes first.
+
+None of these is answerable from the code alone; each is a product decision.

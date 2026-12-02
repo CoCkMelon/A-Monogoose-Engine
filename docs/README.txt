@@ -232,6 +232,8 @@ FILES IN THIS FOLDER
   events.txt       discrete gameplay events (overlap-edge + deferred
                    queue)
   ui.txt           UI scope (in-scene mesh, single-pass)
+  compute.txt      compute passes / GPU game logic - feasibility study,
+                   NOT implemented: GL version and determinism blockers
   settings.txt     data-driven Settings (procedural, TOML definitions)
   dialogue.txt     dialogue (tight YAML, libfyaml runtime)
   save.txt         save/load games (TOML; fprintf writer + vendored
