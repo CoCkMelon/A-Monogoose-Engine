@@ -3280,6 +3280,98 @@ ame_rp_desc d_restore = {
                    back[bqi + 2]);
     }
 
+    UT_CASE("present target: empty frame blits, mismatched restore goes to window, bad .target fails (#77)");
+    {
+        rp_shutdown();
+        ame_camera c_fix = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
+            .zoom = 1, .snap = 0 });
+        UT_ASSERT(rp_init(&(ame_rp_desc){
+            .width = W, .height = H, .max_quads = 128, .depth_test = false,
+            .blend = false, .clear = { 0, 0, 0, 1 }, .cam = c_fix,
+            .max_passes = 8, .max_textures = 8 }) == AME_ERR_OK);
+
+        PFNGLGETINTEGERVPROC get_int =
+            (PFNGLGETINTEGERVPROC)(void *)eglGetProcAddress("glGetIntegerv");
+        GLint win_fbo = 0;
+        get_int(GL_FRAMEBUFFER_BINDING, &win_fbo);
+
+        /* 1. 0-quad frame with active rp_present_target still blits and restores FBO */
+        int pres = rp_render_target(&(ame_rp_target_desc){
+            .width = W, .height = H, .nearest = true });
+        UT_ASSERT(pres > 0);
+        rp_present_target(pres, AME_RP_PRESENT_EVERY_FRAME);
+        rp_frame_clear((const float[4]){ 0.0f, 1.0f, 0.0f, 1.0f });
+        rp_begin_frame();
+        rp_end_frame();
+        GLint fbo_after = -1;
+        get_int(GL_FRAMEBUFFER_BINDING, &fbo_after);
+        UT_ASSERTF(fbo_after == win_fbo,
+                   "0-quad present frame left FBO %d bound instead of %d",
+                   (int)fbo_after, (int)win_fbo);
+        UT_ASSERTF(rp_presented_frames() == 1,
+                   "0-quad present frame did not blit (presented=%d)",
+                   rp_presented_frames());
+        static uint8_t ep[W * H * 4];
+        rp_read_pixels(ep, W, H);
+        int eqi = ((H / 2) * W + (W / 2)) * 4;
+        UT_ASSERTF(ep[eqi] < 20 && ep[eqi + 1] > 200 && ep[eqi + 2] < 20,
+                   "0-quad present frame did not blit green clear: (%d,%d,%d)",
+                   ep[eqi], ep[eqi + 1], ep[eqi + 2]);
+
+        /* 2. Size-mismatched present_target after rp_viewport: offscreen pass -> window pass
+         *    must restore to the window FBO, not the inactive present target. */
+        int half_rt = rp_render_target(&(ame_rp_target_desc){
+            .width = W / 2, .height = H / 2, .nearest = true });
+        UT_ASSERT(half_rt > 0);
+        rp_viewport(W / 2, H / 2);
+        rp_present_target(half_rt, AME_RP_PRESENT_EVERY_FRAME);
+        rp_viewport(W, H); /* now half_rt mismatches (W, H) -> present_active == false */
+
+        int off_rt = rp_render_target(&(ame_rp_target_desc){
+            .width = 32, .height = 32, .nearest = true });
+        UT_ASSERT(off_rt > 0);
+        int p_off = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 0, .target = off_rt,
+            .clear = AME_RP_CLEAR_COLOR, .clear_color = { 1, 0, 0, 1 } });
+        int p_win = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 1, .target = 0 });
+        UT_ASSERT(p_off > 0 && p_win > 0);
+
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ p_off });
+        rp_push_quad(&(ame_rp_quad){ .tex = 0,
+            .p0 = { 0, 0, 0 }, .p1 = { 16, 0, 0 },
+            .p2 = { 16, 16, 0 }, .p3 = { 0, 16, 0 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 0, 0, 1 }, .layer = 0 });
+        rp_pass_begin(&(ame_rp_pass_frame){ p_win });
+        rp_push_quad(&(ame_rp_quad){ .tex = 0,
+            .p0 = { 0, 0, 0 }, .p1 = { W, 0, 0 },
+            .p2 = { W, H, 0 }, .p3 = { 0, H, 0 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 0, 0, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        UT_ASSERT(rp_presented_frames() == 0);
+        rp_read_pixels(ep, W, H);
+        UT_ASSERTF(ep[eqi] < 20 && ep[eqi + 1] < 20 && ep[eqi + 2] > 200,
+                   "window pass landed in mismatched present_target instead of window: (%d,%d,%d)",
+                   ep[eqi], ep[eqi + 1], ep[eqi + 2]);
+
+        /* 3. rp_pass_create() validates .target (invalid / freed handles refused) */
+        ame_clear_error();
+        UT_ASSERT(rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 2, .target = 999,
+            .clear = AME_RP_CLEAR_COLOR }) == -1);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        rp_free_render_target(off_rt);
+        ame_clear_error();
+        UT_ASSERT(rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 2, .target = off_rt }) == -1);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+    }
+
     UT_CASE("the frame's own clear/depth are settable per frame (audit #9)");
     {
         /* A frame used to have exactly one clear colour, one depth mode and

@@ -1357,6 +1357,12 @@ int rp_pass_create(const ame_rp_pass_desc *desc) {
                       "rp_pass_create: blend 0..4, depth 0..3, cull 0..2, clear 0..4, depthfunc 0..4");
         return -1;
     }
+    if (desc->target > 0
+        && (desc->target >= S.target_cap || !S.target_fbo[desc->target])) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_pass_create: that handle is not a live render target");
+        return -1;
+    }
     /* A pass clear is applied on the BIND, and the bind only clears an app
      * render target: rp_begin_frame already cleared the frame's own target, and
      * clearing it again mid-frame would wipe every earlier pass. So on a pass
@@ -2634,7 +2640,7 @@ void rp_begin_frame(void) {
  * surfaces, which no error reports). */
 #define FRAME_TARGET_FBO()                                                    \
     (S.post_pass >= 0 ? S.scene_fbo                                           \
-                      : (S.present_target > 0 && S.target_fbo[S.present_target] \
+                      : (S.present_active                                     \
                              ? S.target_fbo[S.present_target]                 \
                              : (GLuint)S.present_fbo))
 
@@ -2946,11 +2952,12 @@ void rp_end_frame(void) {
             break;
         }
     }
-    if (n == 0 && S.post_pass < 0 && !has_empty_clear)
-        return; /* nothing to do; BUT with a post pass or target clear we must
-                 * still run (an empty pass that clears an app target still
-                 * clears, and the scene target must NEVER stay bound past this
-                 * call) */
+    if (n == 0 && S.post_pass < 0 && !has_empty_clear && !S.present_active)
+        return; /* nothing to do; BUT with a post pass, target clear, or
+                 * active present target we must still run (an empty pass that
+                 * clears an app target still clears, a present target must
+                 * still blit/restore, and the scene target must NEVER stay
+                 * bound past this call) */
 
     for (int h = 0; h < S.pass_count; h++)
         S.passes[h].span_first = S.passes[h].span_count = 0;
