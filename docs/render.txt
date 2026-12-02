@@ -221,6 +221,23 @@ earlier comment cited never existed in this repo - `git log --all --
 *.ppm` is empty - so the gate's reference lives in the script together
 with its evidence, not in an image nobody can trace.
 
+The capture set then stopped being only memory_game and biscuit. Two more
+apps - line_draw and text_pad - are now captured at 320x180 by ci.yml and
+pinned like the rest: three local runs and a runner invocation agreed on
+the same md5 for each, and each was shown to fail on a single flipped bit.
+They cost one app start plus eight frames apiece.
+
+raymarch_arcade is captured and its hash PRINTED, but deliberately not
+pinned, because it is not a stable image: three consecutive local runs
+produced three different md5s (and the runner a fourth). That is the app's
+own non-determinism, not driver noise, so pinning it would produce a gate
+that goes red on a timer - the failure mode that trains people to ignore
+red. It stays in the output as a visible number so the non-determinism is
+something we can watch rather than something we pretend is not there.
+render_targets and tilemap_render are not captured at all: they run past
+the timeout without writing a frame, and a suite that cannot produce its
+own artifact is noise.
+
 rp_init returns ame_error_code and validates the whole descriptor
 BEFORE load_gl() and before pass 0 is created, so a malformed
 descriptor costs no loader latch and no shader. AME_ERR_OK == 0.
