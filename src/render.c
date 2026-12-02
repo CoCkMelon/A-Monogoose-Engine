@@ -6,6 +6,7 @@
  * emscripten). GLSL lives in shaders/ (baked to generated/shaders_gen),
  * composed with #include at init. */
 #include <ame/render.h>
+#include <ame/fs.h>
 
 /* AME_GL_DIRECT: targets where the GLES3 entry points LINK directly and
  * no runtime loader table exists - web (WebGL2) and Android (bionic
@@ -2095,8 +2096,14 @@ int rp_load_texture_file(const char *path, bool nearest_sampling) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT, "texture path is empty");
         return -1;
     }
+    FILE *f = ame_fs_fopen(path, "rb");
+    if (!f) {
+        ame_set_errorf(AME_ERR_TEXTURE_DECODE, "%s: cannot open", path);
+        return -1;
+    }
     int w = 0, h = 0;
-    stbi_uc *pixels = stbi_load(path, &w, &h, NULL, 4);
+    stbi_uc *pixels = stbi_load_from_file(f, &w, &h, NULL, 4);
+    fclose(f);
     if (!pixels) {
         const char *why = stbi_failure_reason();
         ame_set_errorf(AME_ERR_TEXTURE_DECODE, "%s: %s", path,

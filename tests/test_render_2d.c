@@ -11,9 +11,14 @@
 #include "ame/ame.h"
 #include "ame/audio.h"
 #include "ame/camera.h"
+#include "ame/fs.h"
 #include "ame/render.h"
 #include "ame/tilemap.h"
 #include "utest.h"
+
+static const char *tex_test_pref(void) {
+    return "/tmp/ame_tex_pref_test/";
+}
 
 #define W 320
 #define H 240
@@ -250,6 +255,33 @@ ame_rp_desc d = {
             rp_end_frame();
             UT_ASSERTF(hash_frame() == h1,
                        "viewport cycle must not change pixels");
+        }
+
+        UT_CASE("rp_load_texture_file resolves relative paths through ame_fs (issue #79)");
+        {
+            static const uint8_t tga_1x1[22] = {
+                0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                1, 0, 1, 0, 32, 0,
+                0, 0, 255, 255
+            };
+            const ame_fs_ops ops = { tex_test_pref, NULL };
+            ame_fs_set_ops(&ops);
+            FILE *wf = ame_fs_fopen("sub_tex/dot.tga", "wb");
+            UT_ASSERT(wf != NULL);
+            if (wf) {
+                UT_ASSERT(fwrite(tga_1x1, 1, sizeof tga_1x1, wf)
+                          == sizeof tga_1x1);
+                fclose(wf);
+            }
+            int tid = rp_load_texture_file("sub_tex/dot.tga", true);
+            UT_ASSERTF(tid > 0, "rp_load_texture_file failed");
+            int tw = 0, th = 0;
+            UT_ASSERT(rp_texture_size(tid, &tw, &th) && tw == 1 && th == 1);
+            rp_free_texture(tid);
+            char rbuf[512];
+            if (ame_fs_read_path("sub_tex/dot.tga", rbuf, sizeof rbuf))
+                remove(rbuf);
+            ame_fs_set_ops(NULL);
         }
     }
 

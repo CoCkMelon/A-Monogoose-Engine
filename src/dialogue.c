@@ -10,6 +10,7 @@
 #endif
 
 #include "ame/dialogue.h"
+#include "ame/fs.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -270,7 +271,13 @@ bool ame_dlg_load_yaml(const char *path, ame_dialogue_scene *out,
         err[0] = '\0';
     if (!path || !out)
         return false;
-    struct fy_document *doc = fy_document_build_from_file(NULL, path);
+    char resolved[1024];
+    const char *p = ame_fs_read_path(path, resolved, sizeof resolved);
+    if (!p) {
+        set_err(err, err_len, "libfyaml: cannot parse %s", path);
+        return false;
+    }
+    struct fy_document *doc = fy_document_build_from_file(NULL, p);
     if (!doc) {
         set_err(err, err_len, "libfyaml: cannot parse %s", path);
         return false;
