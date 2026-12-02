@@ -186,6 +186,17 @@ int main(void) {
             UT_ASSERTF(out2[1] == ty2,
                        "%dx%d screen (0,0) should be the TOP-left y %.1f, got %.1f",
                        ws[k], hs[k], (double)ty2, (double)out2[1]);
+            /* issue #88: camera_screen_ray must agree with
+             * camera_screen_y_down_to_world_y_up and baked vp on odd snapped viewports */
+            float sw2[2], ro[3], rd[3];
+            camera_screen_y_down_to_world_y_up(&c2, 100.0f, 200.0f, sw2);
+            camera_screen_ray(&c2, 100.0f, 200.0f, ro, rd);
+            UT_ASSERT_NEAR(ro[0], sw2[0], 1e-5f);
+            UT_ASSERT_NEAR(ro[1], sw2[1], 1e-5f);
+            UT_ASSERT_NEAR(rd[2], -1.0f, 1e-5f);
+            ame_v3 sp = proj(&c2, ame_v3_(ro[0], ro[1], 0.0f));
+            UT_ASSERT_NEAR(sp.x, 100.0f, 1e-4f);
+            UT_ASSERT_NEAR(sp.y, 200.0f, 1e-4f);
         }
     }
 
