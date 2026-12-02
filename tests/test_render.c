@@ -1112,6 +1112,78 @@ ame_rp_desc d_restore = {
                baked_cube_vert_count, tris, mh);
     }
 
+    UT_CASE("Stage 2 mesh: preserves atlas UVs and refuses DEPTH_ONLY targets (#85)");
+    {
+        /* 4x4 RGBA: left half RED, bottom-right 2x2 GREEN, top-right 2x2 BLUE */
+        uint8_t atlas[4 * 4 * 4];
+        for (int y = 0; y < 4; y++) {
+            for (int x = 0; x < 4; x++) {
+                uint8_t *p = &atlas[(y * 4 + x) * 4];
+                if (x < 2) {
+                    p[0] = 255; p[1] = 0; p[2] = 0; p[3] = 255;
+                } else if (y < 2) {
+                    p[0] = 0; p[1] = 255; p[2] = 0; p[3] = 255;
+                } else {
+                    p[0] = 0; p[1] = 0; p[2] = 255; p[3] = 255;
+                }
+            }
+        }
+        int atex = rp_load_texture(atlas, 4, 4, 4, true);
+        UT_ASSERT(atex > 0);
+
+        ame_camera oc = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0.0f }, .zn = -1000.0f, .zf = 1000.0f,
+            .zoom = 1, .snap = 0 });
+        rp_set_camera(&oc);
+
+        /* Two triangles covering a 100x100 quad in [0.55, 0.95] x [0.05, 0.45] (pure GREEN) */
+        const ame_mesh_vert quad_verts[4] = {
+            { .pos = {  60.0f,  40.0f, 0.0f }, .nrm = { 0, 0, 1 }, .uv = { 0.55f, 0.05f } },
+            { .pos = { 160.0f,  40.0f, 0.0f }, .nrm = { 0, 0, 1 }, .uv = { 0.95f, 0.05f } },
+            { .pos = { 160.0f, 140.0f, 0.0f }, .nrm = { 0, 0, 1 }, .uv = { 0.95f, 0.45f } },
+            { .pos = {  60.0f, 140.0f, 0.0f }, .nrm = { 0, 0, 1 }, .uv = { 0.55f, 0.45f } },
+        };
+        const unsigned int quad_idx[6] = { 0, 1, 2, 0, 2, 3 };
+        ame_rp_mesh qm = {
+            .tex = atex, .verts = quad_verts, .vert_count = 4,
+            .idx = quad_idx, .idx_count = 6, .xform = NULL,
+            .tint = { 1, 1, 1, 1 }, .layer = 1,
+        };
+        rp_begin_frame();
+        UT_ASSERT(rp_push_mesh(&qm) == 2);
+        rp_end_frame();
+        rp_read_pixels(px, W, H);
+        int green = 0, red_or_blue = 0;
+        for (long i = 0; i < W * H; i++) {
+            uint8_t r = px[i * 4], g = px[i * 4 + 1], b = px[i * 4 + 2];
+            if (g > 200 && r < 20 && b < 20)
+                green++;
+            else if (r > 100 || b > 100)
+                red_or_blue++;
+        }
+        UT_ASSERTF(green >= 8000 && red_or_blue == 0,
+                   "mesh UVs remapped away from green atlas cell: green=%d bad=%d",
+                   green, red_or_blue);
+
+        int dz = rp_render_target(&(ame_rp_target_desc){
+            .width = 16, .height = 16, .kind = AME_RP_TARGET_DEPTH_ONLY });
+        UT_ASSERT(dz > 0);
+        qm.tex = dz;
+        rp_begin_frame();
+        ame_clear_error();
+        UT_ASSERT(rp_push_mesh(&qm) == 0);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_TEXTURE_FORMAT,
+                   "expected AME_ERR_TEXTURE_FORMAT, got %s",
+                   ame_error_name(ame_last_error_code()));
+        rp_end_frame();
+        UT_ASSERT(rp_quads_last_frame() == 0);
+
+        rp_free_render_target(dz);
+        rp_free_texture(atex);
+        rp_set_camera(&cam3);
+    }
+
     UT_CASE("Stage 2 particles: the RESERVED layout draws the same pixels");
     {
         /* pt_draw is the only consumer that reads BOTH the float fields and

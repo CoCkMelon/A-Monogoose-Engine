@@ -3189,6 +3189,13 @@ int rp_push_mesh(const ame_rp_mesh *m) {
     if (!cam_ok_for_draw("render"))
         return 0;
     int tex = m->tex;
+    if (tex > 0 && tex < S.target_cap && S.target_fbo[tex]
+        && S.target_kind[tex] == AME_RP_TARGET_DEPTH_ONLY) {
+        ame_set_error(AME_ERR_TEXTURE_FORMAT,
+                      "a DEPTH_ONLY render target cannot be sampled as a "
+                      "mesh texture (bind it as a sampler in a CUSTOM pass)");
+        return 0;
+    }
     if (tex < 0 || tex >= S.tex_count)
         tex = 0;
     const float *M = m->xform;
@@ -3243,20 +3250,6 @@ int rp_push_mesh(const ame_rp_mesh *m) {
             v[k].col[3] = mca;
             v[k].layer = m->layer;
             v[k].lit = S.stamp_lit; /* lit only under rp_set_lit(1) */
-        }
-        float u0 = v[0].uv[0], u1 = u0, vv0 = v[0].uv[1], vv1 = vv0;
-        for (int k = 1; k < 3; k++) {
-            if (v[k].uv[0] < u0) u0 = v[k].uv[0];
-            if (v[k].uv[0] > u1) u1 = v[k].uv[0];
-            if (v[k].uv[1] < vv0) vv0 = v[k].uv[1];
-            if (v[k].uv[1] > vv1) vv1 = v[k].uv[1];
-        }
-        /* remap per-tri UV bounds into the tile rect (white texture:
-         * any uv works; atlases use full-tile coverage) */
-        for (int k = 0; k < 4; k++) {
-            v[k].uv[0] = (v[k].uv[0] - u0) / (u1 - u0 > 1e-9f ? u1 - u0 : 1);
-            v[k].uv[1] = (v[k].uv[1] - vv0)
-                       / (vv1 - vv0 > 1e-9f ? vv1 - vv0 : 1);
         }
         S.batch.q_pass[q] = (uint8_t)pass;
         S.batch.q_tex[q] = (uint16_t)tex;
