@@ -314,11 +314,7 @@ void camera_screen_ray(const ame_camera *c, float sx, float sy,
     /* ortho2d: ray goes straight into the screen (-z) from the world_y_up
      * point under the px_y_down screen pixel (same mapping as
      * camera_screen_y_down_to_world_y_up: screen y grows DOWN, world y UP) */
-    float w = (float)(c->vw / c->zoom), h = (float)(c->vh / c->zoom);
-    float cx = c->snap ? floorf(c->pos.x) : c->pos.x;
-    float cy = c->snap ? floorf(c->pos.y) : c->pos.y;
-    out_origin[0] = cx - w * 0.5f + sx / (float)c->zoom;
-    out_origin[1] = cy + h * 0.5f - sy / (float)c->zoom;
+    camera_screen_y_down_to_world_y_up(c, sx, sy, out_origin);
     out_origin[2] = c->zn;
     out_dir[0] = 0; out_dir[1] = 0; out_dir[2] = -1;
 }
