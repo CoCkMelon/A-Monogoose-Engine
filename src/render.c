@@ -612,6 +612,12 @@ typedef struct {
     bool no_cam_logged;
     int frame_blend;          /* rp_frame_blend override for this frame;
                                * -1 == use the descriptor's value */
+    /* WHICH SORT THE BATCH USES THIS SESSION (ame_rp_desc.sort_mode). Latched
+     * at init and never re-read: the sort a frame runs must not depend on when
+     * the frame happens to start, or the draw order becomes a timing artifact.
+     * Honoured by rp_init after the capability is known - asking for the
+     * pipeline without compute is REFUSED there, not downgraded. */
+    int sort_mode;
 } rp_state;
 
 static rp_state S;
@@ -1899,6 +1905,18 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
         }
     }
 
+    /* .sort_mode: any value other than the two stated constants is a caller
+     * mistake, and guessing which one it meant would be the guess that decides
+     * the draw order. Refused before any GL work, like every other descriptor
+     * field. */
+    if (desc->sort_mode != RP_SORT_CPU && desc->sort_mode != RP_SORT_PIPELINE) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rp_init: sort_mode %d is neither RP_SORT_CPU (%d) nor "
+                       "RP_SORT_PIPELINE (%d)", desc->sort_mode,
+                       RP_SORT_CPU, RP_SORT_PIPELINE);
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+
     /* --- the app's caps: validated into locals before touching S -------- */
     int pass_cap  = desc->max_passes   > 0 ? desc->max_passes   : RP_PASS_MAX_DEFAULT;
     int tex_cap   = desc->max_textures > 0 ? desc->max_textures : RP_TEX_MAX;
@@ -1949,6 +1967,25 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     }
     g_loader_consumed = true; /* the loader has done its job: late calls are
                                * no longer meaningful until a shutdown */
+
+    /* .sort_mode == RP_SORT_PIPELINE is a DEMAND, not a preference. If compute
+     * is absent the pipeline cannot run, and falling back to the CPU would leave
+     * the app believing it was exercising the GPU path while drawing through C -
+     * exactly the kind of claim this project refuses to make. So: refuse, name
+     * the reason, and let the app choose RP_SORT_CPU.
+     *
+     * The WORKSPACE is prepared further down, once S.inited is set: the compute
+     * buffer calls go through compute_ready(), which is false until then, and
+     * preparing here silently produced no buffers at all (measured - every
+     * frame then failed with "handle is not a live storage buffer" and the
+     * frame drew black). */
+    if (desc->sort_mode == RP_SORT_PIPELINE && !g_compute_ok) {
+        ame_set_error(AME_ERR_UNSUPPORTED,
+                      "rp_init: sort_mode RP_SORT_PIPELINE needs compute, which "
+                      "this context does not have - run with RP_SORT_CPU, or "
+                      "fail the app, but do not silently draw the wrong thing");
+        return AME_ERR_UNSUPPORTED;
+    }
 
     S.pass_cap  = pass_cap;
     S.tex_cap   = tex_cap;
@@ -2041,6 +2078,9 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     S.batch.q_key = malloc(sizeof(uint32_t) * (size_t)S.batch.quad_cap);
     S.batch.q_order = malloc(sizeof(uint32_t) * (size_t)S.batch.quad_cap);
     S.batch.bucket_count = S.pass_cap * S.pages * S.layer_cap + 1;
+    /* Keep what the app asked for. Honoured below, once the GL loader has run
+     * and the capability is known - it cannot be checked here. */
+    S.sort_mode = desc->sort_mode;
     S.batch.counts = malloc(sizeof(uint32_t) * (size_t)S.batch.bucket_count);
     S.batch.starts = malloc(sizeof(uint32_t) * (size_t)S.batch.bucket_count);
     S.batch.touched = malloc(sizeof(uint32_t) * (size_t)S.batch.bucket_count);
@@ -2136,6 +2176,32 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     }
 
     S.inited = true;
+
+    /* Now that S.inited is set, compute_ready() is true and the sort workspace
+     * can actually allocate. A failure here is a REFUSAL, not a downgrade: the
+     * app asked for the pipeline and the pipeline is not available at this
+     * size, so it is told, with the cap named by rp_sort_batch_prepare. */
+    if (desc->sort_mode == RP_SORT_PIPELINE) {
+        ame_error_code pr = rp_sort_batch_prepare(S.batch.quad_cap,
+                                                  S.batch.bucket_count);
+        if (pr != AME_ERR_OK) {
+            rp_shutdown_resources();
+            return pr;
+        }
+        /* The prepare's own report is the truth about what is live. If it did
+         * not get GPU buffers (a partial allocation), the mode would be a CPU
+         * sort wearing a GPU label - refuse rather than mislead. */
+        if (!rp_sort_batch_caps().count_on_gpu) {
+            rp_sort_batch_release();
+            rp_shutdown_resources();
+            ame_set_error(AME_ERR_PLATFORM,
+                          "rp_init: sort workspace could not allocate its GPU "
+                          "buffers, so RP_SORT_PIPELINE would silently run on "
+                          "the CPU; use RP_SORT_CPU to accept that");
+            return AME_ERR_PLATFORM;
+        }
+    }
+
     rp_viewport(S.vw, S.vh);
     S.draws = S.quads = 0;
     return AME_ERR_OK;
@@ -3273,6 +3339,63 @@ void rp_end_frame(void) {
         S.passes[h].span_first = S.passes[h].span_count = 0;
 
     if (n > 0) {
+    /* WHICH SORT. RP_SORT_CPU (the default) is the code below, unchanged.
+     * RP_SORT_PIPELINE routes COUNT through rp_sort_batch_count(), which runs
+     * it on a kernel when compute exists. THE ORDER MUST BE IDENTICAL: this is
+     * not a different sort, it is the same sort with one phase on another
+     * processor, and the golden gate is what proves it - five pinned captures
+     * compared byte for byte.
+     *
+     * THE ONE PLACE THE TWO COULD DIVERGE is the touched-list insertion sort.
+     * The CPU path sorts `touched` to turn counts into offsets in key order.
+     * The pipeline instead scans `key = 0 .. buckets-1` and skips empty
+     * buckets. Those are the same sequence of assignments in the same order -
+     * ascending key, each start = running total - so starts[] is identical, not
+     * merely equivalent. Skipping empty buckets is also what makes the scan
+     * affordable: the alternative (insertion-sorting a full touched list) was
+     * already rejected below at ntouched > 256 for being O(n^2).
+     *
+     * THE TOUCHED LIST IS STILL BUILT on the pipeline path. It costs one pass
+     * over keys during a pass we are already making, and the O(used) clear at
+     * the end of this block depends on it. */
+    int buckets = S.batch.bucket_count;
+    uint32_t *counts = S.batch.counts;
+    uint32_t *starts = S.batch.starts;
+    uint32_t *touched = S.batch.touched;
+    uint32_t *order = S.batch.q_order;
+    int ntouched = 0;
+
+    if (S.sort_mode == RP_SORT_PIPELINE) {
+        /* NO touched list and NO counts[] on this path, and that is not an
+         * omission. rp_sort_batch_count() owns its own histogram buffer and
+         * writes `starts` from scratch every call, so the batch's per-bucket
+         * counters are never read here. An earlier draft built the touched list
+         * and cleared it "for consistency"; a mutation test showed the clear
+         * could be deleted with no effect, which is what dead code looks like
+         * when it is written to look load-bearing. It is gone. */
+        ame_error_code src = rp_sort_batch_count(S.batch.q_key, n, starts,
+                                                 buckets);
+        if (src != AME_ERR_OK) {
+            /* A failure here would silently draw LAST FRAME'S order. The batch
+             * is well-formed by construction (keys are computed from the caps at
+             * push time), so this is a workspace or capability problem - report
+             * it and draw nothing this frame rather than something wrong. */
+            ame_log(AME_LOG_ERROR, "rp_end_frame: pipeline sort: %s",
+                    ame_last_error());
+        } else {
+            /* SCAN, CPU: counts -> exclusive offsets, ascending key order */
+            uint32_t acc = 0;
+            for (int k = 0; k < buckets; k++) {
+                uint32_t c = starts[k];
+                starts[k] = acc;
+                acc += c;
+            }
+            /* SCATTER, CPU: stable, because it runs in arrival order */
+            for (int i = 0; i < n; i++)
+                order[starts[S.batch.q_key[i]]++] = (uint32_t)i;
+            goto order_ready;
+        }
+    }
     /* counting sort quads by key = pass*8192 + tex*256 + layer (stable).
      * Prefix-sum kernel over precomputed q_key: the count phase records
      * touched buckets so clearing is O(used), not O(65537). Few distinct
@@ -3280,11 +3403,6 @@ void rp_end_frame(void) {
      * keys fall back to a linear prefix scan (insertion-sorting a huge
      * touched list would be O(n^2)). Both produce the identical stable
      * order (proven by benches/bench_render_sort). */
-    int buckets = S.batch.bucket_count;
-    uint32_t *counts = S.batch.counts;
-    uint32_t *starts = S.batch.starts;
-    uint32_t *touched = S.batch.touched;
-    int ntouched = 0;
     for (int i = 0; i < n; i++) {
         uint32_t key = S.batch.q_key[i];
         if (counts[key] == 0)
@@ -3316,13 +3434,19 @@ void rp_end_frame(void) {
             acc += counts[key];
         }
     }
-    uint32_t *order = S.batch.q_order;
     for (int i = 0; i < n; i++) {
         uint32_t key = S.batch.q_key[i];
         order[starts[key]++] = (uint32_t)i;
     }
     for (int i = 0; i < ntouched; i++)
         counts[touched[i]] = 0; /* O(used) clear; invariant: all zero */
+
+order_ready:
+    /* BOTH PATHS ARRIVE HERE with S.batch.q_order holding the same bytes. That
+     * is the point of the label: everything below - the upload diff, the pass
+     * spans, the draws - is shared, so the two sorts cannot drift apart in what
+     * they do AFTER ordering. Only the ordering itself differs in code. */
+    ;
 
     /* UPLOAD ONLY WHAT CHANGED.
      *

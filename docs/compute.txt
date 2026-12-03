@@ -590,3 +590,63 @@ golden gate has to prove the switch is exact, which is why fixed-point keys make
 it achievable at all. A scan kernel is also absent: phase 2 is a scan and a scan
 kernel is the obvious next move, but the batch sizes here do not yet justify the
 extra dispatch.
+
+=== THE SWITCH: THE BATCH DRAWS THE SAME PIXELS ON THE PIPELINE SORT ===
+
+The sort pipeline above was a tested alternative. `.sort_mode` makes it the
+live path for an app that asks for it, and this section is about how that switch
+is held to account.
+
+THE FIELD IS A DEMAND. `RP_SORT_PIPELINE` is refused at `rp_init` when compute
+is absent, when the workspace cannot be allocated, or when the batch is past
+`RP_SORT_MAX_ELEMENTS`. It never downgrades to the CPU, because a downgrade
+leaves the app believing it is exercising the GPU path while drawing through C -
+the same class of claim as a capability reporting work it did not do. There is
+also no `RP_SORT_AUTO`: "pick the faster one at runtime" needs a measurement to
+decide, and a decision that varies by machine makes the DRAW ORDER vary by
+machine. The app states what it wants.
+
+THE FIELD IS TIER -1 in tools/tier_gate.sh, on the same measured basis as the
+caps: zero is `RP_SORT_CPU`, the sort every golden in this tree was captured
+with, so omitting it cannot change a frame.
+
+THE PROOF IS PIXELS. `tests/test_sort_switch.c` draws three scenes through both
+modes, in separate `rp_init`/`rp_shutdown` cycles, and compares framebuffers
+byte for byte:
+
+  scene 1  twelve translucent quads sharing pass, texture AND layer, in a
+           staircase overlap. Same key means arrival order decides the order, so
+           this is the ONLY geometry that can detect an unstable scatter, and it
+           is the scene a sort change breaks first.
+  scene 2  200 distinct layers, so the scatter crosses buckets.
+  scene 3  nine layers over 150 overlapping translucent quads - both at once,
+           which is what a real frame looks like.
+
+TWO FRAMES PER MODE, not one. The first draft drew one frame and a mutation
+showed why that is not enough: with the pipeline's per-bucket state left dirty,
+a single-frame test still passed, because a leak across frames is invisible
+within one frame. Both frames are now hashed and compared.
+
+WHAT THE VACUOUS PASS LOOKED LIKE. Under surfaceless EGL there is no default
+framebuffer. Every draw went nowhere, both modes read back BLACK, the hashes
+matched, and the test reported success. The `lum > 0` assertion exists for
+exactly this and caught it - a comparison of two empty things is the one failure
+mode an equality test cannot see. Reading pixels also has to happen AFTER
+`rp_end_frame`, since the draw itself happens at present time; reading before it
+compares two cleared buffers.
+
+MUTATION RESULTS, all caught by changed pixels:
+
+  | injected bug                              | result                        |
+  |-------------------------------------------|-------------------------------|
+  | scatter reversed within each bucket       | all 3 scenes differ by name   |
+  | off-by-one in the scan offsets            | all 3 scenes differ by name   |
+  | scan dropped entirely                     | all 3 scenes differ by name   |
+
+A NOTE ON WHAT THE PIPELINE PATH DOES NOT DO. The batch's `counts[]`/`touched[]`
+workspace is untouched on the pipeline path, because `rp_sort_batch_count()`
+owns its own histogram and writes `starts` from scratch. An earlier draft built
+the touched list "for consistency" and cleared it at the end; deleting the clear
+changed nothing, which is what dead code looks like when it is arranged to look
+load-bearing. It is gone, and the comment in render.c says why rather than
+leaving an absence.
