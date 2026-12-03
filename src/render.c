@@ -1742,6 +1742,7 @@ static bool g_compute_ok;
 static int  g_compute_major, g_compute_minor;
 #define C_SSBO_CAP  0
 #define C_MAX_DISPATCH 0
+#define C_WORKGROUP_CAP 0
 RP_MAYBE_UNUSED static void load_compute_gl(void) {
     /* Nothing to resolve on these targets: the pointers above stay NULL and
      * every call site is behind compute_ready(), which is false here. */
@@ -1755,6 +1756,10 @@ RP_MAYBE_UNUSED static void *compute_proc(const char *name) { (void)name; return
 static bool g_compute_ok;
 static int  g_compute_major, g_compute_minor;
 static int  C_SSBO_CAP, C_MAX_DISPATCH;
+/* GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS. Queried, never assumed: the spec floor
+ * is 128 and desktop parts commonly allow 1024, so a hard-coded value would be
+ * wrong on one side or the other. 0 means "not queried" - see compute_ready. */
+static int  C_WORKGROUP_CAP;
 
 static void *compute_proc(const char *name) {
     return g_getproc ? (void *)g_getproc(name) : NULL;
@@ -1770,6 +1775,7 @@ static void load_compute_gl(void) {
     g_compute_ok = false;
     g_compute_major = g_compute_minor = 0;
     C_SSBO_CAP = C_MAX_DISPATCH = 0;
+    C_WORKGROUP_CAP = 0;
     glDispatchCompute_ = (rp_dispatch_compute_fn)compute_proc("glDispatchCompute");
     glMemoryBarrier_ = (rp_memory_barrier_fn)compute_proc("glMemoryBarrier");
     glBindBufferBase_ = (rp_bind_buffer_base_fn)compute_proc("glBindBufferBase");
@@ -1828,6 +1834,16 @@ static void load_compute_gl(void) {
     }
     if (C_SSBO_CAP <= 0)
         return;
+    /* The 2-D dispatch limit. 0x90EB is GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS;
+     * if the query fails, fall back to the GLES 3.1 floor of 128 invocations
+     * per workgroup rather than to "unlimited", because an unbounded check is
+     * the same as no check. */
+    while (glGetError() != GL_NO_ERROR) { }
+    GLint wg = 0;
+    glGetIntegerv(0x90EB, &wg);
+    if (glGetError() != GL_NO_ERROR || wg <= 0)
+        wg = 128;
+    C_WORKGROUP_CAP = wg;
     g_compute_ok = true;
 }
 #endif
@@ -4296,14 +4312,55 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
         return AME_ERR_INVALID_ARGUMENT;
     }
     unsigned bx = desc->block_x ? desc->block_x : 64u;
-    unsigned groups;
-    if (desc->group_count) {
+    unsigned by = desc->block_y;      /* 0 = 1-D, the historical behaviour */
+    unsigned groups, groups_y = 1u;
+    if (by) {
+        /* 2-D: the grid is STATED, both axes, exactly as glDispatchCompute takes
+         * it. Nothing is inferred from `count`, because a total does not say how
+         * wide the data is - deriving the grid was tried and produced a correct-
+         * looking dispatch that covered 16 of 64 columns. */
+        if (desc->group_count_y == 0) {
+            ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                          "rp_compute_run: block_y is set but group_count_y is "
+                          "0, so one axis of the grid is unknown; state both");
+            return AME_ERR_INVALID_ARGUMENT;
+        }
+        unsigned long wx = (unsigned long)bx * by;
+        if (wx > (unsigned long)C_WORKGROUP_CAP) {
+            ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                           "rp_compute_run: workgroup %ux%u = %lu invocations "
+                           "exceeds this device's limit of %d",
+                           bx, by, wx, C_WORKGROUP_CAP);
+            return AME_ERR_INVALID_ARGUMENT;
+        }
+        groups = desc->group_count;         /* X, stated */
+        groups_y = desc->group_count_y;     /* Y, stated */
+        if (groups == 0) {
+            ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                          "rp_compute_run: block_y is set but group_count is 0");
+            return AME_ERR_INVALID_ARGUMENT;
+        }
+        if ((int)groups > C_MAX_DISPATCH || (int)groups_y > C_MAX_DISPATCH) {
+            ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                           "rp_compute_run: grid %ux%u exceeds the device's "
+                           "per-axis limit of %d workgroups",
+                           groups, groups_y, C_MAX_DISPATCH);
+            return AME_ERR_INVALID_ARGUMENT;
+        }
+    } else if (desc->group_count_y) {
+        /* a caller that set a Y grid without a workgroup height meant to get a
+         * 2-D dispatch; silently ignoring the field would draw half a result */
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_compute_run: group_count_y is set but block_y is 0 - "
+                      "set block_y to make the dispatch 2-D");
+        return AME_ERR_INVALID_ARGUMENT;
+    } else if (desc->group_count) {
         groups = desc->group_count;
     } else {
         /* Derived ONLY from the data shape - see the design note above. */
         groups = desc->count ? ((unsigned)desc->count + bx - 1u) / bx : 0u;
     }
-    if (groups == 0) {
+    if (groups == 0 && groups_y == 0) {
         /* A zero-count dispatch is legal and a no-op; say so rather than
          * dispatching nothing and letting the caller wonder. */
         return AME_ERR_OK;
@@ -4394,7 +4451,7 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
     }
     if (bi >= 0)
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, C.buf[bi].id);
-    glDispatchCompute_(groups, 1, 1);
+    glDispatchCompute_(groups, groups_y, 1u);
     /* Every consumer of the buffer after this point - readback, a later
      * dispatch, or the draw path - needs the writes visible, so the barrier
      * is part of the operation and not the caller's job to remember. */

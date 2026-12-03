@@ -86,7 +86,12 @@ Not built, and the prerequisites are specific:
      (GL 4.4, so a NEW capability floor above compute's) or double-buffered
      with fences. Neither exists in this tree.
 
-  b. THE SORT MOVES, OR THE KERNEL LEARNS IT. The current order is computed on
+  b. THE SORT MOVES, OR THE KERNEL LEARNS IT. (PARTLY ADDRESSED: the dispatch
+     is now a stated 2-D grid, so a kernel's invocation coordinates are the
+     data's coordinates instead of an index unpacked by hand -- see "THE
+     DISPATCH GRID IS STATED, NOT DERIVED" in compute.txt. That was the
+     prerequisite's infrastructure, not the prerequisite: order is still
+     computed on the CPU.) The current order is computed on
      the CPU (prefix-sum over a packed key: pass, texture, layer) because the
      pass span boundaries decide draw calls. GPU-side geometry that ignores
      the sort produces correct pixels in the wrong order - the exact class of
