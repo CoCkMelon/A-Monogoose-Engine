@@ -109,15 +109,41 @@ Not built, and the prerequisites are specific:
          try-coherent, then try-non-coherent ONLY IF the first call failed
          outright, then map.
 
-  b. THE SORT MOVES, OR THE KERNEL LEARNS IT. ONE PHASE OF THREE HAS MOVED,
-     AND THE BATCH CAN NOW USE IT. rp_init's .sort_mode states which sort the
-     batch runs; RP_SORT_PIPELINE routes the counting sort through
-     rp_sort_batch_count() so COUNT runs on a kernel. The classic counting sort
-     is COUNT -> SCAN -> SCATTER, and only COUNT is order-free:
+  b. THE SORT MOVES, OR THE KERNEL LEARNS IT. TWO PHASES OF THREE HAVE MOVED,
+     AND THE BATCH USES BOTH. rp_init's .sort_mode states which sort the batch
+     runs; RP_SORT_PIPELINE routes the counting sort through rp_sort_batch_*(),
+     so COUNT and SCAN run on kernels. The classic counting sort is
+     COUNT -> SCAN -> SCATTER:
 
        COUNT    histogram keys into buckets   order-free          -> kernel
-       SCAN     exclusive prefix sum          a scan, still CPU   -> CPU
+       SCAN     exclusive prefix sum          a scan, NOW A KERNEL -> kernel
        SCATTER  order[starts[key]++] = i      SEQUENTIAL           -> CPU, always
+
+     THE SCAN NEEDED THREE DISPATCHES, AND THE REASON IS A LANGUAGE LIMIT. The
+     obvious single-dispatch design - each workgroup scans its block, workgroup 0
+     scans the block totals, everyone offsets itself - is WRONG, because GLSL's
+     barrier() is WORKGROUP-LOCAL. There is no global barrier inside a dispatch,
+     so workgroup 0 would read block totals that other workgroups had not written
+     yet. A race there means a non-deterministic draw order, which is precisely
+     the defect the stable-sort argument exists to prevent. So the phases are
+     separate dispatches with engine memory barriers between them:
+
+       A  per-block local exclusive scan; h[] gets the local result, s[w] the
+          block total                        (grid: one workgroup per block)
+       B  exclusive scan over s[]            (grid: ONE workgroup, serial loop)
+       C  h[i] += s[block of i]              (grid: one workgroup per block)
+
+     B is a single invocation looping serially. That is not laziness: a total
+     order by construction is the property wanted, and the block count is small.
+
+     THE SCAN GETS ITS OWN BUFFER, and that is a bug fix rather than a tidy-up.
+     Sharing the count's histogram looked tempting - both hold one uint per
+     bucket - and it is a trap: the count kernel ADDS into its histogram (that is
+     what makes it self-clearing) and therefore needs it zero on entry, while the
+     scan leaves offsets in it. Measured consequence of sharing: the second
+     frame's counts came back as counts-plus-offsets, the scatter wrote outside
+     order[], and test_sort_switch segfaulted in draw_span three frames later,
+     nowhere near the cause. tests/test_sort_scan therefore runs count/scan TWICE.
 
      The SCATTER does not move because several keys in one bucket must take
      distinct slots in ARRIVAL order - that is the definition of a stable sort,

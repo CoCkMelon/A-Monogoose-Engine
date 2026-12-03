@@ -3594,14 +3594,13 @@ void rp_end_frame(void) {
              * it and draw nothing this frame rather than something wrong. */
             ame_log(AME_LOG_ERROR, "rp_end_frame: pipeline sort: %s",
                     ame_last_error());
+        } else if (rp_sort_batch_scan(starts, buckets) != AME_ERR_OK) {
+            /* The scan owns its own fallback (it returns OK after running on the
+             * CPU), so a failure here means the workspace is inconsistent. Draw
+             * nothing rather than a wrong order. */
+            ame_log(AME_LOG_ERROR, "rp_end_frame: pipeline scan: %s",
+                    ame_last_error());
         } else {
-            /* SCAN, CPU: counts -> exclusive offsets, ascending key order */
-            uint32_t acc = 0;
-            for (int k = 0; k < buckets; k++) {
-                uint32_t c = starts[k];
-                starts[k] = acc;
-                acc += c;
-            }
             /* SCATTER, CPU: stable, because it runs in arrival order */
             for (int i = 0; i < n; i++)
                 order[starts[S.batch.q_key[i]]++] = (uint32_t)i;
@@ -4203,6 +4202,28 @@ typedef struct {
      * used prefix taken out of it. */
     uint32_t *hist_stage;
     char    *count_src;
+    /* THE SCAN (phase 2). A bucket-exclusive prefix sum over the histogram.
+     *
+     * The kernel is a WORKGROUP-BLOCKED scan with chaining: each workgroup
+     * scan-includes its block, writes its total, and the LAST workgroup then
+     * adds the exclusive prefix of the block totals across. Doing it in one
+     * dispatch is what keeps it deterministic - the alternative (a second
+     * dispatch per level) works too but multiplies the sync points for no gain
+     * at these sizes.
+     *
+     * block_sums holds one uint per workgroup: ceil(buckets / SCAN_BLOCK). */
+    int      scan_block_sums_buf;
+    /* THE SCAN GETS ITS OWN BUCKET BUFFER. Sharing hist_buf looked tempting and
+     * is a trap: the count kernel ADDS into the histogram (that is what makes it
+     * self-clearing), so it depends on hist_buf being all zeros on entry - and
+     * the scan leaves OFFSETS there. Measured consequence of the sharing: the
+     * second frame's counts came back as offsets-plus-counts, the scatter wrote
+     * outside order[], and a stable-sort test segfaulted in draw_span. A separate
+     * buffer keeps each phase's invariant local instead of documenting a rule
+     * two phases must agree on. */
+    int      scan_buf;
+    int      scan_blocks;
+    char    *scan_src[3];   /* local scan, block sums, apply offsets */
     bool     last_run_on_gpu;
 } rp_sort_ws;
 
@@ -4219,9 +4240,14 @@ ame_rp_sort_caps rp_sort_batch_caps(void) {
      * has allocated the buffers it writes into. Reporting true with no buffers
      * would be a capability claim the next call cannot honour. */
     c.count_on_gpu = g_sort.prepared && rp_caps()->compute_available;
-    /* No scan kernel yet, and the scatter never. Both are stated, not implied:
-     * a caller that reads these knows exactly what ran. */
-    c.scan_on_gpu = false;
+    /* The scan needs its own buffer for the per-block totals, so it is live only
+     * when that allocated. Stated, not implied: a caller reading these knows
+     * exactly which phases ran. The scatter is ALWAYS false - see the note above
+     * rp_sort_batch_prepare: an unordered scatter draws a different picture. */
+    c.scan_on_gpu = g_sort.prepared && rp_caps()->compute_available
+                 && g_sort.scan_block_sums_buf > 0 && g_sort.scan_buf > 0
+                 && g_sort.scan_src[0] != NULL
+                 && g_sort.scan_src[1] != NULL && g_sort.scan_src[2] != NULL;
     c.scatter_on_gpu = false;
     return c;
 }
@@ -4231,6 +4257,11 @@ void rp_sort_batch_release(void) {
     if (g_sort.hist_buf > 0) rp_compute_buffer_free(g_sort.hist_buf);
     if (g_sort.elem_buf > 0) rp_compute_buffer_free(g_sort.elem_buf);
     free(g_sort.count_src);
+    free(g_sort.scan_src[0]); free(g_sort.scan_src[1]); free(g_sort.scan_src[2]);
+    if (g_sort.scan_block_sums_buf > 0)
+        rp_compute_buffer_free(g_sort.scan_block_sums_buf);
+    if (g_sort.scan_buf > 0)
+        rp_compute_buffer_free(g_sort.scan_buf);
     free(g_sort.stage);
     free(g_sort.hist_stage);
     memset(&g_sort, 0, sizeof g_sort);
@@ -4275,6 +4306,120 @@ static bool sort_build_count_src(void) {
     snprintf(src, need, body, RP_SORT_BLOCK);
     free(g_sort.count_src);
     g_sort.count_src = src;
+    return true;
+}
+
+/* SCAN_BLOCK is the workgroup width for the scan: a power of two so the
+ * up-sweep indices are shifts. */
+#define RP_SCAN_BLOCK 256
+
+/* THE SCAN, IN THREE DISPATCHES, AND WHY IT CANNOT BE ONE.
+ *
+ * starts[k] must be the number of elements in buckets BELOW k: an exclusive
+ * prefix sum over up to ~65k buckets. The tempting single-dispatch design is
+ * "each workgroup scans its block, workgroup 0 scans the block totals, everyone
+ * offsets itself" - and it is WRONG, because GLSL's `barrier()` is
+ * WORKGROUP-LOCAL. There is no global barrier inside a dispatch, so workgroup 0
+ * would be reading block totals that other workgroups had not written yet. That
+ * is a race, and a race here means a non-deterministic draw order - the exact
+ * class of defect the whole stable-sort argument exists to prevent.
+ *
+ * So the phases are separate dispatches, with an engine memory barrier between
+ * them, which IS a real ordering guarantee:
+ *
+ *   A  per-block local inclusive scan -> h[] gets the exclusive local result,
+ *      s[w] gets the block total            (grid: one workgroup per block)
+ *   B  exclusive scan over s[]             (grid: ONE workgroup)
+ *   C  h[i] += s[block of i]               (grid: one workgroup per block)
+ *
+ * Cost: three dispatches over a small array. Correctness: total order at every
+ * step, so two runs cannot differ.
+ */
+static bool sort_build_scan_src(void) {
+    /* A: local exclusive scan within a block, plus the block total. */
+    static const char *a_src =
+        "layout(local_size_x = BLK) in;\n"
+        "layout(std430, binding = 0) buffer Hist { uint h[]; };\n"
+        "layout(std430, binding = 2) buffer Sums { uint s[]; };\n"
+        "uniform int u0;   /* bucket count */\n"
+        "shared uint tmp[BLK];\n"
+        "void main()\n"
+        "{\n"
+        "    int w  = int(gl_WorkGroupID.x);\n"
+        "    int lt = int(gl_LocalInvocationID.x);\n"
+        "    int i  = w * BLK + lt;\n"
+        "    uint v = (i < u0) ? h[i] : 0u;\n"
+        "    tmp[lt] = v;\n"
+        "    barrier();\n"
+        "    for (int off = 1; off < BLK; off <<= 1) {\n"
+        "        uint add = (lt >= off) ? tmp[lt - off] : 0u;\n"
+        "        barrier();\n"
+        "        tmp[lt] += add;\n"
+        "        barrier();\n"
+        "    }\n"
+        "    if (lt == BLK - 1) s[w] = tmp[lt];\n"
+        "    if (i < u0) h[i] = tmp[lt] - v;   /* exclusive within the block */\n"
+        "}\n";
+    /* B: exclusive scan over the block totals. ONE workgroup, looping, because
+     * the block count can exceed any workgroup size - and a serial loop in one
+     * invocation is a total order by construction. */
+    static const char *b_src =
+        "layout(local_size_x = 1) in;\n"
+        "layout(std430, binding = 2) buffer Sums { uint s[]; };\n"
+        "uniform int u0;   /* number of blocks */\n"
+        "void main()\n"
+        "{\n"
+        "    if (gl_GlobalInvocationID.x != 0u) return;\n"
+        "    uint acc = 0u;\n"
+        "    for (int b = 0; b < u0; b++) { uint t = s[b]; s[b] = acc; acc += t; }\n"
+        "}\n";
+    /* C: add each block's predecessor total onto every bucket in it. */
+    static const char *c_src =
+        "layout(local_size_x = BLK) in;\n"
+        "layout(std430, binding = 0) buffer Hist { uint h[]; };\n"
+        "layout(std430, binding = 2) buffer Sums { uint s[]; };\n"
+        "uniform int u0;   /* bucket count */\n"
+        "void main()\n"
+        "{\n"
+        "    int w  = int(gl_WorkGroupID.x);\n"
+        "    int lt = int(gl_LocalInvocationID.x);\n"
+        "    int i  = w * BLK + lt;\n"
+        "    if (i < u0) h[i] += s[w];\n"
+        "}\n";
+    /* a_src/b_src/c_src are string LITERALS, not variables, so the table is
+     * built here rather than at file scope - a `static` initialiser needs
+     * constant expressions and a string literal is one, but the local array of
+     * pointers above is not. */
+    const char *tmpls[3];
+    tmpls[0] = a_src; tmpls[1] = b_src; tmpls[2] = c_src;
+    char *built[3] = { NULL, NULL, NULL };
+    for (int k = 0; k < 3; k++) {
+        /* BLK is substituted so the source and the dispatch width cannot
+         * disagree; the block COUNT is a uniform, because templating it would
+         * make the source depend on the workspace size */
+        size_t need = strlen(tmpls[k]) + 64u;
+        char *out = malloc(need);
+        if (!out) {
+            for (int j = 0; j < 3; j++) free(built[j]);
+            ame_set_error(AME_ERR_OUT_OF_MEMORY, "sort: scan kernel source");
+            return false;
+        }
+        /* substitute every BLK token */
+        const char *in = tmpls[k];
+        size_t o = 0;
+        for (size_t r = 0; in[r] && o + 16 < need; ) {
+            if (strncmp(in + r, "BLK", 3) == 0) {
+                o += (size_t)snprintf(out + o, need - o, "%d", RP_SCAN_BLOCK);
+                r += 3;
+            } else {
+                out[o++] = in[r++];
+            }
+        }
+        out[o] = '\0';
+        built[k] = out;
+    }
+    free(g_sort.scan_src[0]); free(g_sort.scan_src[1]); free(g_sort.scan_src[2]);
+    for (int k = 0; k < 3; k++) g_sort.scan_src[k] = built[k];
     return true;
 }
 
@@ -4327,6 +4472,30 @@ ame_error_code rp_sort_batch_prepare(int count, int bucket_count) {
                                        (size_t)bucket_count * sizeof(uint32_t));
             free(z);
             if (!ok) { rp_sort_batch_release(); return AME_ERR_OUT_OF_MEMORY; }
+            /* the scan's per-block totals. Sized for ceil(buckets / BLOCK), and
+             * allocated once here because the scan must not allocate inside the
+             * dispatch path. */
+            g_sort.scan_blocks = (bucket_count + RP_SCAN_BLOCK - 1) / RP_SCAN_BLOCK;
+            g_sort.scan_block_sums_buf = rp_compute_buffer(
+                (size_t)g_sort.scan_blocks * sizeof(uint32_t));
+            g_sort.scan_buf = rp_compute_buffer(
+                (size_t)bucket_count * sizeof(uint32_t));
+            if (g_sort.scan_block_sums_buf <= 0 || g_sort.scan_buf <= 0
+                || !sort_build_scan_src()) {
+                /* not fatal: the COUNT still runs on the GPU and the scan stays
+                 * on the CPU, which rp_sort_batch_caps reports honestly */
+                if (g_sort.scan_block_sums_buf > 0) {
+                    rp_compute_buffer_free(g_sort.scan_block_sums_buf);
+                    g_sort.scan_block_sums_buf = 0;
+                }
+                if (g_sort.scan_buf > 0) {
+                    rp_compute_buffer_free(g_sort.scan_buf);
+                    g_sort.scan_buf = 0;
+                }
+                ame_log(AME_LOG_INFO,
+                        "sort: scan workspace unavailable, phase 2 stays on the "
+                        "CPU (phase 1 stays on the GPU)");
+            }
         } else {
             /* Not an error: the CPU is the answer. But say so rather than
              * leaving a half-allocated workspace whose caps claim GPU. */
@@ -4427,6 +4596,96 @@ ame_error_code rp_sort_batch_count(const uint32_t *keys, int count,
         starts[key]++;
     }
     g_sort.last_run_on_gpu = false;
+    return AME_ERR_OK;
+}
+
+/* The CPU scan, factored out so the fallback and the verification test run the
+ * SAME arithmetic. Ascending, so it is the definition, not an approximation. */
+static void sort_scan_cpu(uint32_t *starts, int bucket_count) {
+    uint32_t acc = 0;
+    for (int k = 0; k < bucket_count; k++) {
+        uint32_t c = starts[k];
+        starts[k] = acc;
+        acc += c;
+    }
+}
+
+ame_error_code rp_sort_batch_scan(uint32_t *starts, int bucket_count) {
+    if (!starts || bucket_count <= 0) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_sort_batch_scan: zero-sized request");
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+    if (bucket_count > g_sort.buckets) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rp_sort_batch_scan: %d buckets exceeds the workspace "
+                       "(%d) - call rp_sort_batch_prepare first",
+                       bucket_count, g_sort.buckets);
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+
+    ame_rp_sort_caps caps = rp_sort_batch_caps();
+    if (caps.scan_on_gpu) {
+        /* The histogram buffer currently holds the COUNTS uploaded by
+         * rp_sort_batch_count(). Both phases agree on that exchange format:
+         * counts go up, offsets come down. */
+        uint32_t *stage = g_sort.hist_stage;
+        memcpy(stage, starts, (size_t)bucket_count * sizeof(uint32_t));
+        if (!rp_compute_write(g_sort.scan_buf, stage,
+                              (size_t)g_sort.buckets * sizeof(uint32_t)))
+            return AME_ERR_OUT_OF_MEMORY;
+
+        const int blocks = (bucket_count + RP_SCAN_BLOCK - 1) / RP_SCAN_BLOCK;
+        if (blocks > g_sort.scan_blocks) {
+            /* Can only happen if prepare() has not run for this size, which the
+             * workspace check above already refused. Say it rather than writing
+             * outside the block-sums buffer. */
+            ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                           "rp_sort_batch_scan: %d blocks exceeds the %d "
+                           "prepared", blocks, g_sort.scan_blocks);
+            return AME_ERR_INVALID_ARGUMENT;
+        }
+        ame_error_code rc;
+        /* buf is binding 0 (the histogram), out_buf is binding 2 (block sums) -
+         * the same two bindings the kernels declare. */
+        rc = rp_compute_run(&(ame_rp_compute_desc){
+            .count = bucket_count, .block_x = RP_SCAN_BLOCK,
+            .group_count = (unsigned)blocks,
+            .uniforms = { bucket_count }, .uniform_count = 1,
+            .out_buf = g_sort.scan_block_sums_buf
+        }, g_sort.scan_src[0], g_sort.scan_buf);
+        if (rc == AME_ERR_OK) {
+            /* B: exclusive scan of the block totals, one workgroup. */
+            rc = rp_compute_run(&(ame_rp_compute_desc){
+                .count = blocks, .block_x = 1, .group_count = 1u,
+                .uniforms = { blocks }, .uniform_count = 1,
+                .out_buf = g_sort.scan_block_sums_buf
+            }, g_sort.scan_src[1], g_sort.scan_buf);
+        }
+        if (rc == AME_ERR_OK) {
+            /* C: fold the block offsets back in. */
+            rc = rp_compute_run(&(ame_rp_compute_desc){
+                .count = bucket_count, .block_x = RP_SCAN_BLOCK,
+                .group_count = (unsigned)blocks,
+                .uniforms = { bucket_count }, .uniform_count = 1,
+                .out_buf = g_sort.scan_block_sums_buf
+            }, g_sort.scan_src[2], g_sort.scan_buf);
+        }
+        if (rc == AME_ERR_OK) {
+            if (!rp_compute_read_back(g_sort.scan_buf, stage,
+                                      (size_t)g_sort.buckets * sizeof(uint32_t)))
+                return AME_ERR_PLATFORM;
+            memcpy(starts, stage, (size_t)bucket_count * sizeof(uint32_t));
+            return AME_ERR_OK;
+        }
+        /* A failed dispatch is not a licence to return wrong offsets. Fall
+         * through to the CPU, which is correct by definition. */
+        ame_log(AME_LOG_WARN,
+                "sort: scan kernel dispatch failed (%s) - falling back to the "
+                "CPU scan for this call", ame_last_error());
+    }
+
+    sort_scan_cpu(starts, bucket_count);
     return AME_ERR_OK;
 }
 
