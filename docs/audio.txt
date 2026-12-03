@@ -7,12 +7,22 @@ desktop and web. Two source kinds: synthesized (no files needed) and
 decoded samples (opus/wav). One C API for both.
 
 SETUP ORDER
-audio_init(rate, channels) FIRST, then audio_attach_sdl(). Attaching before
-init is refused with AME_ERR_NOT_INITIALIZED: the mixer has no rate or channel
-count yet, so the device request would be a 0 Hz stream that SDL rejects - the
-app would run silent with no diagnostic (state-audit.txt #5). A failed OPEN
-after init is different and stays a silent no-op (CI has no device): mixing
-state remains usable and deterministic.
+audio_init(rate, channels) FIRST, then audio_attach() (or legacy
+audio_attach_sdl()). Attaching before init is refused with
+AME_ERR_NOT_INITIALIZED: the mixer has no rate or channel count yet, so the
+device request would be a 0 Hz stream that the backend rejects - the app would
+run silent with no diagnostic (state-audit.txt #5). A failed OPEN after init is
+different and stays a silent no-op (CI has no device): mixing state remains
+usable and deterministic.
+
+OUTPUT BACKEND (ame_audio_backend)
+The mixer core is isolated from SDL3 behind ame_audio_backend (name, attach,
+detach). audio_set_backend() registers a custom backend (e.g. miniaudio,
+WebAudio ring-buffer shim, or test probe) or resets to the built-in default
+when passed NULL; swapping while attached is refused with
+AME_ERR_INVALID_ARGUMENT so a live callback cannot outlive its vtable.
+Compiled with SDL3 by default ("sdl3"), or without SDL headers via
+AME_AUDIO_NO_SDL ("dummy" built-in fallback) during the transition.
 
 RULES
 1. ONE implementation in C. Web gets the same C via Emscripten.

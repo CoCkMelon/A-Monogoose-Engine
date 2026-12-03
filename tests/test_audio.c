@@ -43,6 +43,27 @@ static uint32_t render_schedule_hash(void) {
     return h;
 }
 
+static int g_mock_attach_calls, g_mock_detach_calls;
+static int g_mock_rate, g_mock_ch;
+static void (*g_mock_pull)(float *out, int frames, void *user);
+static void *g_mock_user;
+
+static bool mock_audio_attach(int rate, int ch,
+                              void (*pull)(float *out, int frames, void *user),
+                              void *user) {
+    g_mock_attach_calls++;
+    g_mock_rate = rate;
+    g_mock_ch = ch;
+    g_mock_pull = pull;
+    g_mock_user = user;
+    return true;
+}
+
+static void mock_audio_detach(void) {
+    g_mock_detach_calls++;
+    g_mock_pull = NULL;
+}
+
 int main(void) {
     printf("=== test_audio ===\n");
 
@@ -265,6 +286,73 @@ int main(void) {
         audio_play(nv);
         audio_render(b, 4);
         UT_ASSERT(!audio_voice_active(nv));
+    }
+
+    UT_CASE("audio_set_backend / audio_attach / detach lifecycle (#134)");
+    {
+        audio_shutdown();
+        const char *def_name = audio_backend_name();
+        UT_ASSERT(def_name && (strcmp(def_name, "sdl3") == 0
+                               || strcmp(def_name, "dummy") == 0));
+
+        /* Invalid vtable refused */
+        ame_audio_backend bad = { .name = "bad", .attach = NULL, .detach = mock_audio_detach };
+        UT_ASSERT(!audio_set_backend(&bad));
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        UT_ASSERT(strcmp(audio_backend_name(), def_name) == 0);
+
+        /* Valid backend installs and refuses attach before audio_init */
+        ame_audio_backend mock = {
+            .name = "mock",
+            .attach = mock_audio_attach,
+            .detach = mock_audio_detach,
+        };
+        g_mock_attach_calls = g_mock_detach_calls = 0;
+        UT_ASSERT(audio_set_backend(&mock));
+        UT_ASSERT(strcmp(audio_backend_name(), "mock") == 0);
+
+        ame_clear_error();
+        UT_ASSERT(!audio_attach());
+        UT_ASSERT(ame_last_error_code() == AME_ERR_NOT_INITIALIZED);
+        UT_ASSERT(g_mock_attach_calls == 0);
+
+        /* After init, attach engages backend and pulls deterministic mixed audio */
+        audio_init(RATE, 2);
+        UT_ASSERT(audio_attach());
+        UT_ASSERT(g_mock_attach_calls == 1);
+        UT_ASSERT(g_mock_rate == RATE && g_mock_ch == 2);
+        UT_ASSERT(g_mock_pull != NULL);
+
+        int sv = audio_new_synth(&(ame_synth_cfg){
+            .wave = AME_WAVE_SINE, .freq = 440.0f, .gain = 0.5f,
+            .pan = 0.0f, .attack = 0.0f, .hold = 0.1f, .release = 0.1f
+        });
+        UT_ASSERT(sv >= 0);
+        audio_play(sv);
+        float pulled[64 * 2];
+        memset(pulled, 0, sizeof pulled);
+        g_mock_pull(pulled, 64, g_mock_user);
+        float peak = 0.0f;
+        for (int i = 0; i < 64 * 2; i++)
+            if (fabsf(pulled[i]) > peak) peak = fabsf(pulled[i]);
+        UT_ASSERT(peak > 0.1f);
+
+        /* Cannot swap or clear backend while attached */
+        ame_clear_error();
+        UT_ASSERT(!audio_set_backend(NULL));
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        UT_ASSERT(strcmp(audio_backend_name(), "mock") == 0);
+
+        /* audio_init_cap while attached detaches and re-attaches */
+        UT_ASSERT(audio_init_cap(RATE, 2, 256));
+        UT_ASSERT(g_mock_detach_calls == 1);
+        UT_ASSERT(g_mock_attach_calls == 2);
+
+        /* Shutdown detaches cleanly; restoring NULL restores built-in backend */
+        audio_shutdown();
+        UT_ASSERT(g_mock_detach_calls == 2);
+        UT_ASSERT(audio_set_backend(NULL));
+        UT_ASSERT(strcmp(audio_backend_name(), def_name) == 0);
     }
 
     UT_OK();

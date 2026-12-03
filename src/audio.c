@@ -9,7 +9,9 @@
 #include <ame/audio.h>
 #include "ame/fs.h"
 
+#if !defined(AME_AUDIO_NO_SDL)
 #include <SDL3/SDL.h>
+#endif
 #include <math.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -61,8 +63,7 @@ typedef struct {
      * selection uses this mirror + the atomic env publication only. */
     uint8_t used_logic[AME_AUDIO_VOICES];
     uint8_t steal_rr;
-    /* SDL device */
-    SDL_AudioStream *stream;
+    /* Active device attachment state */
     bool attached;
 } au_state;
 
@@ -119,7 +120,7 @@ bool audio_init_cap(int sample_rate, int channels, int n) {
      * callback may be inside au_pop(), holding the old ring. Detaching first is
      * the only ordering that cannot free memory a live callback is reading. */
     bool was_attached = S.attached;
-    audio_detach_sdl();
+    audio_detach();
 
     ame_aucmd *fresh = NULL;
     if (want > AME_AUDIO_CMD_CAP) {
@@ -128,7 +129,7 @@ bool audio_init_cap(int sample_rate, int channels, int n) {
             ame_set_errorf(AME_ERR_OUT_OF_MEMORY,
                            "audio_init_cap: no memory for %u commands", want);
             if (was_attached)
-                audio_attach_sdl();
+                (void)audio_attach();
             return false;
         }
     }
@@ -145,65 +146,170 @@ bool audio_init_cap(int sample_rate, int channels, int n) {
     atomic_init(&S.head, 0);
     atomic_init(&S.tail, 0);
     if (was_attached)
-        audio_attach_sdl();
+        (void)audio_attach();
     return true;
 }
 
 void audio_shutdown(void) {
-    audio_detach_sdl();       /* no callback may be reading the ring ... */
+    audio_detach();           /* no callback may be reading the ring ... */
     if (S.ring_tag == AU_RING_TAG)
         free(S.ring_heap);    /* ... before it goes away */
     memset(&S, 0, sizeof S);
 }
 
-/* --- SDL device attach ---------------------------------------------------- */
+/* --- Output backend attach (SDL3 / custom / dummy) ------------------------ */
+
+static void au_pull_bridge(float *out, int frames, void *user) {
+    (void)user;
+    audio_render(out, frames);
+}
+
+#if !defined(AME_AUDIO_NO_SDL)
+static SDL_AudioStream *g_sdl_stream;
+static void (*g_sdl_pull)(float *out, int frames, void *user);
+static void *g_sdl_user;
+static int g_sdl_channels;
 
 static void au_sdl_callback(void *userdata, SDL_AudioStream *stream,
                             int additional_amount, int total_amount) {
     (void)userdata; (void)total_amount;
-    if (additional_amount <= 0)
+    if (additional_amount <= 0 || !g_sdl_pull || g_sdl_channels <= 0)
         return;
-    int frames = additional_amount / (int)(sizeof(float) * (size_t)S.channels);
+    int frames = additional_amount / (int)(sizeof(float) * (size_t)g_sdl_channels);
     if (frames <= 0)
         return;
     static float buf[4096]; /* mix in chunks; callback never allocates */
     while (frames > 0) {
         int n = frames > 1024 ? 1024 : frames;
-        audio_render(buf, n);
-        SDL_PutAudioStreamData(stream, buf, (int)(sizeof(float) * (size_t)n * (size_t)S.channels));
+        g_sdl_pull(buf, n, g_sdl_user);
+        SDL_PutAudioStreamData(stream, buf,
+                               (int)(sizeof(float) * (size_t)n * (size_t)g_sdl_channels));
         frames -= n;
     }
 }
 
-void audio_attach_sdl(void) {
+static bool au_sdl_attach(int sample_rate, int channels,
+                          void (*pull)(float *out, int frames, void *user),
+                          void *user) {
+    g_sdl_pull = pull;
+    g_sdl_user = user;
+    g_sdl_channels = channels;
+    SDL_AudioSpec spec = { .format = SDL_AUDIO_F32, .channels = channels,
+                           .freq = sample_rate };
+    g_sdl_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
+                                             &spec, au_sdl_callback, NULL);
+    if (!g_sdl_stream) {
+        g_sdl_pull = NULL;
+        g_sdl_user = NULL;
+        g_sdl_channels = 0;
+        return false; /* keep running silent (CI dummy audio) */
+    }
+    SDL_ResumeAudioStreamDevice(g_sdl_stream);
+    return true;
+}
+
+static void au_sdl_detach(void) {
+    if (g_sdl_stream) {
+        SDL_DestroyAudioStream(g_sdl_stream);
+        g_sdl_stream = NULL;
+    }
+    g_sdl_pull = NULL;
+    g_sdl_user = NULL;
+    g_sdl_channels = 0;
+}
+
+static const ame_audio_backend g_default_backend = {
+    .name = "sdl3",
+    .attach = au_sdl_attach,
+    .detach = au_sdl_detach,
+};
+#else
+static bool au_dummy_attach(int sample_rate, int channels,
+                            void (*pull)(float *out, int frames, void *user),
+                            void *user) {
+    (void)sample_rate; (void)channels; (void)pull; (void)user;
+    return false;
+}
+
+static void au_dummy_detach(void) {}
+
+static const ame_audio_backend g_default_backend = {
+    .name = "dummy",
+    .attach = au_dummy_attach,
+    .detach = au_dummy_detach,
+};
+#endif
+
+static ame_audio_backend g_custom_backend;
+static bool g_has_custom_backend;
+
+static const ame_audio_backend *au_active_backend(void) {
+    return g_has_custom_backend ? &g_custom_backend : &g_default_backend;
+}
+
+bool audio_set_backend(const ame_audio_backend *backend) {
+    if (S.attached) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "audio_set_backend while attached: call audio_detach() "
+                      "before replacing the audio backend");
+        return false;
+    }
+    if (!backend) {
+        memset(&g_custom_backend, 0, sizeof g_custom_backend);
+        g_has_custom_backend = false;
+        return true;
+    }
+    if (!backend->attach || !backend->detach) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "audio_set_backend: backend requires non-NULL attach and "
+                      "detach callbacks");
+        return false;
+    }
+    g_custom_backend = *backend;
+    if (!g_custom_backend.name)
+        g_custom_backend.name = "custom";
+    g_has_custom_backend = true;
+    return true;
+}
+
+const char *audio_backend_name(void) {
+    return au_active_backend()->name;
+}
+
+bool audio_attach(void) {
     if (S.attached)
-        return;
+        return true;
     if (S.rate <= 0 || S.channels <= 0) {
         /* before audio_init the mixer has no rate/channels, so the stream
-         * request below is 0 Hz and SDL refuses it - the app would run
+         * request below is 0 Hz and the backend refuses it - the app would run
          * silent with no diagnostic (state-audit.txt #5). Say which call is
          * missing instead of failing quietly in the platform layer. */
         ame_set_error(AME_ERR_NOT_INITIALIZED,
-                      "audio_attach_sdl before audio_init: the mixer has no "
+                      "audio_attach before audio_init: the mixer has no "
                       "rate or channel count yet");
-        return;
+        return false;
     }
-    SDL_AudioSpec spec = { .format = SDL_AUDIO_F32, .channels = (int)S.channels,
-                           .freq = S.rate };
-    S.stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
-                                         &spec, au_sdl_callback, NULL);
-    if (!S.stream)
-        return; /* keep running silent (CI dummy audio) */
-    SDL_ResumeAudioStreamDevice(S.stream);
+    const ame_audio_backend *b = au_active_backend();
+    if (!b->attach(S.rate, S.channels, au_pull_bridge, NULL))
+        return false;
     S.attached = true;
+    return true;
+}
+
+void audio_detach(void) {
+    const ame_audio_backend *b = au_active_backend();
+    if (S.attached) {
+        b->detach();
+        S.attached = false;
+    }
+}
+
+void audio_attach_sdl(void) {
+    (void)audio_attach();
 }
 
 void audio_detach_sdl(void) {
-    if (S.stream) {
-        SDL_DestroyAudioStream(S.stream);
-        S.stream = NULL;
-    }
-    S.attached = false;
+    audio_detach();
 }
 
 /* --- command queue (SPSC) -------------------------------------------------- */

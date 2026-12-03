@@ -107,11 +107,34 @@ bool audio_init_cap(int sample_rate, int channels, int n);
 int audio_cmd_capacity(void);
 void audio_shutdown(void);
 
-/* Attach to a real SDL audio device (engine app calls this on desktop).
+/* Output backend vtable (Phase 1 platform decoupling: SDL3, miniaudio,
+ * WebAudio shim, or dummy). `attach` starts pulling mixed stereo/mono float
+ * samples via `pull(out, frames, user)` and returns true when a live output
+ * device opened, or false on silent/headless fallback (not a fatal error). */
+typedef struct {
+    const char *name;
+    bool (*attach)(int sample_rate, int channels,
+                   void (*pull)(float *out, int frames, void *user),
+                   void *user);
+    void (*detach)(void);
+} ame_audio_backend;
+
+/* Install an output backend (or NULL to restore the built-in default).
+ * Refused with AME_ERR_INVALID_ARGUMENT while an audio device is attached
+ * (keeps the active backend). A non-NULL backend must provide both attach and
+ * detach callbacks. */
+bool audio_set_backend(const ame_audio_backend *backend);
+const char *audio_backend_name(void);
+
+/* Attach/detach the active output backend.
  * Safe no-op when audio can't open (CI) — mixing state still usable.
  * Requires audio_init() FIRST: without a rate/channels the device request is
  * meaningless, so the call is refused with AME_ERR_NOT_INITIALIZED instead of
- * failing silently in SDL (state-audit.txt #5). */
+ * failing silently in the platform layer (state-audit.txt #5). */
+bool audio_attach(void);
+void audio_detach(void);
+
+/* Legacy compatibility wrappers: forward to audio_attach()/audio_detach(). */
 void audio_attach_sdl(void);
 void audio_detach_sdl(void);
 
