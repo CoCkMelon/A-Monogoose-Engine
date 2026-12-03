@@ -306,3 +306,60 @@ NOT BUILT, deliberately:
     prerequisite, and it does not exist yet.
   - any use of compute on web, macOS or GLES 3.0. Those stay CPU, and the
     capability flag is how an app knows without a #ifdef.
+
+=== THE DESCRIPTOR: WHAT A KERNEL CAN BE TOLD AND WHAT IT CAN WRITE ===
+
+ame_rp_compute_desc is the whole interface. Four things it can now carry, each
+of which a kernel needed and none of which existed together before the solar
+examples asked for them:
+
+  .count / .block_x / .group_count   how many invocations. See the 1-D note.
+  .uniforms[6] / .uniform_count      INTEGERS, set as u0..u5.
+  .out_tex / .image_format           a texture to write, bound at image unit 1.
+  buf (the 3rd argument to rp_compute_run)   state at SSBO 0.
+
+WHY INTEGER UNIFORMS, AND WHY ONLY SIX. A kernel processing "W by H texels" or
+"N elements" has to be TOLD W, H or N. There used to be no way to tell it: a
+declared `uniform int W` was 0, every invocation returned early, and the
+dispatch reported SUCCESS - zero is a legal loop bound. The symptom was output
+of exactly the right size containing nothing. Ints only, because the point of
+GPU-resident logic is determinism: a float uniform would put a rounding step
+before the kernel even starts.
+
+Kernels must name their uniforms u0, u1, ... (a `#define W u0` in the source is
+fine and is what the examples do). A uniform that is never set resolves to -1
+from glGetUniformLocation and is skipped, so an unused parameter costs nothing.
+
+WHY .out_tex WANTS A MATCHING .image_format. .image_format is the 7th argument
+to glBindImageTexture, whose contract is that it must match the texture's SIZED
+internal format, not just its channel count. GL_RGBA8 (0x8058) for an RGBA8
+texture, GL_RGBA32F (0x8814) for a float one; an unsized GL_RGBA (0x1908) and a
+mismatched GL_RGBA8UI (0x8C43) are both REFUSED. This used to fail silently and
+surface later as "GL error on dispatch", so the engine now checks at the bind
+and reports the bind. Note the underlying cause it took three probes to find:
+rp_load_texture used to pass an UNSIZED internal format, so an engine texture
+could never be an image target no matter which format the caller named.
+
+WHY buf MAY BE 0. A kernel whose entire output is pixels has no state to keep
+in a buffer. buf = 0 is accepted when .out_tex names a live texture; with no
+image output it is still refused, because a dispatch with no inputs and no
+outputs can only be a mistake.
+
+WHERE TO DISPATCH FROM. app_render (the GL thread). app_fixed runs on the STEP
+thread, where the GL context is not current: glCreateShader returns 0 with an
+EMPTY info log, which reads exactly like a shader bug. If input has to reach a
+kernel, pack it into a snapshot on the step thread and dispatch from the render
+thread - the mechanism solar_gpu uses.
+
+DISPATCH IS 1-D. rp_compute_run dispatches (groups, 1, 1). A kernel declaring
+local_size_x = 16, local_size_y = 16 with a group_count of 16 covers 16 groups x
+16 invocations = 256 WORK ITEMS, not 16x16 pixels; measured, a 64x64 fill wrote
+its first row band and reported success. Index 1-D (`x = i % W; y = i / W`) with
+local_size_x only until the descriptor grows a Y dimension.
+
+MULTIPLY IN 16.16 CAN OVERFLOW int32. Table-based trigonometry is the right
+choice for determinism, but CS is +-65536: a 62720-unit orbit gives a product of
+4.1e9 and wraps, and GLSL has no 64-bit int to escape to. Shift the sine down
+two bits first (product <= 1.03e9) and shift the result the rest of the way;
+that costs nothing at 1/256 px resolution and keeps the CPU and GPU answers
+identical, which is what makes a GPU simulation checkable against a C one.
