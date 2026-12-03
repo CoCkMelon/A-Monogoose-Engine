@@ -129,6 +129,16 @@ void rp_set_camera(const ame_camera *cam);
 bool rp_has_camera(void);
 const char *rp_gl_renderer(void);
 
+/* What the batch vertex buffer is backed by (docs/compute_geometry.txt (a)):
+ *   0  glBufferSubData on a DYNAMIC_DRAW buffer (GLES3/WebGL2, GL < 4.4)
+ *   1  immutable storage, mapped persistently and coherently (desktop GL 4.4+)
+ *   2  immutable storage, mapped persistently with explicit flushes
+ *
+ * Same code path either way - vbo_write() hides which - so this exists to let a
+ * test assert the fast path ENGAGED rather than assume it, and to let an app log
+ * what it got. */
+int rp_vbo_storage_mode(void);
+
 /* --- render passes: applications create their own --------------------------
  * Kinds (engine modules; shader sources under shaders/):
  *   TEXTURED: branchless texture*tint (the default pass 0; more may exist).

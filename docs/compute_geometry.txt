@@ -79,12 +79,35 @@ without breaking the test that compares against the C reference.
 
 Not built, and the prerequisites are specific:
 
-  a. A PERSISTENT VERTEX BUFFER. Today the draw path uploads the whole sorted
-     batch with glBufferSubData every frame (render.c ~3205) and the VBO is
-     sized to quad_cap. A compute stage would write that buffer instead of the
-     CPU filling `stage`, which means the VBO must be persistently mapped
-     (GL 4.4, so a NEW capability floor above compute's) or double-buffered
-     with fences. Neither exists in this tree.
+  a. A PERSISTENT VERTEX BUFFER. DONE. The batch VBO is now created with
+     glBufferStorage and mapped persistently for the life of the context, so a
+     kernel has a stable, GPU-writable target instead of a buffer the CPU
+     rewrites. It is an OPTIMISATION with the SAME code path beneath it: every
+     vertex write goes through vbo_write(), which memcpy's into the mapping and
+     flushes (or not, when coherent), or calls glBufferSubData. Nothing else in
+     the tree knows which mode is live.
+
+     rp_vbo_storage_mode() reports what was actually obtained:
+       0  glBufferSubData on DYNAMIC_DRAW   - GLES3, WebGL2, GL < 4.4
+       1  persistent + coherent mapping     - desktop GL 4.4+
+       2  persistent, explicit flush
+
+     TWO MISTAKES WERE MADE WRITING THIS, and both are now the subject of a
+     test, because both produced a frame that was pixel-identical while the fast
+     path was dead:
+
+       * GL_DYNAMIC_STORAGE_BIT was passed to glMapBufferRange. It is legal
+         only in glBufferStorage; the map failed with GL_INVALID_VALUE and the
+         engine silently fell back. Every golden still passed - equality cannot
+         see which upload path drew the picture - which is why
+         tests/test_vbo_storage.c asserts the MODE and requires mode 0 to be
+         JUSTIFIED by the device rather than accepted.
+
+       * The "retry with different flags" ladder had two rungs after storage
+         existed, which is impossible: glBufferStorage is immutable once it
+         succeeds, so a second call is GL_INVALID_OPERATION. The ladder is now
+         try-coherent, then try-non-coherent ONLY IF the first call failed
+         outright, then map.
 
   b. THE SORT MOVES, OR THE KERNEL LEARNS IT. ONE PHASE OF THREE HAS MOVED,
      AND THE BATCH CAN NOW USE IT. rp_init's .sort_mode states which sort the

@@ -174,6 +174,12 @@ static PFNGLCLEARDEPTHPROC glClearDepthD;
  * because these declarations were one `#ifndef` too deep. CI found that on
  * the emscripten and android jobs while the desktop build was clean. */
 typedef void (*rp_get_buffer_sub_data_fn)(unsigned, long long, long long, void *);
+/* Immutable-buffer storage + explicit flush, the pieces a persistently mapped
+ * VBO needs. Optional in exactly the same sense as the compute entry points:
+ * absent on GLES3/WebGL2 and on GL < 4.4, resolved by name on desktop. */
+typedef void (*rp_buffer_storage_fn)(unsigned, long long, const void *,
+                                     unsigned);
+typedef void (*rp_flush_mapped_fn)(unsigned, long long, long long);
 typedef void (*rp_dispatch_compute_fn)(unsigned, unsigned, unsigned);
 typedef void (*rp_memory_barrier_fn)(unsigned);
 typedef void (*rp_bind_buffer_base_fn)(unsigned, unsigned, unsigned);
@@ -194,8 +200,35 @@ typedef void (*rp_bind_image_texture_fn)(unsigned, unsigned, int, unsigned,
  * exist (they are referenced only from the desktop loader and the call sites
  * behind compute_ready()). Silencing that here is narrower than dropping
  * -Wunused-variable for the file. */
+/* Storage/flush enums. <GLES3/gl3.h> defines none of these, and the direct-bind
+ * build compiles against it; the guard is the same pattern used below. */
+#ifndef GL_MAP_READ_BIT
+#define GL_MAP_READ_BIT  0x0001
+#endif
+#ifndef GL_MAP_WRITE_BIT
+#define GL_MAP_WRITE_BIT 0x0002
+#endif
+#ifndef GL_MAP_PERSISTENT_BIT
+#define GL_MAP_PERSISTENT_BIT 0x0040
+#endif
+#ifndef GL_MAP_COHERENT_BIT
+#define GL_MAP_COHERENT_BIT   0x0080
+#endif
+#ifndef GL_MAP_FLUSH_EXPLICIT_BIT
+#define GL_MAP_FLUSH_EXPLICIT_BIT 0x0010
+#endif
+#ifndef GL_DYNAMIC_STORAGE_BIT
+#define GL_DYNAMIC_STORAGE_BIT 0x0100
+#endif
+#ifndef GL_CLIENT_STORAGE_BIT
+#define GL_CLIENT_STORAGE_BIT 0x0200
+#endif
 #define RP_MAYBE_UNUSED __attribute__((unused))
 static RP_MAYBE_UNUSED rp_get_buffer_sub_data_fn glGetBufferSubData_;
+static RP_MAYBE_UNUSED rp_buffer_storage_fn    glBufferStorage_;
+static RP_MAYBE_UNUSED void *(*glMapBufferRange_)(unsigned, long long, long long,
+                                                  unsigned);
+static RP_MAYBE_UNUSED rp_flush_mapped_fn       glFlushMappedBufferRange_;
 static RP_MAYBE_UNUSED rp_dispatch_compute_fn   glDispatchCompute_;
 static RP_MAYBE_UNUSED rp_memory_barrier_fn     glMemoryBarrier_;
 static RP_MAYBE_UNUSED rp_bind_buffer_base_fn   glBindBufferBase_;
@@ -612,6 +645,14 @@ typedef struct {
     bool no_cam_logged;
     int frame_blend;          /* rp_frame_blend override for this frame;
                                * -1 == use the descriptor's value */
+    /* PERSISTENT MAP STATE for the batch VBO (docs/compute_geometry.txt (a)).
+     * `vbo_mapped` is the base pointer of an immutable-storage buffer mapped for
+     * the life of the context, or NULL when the VBO is an ordinary DYNAMIC_DRAW
+     * buffer. Everything that touches vertex bytes goes through vbo_write(),
+     * which does the right thing for both - there is one code path, not two. */
+    void  *vbo_mapped;
+    int    vbo_mapped_bytes;
+    bool   vbo_coherent;
     /* WHICH SORT THE BATCH USES THIS SESSION (ame_rp_desc.sort_mode). Latched
      * at init and never re-read: the sort a frame runs must not depend on when
      * the frame happens to start, or the draw order becomes a timing artifact.
@@ -1749,6 +1790,10 @@ static int  g_compute_major, g_compute_minor;
 #define C_SSBO_CAP  0
 #define C_MAX_DISPATCH 0
 #define C_WORKGROUP_CAP 0
+/* direct-bind targets have no immutable storage, so the persistent VBO path is
+ * simply unavailable there and rp_init falls back. The globals come from the
+ * common scope above; each call site is behind a NULL check. */
+#define RP_NO_BUFFER_STORAGE 1
 RP_MAYBE_UNUSED static void load_compute_gl(void) {
     /* Nothing to resolve on these targets: the pointers above stay NULL and
      * every call site is behind compute_ready(), which is false here. */
@@ -1782,6 +1827,11 @@ static void load_compute_gl(void) {
     g_compute_major = g_compute_minor = 0;
     C_SSBO_CAP = C_MAX_DISPATCH = 0;
     C_WORKGROUP_CAP = 0;
+    glBufferStorage_ = (rp_buffer_storage_fn)compute_proc("glBufferStorage");
+    glMapBufferRange_ = (void *(*)(unsigned, long long, long long, unsigned))
+        compute_proc("glMapBufferRange");
+    glFlushMappedBufferRange_ = (rp_flush_mapped_fn)
+        compute_proc("glFlushMappedBufferRange");
     glDispatchCompute_ = (rp_dispatch_compute_fn)compute_proc("glDispatchCompute");
     glMemoryBarrier_ = (rp_memory_barrier_fn)compute_proc("glMemoryBarrier");
     glBindBufferBase_ = (rp_bind_buffer_base_fn)compute_proc("glBindBufferBase");
@@ -1853,6 +1903,115 @@ static void load_compute_gl(void) {
     g_compute_ok = true;
 }
 #endif
+
+/* ------------------------------------------------------------------------- */
+/* the batch VBO: immutable storage + a persistent mapping when available     */
+/* ------------------------------------------------------------------------- */
+/*
+ * WHY THIS EXISTS (docs/compute_geometry.txt prerequisite (a)). A kernel can
+ * write a buffer only if it can bind it, and a buffer whose contents the CPU
+ * re-uploads every frame is exactly what made device-written vertices
+ * impossible before #121. Persistent storage makes the VBO a stable,
+ * GPU-writable resource for the whole session.
+ *
+ * THE FALLBACK IS THE SAME CODE PATH. Everything that writes vertex bytes calls
+ * vbo_write(), which either memcpy's into the mapping and flushes, or calls
+ * glBufferSubData on a DYNAMIC_DRAW buffer. No other code knows which mode is
+ * live, so the two cannot drift.
+ *
+ * THE LADDER IS EXPLICIT, and each rung is a real device, not a guess:
+ *
+ *   1. immutable storage + coherent persistent map   - desktop GL 4.4
+ *   2. immutable storage + persistent map + flushes  - no coherent support
+ *   3. plain DYNAMIC_DRAW                            - GLES3, WebGL2, GL < 4.4
+ *
+ * The retry ladder exists because a driver is allowed to reject a flag
+ * COMBINATION it cannot honour while supporting the individual features, and
+ * "ask once and give up" would silently cost the fast path on such a device.
+ * Every rung is verified by asking the driver, not by reading a version string -
+ * the same rule compute capability follows.
+ */
+static void vbo_storage_init(size_t need) {
+    S.vbo_mapped = NULL;
+    S.vbo_mapped_bytes = 0;
+    S.vbo_coherent = false;
+
+    if (!glBufferStorage_ || !glMapBufferRange_) {
+        ame_log(AME_LOG_INFO,
+                "vbo: no glBufferStorage/glMapBufferRange on this context "
+                "-> mode 0 (glBufferSubData)");
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)need, NULL, GL_DYNAMIC_DRAW);
+        return;
+    }
+
+    /* STORAGE FLAGS AND MAP FLAGS ARE NOT THE SAME SET, and conflating them was
+     * a real bug caught by running this: GL_DYNAMIC_STORAGE_BIT is legal only
+     * in glBufferStorage, and passing it to glMapBufferRange is
+     * GL_INVALID_VALUE (0x0501). Measured: rung 1 created the storage fine and
+     * then the map failed on a flag that was never valid there.
+     *
+     * A second, subtler consequence of the same mistake: storage is IMMUTABLE
+     * once glBufferStorage succeeds, so retrying a different flag set on rung 2
+     * is GL_INVALID_OPERATION (0x0502) - the ladder only has rungs while
+     * storage has not been created. So coherency is chosen by trying the FULL
+     * flag set first and, if the MAP is what fails, the buffer is already
+     * immutable and the only remaining honest answer is the DYNAMIC_DRAW path. */
+    GLbitfield map_coherent = GL_MAP_WRITE_BIT
+                                         | GL_MAP_PERSISTENT_BIT
+                                         | GL_MAP_COHERENT_BIT;
+    GLbitfield storage_flags = map_coherent | GL_DYNAMIC_STORAGE_BIT;
+
+    glBufferStorage_(GL_ARRAY_BUFFER, (long long)need, NULL, storage_flags);
+    GLenum e = glGetError();
+    if (e != GL_NO_ERROR) {
+        /* Coherent storage was refused outright - the buffer does NOT exist
+         * yet, so a second glBufferStorage with fewer bits is legal here. */
+        ame_log(AME_LOG_INFO, "vbo: coherent storage refused 0x%04x, retrying "
+                "non-coherent", (unsigned)e);
+        storage_flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT
+                      | GL_DYNAMIC_STORAGE_BIT;
+        glBufferStorage_(GL_ARRAY_BUFFER, (long long)need, NULL, storage_flags);
+        e = glGetError();
+        if (e != GL_NO_ERROR) {
+            ame_log(AME_LOG_INFO, "vbo: bufferStorage refused 0x%04x -> mode 0",
+                    (unsigned)e);
+            glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)need, NULL,
+                         GL_DYNAMIC_DRAW);
+            return;
+        }
+        map_coherent = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT;
+    }
+
+    /* MAP FLAGS ARE THE SUBSET OF THE STORAGE FLAGS THAT MAY BE REQUESTED AT
+     * MAP TIME - never DYNAMIC_STORAGE_BIT. */
+    void *p = glMapBufferRange_(GL_ARRAY_BUFFER, 0, (long long)need,
+                                map_coherent);
+    if (!p) {
+        /* storage is immutable now, so there is no rung below this one: the
+         * buffer keeps its immutable storage and the CPU writes it with
+         * glBufferSubData, which is legal on an immutable buffer. */
+        ame_log(AME_LOG_INFO, "vbo: persistent map failed 0x%04x -> mode 0 "
+                "(immutable storage, glBufferSubData)",
+                (unsigned)glGetError());
+        return;
+    }
+    S.vbo_mapped = p;
+    S.vbo_mapped_bytes = (int)need;
+    S.vbo_coherent = (map_coherent & GL_MAP_COHERENT_BIT) != 0;
+}
+
+/* Write vertex bytes at `offset`. The ONE place that knows how the VBO is
+ * backed. Called with GL_ARRAY_BUFFER already bound to S.vbo. */
+static void vbo_write(size_t offset, size_t bytes, const void *src) {
+    if (S.vbo_mapped) {
+        memcpy((uint8_t *)S.vbo_mapped + offset, src, bytes);
+        if (!S.vbo_coherent && glFlushMappedBufferRange_)
+            glFlushMappedBufferRange_(GL_ARRAY_BUFFER, (long long)offset,
+                                      (long long)bytes);
+        return;
+    }
+    glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)offset, (GLsizeiptr)bytes, src);
+}
 
 ame_error_code rp_init(const ame_rp_desc *desc) {
     ame_clear_error();
@@ -2110,9 +2269,9 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     glBindVertexArray(S.vao);
     glGenBuffers(1, &S.vbo);
     glBindBuffer(GL_ARRAY_BUFFER, S.vbo);
-    glBufferData(GL_ARRAY_BUFFER,
-                 sizeof(rp_vertex) * (size_t)S.batch.quad_cap * 4, NULL,
-                 GL_DYNAMIC_DRAW);
+    /* IMMUTABLE STORAGE, MAPPED ONCE, WHEN THE CONTEXT CAN DO IT
+     * (docs/compute_geometry.txt (a)). See vbo_storage_init(). */
+    vbo_storage_init(sizeof(rp_vertex) * (size_t)S.batch.quad_cap * 4u);
     glGenBuffers(1, &S.ibo);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, S.ibo);
     glBufferData(GL_ELEMENT_ARRAY_BUFFER,
@@ -2298,6 +2457,14 @@ void rp_set_camera(const ame_camera *cam) {
 
 bool rp_has_camera(void) {
     return S.inited && S.has_cam;
+}
+
+/* What the batch VBO is actually backed by, so a test can assert the fast path
+ * engaged instead of assuming it did. 0 = plain glBufferSubData,
+ * 1 = persistent mapping (coherent), 2 = persistent mapping (explicit flush). */
+int rp_vbo_storage_mode(void) {
+    if (!S.vbo_mapped) return 0;
+    return S.vbo_coherent ? 1 : 2;
 }
 
 const char *rp_gl_renderer(void) {
@@ -3487,8 +3654,7 @@ order_ready:
             size_t first_byte = (size_t)slot * 4u * sizeof(rp_vertex);
             size_t nbytes = (size_t)(S.batch.dirty[j - 1] - slot + 1) * 4u
                             * sizeof(rp_vertex);
-            glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)first_byte,
-                            (GLsizeiptr)nbytes, &S.batch.verts[(size_t)slot * 4u]);
+            vbo_write(first_byte, nbytes, &S.batch.verts[(size_t)slot * 4u]);
             i = j;
         }
     }
