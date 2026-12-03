@@ -79,22 +79,71 @@ without breaking the test that compares against the C reference.
 
 Not built, and the prerequisites are specific:
 
-  a. A PERSISTENT VERTEX BUFFER. Today the draw path uploads the whole sorted
-     batch with glBufferSubData every frame (render.c ~3205) and the VBO is
-     sized to quad_cap. A compute stage would write that buffer instead of the
-     CPU filling `stage`, which means the VBO must be persistently mapped
-     (GL 4.4, so a NEW capability floor above compute's) or double-buffered
-     with fences. Neither exists in this tree.
+  a. A PERSISTENT VERTEX BUFFER. DONE. The batch VBO is now created with
+     glBufferStorage and mapped persistently for the life of the context, so a
+     kernel has a stable, GPU-writable target instead of a buffer the CPU
+     rewrites. It is an OPTIMISATION with the SAME code path beneath it: every
+     vertex write goes through vbo_write(), which memcpy's into the mapping and
+     flushes (or not, when coherent), or calls glBufferSubData. Nothing else in
+     the tree knows which mode is live.
 
-  b. THE SORT MOVES, OR THE KERNEL LEARNS IT. ONE PHASE OF THREE HAS MOVED,
-     AND THE BATCH CAN NOW USE IT. rp_init's .sort_mode states which sort the
-     batch runs; RP_SORT_PIPELINE routes the counting sort through
-     rp_sort_batch_count() so COUNT runs on a kernel. The classic counting sort
-     is COUNT -> SCAN -> SCATTER, and only COUNT is order-free:
+     rp_vbo_storage_mode() reports what was actually obtained:
+       0  glBufferSubData on DYNAMIC_DRAW   - GLES3, WebGL2, GL < 4.4
+       1  persistent + coherent mapping     - desktop GL 4.4+
+       2  persistent, explicit flush
+
+     TWO MISTAKES WERE MADE WRITING THIS, and both are now the subject of a
+     test, because both produced a frame that was pixel-identical while the fast
+     path was dead:
+
+       * GL_DYNAMIC_STORAGE_BIT was passed to glMapBufferRange. It is legal
+         only in glBufferStorage; the map failed with GL_INVALID_VALUE and the
+         engine silently fell back. Every golden still passed - equality cannot
+         see which upload path drew the picture - which is why
+         tests/test_vbo_storage.c asserts the MODE and requires mode 0 to be
+         JUSTIFIED by the device rather than accepted.
+
+       * The "retry with different flags" ladder had two rungs after storage
+         existed, which is impossible: glBufferStorage is immutable once it
+         succeeds, so a second call is GL_INVALID_OPERATION. The ladder is now
+         try-coherent, then try-non-coherent ONLY IF the first call failed
+         outright, then map.
+
+  b. THE SORT MOVES, OR THE KERNEL LEARNS IT. TWO PHASES OF THREE HAVE MOVED,
+     AND THE BATCH USES BOTH. rp_init's .sort_mode states which sort the batch
+     runs; RP_SORT_PIPELINE routes the counting sort through rp_sort_batch_*(),
+     so COUNT and SCAN run on kernels. The classic counting sort is
+     COUNT -> SCAN -> SCATTER:
 
        COUNT    histogram keys into buckets   order-free          -> kernel
-       SCAN     exclusive prefix sum          a scan, still CPU   -> CPU
+       SCAN     exclusive prefix sum          a scan, NOW A KERNEL -> kernel
        SCATTER  order[starts[key]++] = i      SEQUENTIAL           -> CPU, always
+
+     THE SCAN NEEDED THREE DISPATCHES, AND THE REASON IS A LANGUAGE LIMIT. The
+     obvious single-dispatch design - each workgroup scans its block, workgroup 0
+     scans the block totals, everyone offsets itself - is WRONG, because GLSL's
+     barrier() is WORKGROUP-LOCAL. There is no global barrier inside a dispatch,
+     so workgroup 0 would read block totals that other workgroups had not written
+     yet. A race there means a non-deterministic draw order, which is precisely
+     the defect the stable-sort argument exists to prevent. So the phases are
+     separate dispatches with engine memory barriers between them:
+
+       A  per-block local exclusive scan; h[] gets the local result, s[w] the
+          block total                        (grid: one workgroup per block)
+       B  exclusive scan over s[]            (grid: ONE workgroup, serial loop)
+       C  h[i] += s[block of i]              (grid: one workgroup per block)
+
+     B is a single invocation looping serially. That is not laziness: a total
+     order by construction is the property wanted, and the block count is small.
+
+     THE SCAN GETS ITS OWN BUFFER, and that is a bug fix rather than a tidy-up.
+     Sharing the count's histogram looked tempting - both hold one uint per
+     bucket - and it is a trap: the count kernel ADDS into its histogram (that is
+     what makes it self-clearing) and therefore needs it zero on entry, while the
+     scan leaves offsets in it. Measured consequence of sharing: the second
+     frame's counts came back as counts-plus-offsets, the scatter wrote outside
+     order[], and test_sort_switch segfaulted in draw_span three frames later,
+     nowhere near the cause. tests/test_sort_scan therefore runs count/scan TWICE.
 
      The SCATTER does not move because several keys in one bucket must take
      distinct slots in ARRIVAL order - that is the definition of a stable sort,
@@ -152,12 +201,48 @@ Not built, and the prerequisites are specific:
      "gradually": the first commit that switches the path has to be exact.
      Fixed point is what makes that achievable; float is not.
 
-  d. A CPU FALLBACK THAT IS THE SAME CODE PATH. The engine already branches on
-     the capability, and (2) must keep that: the batch build stays the C
-     implementation and the compute version is the alternative. Two
-     implementations is the accepted cost (compute.txt section 6), but for the
-     DRAW path the two must agree byte for byte or the golden hashes diverge
-     between machines - so the CPU one stays authoritative.
+     THE COVERAGE GAP WAS NEVER THE PINS, IT WAS THE SWITCH. Pinning a capture
+     proves the DEFAULT path is stable; it says nothing about the pipeline unless
+     the same scene is drawn through both. That used to be wired per app:
+     AME_SORT_PIPELINE was read by line_draw's app_init, so exactly one scene
+     compared the two paths and the other four captures proved nothing about the
+     switch. Adding a fourth per-app patch would have left the same hole open for
+     the next app, so the override moved into rp_init:
+
+       AME_SORT_PIPELINE=1 raises ANY app's RP_SORT_CPU to RP_SORT_PIPELINE
+
+     It can only ask for MORE than the app asked and never less, so it cannot
+     weaken an app's own guarantee, and a device without compute still REFUSES.
+     CI now sweeps every capture app through both sorts and compares byte for
+     byte - measured on all four: line_draw 76cfd78a..., text_pad 0c10f8bf...,
+     biscuit ff026e79..., identical under both.
+
+     biscuit NEEDS AME_FIXED_FRAME_DT to be comparable at all: without it two
+     runs of the SAME sort differ, which is indistinguishable from a sort bug.
+     That was measured (two identical runs at 0.0166667) before the comparison
+     was trusted, because a check that fails for an unrelated reason is worse
+     than no check.
+
+  d. A CPU FALLBACK THAT IS THE SAME CODE PATH. DONE AND NOW EXERCISED. The
+     engine has always branched on the capability, but until now the fallback
+     was only ever run on devices that never had compute - so "the CPU path is
+     the answer there" rested on code nobody ran on a compute-capable runner.
+
+     AME_NO_COMPUTE=1 forces the capability FALSE at the source, before anything
+     is queried, so every downstream branch sees exactly what a GLES3 device
+     sees. It is not a mock: no code is bypassed, only the driver's answer is
+     replaced. ci.yml then asserts two things with it:
+
+       - the CPU sort still draws the SAME pinned capture, byte for byte
+         (measured: app_line_draw.ppm reproduces at 76cfd78a...);
+       - asking for RP_SORT_PIPELINE with compute disabled REFUSES and writes
+         NO capture, so a pipeline-labelled image cannot be a CPU frame wearing
+         a label.
+
+     Buffer storage is deliberately NOT gated by that switch: the VBO uses
+     immutable storage in every build, and compute is optional. Coupling them
+     made AME_NO_COMPUTE=1 silently disable the VBO fast path as well - caught by
+     test_vbo_storage's "mode 0 must be justified" case.
 
 None of these is a reason not to do (2). They are the reason (2) is not a
 single commit, and writing them down now is cheaper than discovering them one

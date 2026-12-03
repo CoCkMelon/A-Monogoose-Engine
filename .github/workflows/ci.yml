@@ -113,7 +113,10 @@ jobs:
           # TWO PATHS on the same device, not "this hash is the one true hash".
           # A second reference would double the evidence burden and would go red
           # on a machine where only one of the two paths exists.
-          for e in line_draw raymarch_arcade text_pad; do
+          # biscuit is included so the pipeline sweep below has a fourth scene
+          # to compare; it needs the fixed frame step to be deterministic at all
+          # (measured: without it, two runs of the SAME sort differ).
+          for e in line_draw raymarch_arcade text_pad biscuit; do
             # Keep the app's own output. The first version sent it to
             # /dev/null, so "NO CAPTURE" on the runner came with no reason
             # attached - and an app that dies at startup and an app that hangs
@@ -131,6 +134,7 @@ jobs:
             # first version of this loop did, and why it reported NO CAPTURE
             # three times while the same binaries worked locally.
             SDL_VIDEODRIVER=offscreen SDL_AUDIO_DRIVER=dummy \
+            AME_FIXED_FRAME_DT=0.0166667 AME_SEED=1 \
             AME_WINDOW_W=320 AME_WINDOW_H=180 AME_SHOT_FRAMES=8 AME_SHOT_NOFLIP=1 \
             AME_SHOT_PPM="app_$e.ppm" \
               timeout -s KILL 60 "./examples/$e/$e" 2>&1 | tail -5 || true
@@ -141,32 +145,93 @@ jobs:
             fi
           done
           # --- the pipeline sort must draw the SAME pinned capture -----------
+          # EVERY CAPTURE APP, not just line_draw. docs/compute_geometry.txt (c)
+          # said the switch's coverage was partial: AME_SORT_PIPELINE used to be
+          # read by line_draw's own app_init, so only that one scene ever ran
+          # through the pipeline and the other captures proved nothing about it.
+          # It is now an ENGINE-level override in rp_init, so this loop can sweep
+          # any app without a per-app hook to forget - and one added later is
+          # covered without anyone remembering to come back here.
+          #
           # Only where compute exists; a device without it REFUSES rather than
-          # downgrading (rp_init, measured), so this is skipped explicitly and
-          # loudly instead of silently passing.
-          if [ -x ./examples/line_draw/line_draw ]; then
+          # downgrading (rp_init, measured), so a missing capture is reported
+          # explicitly instead of passing quietly.
+          #
+          # biscuit needs AME_FIXED_FRAME_DT: without it the app is
+          # time-dependent and two runs of the SAME sort differ, which would look
+          # exactly like a sort bug. Measured before trusting it (two identical
+          # runs at 0.0166667), because a comparison that fails for an unrelated
+          # reason teaches nothing.
+          for e in line_draw text_pad biscuit; do
+            [ -x "./examples/$e/$e" ] || { echo "$e: no binary, skipped"; continue; }
+            [ -s "app_$e.ppm" ] || { echo "$e: no reference capture, skipped"; continue; }
             if AME_SORT_PIPELINE=1 SDL_VIDEODRIVER=offscreen \
-               SDL_AUDIO_DRIVER=dummy AME_WINDOW_W=320 AME_WINDOW_H=180 \
+               SDL_AUDIO_DRIVER=dummy AME_FIXED_FRAME_DT=0.0166667 AME_SEED=1 \
+               AME_WINDOW_W=320 AME_WINDOW_H=180 \
                AME_SHOT_FRAMES=8 AME_SHOT_NOFLIP=1 \
-               AME_SHOT_PPM=app_line_draw_pipeline.ppm \
-                 timeout -s KILL 60 ./examples/line_draw/line_draw 2>&1 | tail -3
+               AME_SHOT_PPM="app_${e}_pipeline.ppm" \
+                 timeout -s KILL 60 "./examples/$e/$e" 2>&1 | tail -3
             then :; fi
-            if [ -s app_line_draw_pipeline.ppm ]; then
-              if cmp -s app_line_draw.ppm app_line_draw_pipeline.ppm; then
-                echo "pipeline sort: app_line_draw.ppm reproduces byte-identically"
+            if [ -s "app_${e}_pipeline.ppm" ]; then
+              if cmp -s "app_$e.ppm" "app_${e}_pipeline.ppm"; then
+                echo "$e: pipeline sort reproduces the pinned capture exactly"
               else
-                echo "PIPELINE SORT CHANGED THE CAPTURE"
-                echo "  cpu      $(md5sum < app_line_draw.ppm)"
-                echo "  pipeline $(md5sum < app_line_draw_pipeline.ppm)"
-                echo "  The pipeline is the SAME sort with COUNT on a kernel; a"
-                echo "  different picture means the stable-scatter guarantee"
-                echo "  broke. Find it; do not repin app_line_draw.ppm."
+                echo "PIPELINE SORT CHANGED $e's CAPTURE"
+                echo "  cpu      $(md5sum < "app_$e.ppm")"
+                echo "  pipeline $(md5sum < "app_${e}_pipeline.ppm")"
+                echo "  The pipeline is the SAME sort with COUNT and SCAN on"
+                echo "  kernels; a different picture means the stable-scatter"
+                echo "  guarantee broke. Find it; do not repin the reference."
                 exit 1
               fi
             else
               # No capture means the app refused the pipeline (no compute on
               # this device) - named, never silently green.
-              echo "pipeline sort: SKIPPED (no capture: compute unavailable here)"
+              echo "$e: pipeline sort SKIPPED (no capture: compute unavailable)"
+            fi
+          done
+          # --- the CPU fallback, EXERCISED rather than assumed --------------
+          # docs/compute_geometry.txt (d): "a CPU fallback that is the same code
+          # path". Until now the fallback was only ever run on devices that
+          # never had compute, so the claim rested on code nobody ran on this
+          # runner. AME_NO_COMPUTE=1 forces the capability false at the source,
+          # and the CPU sort must still draw the SAME pinned capture.
+          if [ -x ./examples/line_draw/line_draw ]; then
+            if AME_NO_COMPUTE=1 SDL_VIDEODRIVER=offscreen \
+               SDL_AUDIO_DRIVER=dummy AME_WINDOW_W=320 AME_WINDOW_H=180 \
+               AME_SHOT_FRAMES=8 AME_SHOT_NOFLIP=1 \
+               AME_SHOT_PPM=app_line_draw_nocompute.ppm \
+                 timeout -s KILL 60 ./examples/line_draw/line_draw 2>&1 | tail -3
+            then :; fi
+            if [ -s app_line_draw_nocompute.ppm ]; then
+              if cmp -s app_line_draw.ppm app_line_draw_nocompute.ppm; then
+                echo "cpu fallback (AME_NO_COMPUTE=1): reproduces byte-identically"
+              else
+                echo "CPU FALLBACK DREW A DIFFERENT FRAME"
+                echo "  compute  $(md5sum < app_line_draw.ppm)"
+                echo "  fallback $(md5sum < app_line_draw_nocompute.ppm)"
+                echo "  These must be the same picture: the fallback IS the same"
+                echo "  code path with the capability forced off."
+                exit 1
+              fi
+            else
+              echo "CPU FALLBACK WROTE NO CAPTURE - it must draw, not refuse"
+              exit 1
+            fi
+            # ...and asking for the pipeline WITH compute disabled must REFUSE.
+            # A silent downgrade here would make the pipeline label a lie.
+            if AME_NO_COMPUTE=1 AME_SORT_PIPELINE=1 SDL_VIDEODRIVER=offscreen \
+               SDL_AUDIO_DRIVER=dummy AME_WINDOW_W=320 AME_WINDOW_H=180 \
+               AME_SHOT_FRAMES=8 \
+               AME_SHOT_PPM=app_line_draw_mustnotexist.ppm \
+                 timeout -s KILL 60 ./examples/line_draw/line_draw >/dev/null 2>&1
+            then :; fi
+            if [ -s app_line_draw_mustnotexist.ppm ]; then
+              echo "PIPELINE WAS SILENTLY DOWNGRADED WITH COMPUTE DISABLED"
+              exit 1
+            else
+              echo "pipeline + no compute: refused, wrote no capture (correct)"
+              rm -f app_line_draw_mustnotexist.ppm
             fi
           fi
           # PRINT the two hashes the golden gate is still missing evidence for.

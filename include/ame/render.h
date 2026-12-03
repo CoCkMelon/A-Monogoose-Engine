@@ -129,6 +129,16 @@ void rp_set_camera(const ame_camera *cam);
 bool rp_has_camera(void);
 const char *rp_gl_renderer(void);
 
+/* What the batch vertex buffer is backed by (docs/compute_geometry.txt (a)):
+ *   0  glBufferSubData on a DYNAMIC_DRAW buffer (GLES3/WebGL2, GL < 4.4)
+ *   1  immutable storage, mapped persistently and coherently (desktop GL 4.4+)
+ *   2  immutable storage, mapped persistently with explicit flushes
+ *
+ * Same code path either way - vbo_write() hides which - so this exists to let a
+ * test assert the fast path ENGAGED rather than assume it, and to let an app log
+ * what it got. */
+int rp_vbo_storage_mode(void);
+
 /* --- render passes: applications create their own --------------------------
  * Kinds (engine modules; shader sources under shaders/):
  *   TEXTURED: branchless texture*tint (the default pass 0; more may exist).
@@ -1190,6 +1200,25 @@ void rp_sort_batch_release(void);
  */
 ame_error_code rp_sort_batch_count(const uint32_t *keys, int count,
                                    uint32_t *starts, int bucket_count);
+
+/* PHASE 2 ON ITS OWN: turn the counts from rp_sort_batch_count() into offsets,
+ * in place. Afterwards starts[k] is the first output slot for bucket k and
+ * starts[bucket_count - 1] + counts[last] == count.
+ *
+ * WHY IT IS A SEPARATE CALL. rp_sort_batch_count() leaves counts, not offsets,
+ * and that split is deliberate: a caller that wants a histogram wants counts,
+ * and a caller that wants to scatter wants offsets. Folding the scan in would
+ * take the count away and force every histogram user to subtract.
+ *
+ * It runs as THREE dispatches where compute exists (see the kernels), and as one
+ * ascending loop where it does not - the same arithmetic, so the two agree bit
+ * for bit. ame_rp_sort_caps.scan_on_gpu reports which one happened.
+ *
+ * The three-dispatch shape is not an accident of convenience: GLSL has no
+ * global barrier, so a single dispatch cannot order "everyone writes their block
+ * total" before "one workgroup reads all the block totals" - detailed above the
+ * kernel sources. */
+ame_error_code rp_sort_batch_scan(uint32_t *starts, int bucket_count);
 
 #ifdef __cplusplus
 }

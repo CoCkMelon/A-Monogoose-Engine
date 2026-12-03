@@ -28,23 +28,6 @@ ame_loop_desc app_loop(void) {
     return ame_loop_defaults();
 }
 
-/* WHICH SORT THIS RUN USES (docs/compute_geometry.txt (b)). Read once, at
- * init, and REPORTED rather than inferred - a capture's provenance has to be
- * readable, or "this golden was produced by the GPU sort" is a claim nobody can
- * check.
- *
- * IT DOES NOT TEST THE CAPABILITY ITSELF. An earlier version called
- * rp_caps()->compute_available here and refused early; that is meaningless
- * BEFORE rp_init, which is when the GL loader runs and the caps are learned -
- * measured: it reported "compute unavailable (renderer '(none)')" on a machine
- * that has compute, because nothing had been initialised yet. rp_init is the
- * authority (it refuses RP_SORT_PIPELINE without compute), so this only states
- * the INTENT and app_init reports what actually happened. */
-static int line_draw_sort_mode(void) {
-    const char *v = getenv("AME_SORT_PIPELINE");
-    return (v && v[0] && strcmp(v, "0") != 0) ? RP_SORT_PIPELINE : RP_SORT_CPU;
-}
-
 int app_init(void) {
     if (!in_bind_button(AME_ACT_CONFIRM, AME_BTN_LEFT)
         || !in_bind_button(AME_ACT_CANCEL, AME_BTN_RIGHT))
@@ -66,15 +49,15 @@ ame_rp_desc d = {
         .cam = CAM,
         .depth_test = true,
         .blend = true,
-        /* SORTED BY THE PIPELINE WHEN ASKED, so a PINNED CAPTURE can be taken
-         * through it - docs/compute_geometry.txt (b). Set by the capture step
-         * via AME_SORT_PIPELINE=1; the default is the CPU counting sort, so an
-         * ordinary run is unchanged.
+        /* The CPU counting sort. AME_SORT_PIPELINE=1 raises this to the
+         * pipeline for the whole engine (see rp_init), so this app needs no hook
+         * of its own - and neither does any other capture app, which is the
+         * point: the switch used to be wired per app and only this one had it.
          *
          * If the pipeline is requested and cannot run, rp_init REFUSES rather
-         * than downgrading - which is the point: a capture labelled "pipeline"
-         * must never have been drawn by the CPU sort. */
-        .sort_mode = line_draw_sort_mode(),
+         * than downgrading: a capture labelled "pipeline" must never have been
+         * drawn by the CPU sort. */
+        .sort_mode = RP_SORT_CPU,
     };
     if (rp_init(&d)) {
         /* say WHY on stderr, because this app is run headlessly and a refusal
