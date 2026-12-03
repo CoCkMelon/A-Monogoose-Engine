@@ -50,9 +50,13 @@ unknown keys in the reserved save header, game section or pickup section,
 and names containing embedded NUL. Missing or wrong-type expected fields also
 reject instead of being silently defaulted, including nested tables substituted
 for scalar fields. Startup then leaves F6 disabled to protect the original.
-Known, finite but out-of-range fuel/HP values still use logged defaults and may
-be rewritten; this is not a byte-preserving editor, security boundary, or
-general unknown-field preservation mechanism. Duplicate, absent or overlong
+Fuel, car HP and human HP must each be finite and within the inclusive range
+from zero to the freshly reset course's corresponding maximum. Wrong-type,
+non-finite or out-of-range values reject the whole restore; F6 remains disabled
+for the run and the original file is not intentionally rewritten. Range checks
+happen before narrowing from TOML double to game float; valid in-range doubles
+may still round when represented as floats. This is not a byte-preserving
+editor, security boundary, or general unknown-field preservation mechanism. Duplicate, absent or overlong
 marker IDs refuse save/restore rather than writing ambiguous data.
 
 The restore respawns at the checkpoint with reset velocity, wheels, mode,

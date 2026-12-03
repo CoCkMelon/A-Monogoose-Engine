@@ -132,13 +132,16 @@ static void diag(const char *section, const char *key, const char *reason, void 
     ame_log(AME_LOG_WARN, "Biscuit save: %s%s%s: %s", section, key ? "/" : "", key ? key : "",
             reason);
 }
-static float bounded(const ame_save_section *s, const char *key, float fallback, float max) {
-    double v = ame_save_sec_get_f(s, key, fallback);
-    if (!isfinite(v) || v < 0 || v > max) {
-        ame_log(AME_LOG_WARN, "Biscuit save: %s outside range; default used", key);
-        return fallback;
+static bool bounded(const ame_save_section *s, const char *key, float max, float *out) {
+    /* Reject before narrowing: a double just above max can round down to max
+     * as float. The getter diagnoses missing, wrong-type or non-finite data. */
+    double v = ame_save_sec_get_f(s, key, NAN);
+    if (!isfinite(v) || v < 0 || v > (double)max) {
+        ame_log(AME_LOG_WARN, "Biscuit save: %s invalid or outside range; restore rejected", key);
+        return false;
     }
-    return (float)v;
+    *out = (float)v;
+    return true;
 }
 static bool named(const char *key, const char *const *names, size_t count) {
     if (!key)
@@ -229,9 +232,10 @@ static int read_game(const ame_save_reader *r, int version, void *user) {
     s->checkpoint = index;
     s->jump = ame_save_sec_get_b(&game, "car_jump", false);
     s->won = ame_save_sec_get_b(&game, "won", false);
-    s->fuel = bounded(&game, "fuel", s->max_fuel, s->max_fuel);
-    s->hp = bounded(&game, "car_hp", s->max_hp, s->max_hp);
-    s->human_hp = bounded(&game, "human_hp", s->human_max_hp, s->human_max_hp);
+    if (!bounded(&game, "fuel", s->max_fuel, &s->fuel) ||
+        !bounded(&game, "car_hp", s->max_hp, &s->hp) ||
+        !bounded(&game, "human_hp", s->human_max_hp, &s->human_hp))
+        return -1;
     for (int i = 0; i < s->n_pickup; i++)
         s->pickup[i].collected = ame_save_sec_get_b(&pickups, s->pickup[i].id, false);
     return 0;
