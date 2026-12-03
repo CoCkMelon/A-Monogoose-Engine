@@ -4116,6 +4116,11 @@ static GLuint compute_geometry_program(void) {
  * dispatch that overflows it is refused BEFORE anything is queued, because a
  * partial push would draw a truncated mesh and report success. */
 int rp_push_gpu_geometry(int quad_buf, int quad_count, int tex, float layer) {
+    return rp_push_gpu_geometry_at(quad_buf, 0, quad_count, tex, layer);
+}
+
+int rp_push_gpu_geometry_at(int quad_buf, int first_quad, int quad_count,
+                            int tex, float layer) {
     if (!S.inited) {
         ame_set_error(AME_ERR_NOT_INITIALIZED,
                       "call rp_init before pushing geometry");
@@ -4135,7 +4140,12 @@ int rp_push_gpu_geometry(int quad_buf, int quad_count, int tex, float layer) {
     /* The buffer must hold the PACKED 44-byte vertex, not the 56-byte VOut:
      * this consumer reads bytes that are already in the batch's own layout, so
      * the copy below is a copy and not a reinterpretation. */
-    const size_t need = (size_t)quad_count * 4u * sizeof(rp_vertex);
+    if (first_quad < 0) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_push_gpu_geometry_at: negative first_quad");
+        return 0;
+    }
+    const size_t need = (size_t)(first_quad + quad_count) * 4u * sizeof(rp_vertex);
     if (C.buf[bi].bytes < need) {
         ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
                        "rp_push_gpu_geometry: buffer holds %zu of the %zu bytes "
@@ -4191,7 +4201,7 @@ int rp_push_gpu_geometry(int quad_buf, int quad_count, int tex, float layer) {
      * and attribute whatever follows to the copy alone. */
     gl_drain_errors("rp_push_gpu_geometry (pre-copy)");
     glCopyBufferSubData_(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
-                         (GLintptr)0,
+                         (GLintptr)((size_t)first_quad * 4u * sizeof(rp_vertex)),
                          (GLintptr)((size_t)base * 4u * sizeof(rp_vertex)),
                          (GLsizeiptr)((size_t)quad_count * 4u
                                       * sizeof(rp_vertex)));
@@ -4268,6 +4278,23 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
                       "rp_compute_run: negative count");
         return AME_ERR_INVALID_ARGUMENT;
     }
+    /* SECOND BUFFER at binding 2: the write-only geometry stream of a kernel
+     * that also reads state from binding 0. Same buffer twice is refused - the
+     * program would see two objects aliasing one range, and an in-place
+     * read-modify-write through both is undefined. */
+    int bo = desc->out_buf ? cbuf_index(desc->out_buf) : -1;
+    if (desc->out_buf && bo < 0) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_compute_run: desc.out_buf is not a live buffer");
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+    if (bo >= 0 && bo == bi) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_compute_run: desc.out_buf names the same buffer as "
+                      "the state argument; a kernel that reads and writes one "
+                      "buffer must use a single binding, not two");
+        return AME_ERR_INVALID_ARGUMENT;
+    }
     unsigned bx = desc->block_x ? desc->block_x : 64u;
     unsigned groups;
     if (desc->group_count) {
@@ -4341,6 +4368,8 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
     }
     if (bi >= 0)
         glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, C.buf[bi].id);
+    if (bo >= 0)
+        glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 2, C.buf[bo].id);
     if (use_image) {
         glBindImageTexture_(1u, S.tex[desc->out_tex], 0, GL_FALSE, 0,
                             GL_READ_WRITE, (unsigned)desc->image_format);
@@ -4372,6 +4401,8 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
     glMemoryBarrier_(GL_ALL_BARRIER_BITS);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
     glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, 0);
+    if (bo >= 0)
+        glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 2, 0);
     /* UNBINDING IS NOT OPTIONAL, AND IS NOT WHAT DROPS THE WRITE. The shader's
      * image binding is captured by the dispatch, so clearing unit 1 here only
      * stops a LATER dispatch from inheriting it. (A probe that queried

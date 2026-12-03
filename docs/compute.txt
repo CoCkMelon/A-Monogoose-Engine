@@ -363,3 +363,54 @@ choice for determinism, but CS is +-65536: a 62720-unit orbit gives a product of
 two bits first (product <= 1.03e9) and shift the result the rest of the way;
 that costs nothing at 1/256 px resolution and keeps the CPU and GPU answers
 identical, which is what makes a GPU simulation checkable against a C one.
+
+=== A KERNEL THAT WRITES GEOMETRY: TWO BUFFERS, AND THE PACKED LAYOUT ===
+
+desc.out_buf is a SECOND storage buffer, bound at SSBO binding 2, alongside the
+state buffer at binding 0. It exists for one shape of kernel: one that READS
+simulation state and WRITES geometry. Without it the only options were to
+trample the state buffer or to stage the output through the CPU - and the second
+is the per-frame readback the whole design avoids. Naming the same buffer at both
+bindings is refused: the program would see two objects aliasing one range, and an
+in-place read-modify-write through both is undefined.
+
+The output must be in the BATCH'S PACKED VERTEX LAYOUT for rp_push_gpu_geometry
+to copy it into the VBO on the device. That layout is 44 bytes, ELEVEN
+FOUR-BYTE SLOTS per corner, four corners per quad:
+
+    slot  0..2   pos.x, pos.y, pos.z        float
+    slot  3..5   nrm.x, nrm.y, nrm.z        float
+    slot  6..7   uv.x,  uv.y                float
+    slot  8      COLOUR, PACKED             uint   r | g<<8 | b<<16 | a<<24
+    slot  9      layer                      float
+    slot 10      lit                        float
+
+Two of those are traps and both fail silently:
+
+  - slot 8 is ONE uint, not a float and not four floats. Writing a literal in
+    RGBA order (0xRRGGBBAA) puts blue in the red channel: measured, every orbit
+    ring drew teal. Pack as r | g<<8 | b<<16 | a<<24, which is what the C side's
+    col_byte() does.
+  - slot 9 is a FLOAT even though the batch stores a uint8. uintBitsToFloat of a
+    small integer is a denormal, so the quad sorts to a garbage key and draws in
+    the wrong order while looking fine in isolation.
+
+The 4th corner repeats corner 0. rp_push_mesh leaves the same degenerate corner,
+and leaving it UNWRITTEN means the quad carries whatever the buffer last held.
+
+TEXTURE IS A PROPERTY OF THE PUSH, NOT OF A QUAD. rp_push_gpu_geometry binds one
+texture for everything it copies, and the packed layout carries no per-quad
+texture index (the batch stores texture per QUAD, and a GPU-pushed range is one
+run of quads). So a kernel that writes several differently-textured bodies into
+one buffer must be pushed as SEVERAL SUB-RANGES:
+
+    rp_push_gpu_geometry_at(buf, first_quad, quad_count, tex, layer);
+
+rp_push_gpu_geometry(b, n, t, l) is exactly rp_push_gpu_geometry_at(b, 0, n, t, l).
+Each sub-range is still a device-side copy - splitting the draw does not put a
+vertex back on the CPU.
+
+A NOTE ON `half`. It is a GLSL reserved word. A kernel variable named `half`
+fails to compile with "illegal use of reserved word", which is a plain compile
+error and therefore the least dangerous trap in this file - listed because it
+cost a build cycle here.

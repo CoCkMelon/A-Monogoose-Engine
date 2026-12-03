@@ -897,6 +897,25 @@ typedef struct {
      * rounding that the integer state format exists to avoid. */
     int      uniforms[6];
     int      uniform_count;   /* how many of `uniforms` to set; 0 = none */
+
+    /* OPTIONAL SECOND BUFFER, bound at SSBO binding 2. 0 = none.
+     *
+     * `buf` (binding 0) is the state a kernel READS AND WRITES. A kernel that
+     * PRODUCES geometry needs a buffer it only writes - the packed-quad stream
+     * the draw path then takes - while still reading simulation state from
+     * binding 0. Without a second binding the only ways to do that were to
+     * trample the state buffer or to stage the output through the CPU, and the
+     * second is exactly the per-frame readback this descriptor exists to avoid.
+     *
+     *     layout(std430, binding = 2) buffer Out { uint v[]; };
+     *
+     * Must differ from `buf`: two names for one buffer at two binding points is
+     * refused, because the GLSL program sees two distinct objects and an
+     * in-place read-modify-write through both is undefined.
+     *
+     * Binding 2 (not 1) because 1 is already the optional image (see out_tex),
+     * and shifting that would silently rebind every existing image kernel. */
+    int      out_buf;
 } ame_rp_compute_desc;
 
 /* Create a storage buffer holding `bytes`. Returns a handle > 0 or -1.
@@ -1017,6 +1036,22 @@ ame_error_code rp_compute_geometry_quad_packed(const ame_rp_compute_quad *quads,
  * AME_ERR_BATCH_FULL and queues NOTHING, so a truncated mesh cannot be drawn
  * under a success return). */
 int rp_push_gpu_geometry(int quad_buf, int quad_count, int tex, float layer);
+
+/* The same, but taking quads [first_quad, first_quad + quad_count) from the
+ * buffer, so ONE kernel-written stream can be pushed as SEVERAL draws with a
+ * different texture each.
+ *
+ * This is not a convenience. A texture is a property of the PUSH, not of a quad:
+ * rp_push_gpu_geometry binds one texture for everything it copies, so a kernel
+ * that writes nine textured bodies into one buffer could otherwise only draw them
+ * with a single texture - and per-quad texture indices are exactly what the
+ * packed vertex layout does NOT carry (the batch stores the texture per QUAD, and
+ * a GPU-pushed range is one batch run). Pushing sub-ranges keeps the device-side
+ * copy while letting each body keep its own image.
+ *
+ * rp_push_gpu_geometry(b, n, t, l) == rp_push_gpu_geometry_at(b, 0, n, t, l). */
+int rp_push_gpu_geometry_at(int quad_buf, int first_quad, int quad_count,
+                            int tex, float layer);
 
 #ifdef __cplusplus
 }

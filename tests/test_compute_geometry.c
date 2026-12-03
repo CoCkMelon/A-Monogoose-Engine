@@ -342,6 +342,53 @@ int main(void) {
         rp_free_texture(tex);
     }
 
+    /* A kernel that READS state and WRITES geometry needs two buffers: binding
+     * 0 for the state it consumes, binding 2 for the packed stream it produces.
+     * Without the second binding the only options were to trample the state or
+     * to stage output through the CPU - and the second is the per-frame readback
+     * the whole design avoids. */
+    UT_CASE("a kernel can read state at binding 0 and write geometry at 2");
+    {
+        enum { N = 8 };
+        int state = rp_compute_buffer(N * sizeof(int));
+        int out   = rp_compute_buffer(N * sizeof(int));
+        UT_ASSERT(state > 0 && out > 0);
+        int seed[N];
+        for (int i = 0; i < N; i++) seed[i] = i * 11 + 3;
+        UT_ASSERT(rp_compute_write(state, seed, sizeof seed));
+        static const char *K =
+            "layout(local_size_x = 64) in;\n"
+            "layout(std430, binding = 0) buffer In  { int s[]; };\n"
+            "layout(std430, binding = 2) buffer Out { int v[]; };\n"
+            "uniform int u0;\n"
+            "void main() {\n"
+            "    uint i = gl_GlobalInvocationID.x;\n"
+            "    if (int(i) >= u0) return;\n"
+            "    v[i] = s[i] * 3 + 1;\n"
+            "}\n";
+        ame_error_code rc = rp_compute_run(&(ame_rp_compute_desc){
+            .count = N, .out_buf = out, .uniforms = { N }, .uniform_count = 1
+        }, K, state);
+        UT_ASSERTF(rc == AME_ERR_OK, "two-buffer dispatch failed: %s",
+                   ame_last_error());
+        int got[N];
+        UT_ASSERT(rp_compute_read_back(out, got, sizeof got));
+        int wrong = 0;
+        for (int i = 0; i < N; i++)
+            if (got[i] != seed[i] * 3 + 1) wrong++;
+        UT_ASSERTF(wrong == 0, "%d of %d outputs wrong - the state read did not "
+                   "reach the kernel", wrong, N);
+
+        /* the SAME buffer at both bindings must be refused: two objects aliasing
+         * one range make an in-place read-modify-write undefined */
+        UT_ASSERTF(rp_compute_run(&(ame_rp_compute_desc){
+                       .count = N, .out_buf = state }, K, state)
+                   == AME_ERR_INVALID_ARGUMENT,
+                   "aliasing one buffer at two bindings was not refused");
+        rp_compute_buffer_free(state);
+        rp_compute_buffer_free(out);
+    }
+
     UT_CASE("two identical passes produce identical bytes");
     float gpu2[NQ * 4 * 14];
     UT_ASSERT(rp_compute_geometry_quad(gq, NQ, out, 0) == AME_ERR_OK);
