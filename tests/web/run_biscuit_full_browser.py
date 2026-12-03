@@ -70,6 +70,7 @@ def main():
                 if result:
                     break
         except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            result = 1  # a timeout after an earlier pass must still fail the run
             print(f'browser test runner: {exc}', file=sys.stderr)
         finally:
             if process is not None:

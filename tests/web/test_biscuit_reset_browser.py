@@ -24,7 +24,8 @@ session = req('/session', {'capabilities': {'alwaysMatch': {
     'browserName': 'chrome', 'goog:chromeOptions': {'args': [
         '--headless=new', '--no-sandbox', '--disable-dev-shm-usage',
         '--enable-webgl', '--use-gl=angle', '--use-angle=swiftshader',
-        '--enable-unsafe-swiftshader', '--window-size=1280,900']}}}})
+        '--enable-unsafe-swiftshader', '--window-size=1280,900']},
+    'goog:loggingPrefs': {'browser': 'ALL'}}}})
 base = '/session/' + session['sessionId']
 
 
@@ -43,6 +44,16 @@ def wait(message, pred):
             return
         time.sleep(.2)
     raise RuntimeError((message, result))
+
+
+def wait_log(text):
+    deadline = time.monotonic() + 35
+    while time.monotonic() < deadline:
+        entries = req(base + '/se/log', {'type': 'browser'})
+        if text in json.dumps(entries):
+            return
+        time.sleep(.2)
+    raise RuntimeError('missing browser log: ' + text)
 
 
 def start():
@@ -79,8 +90,9 @@ def refresh():
 try:
     req(base + '/url', {'url': app})
     start()
+    req(base + '/se/log', {'type': 'browser'})
     click('watch_toggle')
-    time.sleep(.5)
+    wait_log('debug watch off')
     save()
     assert 'false' in read()
     refresh()
@@ -93,6 +105,26 @@ try:
     assert 'true' in read()
     refresh()
     assert 'true' in read(), 'saved reset must restore'
+    # A local write with a failed browser sync must remain prominently visible
+    # after reset, even though the live reset itself is still allowed.
+    js('document.querySelector("[data-factory=AmeBiscuit]")._mod.ameTestMode("fail")')
+    click('watch_save')
+    wait('injected sync failure', lambda s: 'sync failed' in s['status'].lower() and s['dirty'])
+    req(base + '/se/log', {'type': 'browser'})
+    click('watch_reset')
+    wait_log('debug watch reset to default')
+    wait('reset retains sync failure', lambda s: 'sync failed' in s['status'].lower() and s['dirty'])
+    click('sync_retry')
+    wait('retry saved', lambda s: 'Saved to browser storage' in s['status'] and not s['dirty'])
+    js('document.querySelector("[data-factory=AmeBiscuit]")._mod.ameTestMode("hold")')
+    click('watch_save')
+    wait('sync pending', lambda s: 'Saving to browser storage' in s['status'] and s['dirty'])
+    req(base + '/se/log', {'type': 'browser'})
+    click('watch_reset')
+    wait_log('debug watch reset to default')
+    wait('reset retains busy warning', lambda s: 'saving in progress' in s['status'].lower() and s['dirty'])
+    js('document.querySelector("[data-factory=AmeBiscuit]")._mod.ameTestRelease()')
+    wait('held sync saved', lambda s: 'Saved to browser storage' in s['status'] and not s['dirty'])
     bad = '[settings]\n"debug.watch"=false\nfuture=2\n'
     js('let m=document.querySelector("[data-factory=AmeBiscuit]")._mod;'
        'm.ameTestSeed("/biscuit-prefs/biscuit-settings.toml",arguments[0])', [bad])

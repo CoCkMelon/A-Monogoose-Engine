@@ -195,9 +195,12 @@ int app_fixed(float dt)
         } else {
             ame_log(AME_LOG_INFO, "Biscuit: debug watch reset to default (F8 saves)");
 #ifdef BF_WEB_PERSIST
-            bf_web_persist_notice(WATCH_SETTINGS.writable
-                ? "Debug watch reset to default. Save setting to keep it."
-                : "Debug watch reset to default in memory; settings save disabled to protect the file.");
+            /* A reset is allowed while a prior sync is busy/failed, but must
+             * not hide the more urgent storage status behind a reset notice. */
+            if (bf_web_persist_can_write())
+                bf_web_persist_notice(WATCH_SETTINGS.writable
+                    ? "Debug watch reset to default. Save setting to keep it."
+                    : "Debug watch reset to default in memory; settings save disabled to protect the file.");
 #endif
         }
     }
