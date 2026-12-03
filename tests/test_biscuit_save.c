@@ -79,13 +79,65 @@ static void rejected_unchanged(const char *fixture) {
     char after[8192] = {0};
     CHECK(write_text("revision.toml", fixture));
     bf_reset(1);
-    int jump = fuel_index("J_jump_04");
-    CHECK(jump >= 0);
+    int jump = fuel_index("J_jump_04"), cookie = fuel_index("C_cookie_00");
+    CHECK(jump >= 0 && cookie >= 0);
     CHECK(bf_restore_progress("revision.toml") == AME_SAVE_ERROR);
-    CHECK(!ability_get_car_jump() && G.spawn_i == 0 && G.car.fuel == G.car.max_fuel &&
-          G.car.hp == G.car.max_hp && (jump < 0 || G.fuel_pool.alive[jump]));
+    CHECK(!ability_get_car_jump() && !G.won && G.spawn_i == 0 && G.car.fuel == G.car.max_fuel &&
+          G.car.hp == G.car.max_hp && G.human.hp == G.human.max_hp &&
+          (jump < 0 || G.fuel_pool.alive[jump]) && (cookie < 0 || G.fuel_pool.alive[cookie]));
     CHECK(read_text("./biscuit_save_test/revision.toml", after, sizeof after));
     CHECK(!strcmp(fixture, after));
+}
+/* Range policy is app-owned: test each field independently, with otherwise
+ * valid nondefault state, so a rejection cannot be caused by another field. */
+static void range_tests(const char *saved) {
+    struct RangeField { const char *from, *key; float max; } fields[] = {
+        {"\"fuel\" = 37.5", "fuel", 0},
+        {"\"car_hp\" = 45.0", "car_hp", 0},
+        {"\"human_hp\" = 65.0", "human_hp", 0},
+    };
+    bf_reset(1);
+    fields[0].max = G.car.max_fuel;
+    fields[1].max = G.car.max_hp;
+    fields[2].max = G.human.max_hp;
+    char edit[8192], to[128];
+    for (size_t i = 0; i < sizeof fields / sizeof fields[0]; ++i) {
+        CHECK(fields[i].max > 0 && isfinite(fields[i].max));
+        /* Closed bounds and the immediately adjacent positive float are
+         * accepted; verify their actual staged values after commit. */
+        const float accepted[] = {0.0f, -0.0f, nextafterf(0.0f, INFINITY),
+                                  nextafterf(fields[i].max, -INFINITY), fields[i].max};
+        for (size_t j = 0; j < sizeof accepted / sizeof accepted[0]; ++j) {
+            CHECK(snprintf(to, sizeof to, "\"%s\" = %.17e", fields[i].key,
+                           (double)accepted[j]) < (int)sizeof to);
+            CHECK(replace_once(edit, sizeof edit, saved, fields[i].from, to));
+            CHECK(write_text("range-valid.toml", edit));
+            bf_reset(1);
+            CHECK(bf_restore_progress("range-valid.toml") == 0);
+            float got = i == 0 ? G.car.fuel : i == 1 ? G.car.hp : G.human.hp;
+            CHECK(got == accepted[j]);
+            if (accepted[j] == 0.0f)
+                CHECK(signbit(got) == signbit(accepted[j]));
+            CHECK(ability_get_car_jump() && G.spawn_i == spawn_index("S_spawn_10"));
+        }
+        /* Values one float below zero, one double above max (which might
+         * otherwise round back to max), and extreme finite values reject. */
+        const double bad[] = {(double)nextafterf(0.0f, -INFINITY),
+                              nextafter((double)fields[i].max, INFINITY), 9999.0, 1e300};
+        for (size_t j = 0; j < sizeof bad / sizeof bad[0]; ++j) {
+            CHECK(snprintf(to, sizeof to, "\"%s\" = %.17e", fields[i].key, bad[j]) <
+                  (int)sizeof to);
+            CHECK(replace_once(edit, sizeof edit, saved, fields[i].from, to));
+            rejected_unchanged(edit);
+        }
+        const char *invalid[] = {"nan", "+inf", "-inf", "'bad'", "0"};
+        for (size_t j = 0; j < sizeof invalid / sizeof invalid[0]; ++j) {
+            CHECK(snprintf(to, sizeof to, "\"%s\" = %s", fields[i].key, invalid[j]) <
+                  (int)sizeof to);
+            CHECK(replace_once(edit, sizeof edit, saved, fields[i].from, to));
+            rejected_unchanged(edit);
+        }
+    }
 }
 int main(void) {
     ame_fs_ops ops = {.pref_path = pref};
@@ -159,6 +211,7 @@ int main(void) {
     ame_save_desc old = {.version = 1, .read = old_reader_called};
     CHECK(ame_save_read_file("cross.toml", &old, &called, NULL, NULL) == AME_SAVE_NEWER_VERSION);
     CHECK(!called); /* pre-revision readers cannot rewrite the new format */
+    range_tests(saved);
     CHECK(strstr(saved, "\"content_revision\" = 1\n") != NULL);
     CHECK(strstr(saved, "\"content_manifest\" = ") != NULL);
     CHECK(replace_once(edited, sizeof edited, saved, "\"content_revision\" = 1\n", ""));
