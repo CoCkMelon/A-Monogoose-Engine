@@ -60,7 +60,14 @@ fails=0
 check() {
     label=$1
     shift
+    # -Iexternal/khronos so the DESKTOP configuration can find GL/glcorearb.h:
+    # the repo vendors that header under external/khronos (MIT, unedited, and
+    # the reason the engine builds without a GL SDK), but src/render.c includes
+    # it as <GL/glcorearb.h> on the generic path. A machine with no GL headers
+    # installed therefore fails here for a reason that has nothing to do with
+    # the change - measured on CI, where the drift job has no GL at all.
     if "$CC" -fsyntax-only -std=c2x -DAME_2D=1 -Iinclude -Igenerated \
+             -Iexternal/khronos \
              -Wall -Wextra -Werror \
              -Wunused-function -Wunused-variable -Wunused-but-set-variable \
              "$@" src/render.c 2>"$TMP/err"; then
