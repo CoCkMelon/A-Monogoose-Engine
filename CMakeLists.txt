@@ -486,12 +486,24 @@ function(ame_components_for dim)
     if(TARGET ame_comp_input_${dim}d)
         target_link_libraries(ame_comp_input_${dim}d PUBLIC ame_core_${dim}d)
     endif()
-    # input_asyncinput: the optional backend. Needs input (in_on_key /
-    # in_on_mouse_*), which is a REAL edge now that input is a component.
+    # input_asyncinput: the optional Linux evdev backend. Needs input
+    # (in_on_key / in_on_mouse_*), which is a REAL edge now that input is a
+    # component. On non-Linux targets the TU compiles empty and asyncinput is
+    # not linked so macOS/Windows/Android builds never pull evdev/platform code.
     ame_component(input_asyncinput ${dim})
     if(TARGET ame_comp_input_asyncinput_${dim}d)
         target_link_libraries(ame_comp_input_asyncinput_${dim}d PUBLIC
                               ame_core_${dim}d ame_comp_input_${dim}d)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            target_compile_definitions(ame_comp_input_asyncinput_${dim}d PRIVATE
+                                       AME_INPUT_ASYNCINPUT=1)
+            target_include_directories(ame_comp_input_asyncinput_${dim}d PRIVATE
+                $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/external/asyncinput/include>)
+            if(TARGET asyncinput_static)
+                target_link_libraries(ame_comp_input_asyncinput_${dim}d PUBLIC
+                                      asyncinput_static)
+            endif()
+        endif()
     endif()
     # mesh: vertex/index buffers, CPU only - no GL here, the renderer uploads.
     ame_component(mesh ${dim})
@@ -672,6 +684,10 @@ set(BUILD_TESTING ${AME_SAVE_BUILD_TESTING})
 # finding: the asyncinput game variant did not build).
 if(TARGET asyncinput_static)
     target_compile_definitions(asyncinput_static PRIVATE _DEFAULT_SOURCE)
+    if(AME_ENABLE_ASAN)
+        target_compile_options(asyncinput_static PRIVATE
+                               -fsanitize=address,undefined -fno-omit-frame-pointer)
+    endif()
 endif()
 
 ame_dim_lib(2)
@@ -692,25 +708,7 @@ foreach(dim 2 3)
         target_link_libraries(ame_${dim}d ${AME_UMBRELLA_LINKKW} ame_core_${dim}d)
     endif()
     ame_components_for(${dim})
-    if(TARGET ame_comp_audio_${dim}d)
-        target_link_libraries(ame_${dim}d ${AME_UMBRELLA_LINKKW} ame_comp_audio_${dim}d)
-    endif()
-    if(TARGET ame_comp_audio_ray_${dim}d)
-        target_link_libraries(ame_${dim}d ${AME_UMBRELLA_LINKKW} ame_comp_audio_ray_${dim}d)
-    endif()
-    if(TARGET ame_comp_geometry_${dim}d)
-        target_link_libraries(ame_${dim}d ${AME_UMBRELLA_LINKKW} ame_comp_geometry_${dim}d)
-    endif()
-    if(TARGET ame_comp_camera_${dim}d)
-        target_link_libraries(ame_${dim}d ${AME_UMBRELLA_LINKKW} ame_comp_camera_${dim}d)
-    endif()
-    if(TARGET ame_comp_render_${dim}d)
-        target_link_libraries(ame_${dim}d ${AME_UMBRELLA_LINKKW} ame_comp_render_${dim}d)
-    endif()
-    if(TARGET ame_comp_text_${dim}d)
-        target_link_libraries(ame_${dim}d ${AME_UMBRELLA_LINKKW} ame_comp_text_${dim}d)
-    endif()
-    # the leaf modules, same rule: umbrella links them, they never link it
+    # the component modules, same rule: umbrella links them, they never link it
     foreach(c ${AME_COMPONENT_SRC})
         if(TARGET ame_comp_${c}_${dim}d)
             target_link_libraries(ame_${dim}d ${AME_UMBRELLA_LINKKW} ame_comp_${c}_${dim}d)
@@ -730,6 +728,11 @@ function(ame_bootstrap_lib dim)
     target_compile_options(ame_bootstrap_sdl_${dim}d PRIVATE ${AME_WARN_FLAGS} ${AME_FP_FLAGS})
     target_link_libraries(ame_bootstrap_sdl_${dim}d PUBLIC
         ame_${dim}d ${AME_SDL3_LINK})
+    if(AME_ENABLE_ASAN)
+        target_compile_options(ame_bootstrap_sdl_${dim}d PUBLIC
+                               -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(ame_bootstrap_sdl_${dim}d PUBLIC -fsanitize=address,undefined)
+    endif()
     set_target_properties(ame_bootstrap_sdl_${dim}d PROPERTIES EXPORT_NAME bootstrap${dim}d)
 endfunction()
 
@@ -778,6 +781,9 @@ function(ame_add_target name)
         target_compile_definitions(${name} PRIVATE AME_INPUT_SDL=1)
     elseif(AMET_INPUT STREQUAL "asyncinput")
         target_compile_definitions(${name} PRIVATE AME_INPUT_ASYNCINPUT=1)
+        if(TARGET ame::input_asyncinput_${AMET_DIM}d)
+            target_link_libraries(${name} PRIVATE ame::input_asyncinput_${AMET_DIM}d)
+        endif()
     elseif(NOT AMET_INPUT STREQUAL "")
         message(FATAL_ERROR "ame_add_target(${name}): INPUT must be sdl or asyncinput")
     endif()
@@ -849,6 +855,11 @@ foreach(dim 2 3)
         list(APPEND AME_COMPONENT_TARGETS ame_core_${dim}d)
     endif()
 endforeach()
+if(TARGET asyncinput_static AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(TARGET ame_comp_input_asyncinput_2d OR TARGET ame_comp_input_asyncinput_3d)
+        list(APPEND AME_COMPONENT_TARGETS asyncinput_static)
+    endif()
+endif()
 
 install(TARGETS ame_2d ame_3d ame_font
         ame_bootstrap_sdl_2d ame_bootstrap_sdl_3d
