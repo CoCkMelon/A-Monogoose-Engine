@@ -8,7 +8,9 @@ current directory in this bootstrap). Saving is explicit, not automatic on
 quit. If startup finds an unreadable, incompatible or newer save, the example
 continues with a new game but disables F6 for that run to avoid silently
 replacing the file. Preserve or move the file before deciding how to recover.
-An abandoned `.tmp` is never overwritten; its owner must remove it.
+Abandoned temp files, including older `.tmp` files, are never overwritten;
+they do not block a new save unless the bounded temp-name attempts all collide.
+Their owner may clean them up when no writer is active.
 
 `assets/level/biscuit.json` now gives every marker an explicit unique `id`.
 The generator requires it (including for older authoring inputs), validates the
@@ -54,9 +56,11 @@ The settings object is used by the logic thread after startup; the renderer
 reads only an atomic boolean. There is no automatic write on F7 or quit. If a
 whole file is unreadable or any field is skipped (unknown or invalid), valid
 values may still be used, but F8 is disabled for the run so a rewrite cannot
-prune the original data. The setting can still be toggled temporarily. On a
-failed write or stale `.tmp`, the previous file is retained and the owner must
-resolve the cause before retrying. Native sync is not fsync.
+prune the original data. The setting can still be toggled temporarily.
+Failed writes do not deliberately alter the previous file. A stale temp is not
+overwritten or automatically removed and normally does not block retry. If all
+candidate names collide, the owner must resolve the cause before retrying.
+Native sync is not fsync.
 
 `AME_WITH_SETTINGS=OFF` leaves the game available without these controls; if
 `APP_DEBUG_DRAW=0` the watch setting is not exposed. Android and Emscripten

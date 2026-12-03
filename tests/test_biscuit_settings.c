@@ -89,12 +89,12 @@ int main(void) {
     CHECK(bf_watch_settings_init(&b, file) == 0 && !bf_watch_visible(&b));
     CHECK(bf_watch_toggle(&b) && bf_watch_visible(&b));
     CHECK(write_text("watch.toml.tmp", "stale temp"));
-    CHECK(!bf_watch_save(&b, file));
+    CHECK(bf_watch_save(&b, file));
     CHECK(same("./biscuit_watch_test/watch.toml.tmp", "stale temp"));
     remove("./biscuit_watch_test/watch.toml.tmp");
     bf_watch_settings_shutdown(&b);
     BfWatchSettings c;
-    CHECK(bf_watch_settings_init(&c, file) == 0 && !bf_watch_visible(&c));
+    CHECK(bf_watch_settings_init(&c, file) == 0 && bf_watch_visible(&c));
     bf_watch_settings_shutdown(&c);
     const char *unknown = "[settings]\n\"debug.watch\"=false\nfuture=2\n";
     CHECK(write_text(file, unknown));
