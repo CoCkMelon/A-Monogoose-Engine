@@ -3,6 +3,7 @@
 #include "ame/error.h"
 #include "ame/fs.h"
 #include "internal/toml_private.h"
+#include "internal/persist.h"
 #include <errno.h>
 #include <float.h>
 #include <limits.h>
@@ -147,40 +148,6 @@ static bool datum_value(toml_datum_t d, ame_setting_type type, ame_setting_value
     }
     return false;
 }
-/* Settings strings may later be serialized as TOML, which requires UTF-8. */
-static bool valid_utf8(const char *s) {
-    const unsigned char *p = (const unsigned char *)s;
-    while (*p) {
-        unsigned char a = *p++;
-        if (a < 0x80)
-            continue;
-        unsigned char b = *p;
-        if (!b)
-            return false;
-        ++p;
-        if (a >= 0xc2 && a <= 0xdf) {
-            if ((b & 0xc0) != 0x80)
-                return false;
-            continue;
-        }
-        if ((b & 0xc0) != 0x80 || (a == 0xe0 && b < 0xa0) || (a == 0xed && b >= 0xa0) ||
-            (a == 0xf0 && b < 0x90) || (a == 0xf4 && b >= 0x90))
-            return false;
-        unsigned char c = *p;
-        if (!c || (c & 0xc0) != 0x80)
-            return false;
-        ++p;
-        if (a >= 0xe0 && a <= 0xef)
-            continue;
-        if (a < 0xf0 || a > 0xf4)
-            return false;
-        unsigned char d = *p;
-        if (!d || (d & 0xc0) != 0x80)
-            return false;
-        ++p;
-    }
-    return true;
-}
 static bool valid_value(const entry *e, const ame_setting_value *v) {
     if (!v || v->type != e->type)
         return fail(e->id, "wrong value type");
@@ -192,7 +159,7 @@ static bool valid_value(const entry *e, const ame_setting_value *v) {
             (e->has_max && v->as.f > e->max.as.f))
             return fail(e->id, "float outside range or non-finite");
     } else if (is_string_type(e->type)) {
-        if (!v->as.s || !valid_utf8(v->as.s))
+        if (!v->as.s || !ame_persist_valid_utf8(v->as.s))
             return fail(e->id, "NULL or invalid UTF-8 string");
         if (e->type == AME_SETTING_ENUM) {
             for (int i = 0; i < e->options.u.arr.size; ++i)
@@ -707,42 +674,6 @@ int ame_settings_load_file(ame_settings *s, const char *path, size_t max_bytes,
     return skipped;
 }
 
-/* TOML 1.0-compatible basic strings: escape ASCII controls and quotes. */
-static void write_quoted(FILE *f, const char *s) {
-    fputc('"', f);
-    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
-        if (*p == '"' || *p == '\\') {
-            fputc('\\', f);
-            fputc(*p, f);
-        } else if (*p < 0x20 || *p == 0x7f)
-            fprintf(f, "\\u%04x", (unsigned)*p);
-        else
-            fputc(*p, f);
-    }
-    fputc('"', f);
-}
-static bool write_float(FILE *f, double value) {
-    char raw[128], fixed[128];
-    int n = snprintf(raw, sizeof raw, "%.*g", DBL_DECIMAL_DIG, value);
-    if (n < 0 || (size_t)n >= sizeof raw)
-        return false;
-    const char *point = localeconv()->decimal_point;
-    char *found = point && *point ? strstr(raw, point) : NULL;
-    if (found && strcmp(point, ".")) {
-        size_t before = (size_t)(found - raw), plen = strlen(point), after = strlen(found + plen);
-        if (before + 1 + after >= sizeof fixed)
-            return false;
-        memcpy(fixed, raw, before);
-        fixed[before] = '.';
-        memcpy(fixed + before + 1, found + plen, after + 1);
-    } else
-        memcpy(fixed, raw, (size_t)n + 1);
-    if (fputs(fixed, f) < 0)
-        return false;
-    if (!strchr(fixed, '.') && !strchr(fixed, 'e') && !strchr(fixed, 'E'))
-        return fputs(".0", f) >= 0;
-    return true;
-}
 static bool write_value(FILE *f, const ame_setting_value *v) {
     switch (v->type) {
     case AME_SETTING_BOOL:
@@ -750,32 +681,13 @@ static bool write_value(FILE *f, const ame_setting_value *v) {
     case AME_SETTING_INT:
         return fprintf(f, "%lld", (long long)v->as.i) >= 0;
     case AME_SETTING_FLOAT:
-        return write_float(f, v->as.f);
+        return ame_persist_write_float(f, v->as.f);
     case AME_SETTING_STRING:
     case AME_SETTING_ENUM:
-        write_quoted(f, v->as.s);
+        ame_persist_write_quoted(f, v->as.s);
         return !ferror(f);
     }
     return false;
-}
-/* Create, never truncate, the temp path. Windows' older msvcrt may ignore
- * fopen's x flag; use O_EXCL there. A pre-existing temp is caller-owned. */
-static FILE *open_exclusive_temp(const char *path) {
-#ifdef _WIN32
-    int fd = _open(path, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
-    if (fd < 0)
-        return NULL;
-    FILE *f = _fdopen(fd, "wb");
-    if (!f) {
-        int saved = errno;
-        _close(fd);
-        remove(path);
-        errno = saved;
-    }
-    return f;
-#else
-    return fopen(path, "wbx");
-#endif
 }
 bool ame_settings_save_file(const ame_settings *s, const char *path) {
     if (!s || s->applying || !path || !*path)
@@ -785,7 +697,7 @@ bool ame_settings_save_file(const ame_settings *s, const char *path) {
     if (n < 0 || (size_t)n >= sizeof raw_tmp || !ame_fs_write_path(path, dst, sizeof dst) ||
         !ame_fs_write_path(raw_tmp, tmp, sizeof tmp))
         return fail(path, "unresolvable or overlong output path");
-    FILE *f = open_exclusive_temp(tmp);
+    FILE *f = ame_persist_open_exclusive_temp(tmp);
     if (!f) {
         ame_set_errorf(AME_ERR_FILE_OPEN, "settings temp file: %s", tmp);
         return false;
@@ -795,7 +707,7 @@ bool ame_settings_save_file(const ame_settings *s, const char *path) {
         const entry *e = &s->entries[i];
         if (support(e) != AME_SETTING_IMPLEMENTED)
             continue;
-        write_quoted(f, e->id);
+        ame_persist_write_quoted(f, e->id);
         ok = fputs(" = ", f) >= 0 && write_value(f, &e->applied) && fputc('\n', f) != EOF;
     }
     if (ferror(f) || fflush(f) != 0)
