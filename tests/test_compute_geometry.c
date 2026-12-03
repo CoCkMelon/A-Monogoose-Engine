@@ -1,0 +1,227 @@
+/* docs/compute_geometry.txt: a compute pass expands quad descriptors into
+ * vertices, and the result is compared against a C expansion BYTE FOR BYTE.
+ *
+ * The C expansion here is written from the same four-corner rule as the kernel
+ * but NOT by sharing code with it - a shared helper would make the comparison
+ * vacuous. Both sides carry positions as int32 in 1/256 px and both rotate with
+ * the same 64-entry 16.16 sin/cos table, so "equal" is a real assertion rather
+ * than a tolerance.
+ *
+ * Integer positions are not pedantry: a driver is allowed to produce a
+ * different last bit from sinf/cosf than another driver, and this pass exists
+ * so that GPU-side geometry can be compared to a reference at all.
+ */
+#include <stdio.h>
+#include <string.h>
+
+#include <EGL/egl.h>
+#ifndef EGL_PLATFORM_SURFACELESS_MESA
+#define EGL_PLATFORM_SURFACELESS_MESA 0x31DD
+#endif
+#include <GLES3/gl3.h> /* headers only; desktop GL via the loader */
+
+#include "ame/ame.h"
+#include "ame/camera.h"
+#include "ame/render.h"
+#include "utest.h"
+
+#define W 64
+#define H 64
+#define NQ 64 /* quads */
+
+/* the 64-entry cosine table, 16.16, shared with shaders/geom_expand.comp.
+ * Kept as a literal in both places on purpose: if the two ever disagree the
+ * test fails, which is exactly what should happen. */
+static const int32_t CS[64] = {
+    65536, 65531, 65516, 65491, 65456, 65412, 65358, 65295,
+    65222, 65140, 65049, 64948, 64839, 64721, 64594, 64459,
+    64315, 64163, 64003, 63835, 63659, 63475, 63283, 63084,
+    62877, 62662, 62440, 62211, 61975, 61731, 61481, 61224,
+    60961, 60691, 60415, 60132, 59844, 59549, 59248, 58942,
+    58630, 58312, 57989, 57661, 57328, 56990, 56647, 56299,
+    55947, 55590, 55229, 54864, 54495, 54122, 53745, 53364,
+    52980, 52592, 52201, 51806, 51409, 51008, 50604, 50197
+};
+static int32_t cos6(int i) { return CS[i & 63]; }
+static int32_t sin6(int i) { return CS[(i + 48) & 63]; }
+
+/* Mirror of the kernel's per-quad descriptor. */
+typedef struct {
+    int32_t px, py;      /* centre, 1/256 px */
+    int32_t hx, hy;      /* half extents, 1/256 px */
+    int32_t ang;         /* 0..63 */
+    int32_t layer;
+    int32_t lit;
+    int32_t col[4];      /* 0..255 */
+    float u0, v0, u1, v1;
+} qdesc;
+
+/* The C expansion. Independent of the kernel, same rule. */
+static void cpu_expand(const qdesc *q, int n, float *out, int stride_floats) {
+    for (int i = 0; i < n; i++) {
+        int32_t c = cos6(q[i].ang), s = sin6(q[i].ang);
+        int32_t corner[4][2] = {
+            { -q[i].hx, -q[i].hy },
+            {  q[i].hx, -q[i].hy },
+            {  q[i].hx,  q[i].hy },
+            { -q[i].hx,  q[i].hy },
+        };
+        float uv[4][2] = {
+            { q[i].u0, q[i].v0 }, { q[i].u1, q[i].v0 },
+            { q[i].u1, q[i].v1 }, { q[i].u0, q[i].v1 },
+        };
+        for (int k = 0; k < 4; k++) {
+            int32_t rx = (c * corner[k][0] - s * corner[k][1]) >> 16;
+            int32_t ry = (s * corner[k][0] + c * corner[k][1]) >> 16;
+            int32_t wx = q[i].px + rx;
+            int32_t wy = q[i].py + ry;
+            /* the kernel's VOut, field for field:
+             * pos.xyz, nrm.xyz, uv.xy, col(rgba), layer, lit = 14 floats */
+            float *v = out + (size_t)(i * 4 + k) * stride_floats;
+            v[0] = (float)wx / 256.0f;
+            v[1] = (float)wy / 256.0f;
+            v[2] = 0.0f;
+            v[3] = 0.0f; v[4] = 0.0f; v[5] = 1.0f;      /* nrm */
+            v[6] = uv[k][0];
+            v[7] = uv[k][1];
+            v[8]  = (float)q[i].col[0];
+            v[9]  = (float)q[i].col[1];
+            v[10] = (float)q[i].col[2];
+            v[11] = (float)q[i].col[3];
+            v[12] = (float)q[i].layer;
+            v[13] = (float)q[i].lit;
+        }
+    }
+}
+
+static void *egl_proc(const char *name) { return (void *)eglGetProcAddress(name); }
+
+int main(void) {
+    printf("=== test_compute_geometry (headless GL) ===\n");
+
+    UT_CASE("EGL surfaceless context");
+    EGLDisplay dpy = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA,
+                                           EGL_DEFAULT_DISPLAY, NULL);
+    if (dpy == EGL_NO_DISPLAY) { printf("SKIP: no surfaceless EGL\n"); return 0; }
+    UT_ASSERT(eglInitialize(dpy, NULL, NULL));
+    eglBindAPI(EGL_OPENGL_API);
+    EGLint cfgattr[] = {
+        EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+        EGL_NONE };
+    EGLConfig cfg; EGLint n = 0;
+    UT_ASSERTF(eglChooseConfig(dpy, cfgattr, &cfg, 1, &n) && n > 0, "no config");
+    EGLContext ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, NULL);
+    UT_ASSERTF(ctx != EGL_NO_CONTEXT, "ctx failed 0x%x", eglGetError());
+    UT_ASSERT(eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx));
+
+    rp_set_gl_loader(egl_proc);
+    ame_camera cam = camera_make(&(ame_cam_desc){
+        .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+        .pos = { 0, 0, 0 }, .look = { 0, 0, -1 }, .up = { 0, 1, 0 },
+        .zn = 0.1f, .zf = 100.0f, .zoom = 1 });
+    UT_ASSERT(rp_init(&(ame_rp_desc){
+        .width = W, .height = H, .max_quads = 256, .cam = cam,
+        .depth_test = false, .blend = false,
+        .clear = { 0, 0, 0, 1 } }) == AME_ERR_OK);
+
+    /* the engine's descriptor, filled from the same numbers the reference
+     * uses. Kept as a separate array rather than reusing qdesc so a layout
+     * change in the engine type shows up as a failure here, not a silent
+     * reinterpretation. */
+    qdesc qs[NQ];
+    for (int i = 0; i < NQ; i++) {
+        qs[i].px = (int32_t)(i * 37 - 900);
+        qs[i].py = (int32_t)(i * 23 - 500);
+        qs[i].hx = (int32_t)(40 + i * 3);
+        qs[i].hy = (int32_t)(30 + i * 2);
+        qs[i].ang = i;              /* 0..63 across 64 quads */
+        qs[i].layer = i % 4;
+        qs[i].lit = i & 1;
+        qs[i].col[0] = (i * 3) & 255;
+        qs[i].col[1] = (i * 5) & 255;
+        qs[i].col[2] = (i * 7) & 255;
+        qs[i].col[3] = 255;
+        qs[i].u0 = 0.0f; qs[i].v0 = 0.0f;
+        qs[i].u1 = 1.0f; qs[i].v1 = 1.0f;
+    }
+
+    /* 14 floats per vertex, the kernel's VOut */
+    float ref[NQ * 4 * 14];
+    cpu_expand(qs, NQ, ref, 14);
+
+    static ame_rp_compute_quad gq[NQ];
+    for (int i = 0; i < NQ; i++) {
+        gq[i].pos[0] = qs[i].px;  gq[i].pos[1] = qs[i].py;
+        gq[i].half[0] = qs[i].hx; gq[i].half[1] = qs[i].hy;
+        gq[i].ang = qs[i].ang;
+        gq[i].layer = qs[i].layer;
+        gq[i].lit = qs[i].lit;
+        for (int c = 0; c < 4; c++) gq[i].col[c] = qs[i].col[c];
+        gq[i].uv[0] = qs[i].u0; gq[i].uv[1] = qs[i].v0;
+        gq[i].uv[2] = qs[i].u1; gq[i].uv[3] = qs[i].v1;
+    }
+
+    if (!rp_caps()->compute_available) {
+        UT_CASE("compute absent: the geometry pass REFUSES, CPU path stands");
+        UT_ASSERTF(rp_compute_geometry_quad(NULL, 0, 0, 0)
+                   == AME_ERR_UNSUPPORTED,
+                   "geometry pass did not refuse without compute");
+        UT_ASSERT(ame_last_error_code() == AME_ERR_UNSUPPORTED);
+        printf("  refused with AME_ERR_UNSUPPORTED; C expansion still worked\n"
+               "  (first vertex %.4f,%.4f)\n", ref[0], ref[1]);
+        rp_shutdown();
+        printf("=== test_compute_geometry: passed on the CPU path ===\n");
+        return 0;
+    }
+
+    UT_CASE("quad expansion on the GPU matches the C expansion");
+    size_t vbytes = sizeof(float) * 14 * NQ * 4;
+    int out = rp_compute_buffer(vbytes);
+    UT_ASSERTF(out > 0, "output buffer: %s", ame_last_error());
+    int got = rp_compute_geometry_quad(gq, NQ, out, 0);
+    UT_ASSERTF(got == AME_ERR_OK, "geometry pass: %s", ame_last_error());
+
+    float gpu[NQ * 4 * 14];
+    UT_ASSERT(rp_compute_read_back(out, gpu, vbytes));
+
+    int bad = -1;
+    for (int i = 0; i < NQ * 4 * 14; i++)
+        if (gpu[i] != ref[i]) { bad = i; break; }
+    if (bad >= 0) {
+        printf("  first mismatch at float %d: gpu %a cpu %a (vertex %d, field %d)\n",
+               bad, gpu[bad], ref[bad], bad / 14, bad % 14);
+    }
+    UT_ASSERTF(bad < 0, "GPU geometry differs from the C reference");
+    printf("  %d quads -> %d vertices, identical to the C expansion\n",
+           NQ, NQ * 4);
+
+    UT_CASE("two identical passes produce identical bytes");
+    float gpu2[NQ * 4 * 14];
+    UT_ASSERT(rp_compute_geometry_quad(gq, NQ, out, 0) == AME_ERR_OK);
+    UT_ASSERT(rp_compute_read_back(out, gpu2, vbytes));
+    UT_ASSERTF(memcmp(gpu, gpu2, vbytes) == 0,
+               "two identical geometry passes differ");
+    printf("  identical bytes across two passes\n");
+
+    UT_CASE("bad arguments are refused, each with its own error");
+    UT_ASSERTF(rp_compute_geometry_quad(NULL, 4, out, 0)
+               == AME_ERR_INVALID_ARGUMENT, "NULL quads was not refused");
+    UT_ASSERTF(rp_compute_geometry_quad(gq, NQ, 999999, 0)
+               == AME_ERR_INVALID_ARGUMENT, "dead handle was not refused");
+    UT_ASSERTF(rp_compute_geometry_quad(gq, 0, out, 0)
+               == AME_ERR_INVALID_ARGUMENT, "zero count was not refused");
+    /* an UNDERSIZED output buffer must be refused, not silently overflowed:
+     * one quad needs 4*14 floats, so a 4-float buffer is far too small */
+    int tiny = rp_compute_buffer(4 * sizeof(float));
+    UT_ASSERT(tiny > 0);
+    UT_ASSERTF(rp_compute_geometry_quad(gq, 1, tiny, 0)
+               == AME_ERR_INVALID_ARGUMENT,
+               "an undersized output buffer was not refused");
+    rp_compute_buffer_free(tiny);
+
+    rp_compute_buffer_free(out);
+    rp_shutdown();
+    printf("=== test_compute_geometry: all checks passed ===\n");
+    return 0;
+}
