@@ -190,3 +190,31 @@ SOURCES (research background; plain links)
       - ENV VARS ARE DOCUMENTED: every getenv("AME_...") in src/ must
         appear in docs/env.txt (audit #4; undocumented env vars are
         hidden state).
+
+  FILE MODES ARE NOT FILE CONTENT, AND BOTH HAVE TO BE RIGHT:
+    Eleven tools/ scripts were 100755 at the base commit and 100644 on a
+    branch, so the drift and apk CI jobs died with
+    "tools/ci_drift_check.sh: Permission denied" (exit 126) while EVERY local
+    gate stayed green - because locally they are all invoked as
+    "sh tools/x.sh" or "bash tools/x.sh", and a missing +x does not matter
+    to an explicit interpreter. CI calls them directly.
+
+    The bit was lost in the WORKING TREE (a copy/restore dropped it) and
+    `git add -A` recorded the new mode. Two consequences worth carrying:
+
+      1. Before pushing a commit built with `git add -A`, check modes
+         against the base tree, not just against your memory:
+             git ls-tree -r <base> | awk '{print $1" "$4}' | sort > /tmp/a
+             git ls-tree -r HEAD   | awk '{print $1" "$4}' | sort > /tmp/b
+             comm -13 /tmp/a /tmp/b     # anything 100644 that was 100755
+         Two jobs reported it; the sweep found ELEVEN scripts.
+
+      2. This checkout's snapshot/restore path drops the executable bit on
+         every restore call. After any restore, run
+             chmod +x tools/*.sh
+         BEFORE "git status" means anything and before running any gate -
+         otherwise the tree reports twelve spurious mode changes on an
+         unmodified HEAD.
+
+    Reading the sources can never find this class of defect: the mode lives
+    in the tree entry, not in the file.

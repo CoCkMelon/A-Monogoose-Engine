@@ -1,14 +1,15 @@
 """Manual full-app reset test; run ONLY with an instrumented disposable origin.
 
-Serve an --instrument bundle at localhost:8773 and ChromeDriver at :9515.
+Use run_biscuit_full_browser.py for an isolated server and ChromeDriver.
 The test intentionally seeds an unknown setting and must not use player data.
 """
 import json
+import os
 import time
 import urllib.request
 
-root = 'http://127.0.0.1:9515'
-app = 'http://127.0.0.1:8773/index.html'
+root = os.environ.get('AME_TEST_DRIVER_URL', 'http://127.0.0.1:9515')
+app = os.environ.get('AME_TEST_APP_URL', 'http://127.0.0.1:8773') + '/index.html'
 
 
 def req(path, data=None, method=None):

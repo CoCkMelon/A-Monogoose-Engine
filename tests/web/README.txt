@@ -93,37 +93,21 @@ repopulates and restores. This harness supplies its own lifecycle wiring; it doe
 Full Biscuit browser app integration probe (separate from adapter tests)
 
 Requires emsdk with the SDL3 port, node, Python 3, Chromium and a compatible
-chromedriver. The script intentionally corrupts storage, so use ONLY a fresh,
-disposable browser profile and a disposable localhost origin, never player
-storage. The test-instrumented bundle exposes dangerous virtual-file hooks and
-must not be deployed. From the repository root, in three terminals:
+chromedriver. The test intentionally corrupts storage. Build the instrumented
+bundle ONLY into a disposable directory and never deploy it or use it with
+player storage. From the repository root:
 
   sh tests/web/build_biscuit_full.sh /tmp/ame-biscuit-web --instrument
-  python3 -m http.server 8765 --directory /tmp/ame-biscuit-web
-  chromedriver --port=9515
+  python3 tests/web/run_biscuit_full_browser.py /tmp/ame-biscuit-web
 
-Then in another terminal:
-
-  python3 tests/web/test_biscuit_full_browser.py
-
-The test creates a fresh headless ChromeDriver session, drives the actual app,
-and exits nonzero on failure. It checks synchronized reload, injected sync
-failure and retry, beforeunload dirty warning, serialization while sync is
-pending, Web Locks rejection in another tab, startup failure, and rejection
-without overwriting of an unknown save field. It is not part of CTest/CI yet.
-A production build excludes --instrument and the test hooks. The normal site
-build remains web/build.sh. Browsers may evict storage and do not guarantee
-power-loss durability; export/backups and storage permissions remain user
-responsibilities.
-
-Biscuit reset full-app probe (manual, instrumented bundle):
-
-  sh tests/web/build_biscuit_full.sh /tmp/ame-biscuit-reset --instrument
-  python3 -m http.server 8773 --directory /tmp/ame-biscuit-reset
-  # in another terminal: chromedriver --port=9515
-  # then: python3 tests/web/test_biscuit_reset_browser.py
-
-Use a disposable localhost origin and browser profile; the probe seeds an
-unknown field. It tests that reset changes only the live value until explicit
-save, that a saved reset restores, and that reset cannot bypass an unsafe-file
-write guard. The instrumented bundle must never be deployed.
+The runner starts local HTTP and ChromeDriver servers on ephemeral ports,
+creates a fresh headless browser session for each probe, and cleans them up.
+It exits nonzero on failure. The full persistence probe checks synchronized
+reload, injected sync failure and retry, beforeunload dirty warning,
+serialization, Web Locks, failed population and unknown-file protection.
+The reset probe checks that an unsaved reset does not persist, explicit save
+does persist, and an unknown field disables saving without altering the file.
+Both probes run in the web CI job. A production build excludes --instrument
+and the test hooks; the normal site build remains web/build.sh. Browsers may
+evict storage and do not guarantee power-loss durability; export/backups and
+storage permissions remain user responsibilities.
