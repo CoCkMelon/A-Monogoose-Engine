@@ -308,6 +308,13 @@ if(UNIX AND NOT APPLE)
         target_compile_options(test_compute_sim PRIVATE -Wno-error=implicit-function-declaration)
         add_test(NAME compute_sim COMMAND test_compute_sim)
 
+        add_executable(test_sort_pipeline test_sort_pipeline.c)
+        target_link_libraries(test_sort_pipeline PRIVATE ame::2d ${AME_EGL_LIBRARY})
+        target_include_directories(test_sort_pipeline PRIVATE ${AME_EGL_INCLUDE_DIR})
+        target_compile_definitions(test_sort_pipeline PRIVATE AME_2D=1 SDL_MAIN_HANDLED=1)
+        target_compile_options(test_sort_pipeline PRIVATE -Wno-error=implicit-function-declaration)
+        add_test(NAME sort_pipeline COMMAND test_sort_pipeline)
+
 
 
 

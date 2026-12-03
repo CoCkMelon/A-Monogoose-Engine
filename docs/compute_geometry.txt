@@ -86,20 +86,30 @@ Not built, and the prerequisites are specific:
      (GL 4.4, so a NEW capability floor above compute's) or double-buffered
      with fences. Neither exists in this tree.
 
-  b. THE SORT MOVES, OR THE KERNEL LEARNS IT. (PARTLY ADDRESSED: the dispatch
-     is now a stated 2-D grid, so a kernel's invocation coordinates are the
-     data's coordinates instead of an index unpacked by hand -- see "THE
-     DISPATCH GRID IS STATED, NOT DERIVED" in compute.txt. That was the
-     prerequisite's infrastructure, not the prerequisite: order is still
-     computed on the CPU.) The current order is computed on
-     the CPU (prefix-sum over a packed key: pass, texture, layer) because the
-     pass span boundaries decide draw calls. GPU-side geometry that ignores
-     the sort produces correct pixels in the wrong order - the exact class of
-     defect the S3 post-mortem was about. Either the sort becomes a compute
-     pass too, or the kernel takes the sorted order as input, which means the
-     CPU still touches every quad.
+  b. THE SORT MOVES, OR THE KERNEL LEARNS IT. ONE PHASE OF THREE HAS MOVED.
+     The counting sort is COUNT -> SCAN -> SCATTER, and only COUNT is
+     order-free, so only COUNT went to a kernel. The SCATTER is sequential by
+     construction: several keys in one bucket must take distinct slots in
+     ARRIVAL order, and arrival order is the definition of a stable sort. Two
+     translucent quads sharing a texture and a layer differ ONLY in arrival
+     order, so an unordered parallel scatter does not make the sort faster - it
+     draws a different picture, correctly on opaque geometry and wrongly on the
+     frame that adds transparency.
 
-  c. THE GOLDEN GATE MUST CATCH IT. All five captures are pinned. A GPU batch
+     rp_sort_batch_caps() reports the split rather than leaving it implied:
+     count_on_gpu / scan_on_gpu (false - no scan kernel yet) /
+     scatter_on_gpu (ALWAYS false). tests/test_sort_pipeline.c requires the GPU
+     count to match a C counting sort EXACTLY over batches that collide hard,
+     requires three consecutive runs to agree (the histogram is self-clearing,
+     so a missing clear cannot hide), and requires the full pipeline to produce
+     byte-identical draw ORDER, not merely a valid one.
+
+     The draw path still runs its own CPU sort. Making this pipeline the path
+     the batch actually uses is a separate step and is NOT done: the golden gate
+     below has to catch that switch, and until the switch happens the pipeline
+     is a tested alternative rather than the live one.
+
+    c. THE GOLDEN GATE MUST CATCH IT. All five captures are pinned. A GPU batch
      path that produces even a one-ULP difference in a vertex changes pixels
      and fails the gate - which is the point, and also means (2) cannot land
      "gradually": the first commit that switches the path has to be exact.

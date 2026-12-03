@@ -502,3 +502,91 @@ What a stated grid does NOT fix, and should not be read as fixing: the sort is
 still CPU-side. A 2-D dispatch makes the geometry kernel's *coordinates* honest;
 it does not touch draw order. Prerequisite (b) in compute_geometry.txt is still
 open -- the sort moves, or the kernel learns it.
+
+=== THE SORT IS THREE PHASES, AND ONLY ONE OF THEM IS ORDER-FREE ===
+
+docs/compute_geometry.txt prerequisite (b) was "the sort moves, or the kernel
+learns it". The sort is a counting sort, which separates into
+
+    COUNT    histogram keys into buckets     order-free
+    SCAN     exclusive prefix sum            a scan
+    SCATTER  order[starts[key]++] = i        SEQUENTIAL BY CONSTRUCTION
+
+The classification is the whole result, because it decides what may move.
+
+WHY THE SCATTER DOES NOT MOVE. Several keys in one bucket must take distinct
+slots in ARRIVAL order. That is not a detail of this implementation - it is the
+definition of the stable sort the draw path promises. Two translucent quads that
+share a texture and a layer are distinguishable ONLY by arrival order, so
+swapping them changes the blended result. A parallel scatter with an atomic hands
+out slots in whatever order invocations happen to run; a per-element secondary
+sort changes the answer too. Both are correct on opaque geometry and wrong on the
+frame that introduces transparency, which is the worst possible failure shape -
+it looks fine until content changes.
+
+So `rp_sort_batch_caps()` says `scatter_on_gpu = false`, and says it always. The
+test asserts that it says so: a capability that reports work it did not do is the
+same lie as a dispatch that reports success over a half-covered grid.
+
+WHY THE COUNT MOVES, AND THE TRICK THAT MAKES IT EXACT. A GPU histogram needs
+its buckets cleared first, and clearing is either a second dispatch plus a
+barrier or a full O(buckets) zero every frame. The count kernel is instead
+SELF-CLEARING:
+
+    atomicCompSwap(o[key], 0u, 1u);   /* first arrival plants the seed */
+    atomicAdd(o[key], 1u);           /* every arrival, including that one */
+
+so a bucket ends at (count + 1) and needs no prior clear. The CPU reads it,
+subtracts the 1, and STORES ZERO - which is precisely the state a CPU count phase
+leaves behind. Two consequences, both load-bearing:
+
+  * the same batch counted twice gives the same answer, and three times gives the
+    same answer, so a missing clear cannot hide behind a first run that worked;
+  * the buffers never need a clear pass, so there is no second dispatch and no
+    barrier between frames.
+
+The compare-swap's RESULT IS DISCARDED deliberately. An earlier draft stored it
+back when it was nonzero; that write can land over a concurrent increment and
+lose a count, and the loss appears only under contention - a bug that would pass
+a single-run test and fail intermittently on a busy GPU.
+
+WHAT THE TEST INSISTS ON (tests/test_sort_pipeline.c)
+
+  1. The GPU count matches a C counting sort EXACTLY, over 40 random batches
+     that collide hard (2-5 distinct keys across 4096 elements) plus one batch
+     that touches all 257 buckets. Collision is the case an unstable or lossy
+     histogram breaks on.
+  2. Three consecutive runs of one batch agree with each other AND with the
+     truth, because the no-clear property is invisible in a single run.
+  3. The full pipeline - GPU count, CPU scan, CPU scatter - produces a
+     BYTE-IDENTICAL order list. Not "a valid order": the same one. A different
+     valid order is a different picture.
+  4. The counts must SUM to the batch size before anything scatters. This was
+     added after a mutant made the test CRASH instead of fail - the scatter wrote
+     past the order buffer and the run died of heap corruption with no verdict.
+     A test that can only fail by crashing names no invariant.
+  5. An out-of-range key is refused by name: the kernel writes o[key], so a key
+     past the histogram is an out-of-bounds write inside a shader.
+  6. A workspace request past the cap is refused, not truncated, and the cap is
+     READABLE (caps.max_elements) rather than discoverable only by being refused.
+
+MUTATION RESULTS. Each of these was injected and reverted:
+
+  | injected bug                                  | caught by                        |
+  |-----------------------------------------------|----------------------------------|
+  | CPU forgets to subtract the seed from the count| all 40 batches: wrong order      |
+  | no store-back, so the histogram keeps its counts| 39/40 batches: counts do not sum |
+  | the compare-swap seed removed                 | wrong order + 5 wrong counts     |
+
+THE CAP IS THE APP'S. The workspace is rp_sort_batch_prepare(count, buckets) and
+RP_SORT_MAX_ELEMENTS bounds it (overridable at compile time, default 1 Mi
+elements). Nothing is compiled in and nothing truncates silently: a request past
+the cap is an error that names the cap.
+
+WHAT IS NOT DONE, STATED PLAINLY. The DRAW PATH still runs its own CPU sort.
+This pipeline is a tested alternative, not the live one. Switching the batch to
+it is the remaining step, and it is gated on (c) in compute_geometry.txt - the
+golden gate has to prove the switch is exact, which is why fixed-point keys make
+it achievable at all. A scan kernel is also absent: phase 2 is a scan and a scan
+kernel is the obvious next move, but the batch sizes here do not yet justify the
+extra dispatch.

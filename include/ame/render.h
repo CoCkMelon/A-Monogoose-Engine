@@ -1089,6 +1089,83 @@ int rp_push_gpu_geometry(int quad_buf, int quad_count, int tex, float layer);
 int rp_push_gpu_geometry_at(int quad_buf, int first_quad, int quad_count,
                             int tex, float layer);
 
+/* --- the batch sort, expressed as a pipeline --------------------------------
+ * docs/compute_geometry.txt prerequisite (b): "the sort moves, or the kernel
+ * learns it." rp_sort_batch_run() is the sort as a SEQUENCE OF PASSES rather
+ * than a single opaque favour the draw path does privately at present time.
+ *
+ * WHY THIS IS A PIPELINE AND NOT A FUNCTION. A counting sort is separable:
+ *
+ *     phase 1  COUNT    histogram keys into buckets            (order-free)
+ *     phase 2  SCAN     exclusive prefix sum over the buckets      (a SCAN)
+ *     phase 3  SCATTER  place each key at starts[key]++            (sequential)
+ *
+ * Phase 1 has no ordering dependency at all, so it is memory-bound and moves to
+ * a kernel unambiguously. Phase 2 is a scan, the classic GPU primitive. Phase 3
+ * is SEQUENTIAL BY CONSTRUCTION: several keys in one bucket must take distinct
+ * slots in ARRIVAL order, and that arrival order is what makes the sort stable.
+ * Any parallel scatter with unordered writes silently shuffles quads that share
+ * a key.
+ *
+ * That last point is not theoretical, and it is why this module exists in this
+ * shape: WITHIN A BUCKET, ORDER CHANGES THE PIXELS. Two translucent quads that
+ * share a texture and a layer differ only in arrival order, and swapping them
+ * changes what the blend produces. The sort is therefore required to be STABLE,
+ * and a GPU scatter that is not ordered is not a sort here - it is a shuffle
+ * that looks correct on opaque geometry and fails on the frame that adds
+ * transparency.
+ *
+ * So the pipeline is exposed one phase at a time. The engine runs whichever
+ * phases the capability allows and the CPU runs the rest; correctness does not
+ * depend on how many of them moved. rp_sort_batch_caps() reports that split, so
+ * an app can log it rather than guess.
+ *
+ * IT IS ALSO SIZED BY THE APP. Nothing here allocates from a compiled-in
+ * number: the workspace is rp_sort_batch_prepare(count, bucket_count), so an app
+ * that only ever sorts 200 quads into 40 buckets does not pay for 65 537.
+ */
+typedef struct {
+    bool count_on_gpu;   /* phase 1 runs as a kernel */
+    bool scan_on_gpu;    /* phase 2 runs as a kernel */
+    bool scatter_on_gpu; /* phase 3 runs as a kernel - ALWAYS false for now */
+    int  workspace_bytes;/* what prepare() allocated; 0 before it runs */
+    /* The element ceiling this build was compiled with, so an app can size its
+     * batches against the REAL number instead of a documented guess. A cap you
+     * cannot read is a cap you discover by being refused. */
+    int  max_elements;
+} ame_rp_sort_caps;
+
+/* Report what the sort can do on this device. Before prepare() everything is
+ * false and the bytes are 0 - the honest answer for "nothing is allocated". */
+ame_rp_sort_caps rp_sort_batch_caps(void);
+
+/* Allocate the sort workspace for `count` elements over `bucket_count` buckets.
+ * Returns AME_ERR_OK, AME_ERR_INVALID_ARGUMENT on a nonsense size, or
+ * AME_ERR_OUT_OF_MEMORY. Calling it again with the same sizes is a no-op, so it
+ * is safe to call every frame; a LARGER request grows the workspace.
+ *
+ * The workspace cap is the app's: RP_SORT_MAX_ELEMENTS bounds it and is
+ * overridable at compile time, so an app that needs more states it rather than
+ * hoping. A request past the cap is refused with the cap named - a sort that
+ * quietly processed the first half of the batch would be the same class of
+ * silent-empty-result bug the 2-D dispatch work removed. */
+ame_error_code rp_sort_batch_prepare(int count, int bucket_count);
+
+/* Release the workspace. Safe to call at any time, and required before
+ * rp_shutdown() for a clean leak report. */
+void rp_sort_batch_release(void);
+
+/* Run phases 1-2 and write the bucket STARTS, so a caller can scatter without
+ * running them again: starts[key] is the first output slot for `key`, and
+ * `buckets` receives how many buckets were non-empty.
+ *
+ * The scatter itself is deliberately NOT here. It is the one phase whose
+ * ordering requirement a kernel cannot honour today (see above), so exposing it
+ * as a GPU call would be exposing a wrong answer with a green light next to it.
+ */
+ame_error_code rp_sort_batch_count(const uint32_t *keys, int count,
+                                   uint32_t *starts, int bucket_count);
+
 #ifdef __cplusplus
 }
 #endif
