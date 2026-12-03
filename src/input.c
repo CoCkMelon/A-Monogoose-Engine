@@ -437,26 +437,15 @@ static bool any_button_down(int action, const uint8_t *table) {
     return false;
 }
 
-static bool any_transition(int action, const uint8_t *now,
-                           const uint8_t *prev, bool wanted) {
-    if (action < 0 || action >= AME_ACTION_MAX)
-        return false;
+static bool any_bind_transition(const int *binds, int count, const uint8_t *now,
+                                const uint8_t *prev, bool wanted) {
     uint8_t edge_bit = wanted ? IN_BIT_PRESSED : IN_BIT_RELEASED;
-    for (int i = 0; i < S.key_bind_count[action]; i++) {
-        int k = S.key_binds[action][i];
-        if (now[k] & edge_bit)
+    for (int i = 0; i < count; i++) {
+        int id = binds[i];
+        if (now[id] & edge_bit)
             return true;
-        bool n = (now[k] & IN_BIT_DOWN) != 0;
-        bool p = (prev[k] & IN_BIT_DOWN) != 0;
-        if (n == wanted && p != wanted)
-            return true;
-    }
-    for (int i = 0; i < S.button_bind_count[action]; i++) {
-        int b = S.button_binds[action][i];
-        if (now[b] & edge_bit)
-            return true;
-        bool n = (now[b] & IN_BIT_DOWN) != 0;
-        bool p = (prev[b] & IN_BIT_DOWN) != 0;
+        bool n = (now[id] & IN_BIT_DOWN) != 0;
+        bool p = (prev[id] & IN_BIT_DOWN) != 0;
         if (n == wanted && p != wanted)
             return true;
     }
@@ -513,13 +502,21 @@ bool in_btn_held(int button) {
         && (S.btns[button] & IN_BIT_DOWN) != 0;
 }
 bool in_pressed(int action) {
-    return any_transition(action, S.keys, S.prev_keys, true)
-        || any_transition(action, S.btns, S.prev_btn, true)
+    if (action < 0 || action >= AME_ACTION_MAX)
+        return false;
+    return any_bind_transition(S.key_binds[action], S.key_bind_count[action],
+                               S.keys, S.prev_keys, true)
+        || any_bind_transition(S.button_binds[action], S.button_bind_count[action],
+                               S.btns, S.prev_btn, true)
         || any_gp_transition(action, true);
 }
 bool in_released(int action) {
-    return any_transition(action, S.keys, S.prev_keys, false)
-        || any_transition(action, S.btns, S.prev_btn, false)
+    if (action < 0 || action >= AME_ACTION_MAX)
+        return false;
+    return any_bind_transition(S.key_binds[action], S.key_bind_count[action],
+                               S.keys, S.prev_keys, false)
+        || any_bind_transition(S.button_binds[action], S.button_bind_count[action],
+                               S.btns, S.prev_btn, false)
         || any_gp_transition(action, false);
 }
 

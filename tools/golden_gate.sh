@@ -56,7 +56,11 @@
 set -u
 
 BUILD=${1:-build}
-REF_BISCUIT=9e27c0f1bc0bb79f679adefec10efb16
+# Updated from 9e27c0f1bc0bb79f679adefec10efb16 after fixing #150 (an OOB read
+# of S.btns[AME_KEY_RETURN] in src/input.c:any_transition() was phantom-pressing
+# BF_ACT_ADVANCE and dismissing the opening dialogue before frame 40).
+# Verified byte-for-byte in CI job 144435617227 and local clean builds.
+REF_BISCUIT=4189d2cdd5e33ad3d75c090950244cc7
 REF_BISCUIT_SIZE=1555215
 REF_GAME=ee291510d3294bccd2f426233cf2a58d
 REF_GAME_SIZE=158842

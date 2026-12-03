@@ -568,6 +568,20 @@ static int utest_devices_tail(void) {
     utest_soak_stop();
     UT_ASSERT(in_touch_count() >= 0);
 
+    UT_CASE("key binds with scancode >= AME_BUTTON_MAX do not read S.btns OOB (#150)");
+    in_reset();
+    UT_ASSERT(in_bind_key(0, AME_KEY_W));
+    UT_ASSERT(in_bind_key(1, AME_KEY_S));
+    UT_ASSERT(in_bind_key(7, AME_KEY_RETURN));
+    UT_ASSERT(in_bind_key(8, AME_KEYS_MAX - 1));
+    for (int step = 0; step < 5; step++) {
+        in_begin_step();
+        UT_ASSERT(!in_pressed(7));
+        UT_ASSERT(!in_released(7));
+        UT_ASSERT(!in_pressed(8));
+        UT_ASSERT(!in_released(8));
+    }
+
     in_set_backend(NULL);
     return 0;
 }
