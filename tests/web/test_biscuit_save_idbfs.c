@@ -1,0 +1,73 @@
+/* Browser probe of Biscuit's real sim + save adapter, with audio/render stubbed.
+ * The full Biscuit web application and startup orchestration are not wired. */
+#include "abilities.h"
+#include "gameplay.h"
+#include "save_game.h"
+#include "sim.h"
+#include <ame/fs.h>
+#include <emscripten.h>
+#include <string.h>
+void bf_cue_push(int kind) { (void)kind; }
+void bf_cues_clear(void) {}
+static const char *pref(void) { return "/prefs/"; }
+EM_JS(void, title, (const char *s), { document.title = UTF8ToString(s); });
+EM_JS(void, reload_verify, (void), { location.search = '?verify=1'; });
+EM_JS(int, is_verify, (void), { return location.search.includes('verify=1'); });
+EM_JS(int, preload_failed, (void), { return !!Module.ameFsPreloadError; });
+static int fuel_index(const char *id) {
+    for (int i = 0; i < BF_MAX_FUEL; ++i)
+        if (!strcmp(G.fuel_id[i], id))
+            return i;
+    return -1;
+}
+static int spawn_index(const char *id) {
+    for (int i = 0; i < G.n_spawn; ++i)
+        if (!strcmp(G.spawn_id[i], id))
+            return i;
+    return -1;
+}
+static void synced(int ok, void *user) {
+    (void)user;
+    if (ok)
+        reload_verify();
+    else
+        title("FAIL Biscuit sync");
+}
+int main(void) {
+    if (preload_failed())
+        return 1;
+    ame_fs_ops ops = {.pref_path = pref};
+    ame_fs_set_ops(&ops);
+    bf_reset(1);
+    bf_skip_dialogue();
+    int j = fuel_index("J_jump_04"), c = fuel_index("C_cookie_00"), cp = spawn_index("S_spawn_10");
+    if (j < 0 || c < 0 || cp < 0) {
+        title("FAIL Biscuit markers");
+        return 1;
+    }
+    if (is_verify()) {
+        int ok = bf_restore_progress("biscuit.toml") == 0 && ability_get_car_jump() &&
+                 !G.fuel_pool.alive[j] && !G.fuel_pool.alive[c] && G.spawn_i == cp &&
+                 G.car.x == G.spawn_pt_x[cp] && G.car.fuel == 37.5f && G.car.hp == 45.0f;
+        title(ok ? "PASS Biscuit IDBFS reload" : "FAIL Biscuit restored state");
+        return ok ? 0 : 1;
+    }
+    bf_teleport(G.fuel_x[c], G.fuel_y[c]);
+    bf_tick(0.001f, 0.001);
+    bf_skip_dialogue();
+    bf_teleport(G.fuel_x[j], G.fuel_y[j]);
+    bf_tick(0.001f, 0.002);
+    if (G.fuel_pool.alive[j] || G.fuel_pool.alive[c] || !ability_get_car_jump() ||
+        G.spawn_i != cp) {
+        title("FAIL Biscuit gameplay");
+        return 1;
+    }
+    G.car.fuel = 37.5f;
+    G.car.hp = 45.0f;
+    if (bf_save_progress("biscuit.toml") != 0) {
+        title("FAIL Biscuit save");
+        return 1;
+    }
+    ame_fs_sync(synced, NULL);
+    return 0;
+}

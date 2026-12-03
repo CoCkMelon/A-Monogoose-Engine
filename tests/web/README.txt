@@ -50,3 +50,24 @@ Serve as above with a fresh browser profile. The required title is PASS save
 IDBFS reload. After mount/population it writes representative app-owned state,
 syncs, reloads, repopulates and checks the restored fields. It is a manual
 browser probe, not an automated CTest or a power-loss durability guarantee.
+
+Biscuit adapter browser probe (render/audio are stubbed; this is NOT the full
+Biscuit web app):
+
+  emcc -std=c23 -Wall -Wextra -Werror -ffp-contract=off -DAME_2D=1 \
+    -Iinclude -Iexamples/biscuit \
+    src/fs.c src/error.c src/save.c src/internal/toml_private.c \
+    src/mesh.c src/obj.c src/prefab.c \
+    examples/biscuit/save_game.c examples/biscuit/abilities.c \
+    examples/biscuit/dialogue_manager.c examples/biscuit/gameplay.c \
+    examples/biscuit/level_gen.c examples/biscuit/phys_geo.c \
+    examples/biscuit/physics.c examples/biscuit/triggers.c \
+    examples/biscuit/entities/car.c examples/biscuit/entities/human.c \
+    tests/web/test_biscuit_save_idbfs.c -lidbfs.js \
+    --pre-js tests/web/test_fs_idbfs_pre.js -sASSERTIONS=1 \
+    -o /tmp/ame-fs-web-test/index.html
+
+Serve as above with a fresh browser profile. The title must be PASS Biscuit
+IDBFS reload. It collects real sim pickups, reaches a checkpoint, saves, syncs,
+reloads, rebuilds the baked course and checks durable fields. This manual
+harness supplies IDBFS lifecycle that the full Biscuit app does not yet have.

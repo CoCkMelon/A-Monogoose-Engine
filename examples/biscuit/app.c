@@ -11,6 +11,10 @@
 #include "input.h"
 #include "render/pipeline.h"
 #include "ui.h"
+#ifdef BF_WITH_SAVE
+#include "save_game.h"
+#include <ame/save.h>
+#endif
 
 #include <ame/ame.h>
 #include <ame/app.h>
@@ -24,6 +28,11 @@ AME_SNAP_DEFINE(BfSnap)
 static bf_view VIEW;
 static BfSnap_snap SNAP;
 static double T0;
+#ifdef BF_WITH_SAVE
+static const char *const PROGRESS_PATH = "biscuit-progress.toml";
+/* Never silently overwrite a malformed/newer file after failed restoration. */
+static int g_progress_writable;
+#endif
 
 /* live watch floats for the trunk debug overlay (ame/debug.h): the sim
  * snapshot feeds them per frame, the overlay reads the pinned pointers. */
@@ -46,6 +55,19 @@ int app_init(void)
     ame_debug_watch("fuel", &g_w_fuel);
     ame_debug_watch("hp", &g_w_hp);
     bf_reset(1);
+#ifdef BF_WITH_SAVE
+    int load_status = bf_restore_progress(PROGRESS_PATH);
+    g_progress_writable = load_status == 0 || load_status == AME_SAVE_NOT_FOUND;
+    if (load_status == AME_SAVE_NOT_FOUND) {
+        ame_clear_error();
+        ame_log(AME_LOG_INFO, "Biscuit: no saved progress; F6 saves this run");
+    } else if (load_status == 0) {
+        ame_log(AME_LOG_INFO, "Biscuit: progress restored; F6 saves");
+    } else {
+        ame_log_last_error();
+        ame_log(AME_LOG_WARN, "Biscuit: save disabled to protect the unreadable/newer file");
+    }
+#endif
     game_input_reset();
     bf_set_input_ok(1);
 
@@ -84,6 +106,16 @@ int app_init(void)
 int app_fixed(float dt)
 {
     game_input_poll();
+#ifdef BF_WITH_SAVE
+    if (in_pressed(BF_ACT_SAVE)) {
+        if (!g_progress_writable)
+            ame_log(AME_LOG_WARN, "Biscuit: save disabled after restore failure");
+        else if (bf_save_progress(PROGRESS_PATH) != 0)
+            ame_log_last_error();
+        else
+            ame_log(AME_LOG_INFO, "Biscuit: progress saved (no power-loss guarantee)");
+    }
+#endif
     if (in_pressed(BF_ACT_RELOAD)) {
         /* dev hot reload (levels.txt): rebuild the immutable mesh and the
          * course exactly once, the same way a cold load does */

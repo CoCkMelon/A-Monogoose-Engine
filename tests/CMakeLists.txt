@@ -281,6 +281,24 @@ target_compile_definitions(test_biscuit_sim PRIVATE
 target_compile_options(test_biscuit_sim PRIVATE
     -Wall -Wextra -Werror -ffp-contract=off)
 add_test(NAME biscuit_sim COMMAND test_biscuit_sim)
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME biscuit_marker_ids COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_level_marker_ids.py)
+endif()
+
+if(_ok_save)
+    add_executable(test_biscuit_save test_biscuit_save.c
+        ${BF}/save_game.c ${BF}/abilities.c ${BF}/bf_audio.c ${BF}/dialogue_manager.c
+        ${BF}/gameplay.c ${BF}/level_gen.c ${BF}/phys_geo.c ${BF}/physics.c
+        ${BF}/triggers.c ${BF}/entities/car.c ${BF}/entities/human.c)
+    target_include_directories(test_biscuit_save PRIVATE ${BF} ${BF}/render)
+    target_link_libraries(test_biscuit_save PRIVATE ame::2d Threads::Threads)
+    target_compile_definitions(test_biscuit_save PRIVATE
+        BF_LEVEL_OBJ="${CMAKE_SOURCE_DIR}/assets/level/biscuit.obj")
+    target_compile_options(test_biscuit_save PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+    add_test(NAME biscuit_save COMMAND test_biscuit_save)
+endif()
+
 
 # golden render: headless EGL surfaceless + llvmpipe (Linux CI job).
 # Keep this capability-gated: a developer machine without EGL development
