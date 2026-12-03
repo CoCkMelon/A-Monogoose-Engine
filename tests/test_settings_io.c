@@ -2,6 +2,7 @@
 #include "ame/fs.h"
 #include "ame/error.h"
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +38,7 @@ static void guarded_diagnostic(const char *id, const char *reason, void *user) {
     (void)reason;
     CHECK(!ame_settings_set(s, "count", &v));
     CHECK(!ame_settings_save_file(s, "forbidden.toml"));
+    CHECK(ame_settings_stage_toml(s, "[settings]", 10, true, NULL, NULL) == -1);
     ame_settings_destroy(s); /* refused during diagnostic */
     ++skipped;
 }
@@ -78,6 +80,44 @@ static ame_settings *make(int *calls) {
     CHECK(ame_settings_bind(s, "name", NULL, NULL));
     CHECK(ame_settings_bind(s, "gain", NULL, NULL));
     return s;
+}
+static void test_profile_stage(void) {
+    int calls = 0;
+    ame_settings *s = make(&calls);
+    if (!s) return;
+    ame_setting_value v = {.type = AME_SETTING_STRING, .as.s = "existing"}, out;
+    CHECK(ame_settings_set(s, "name", &v));
+    const char valid[] = "[settings]\ncount=7\ngain=2.5\n" "trailing-invalid-bytes";
+    size_t valid_len = sizeof valid - sizeof "trailing-invalid-bytes";
+    CHECK(ame_settings_stage_toml(s, valid, valid_len, true, diagnostic, NULL) == 0);
+    CHECK(calls == 0);
+    CHECK(ame_settings_pending(s, "count", &out) && out.as.i == 7);
+    CHECK(ame_settings_effective(s, "count", &out) && out.as.i == 1);
+    CHECK(ame_settings_effective(s, "gain", &out) && out.as.f == 2.5);
+    CHECK(ame_settings_pending(s, "name", &out) && !strcmp(out.as.s, "existing"));
+    const char bad[] = "[settings]\ncount=8\nname='profile'\nunknown=1\nfuture=true\ngain=9\n";
+    skipped = 0;
+    CHECK(ame_settings_stage_toml(s, bad, sizeof bad - 1, true, guarded_diagnostic, s) == 3);
+    CHECK(skipped == 3);
+    CHECK(ame_settings_pending(s, "count", &out) && out.as.i == 7);
+    CHECK(ame_settings_pending(s, "name", &out) && !strcmp(out.as.s, "existing"));
+    CHECK(ame_settings_pending(s, "gain", &out) && out.as.f == 2.5);
+    skipped = 0;
+    CHECK(ame_settings_stage_toml(s, bad, sizeof bad - 1, false, diagnostic, NULL) == 3);
+    CHECK(skipped == 3);
+    CHECK(ame_settings_pending(s, "count", &out) && out.as.i == 8);
+    CHECK(ame_settings_pending(s, "name", &out) && !strcmp(out.as.s, "profile"));
+    CHECK(ame_settings_pending(s, "gain", &out) && out.as.f == 2.5);
+    const char extra[] = "[settings]\ncount=9\n[extra]\nx=1\n";
+    CHECK(ame_settings_stage_toml(s, extra, sizeof extra - 1, true, NULL, NULL) == 1);
+    CHECK(ame_settings_pending(s, "count", &out) && out.as.i == 8);
+    CHECK(ame_settings_stage_toml(s, "[settings]\ncount=", 17, true, NULL, NULL) == -1);
+    CHECK(ame_settings_stage_toml(s, NULL, 0, true, NULL, NULL) == -1);
+    CHECK(ame_settings_stage_toml(s, "", (size_t)INT_MAX + 1, true, NULL, NULL) == -1);
+    CHECK(ame_settings_pending(s, "count", &out) && out.as.i == 8);
+    CHECK(ame_settings_apply(s) == 0 && calls == 1);
+    CHECK(ame_settings_applied(s, "count", &out) && out.as.i == 8);
+    ame_settings_destroy(s);
 }
 int main(void) {
     ame_fs_ops ops = {.pref_path = pref, .asset_to_file = NULL};
@@ -199,6 +239,7 @@ int main(void) {
     remove("./ame_settings_io_pref/ame_settings_values.toml");
     remove("./ame_settings_io_pref/ame_settings_defs.toml");
     ame_fs_set_ops(NULL);
+    test_profile_stage();
     printf("settings persistence: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

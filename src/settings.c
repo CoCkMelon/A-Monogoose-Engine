@@ -654,8 +654,18 @@ int ame_settings_load_file(ame_settings *s, const char *path, size_t max_bytes,
     size_t len = 0;
     if (read_span(f, resolved, max_bytes, &text, &len) != 0)
         return -1;
-    toml_result_t parsed = toml_parse(text, (int)len);
+    int result = ame_settings_stage_toml(s, text, len, false, diag, user);
     free(text);
+    return result;
+}
+
+int ame_settings_stage_toml(ame_settings *s, const char *text, size_t len, bool strict,
+                            ame_settings_diagnostic diag, void *user) {
+    if (!s || s->applying || !text || len > INT_MAX) {
+        fail(NULL, "invalid object, span or reentrant values load");
+        return -1;
+    }
+    toml_result_t parsed = toml_parse(text, (int)len);
     if (!parsed.ok) {
         ame_set_errorf(AME_ERR_INVALID_ARGUMENT, "settings values TOML: %s", parsed.errmsg);
         toml_free(parsed);
@@ -717,6 +727,11 @@ int ame_settings_load_file(ame_settings *s, const char *path, size_t max_bytes,
             return -1;
         }
         stage[index].present = true;
+    }
+    if (strict && skipped) {
+        free_staged(stage, s->count);
+        toml_free(parsed);
+        return skipped;
     }
     for (size_t i = 0; i < s->count; ++i)
         if (stage[i].present) {

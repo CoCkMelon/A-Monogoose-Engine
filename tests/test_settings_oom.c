@@ -108,6 +108,20 @@ int main(void) {
     inject(0);
     CHECK(ame_settings_apply(s) == 0);
     CHECK(ame_settings_applied(s, "a", &out) && !strcmp(out.as.s, "new-a"));
+    /* A preset/profile span stages all selected values before commit. */
+    const char preset[] = "[settings]\na='preset-a'\nb='preset-b'\n";
+    for (int n = 1; n <= 3; ++n) {
+        inject(n);
+        CHECK(ame_settings_stage_toml(s, preset, sizeof preset - 1, true, NULL, NULL) == -1);
+        CHECK(ame_last_error_code() == AME_ERR_OUT_OF_MEMORY);
+        CHECK(ame_settings_pending(s, "a", &out) && !strcmp(out.as.s, "new-a"));
+        CHECK(ame_settings_pending(s, "b", &out) && !strcmp(out.as.s, "new-b"));
+    }
+    inject(0);
+    CHECK(ame_settings_stage_toml(s, preset, sizeof preset - 1, true, NULL, NULL) == 0);
+    CHECK(ame_settings_pending(s, "a", &out) && !strcmp(out.as.s, "preset-a"));
+    CHECK(ame_settings_pending(s, "b", &out) && !strcmp(out.as.s, "preset-b"));
+    CHECK(ame_settings_revert(s));
     /* Fail each settings-owned load allocation (read, staging, two strings).
      * Neither first nor second pending value may change on a fatal failure. */
     ame_fs_ops fsops = {0};

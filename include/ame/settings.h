@@ -108,6 +108,18 @@ typedef void (*ame_settings_diagnostic)(const char *id, const char *reason, void
 int ame_settings_load_file(ame_settings *settings, const char *path, size_t max_bytes,
                            ame_settings_diagnostic diagnostic, void *user);
 
+/* Stage a [settings] TOML byte span, for example a built-in preset or an
+ * imported profile. The caller owns the span and enforces any desired size
+ * limit; len must fit in int. Missing keys leave pending unchanged. The same
+ * per-field validation/diagnostics and return values as load_file apply,
+ * except there is no -2 (no file access). If strict is true, ANY skipped
+ * field prevents all changes; false stages valid fields despite skips, as
+ * load_file does. Fatal parse/allocation failures are always transactional.
+ * No appliers, file writes or browser sync are invoked. A profile is not
+ * required to contain every setting; unavailable rows are not implemented. */
+int ame_settings_stage_toml(ame_settings *settings, const char *toml, size_t len, bool strict,
+                            ame_settings_diagnostic diagnostic, void *user);
+
 /* Write only applied values of bound/implemented rows to an exclusively
  * created same-directory temp with a per-attempt suffix, close, then replace
  * path. Existing temps are not truncated or removed; up to 128 collisions are

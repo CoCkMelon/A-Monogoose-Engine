@@ -352,6 +352,16 @@ DATA LAYER (settings.h / settings.c)
     initialize subsystem defaults independently, since bind and apply of clean
     defaults do not invoke appliers. Failed appliers stay dirty as above.
 
+    stage_toml accepts a caller-owned byte span in the same [settings] format,
+    so an application can stage an embedded preset or imported profile without
+    first writing a file. Callers bound the input size; length must fit in int.
+    In strict mode any unknown, unavailable or invalid field rejects the entire
+    staged change while reporting its skipped count and diagnostics. In partial
+    mode valid fields stage even when others are skipped, matching load_file.
+    Missing IDs leave pending unchanged; this is not a full-snapshot requirement.
+    Parse/allocation failure is always transactional. Neither mode applies or
+    saves the values; browser import/export UI and sync remain app-owned.
+
     save_file writes applied values of bound/implemented settings to a temp
     alongside the destination, closes it, then replaces the destination. It
     never writes pending values from failed appliers. The emitter uses a
@@ -374,5 +384,6 @@ DATA LAYER (settings.h / settings.c)
     No automatic sync, startup mount/population, or settings screen is wired.
 
   Deferred: automatic persistence orchestration, actual supported appliers/
-  additional live reads, device/color/action controls, UI and presets/profiles.
-  See examples/biscuit/README.md for app-specific save/settings integration.
+  additional live reads, device/color/action controls, UI and profile selection/
+  import/export UX. See examples/biscuit/README.md for app-specific
+  save/settings integration.
