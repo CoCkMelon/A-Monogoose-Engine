@@ -920,11 +920,60 @@ typedef struct {
 /* Expand `count` quads into `out_buf`. The buffer must hold count*4 vertices
  * at the kernel's stride of 7 floats (pos.xyz, uv.xy, layer, lit) - checked
  * here, so an undersized buffer is refused rather than silently overflowed.
- * `block_x` 0 means 64. Returns AME_ERR_OK, AME_ERR_UNSUPPORTED when compute
- * is absent, or AME_ERR_INVALID_ARGUMENT for a bad descriptor/handle/size. */
+ * `block_x` must be 0 or 64 and 0 means 64: the kernel is compiled with
+ * local_size_x = 64, so any other value is REFUSED rather than approximated.
+ * (The first version divided the dispatch by block_x anyway, which silently
+ * under-dispatched - a 200-quad batch with block_x = 128 expanded 128 quads and
+ * returned AME_ERR_OK.) Returns AME_ERR_OK, AME_ERR_UNSUPPORTED when compute is
+ * absent, or AME_ERR_INVALID_ARGUMENT for a bad descriptor/handle/size. */
 ame_error_code rp_compute_geometry_quad(const ame_rp_compute_quad *quads,
                                         int count, int out_buf,
                                         unsigned block_x);
+
+/* The same expansion, written in the BATCH'S OWN vertex layout: 11 four-byte
+ * slots per vertex, 44 bytes, exactly sizeof(rp_vertex) minus nothing - the
+ * colour is packed r|g<<8|b<<16|a<<24 into slot 8, layer and lit are slots 9
+ * and 10. Use this when the result is going to be DRAWN.
+ *
+ * TWO OUTPUT LAYOUTS, ON PURPOSE. The 14-float form above exists so a test can
+ * compare the kernel to a C reference field by field and read it back for
+ * debugging. It is NOT drawable: 56 bytes per vertex is not the batch stride,
+ * and no push path accepts it. Before this packed form existed the pass ended
+ * at the buffer - geometry ON the GPU in the sense of bytes sitting there, with
+ * nothing able to draw them - which is the gap this function closes.
+ *
+ * out_buf must hold count * 4 * 44 bytes. Feed the result to
+ * rp_push_gpu_geometry(), which copies it into the batch on the device. */
+ame_error_code rp_compute_geometry_quad_packed(const ame_rp_compute_quad *quads,
+                                               int count, int out_buf);
+
+/* Push `quad_count` quads' worth of ALREADY-EXPANDED, ALREADY-PACKED geometry
+ * from a compute buffer into the batch, on the GPU.
+ *
+ * This is the consumer the geometry pass was missing: the buffer it fills is the
+ * first kernel output the engine can DRAW. The expansion AND the packing happen
+ * on the GPU; the finished vertices then enter the batch.
+ *
+ * IT IS NOT A ZERO-COPY PATH, and the reason is recorded here rather than
+ * discovered later: rp_end_frame gathers the whole batch into a CPU staging
+ * array and re-uploads the VBO every frame, because the sorted draw order is
+ * decided on the CPU. A device-side copy into the VBO would be overwritten
+ * before it was drawn - measured, the first version of this function did exactly
+ * that and drew nothing. Making the path zero-copy means teaching the sort about
+ * GPU-resident slots first (docs/compute_geometry.txt, item 2). Until then this
+ * entry point costs one transfer and saves the expansion and packing, which is
+ * the part that is genuinely on the GPU.
+ *
+ * The buffer must be one filled by rp_compute_geometry_quad_packed - a 14-float
+ * buffer is refused by size, because reading it as batch vertices would shear
+ * every vertex after the first.
+ *
+ * The sort keys are per quad and come from here, not from the kernel: `tex` and
+ * `layer` are draw decisions, and a compute pass has no business deciding render
+ * order. Returns quads queued, or 0 with the error set (no room in the batch is
+ * AME_ERR_BATCH_FULL and queues NOTHING, so a truncated mesh cannot be drawn
+ * under a success return). */
+int rp_push_gpu_geometry(int quad_buf, int quad_count, int tex, float layer);
 
 #ifdef __cplusplus
 }

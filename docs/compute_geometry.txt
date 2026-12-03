@@ -176,3 +176,74 @@ expansion that shares no helper with the engine; two identical passes memcmp
 equal; each refusal asserted with its own error code; and the compute-absent
 branch requiring AME_ERR_UNSUPPORTED. All five goldens unchanged, so the pass is
 opt-in and moves no pixels.
+
+--------------------------------------------------------------------------------
+AUDIT: WHAT THE FIRST VERSION GOT WRONG
+--------------------------------------------------------------------------------
+
+Five defects, all in code that passed 35/35 ctest, all five goldens, ASan,
+gl_targets_check and CI. None of them was found by a test - every one was found
+by writing a probe that tried to do what an app would actually do.
+
+1. THE OUTPUT COULD NOT BE DRAWN. The kernel wrote a 56-byte vertex (14 floats,
+   colour as float[4]). The only interleaved type the draw path accepts is
+   ame_mesh_vert - 32 bytes, pos/nrm/uv, NO COLOUR AT ALL - so rp_push_mesh would
+   have read col/layer/lit as the next vertex's position. There was no consumer
+   for the output anywhere in the engine. A pass whose result nothing can draw is
+   bytes on the GPU, not geometry on the GPU, which is what the feature claimed
+   to be. Fixed by rp_compute_geometry_quad_packed (11 four-byte slots, the
+   batch's own layout, colour packed r|g<<8|b<<16|a<<24 into slot 8) plus
+   rp_push_gpu_geometry as the consumer, and a test that asserts the round trip
+   reaches the draw path (rp_quads_last_frame) rather than trusting the buffer.
+
+   The slot-8 trap inside that fix: the batch vertex is pos(0..2) nrm(3..5)
+   uv(6..7) col(32..35 as FOUR BYTES) layer(36..39) lit(40..43), so the ninth
+   4-byte slot is not a float. Writing layer there - the obvious reading of
+   "11 slots" - would have put 0x3F800000 into the colour bytes.
+
+2. block_x WAS SILENTLY LOSSY. local_size_x is 64 and the dispatch was divided
+   by the caller's block_x. Measured: a 200-quad batch with block_x=128 expanded
+   128 quads, with 256 it expanded 64, BOTH returning AME_ERR_OK. Over-dispatch
+   was harmless because the kernel's bound test caught the extras, so only the
+   direction that LOSES work failed - and it failed with a success code. Now
+   refused (AME_ERR_INVALID_ARGUMENT) unless it is 0 or 64.
+
+3. THE KERNEL CACHE WAS A CLIFF. The count was injected as a #define and one
+   program cached per count in 8 slots, never evicted. Measured: an app whose
+   batch size varies per frame got frames 0-7 working and AME_ERR_UNSUPPORTED
+   permanently from frame 8. COUNT is a uniform now - one program, no ceiling.
+   The compile-time constant bought a bounds test that a uniform does equally
+   well, and cost a failure an app would meet in its first minute.
+
+4. THE KERNEL WAS NOT SELF-CONTAINED. VSTRIDE was supplied by the HOST's
+   #define, so the module only compiled because the host happened to pass it;
+   anything else reading shaders/geom_expand.comp got 'VSTRIDE undeclared'. It is
+   defined in the kernel now. (This one surfaced by accident, when removing the
+   COUNT define made the host's prelude shorter.)
+
+5. glGetError() BLAMED THE WRONG FUNCTION. Every compute path checked
+   glGetError() after its operation and reported whatever was pending - which on
+   a surfaceless context is GL_INVALID_FRAMEBUFFER_OPERATION (0x0506) left by an
+   unrelated earlier call. Measured: rp_compute_geometry_quad returned
+   AME_ERR_PLATFORM "GL error on dispatch" on a frame where the dispatch was
+   fine. gl_drain_errors() now runs first and attributes what it finds to its own
+   (unknown) cause, so what remains after the operation really is the
+   operation's.
+
+WHAT WAS CHECKED AND FOUND CORRECT, so it is not "fixed" again later:
+  - Fractional units. A half extent of 1/256 px gives corners with fractional
+    1/256 px parts; int -> float truncates in GLSL where the C reference divides.
+    Probed with a 1-step rotation: every output was an exact power of two
+    (-0.00390625 etc.), so truncation cannot differ. Not a bug.
+  - The 64-entry sin/cos table agrees between kernel and C reference.
+  - A negative/oversized `ang` is masked identically on both sides.
+
+THE STILL-OPEN PRECONDITION, now measured rather than asserted: rp_end_frame
+gathers the whole batch into a CPU staging array and glBufferSubData's the VBO
+EVERY FRAME, because the sorted draw order is decided on the CPU. A device-side
+copy into the VBO - the first version of rp_push_gpu_geometry - is therefore
+overwritten before it is drawn; measured, it drew nothing. Making the geometry
+path zero-copy means teaching the sort about GPU-resident slots BEFORE the kernel
+runs, which is item (2) in this document and remains unfinished. What the shipped
+path does move to the GPU is the expansion AND the packing; the transfer is one
+readback, and paying it is the app's choice, not an engine default.

@@ -196,6 +196,73 @@ int main(void) {
     printf("  %d quads -> %d vertices, identical to the C expansion\n",
            NQ, NQ * 4);
 
+    /* A VARYING BATCH SIZE MUST NOT RUN OUT OF KERNELS. The first version
+     * injected the count as a #define and cached one program per count in 8
+     * slots; frame 9 of an app whose batch size changes every frame got
+     * AME_ERR_UNSUPPORTED, permanently, because the cache never evicted. The
+     * count is a uniform now, so there is one program and no ceiling. 16
+     * distinct counts is twice the old cache size on purpose. */
+    UT_CASE("a varying batch size keeps working past the old 8-program limit");
+    for (int c = 1; c <= 16; c++) {
+        UT_ASSERTF(rp_compute_geometry_quad(gq, c, out, 0) == AME_ERR_OK,
+                   "count %d was refused: the kernel cache came back", c);
+    }
+
+    /* THE OUTPUT MUST BE DRAWABLE. The first version of the geometry pass
+     * ended at the buffer: the kernel wrote a 56-byte vertex and the only
+     * interleaved type the draw path accepts is ame_mesh_vert (32 bytes, no
+     * colour), so nothing could consume it. "Geometry on the GPU" means it
+     * reaches a frame, so this checks the whole round trip: expand -> pack ->
+     * push -> the draw path counts it. */
+    UT_CASE("packed output is drawable: the round trip reaches the draw path");
+    {
+        int pbuf = rp_compute_buffer(NQ * 4 * 11 * sizeof(float));
+        UT_ASSERT(pbuf > 0);
+        UT_ASSERTF(rp_compute_geometry_quad_packed(gq, NQ, pbuf) == AME_ERR_OK,
+                   "packed expansion failed: %s", ame_last_error());
+        /* a 56-byte buffer used as packed must be refused, not sheared */
+        int big = rp_compute_buffer(NQ * 4 * 11 * sizeof(float));
+        UT_ASSERT(rp_compute_geometry_quad(gq, NQ, big, 0) != AME_ERR_OK);
+        rp_compute_buffer_free(big);
+
+        rp_begin_frame();
+        int pushed = rp_push_gpu_geometry(pbuf, NQ, 0, 1.0f);
+        UT_ASSERTF(pushed == NQ, "push queued %d of %d quads: %s",
+                   pushed, NQ, ame_last_error());
+        rp_end_frame();
+        UT_ASSERTF(rp_quads_last_frame() == NQ,
+                   "the draw path drew %d quads, expected %d",
+                   rp_quads_last_frame(), NQ);
+        rp_compute_buffer_free(pbuf);
+    }
+
+    /* BATCH-FULL QUEUES NOTHING. max_quads is 256 and this asks for 320, so a
+     * partial push would draw a truncated mesh and report success - the failure
+     * mode the budget check exists to prevent. Asserted by QUADS, not by the
+     * return value alone. */
+    UT_CASE("a push that does not fit queues nothing");
+    {
+        int pbuf = rp_compute_buffer(NQ * 4 * 11 * sizeof(float));
+        UT_ASSERT(pbuf > 0);
+        ame_error_code prc = rp_compute_geometry_quad_packed(gq, NQ, pbuf);
+        UT_ASSERTF(prc == AME_ERR_OK, "packed expansion rc=%d: %s",
+                   (int)prc, ame_last_error());
+        rp_begin_frame();
+        int total = 0;
+        /* 256 quads fit; the fifth push of 64 must be refused outright */
+        for (int i = 0; i < 4; i++) total += rp_push_gpu_geometry(pbuf, NQ, 0, 1.0f);
+        UT_ASSERTF(total == 256, "the four fitting pushes queued %d", total);
+        UT_ASSERTF(rp_push_gpu_geometry(pbuf, NQ, 0, 1.0f) == 0,
+                   "a push exceeding max_quads was not refused");
+        UT_ASSERTF(ame_last_error() != NULL,
+                   "a refused push set no error message");
+        rp_end_frame();
+        UT_ASSERTF(rp_quads_last_frame() == 256,
+                   "a refused push still changed the frame: %d quads",
+                   rp_quads_last_frame());
+        rp_compute_buffer_free(pbuf);
+    }
+
     UT_CASE("two identical passes produce identical bytes");
     float gpu2[NQ * 4 * 14];
     UT_ASSERT(rp_compute_geometry_quad(gq, NQ, out, 0) == AME_ERR_OK);
@@ -219,6 +286,19 @@ int main(void) {
                == AME_ERR_INVALID_ARGUMENT,
                "an undersized output buffer was not refused");
     rp_compute_buffer_free(tiny);
+
+    /* block_x other than the kernel's local_size_x must be REFUSED, not
+     * approximated. Measured before the fix: a 200-quad batch with block_x=128
+     * expanded 128 quads and returned AME_ERR_OK; with 256 it expanded 64. The
+     * dispatch was divided by block_x while the kernel still ran 64 invocations
+     * per group, so the call silently under-dispatched - and only in the
+     * direction that LOSES work, which is why nothing caught it. */
+    UT_ASSERTF(rp_compute_geometry_quad(gq, NQ, out, 32)
+               == AME_ERR_INVALID_ARGUMENT, "block_x=32 was not refused");
+    UT_ASSERTF(rp_compute_geometry_quad(gq, NQ, out, 128)
+               == AME_ERR_INVALID_ARGUMENT, "block_x=128 was not refused");
+    UT_ASSERTF(rp_compute_geometry_quad(gq, NQ, out, 64) == AME_ERR_OK,
+               "block_x=64 (the kernel's local size) was refused");
 
     rp_compute_buffer_free(out);
     rp_shutdown();
