@@ -167,13 +167,18 @@ typedef void (*rp_get_buffer_sub_data_fn)(unsigned, long long, long long, void *
 typedef void (*rp_dispatch_compute_fn)(unsigned, unsigned, unsigned);
 typedef void (*rp_memory_barrier_fn)(unsigned);
 typedef void (*rp_bind_buffer_base_fn)(unsigned, unsigned, unsigned);
-static rp_get_buffer_sub_data_fn glGetBufferSubData_;
-static rp_dispatch_compute_fn   glDispatchCompute_;
-static rp_memory_barrier_fn     glMemoryBarrier_;
-static rp_bind_buffer_base_fn   glBindBufferBase_;
-static void (*glShaderStorageBlockBinding_)(unsigned, unsigned, unsigned);
-static void (*glDispatchComputeIndirect_)(long long);
-static void (*glGetIntegeri_v_)(unsigned, unsigned, int *);
+/* "possibly unused" is the correct state on the targets where compute cannot
+ * exist (they are referenced only from the desktop loader and the call sites
+ * behind compute_ready()). Silencing that here is narrower than dropping
+ * -Wunused-variable for the file. */
+#define RP_MAYBE_UNUSED __attribute__((unused))
+static RP_MAYBE_UNUSED rp_get_buffer_sub_data_fn glGetBufferSubData_;
+static RP_MAYBE_UNUSED rp_dispatch_compute_fn   glDispatchCompute_;
+static RP_MAYBE_UNUSED rp_memory_barrier_fn     glMemoryBarrier_;
+static RP_MAYBE_UNUSED rp_bind_buffer_base_fn   glBindBufferBase_;
+static RP_MAYBE_UNUSED void (*glShaderStorageBlockBinding_)(unsigned, unsigned, unsigned);
+static RP_MAYBE_UNUSED void (*glDispatchComputeIndirect_)(long long);
+static RP_MAYBE_UNUSED void (*glGetIntegeri_v_)(unsigned, unsigned, int *);
 
 /* Set the depth clear value.
  *
@@ -1683,12 +1688,12 @@ static bool g_compute_ok;
 static int  g_compute_major, g_compute_minor;
 #define C_SSBO_CAP  0
 #define C_MAX_DISPATCH 0
-static void load_compute_gl(void) {
+RP_MAYBE_UNUSED static void load_compute_gl(void) {
     /* Nothing to resolve on these targets: the pointers above stay NULL and
      * every call site is behind compute_ready(), which is false here. */
     g_compute_ok = false;
 }
-static void *compute_proc(const char *name) { (void)name; return NULL; }
+RP_MAYBE_UNUSED static void *compute_proc(const char *name) { (void)name; return NULL; }
 #else
 /* Desktop: resolve by name through the same getter the mandatory table uses.
  * Declared by hand rather than through the table because they are optional. */
