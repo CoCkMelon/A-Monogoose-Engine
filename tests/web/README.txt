@@ -37,6 +37,7 @@ Serve as above with a fresh profile. The required title is PASS settings IDBFS
 reload. It mounts/populates, writes the applied settings through pref-path,
 checks injected sync failure, performs a real successful sync, reloads,
 populates, constructs a fresh settings object, loads and applies the values.
+A pre-existing legacy .tmp remains intact across this write and reload.
 A successful virtual write before the real sync is not persistence proof.
 
 Game-save browser probe (requires the save, parser and fs increments):
@@ -48,7 +49,8 @@ Game-save browser probe (requires the save, parser and fs increments):
 
 Serve as above with a fresh browser profile. The required title is PASS save
 IDBFS reload. After mount/population it writes representative app-owned state,
-syncs, reloads, repopulates and checks the restored fields. It is a manual
+syncs, reloads, repopulates and checks the restored fields and an untouched
+legacy .tmp. It is a manual
 browser probe, not an automated CTest or a power-loss durability guarantee.
 
 Biscuit adapter browser probe (render/audio are stubbed; this is NOT the full
@@ -73,3 +75,16 @@ reloads, rebuilds the baked course and checks durable fields. It then adds an
 unknown pickup field and verifies the adapter rejects without applying state
 or deleting the field. This manual harness supplies IDBFS lifecycle that the
 full Biscuit app does not yet have; it does not test the full app F6 guard.
+
+Biscuit debug-watch setting adapter browser probe (not the full web app):
+
+  emcc -std=c23 -Wall -Wextra -Werror -Iinclude -Iexamples/biscuit \
+    src/fs.c src/error.c src/settings.c src/internal/toml_private.c \
+    examples/biscuit/watch_settings.c tests/web/test_biscuit_watch_idbfs.c \
+    -lidbfs.js --pre-js tests/web/test_fs_idbfs_pre.js -sASSERTIONS=1 \
+    -o /tmp/ame-fs-web-test/index.html
+
+Serve with a fresh browser profile. Required title: PASS Biscuit watch IDBFS
+reload. It mounts/populates, loads defaults, toggles, saves, syncs, reloads,
+repopulates and restores. This harness supplies lifecycle wiring that the
+full Biscuit web app does not yet have.

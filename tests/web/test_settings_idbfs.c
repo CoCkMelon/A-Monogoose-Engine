@@ -4,6 +4,22 @@
 #include <emscripten.h>
 #include <stdio.h>
 #include <string.h>
+static int stale_unchanged(void) {
+    FILE *f = fopen("/prefs/settings.toml.tmp", "rb");
+    if (!f) return 0;
+    char b[16] = {0};
+    size_t n = fread(b, 1, sizeof b - 1, f);
+    int ok = !ferror(f) && n == 5 && !strcmp(b, "stale");
+    fclose(f);
+    return ok;
+}
+static int make_stale(void) {
+    FILE *f = ame_fs_fopen("settings.toml.tmp", "wb");
+    if (!f) return 0;
+    int ok = fputs("stale", f) >= 0;
+    if (fclose(f) != 0) ok = 0;
+    return ok;
+}
 static const char *pref(void) {
     return "/prefs/";
 }
@@ -54,7 +70,7 @@ int main(void) {
     }
     if (is_verify()) {
         ame_setting_value v;
-        int ok = ame_settings_load_file(s, "settings.toml", 0, NULL, NULL) == 0 &&
+        int ok = stale_unchanged() && ame_settings_load_file(s, "settings.toml", 0, NULL, NULL) == 0 &&
                  ame_settings_applied(s, "score", &v) && v.as.i == 1 &&
                  ame_settings_pending(s, "score", &v) && v.as.i == 42 &&
                  ame_settings_pending(s, "name", &v) && !strcmp(v.as.s, "web \"save\" ☃") &&
@@ -64,6 +80,7 @@ int main(void) {
         title(ok ? "PASS settings IDBFS reload" : "FAIL restored settings");
         return ok ? 0 : 1;
     }
+    if (!make_stale()) { title("FAIL stale setup"); ame_settings_destroy(s); return 1; }
     ame_setting_value v = {.type = AME_SETTING_INT, .as.i = 42};
     int ok = ame_settings_set(s, "score", &v);
     v = (ame_setting_value){.type = AME_SETTING_STRING, .as.s = "web \"save\" ☃"};

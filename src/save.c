@@ -147,13 +147,12 @@ int ame_save_write_file(const char *path, const ame_save_desc *desc, void *user)
     if (!path || !*path || !desc || desc->version < 1 || !desc->write || file_limit(desc) > INT_MAX)
         return fail("invalid write arguments");
     char raw[1024], tmp[1024], dst[1024];
-    int n = snprintf(raw, sizeof raw, "%s.tmp", path);
-    if (n < 0 || (size_t)n >= sizeof raw || !ame_fs_write_path(path, dst, sizeof dst) ||
-        !ame_fs_write_path(raw, tmp, sizeof tmp))
+    if (!ame_fs_write_path(path, dst, sizeof dst))
         return fail("invalid output path");
-    FILE *f = ame_persist_open_exclusive_temp(tmp);
+    FILE *f = ame_persist_open_temp(path, raw, sizeof raw, tmp, sizeof tmp);
     if (!f) {
-        ame_set_errorf(AME_ERR_FILE_OPEN, "save temp file: %s", tmp);
+        int err = errno;
+        ame_set_errorf(AME_ERR_FILE_OPEN, "save temp for %s (errno %d)", path, err);
         return -1;
     }
     ame_save_writer w = {.file = f};

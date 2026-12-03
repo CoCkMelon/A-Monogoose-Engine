@@ -3,6 +3,9 @@
 #ifndef AME_INTERNAL_PERSIST_H
 #define AME_INTERNAL_PERSIST_H
 #include <stdbool.h>
+#include <stdatomic.h>
+#include <time.h>
+#include <ame/fs.h>
 #include <errno.h>
 #include <float.h>
 #include <locale.h>
@@ -104,6 +107,34 @@ static FILE *ame_persist_open_exclusive_temp(const char *path) {
 #else
     return fopen(path, "wbx");
 #endif
+}
+
+/* Create a fresh same-directory temp; never delete/overwrite another attempt.
+ * Time is a collision-reduction hint, not a security token. O_EXCL is the
+ * actual protection. Each translation unit may have its own counter: cross-
+ * module/process collisions are retried. Callers must still serialize writes
+ * to the same destination and avoid changing the pref path while writing. */
+#define AME_PERSIST_TEMP_ATTEMPTS 128
+static FILE *ame_persist_open_temp(const char *path, char *raw, size_t raw_size,
+                                   char *resolved, size_t resolved_size) {
+    static atomic_uint serial = 0;
+    const unsigned long long stamp = (unsigned long long)time(NULL);
+    for (unsigned i = 0; i < AME_PERSIST_TEMP_ATTEMPTS; ++i) {
+        unsigned nonce = atomic_fetch_add_explicit(&serial, 1, memory_order_relaxed);
+        int n = snprintf(raw, raw_size, "%s.tmp.%llx.%x", path, stamp, nonce);
+        if (n < 0 || (size_t)n >= raw_size ||
+            !ame_fs_write_path(raw, resolved, resolved_size)) {
+            errno = ENAMETOOLONG;
+            return NULL;
+        }
+        FILE *f = ame_persist_open_exclusive_temp(resolved);
+        if (f)
+            return f;
+        if (errno != EEXIST)
+            return NULL;
+    }
+    errno = EEXIST; /* bounded, no foreign temp removed */
+    return NULL;
 }
 
 #endif

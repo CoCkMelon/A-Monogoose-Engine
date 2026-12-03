@@ -225,9 +225,10 @@ int main(void) {
     CHECK(content_is(PREF DECOY, "previous file"));
     CHECK(write_text(DECOY ".tmp", "stale temp"));
     desc.write = write_game;
-    CHECK(ame_save_write_file(DECOY, &desc, &g) == AME_SAVE_ERROR);
-    CHECK(content_is(PREF DECOY ".tmp", "stale temp") && content_is(PREF DECOY, "previous file"));
+    CHECK(ame_save_write_file(DECOY, &desc, &g) == 0);
+    CHECK(content_is(PREF DECOY ".tmp", "stale temp") && !content_is(PREF DECOY, "previous file"));
     remove(PREF DECOY ".tmp");
+    CHECK(write_text(DECOY, "previous file"));
     desc.write = failed_writer;
     CHECK(ame_save_write_file(DECOY, &desc, &g) == AME_SAVE_ERROR);
     CHECK(content_is(PREF DECOY, "previous file"));
