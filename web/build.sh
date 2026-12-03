@@ -50,6 +50,8 @@ for _f in src/*.c; do
     if [ "$_skip" -eq 1 ]; then continue; fi
     ENGINE="$ENGINE $_f"
 done
+# settings.c uses the namespaced vendored parser in src/internal/.
+ENGINE="$ENGINE src/internal/toml_private.c"
 ENGINE="$ENGINE generated/font_atlas.c generated/font_atlas_dsdf.c
     generated/font_atlas_hires.c generated/shaders_gen.c"
 

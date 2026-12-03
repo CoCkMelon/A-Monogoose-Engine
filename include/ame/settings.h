@@ -1,0 +1,85 @@
+/* Settings data layer: TOML definitions, typed values and apply/revert.
+ * Persistence, device controls and settings UI are separate future work.
+ * Objects are app-owned; access one object from one thread or synchronize it.
+ */
+#ifndef AME_SETTINGS_H
+#define AME_SETTINGS_H
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct ame_settings ame_settings;
+typedef enum ame_setting_type {
+    AME_SETTING_BOOL,
+    AME_SETTING_INT,
+    AME_SETTING_FLOAT,
+    AME_SETTING_STRING,
+    AME_SETTING_ENUM
+} ame_setting_type;
+typedef enum ame_setting_support {
+    AME_SETTING_IMPLEMENTED,
+    AME_SETTING_UNSUPPORTED_BUILD,
+    AME_SETTING_NOT_IMPLEMENTED,
+    AME_SETTING_HIDDEN
+} ame_setting_support;
+typedef struct ame_setting_value {
+    ame_setting_type type;
+    union {
+        bool b;
+        int64_t i;
+        double f;
+        const char *s;
+    } as;
+} ame_setting_value;
+
+typedef struct ame_setting_info {
+    const char *id, *category, *label, *help, *unit;
+    ame_setting_type type;
+    ame_setting_support support; /* effective: supported AND app-bound */
+    bool live, dirty;
+    bool has_min, has_max, has_step;
+    /* Range and step use the setting's numeric type. Step is display metadata,
+     * not quantization; edits are validated against type and min/max only. */
+    ame_setting_value min, max, step;
+    size_t option_count;
+    int last_apply_result; /* 0 until success; callback's nonzero code on fail */
+} ame_setting_info;
+
+/* Parse [[category]] / [[category.setting]] definitions from a byte span.
+ * Returns NULL and sets ame_last_error_detail() on any invalid definition or
+ * parse/allocation failure; never returns a partially parsed catalog. The
+ * source buffer may be released after this call. See docs/settings.txt for
+ * supported fields and types. */
+ame_settings *ame_settings_create(const char *toml, size_t len);
+void ame_settings_destroy(ame_settings *settings);
+size_t ame_settings_count(const ame_settings *settings);
+/* All strings in info, options and returned values are borrowed from settings,
+ * invalidated by destroy; value strings can also be invalidated by edits,
+ * apply or revert. No call allocates when merely reading. */
+bool ame_settings_info_at(const ame_settings *settings, size_t index, ame_setting_info *out);
+const char *ame_settings_option_at(const ame_settings *settings, const char *id, size_t index);
+/* A supported non-live setting becomes implemented only when a non-NULL
+ * applier is bound; a supported live setting is bound with a NULL applier and
+ * the app reads its pending value via effective(). Other support states cannot
+ * be bound. Callback returns 0 on success; it must not mutate this object. */
+typedef int (*ame_setting_applier)(const char *id, const ame_setting_value *value, void *user);
+bool ame_settings_bind(ame_settings *settings, const char *id, ame_setting_applier fn, void *user);
+bool ame_settings_default(const ame_settings *settings, const char *id, ame_setting_value *out);
+bool ame_settings_applied(const ame_settings *settings, const char *id, ame_setting_value *out);
+bool ame_settings_pending(const ame_settings *settings, const char *id, ame_setting_value *out);
+bool ame_settings_effective(const ame_settings *settings, const char *id, ame_setting_value *out);
+/* Disabled/unbound rows reject edits. Failure does not change pending state. */
+bool ame_settings_set(ame_settings *settings, const char *id, const ame_setting_value *value);
+/* Best-effort apply: successful dirty entries commit; failed entries stay
+ * dirty and do not block later entries. Returns failure count, or -1 for bad
+ * arguments/reentry. Revert restores pending from applied, including live
+ * settings. Either may allocate when copying strings. */
+int ame_settings_apply(ame_settings *settings);
+bool ame_settings_revert(ame_settings *settings);
+#ifdef __cplusplus
+}
+#endif
+#endif

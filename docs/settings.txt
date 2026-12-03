@@ -293,3 +293,42 @@ CHECK
   and import/export round-trip values via TOML. Full taxonomy is
   present but feature-gated (disabled items show a reason). Same on
   native and web. No per-frame allocation.
+
+DATA-LAYER INCREMENT (settings.h / settings.c; persistence is NOT yet wired)
+  The current increment parses a caller-supplied byte span containing
+  [[category]] and [[category.setting]] arrays; it does not open a file.
+  Each category requires a non-empty name. Each supported row requires
+  non-empty id, label and type, and a typed default. The implemented data
+  types are bool, int (signed 64-bit), float (finite double), string and
+  enum (non-empty array of unique string options). Other schema/control
+  types are rejected explicitly, not silently advertised as implemented.
+  Duplicate IDs, invalid TOML/UTF-8, embedded NULs in strings, invalid
+  ranges/defaults and wrong field types fail the whole creation with a
+  diagnostic; no partial catalog is returned. int and float min/max/step
+  must have the exact corresponding TOML type; min/max constrain values,
+  step must be positive but is UI metadata, not a quantization rule.
+  help/unit are optional strings; live is an optional bool (false default).
+  Missing support defaults to not_implemented. Recognized support strings:
+  supported / implemented, unsupported_build, not_implemented, hidden.
+  Other definition fields are currently ignored and not exposed.
+
+  A declared supported row remains effectively not_implemented until the
+  app binds it. Binding a non-live row requires an applier; binding a live
+  row declares an app live reader and takes no applier. Unsupported, hidden,
+  and not_implemented rows cannot be bound or edited. Values have separate
+  defaults, pending and applied slots. effective() reads pending for live
+  rows, applied for other rows; edits validate before changing pending.
+  apply() commits independently, reports the number of failures, leaves each
+  failed applier's entry dirty, and continues. The last callback result per
+  row is queryable; revert restores all pending values from applied, and is
+  transactional on allocation failure. Neither apply nor revert writes a
+  file. Strings returned by queries are borrowed (see settings.h).
+  Callbacks must not mutate/destroy/reenter the same settings object; these
+  attempts are refused. App threads must synchronize access to each object.
+  Parsing allocates; getters allocate nothing; editing/applying/reverting
+  string values can allocate. No app or engine feature is wired by this
+  increment; catalog support does not imply runtime backing.
+
+  Deferred: definitions file loading via ame_fs, persistence and unknown-ID
+  diagnostics/pruning, actual supported appliers/live reads, device/color/
+  action controls, UI, presets/profiles, reset, and save/load integration.
