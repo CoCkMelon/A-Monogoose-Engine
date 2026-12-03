@@ -28,6 +28,28 @@ static int write_text(const char *path, const char *text) {
         ok = 0;
     return ok;
 }
+static int read_text(const char *path, char *buf, size_t cap) {
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return 0;
+    size_t n = fread(buf, 1, cap - 1, f);
+    int ok = !ferror(f) && feof(f);
+    fclose(f);
+    buf[n] = 0;
+    return ok;
+}
+static int replace_once(char *out, size_t cap, const char *src, const char *from, const char *to) {
+    const char *p = strstr(src, from);
+    if (!p || strstr(p + strlen(from), from))
+        return 0;
+    size_t before = (size_t)(p - src), need = before + strlen(to) + strlen(p + strlen(from));
+    if (need >= cap)
+        return 0;
+    memcpy(out, src, before);
+    strcpy(out + before, to);
+    strcat(out, p + strlen(from));
+    return 1;
+}
 static int use_obj(const char *path) {
 #ifdef _WIN32
     return _putenv_s("BF_LEVEL_OBJ", path);
@@ -46,6 +68,24 @@ static int spawn_index(const char *id) {
         if (!strcmp(G.spawn_id[i], id))
             return i;
     return -1;
+}
+static int old_reader_called(const ame_save_reader *reader, int version, void *user) {
+    (void)reader;
+    (void)version;
+    *(int *)user = 1;
+    return 0;
+}
+static void rejected_unchanged(const char *fixture) {
+    char after[8192] = {0};
+    CHECK(write_text("revision.toml", fixture));
+    bf_reset(1);
+    int jump = fuel_index("J_jump_04");
+    CHECK(jump >= 0);
+    CHECK(bf_restore_progress("revision.toml") == AME_SAVE_ERROR);
+    CHECK(!ability_get_car_jump() && G.spawn_i == 0 && G.car.fuel == G.car.max_fuel &&
+          G.car.hp == G.car.max_hp && (jump < 0 || G.fuel_pool.alive[jump]));
+    CHECK(read_text("./biscuit_save_test/revision.toml", after, sizeof after));
+    CHECK(!strcmp(fixture, after));
 }
 int main(void) {
     ame_fs_ops ops = {.pref_path = pref};
@@ -113,6 +153,90 @@ int main(void) {
     CHECK(jump >= 0 && cookie >= 0 && !G.fuel_pool.alive[jump] && !G.fuel_pool.alive[cookie]);
     CHECK(ability_get_car_jump() && G.car.fuel == 37.5f);
 
+    char saved[8192] = {0}, edited[8192] = {0}, edited2[8192] = {0};
+    CHECK(read_text("./biscuit_save_test/cross.toml", saved, sizeof saved));
+    int called = 0;
+    ame_save_desc old = {.version = 1, .read = old_reader_called};
+    CHECK(ame_save_read_file("cross.toml", &old, &called, NULL, NULL) == AME_SAVE_NEWER_VERSION);
+    CHECK(!called); /* pre-revision readers cannot rewrite the new format */
+    CHECK(strstr(saved, "\"content_revision\" = 1\n") != NULL);
+    CHECK(strstr(saved, "\"content_manifest\" = ") != NULL);
+    CHECK(replace_once(edited, sizeof edited, saved, "\"content_revision\" = 1\n", ""));
+    rejected_unchanged(edited); /* v2 missing revision is invalid */
+    CHECK(replace_once(edited, sizeof edited, saved, "\"content_revision\" = 1",
+                       "\"content_revision\" = 2"));
+    rejected_unchanged(edited); /* newer content; schema still v2 */
+    CHECK(replace_once(edited, sizeof edited, saved, "\"content_revision\" = 1",
+                       "\"content_revision\" = 0"));
+    rejected_unchanged(edited); /* unrecognized older revision */
+    CHECK(replace_once(edited, sizeof edited, saved, "\"content_revision\" = 1",
+                       "\"content_revision\" = '1'"));
+    rejected_unchanged(edited); /* wrong type */
+    CHECK(replace_once(edited, sizeof edited, saved,
+                       "\"content_manifest\" = ", "\"old_manifest\" = "));
+    rejected_unchanged(edited);
+    CHECK(replace_once(edited, sizeof edited, saved, "\"checkpoint\" = \"S_spawn_10\"",
+                       "\"checkpoint\" = \"S_missing\""));
+    rejected_unchanged(edited); /* valid manifest cannot authorize unknown checkpoint */
+
+    /* New or removed marker identities do not become compatible merely
+     * because somebody forgot to bump the revision. */
+    bf_reset(1);
+    triggers_add_fuel(1000, 1000, 1, "C_new_pickup");
+    CHECK(fuel_index("C_new_pickup") >= 0);
+    CHECK(bf_restore_progress("cross.toml") == AME_SAVE_ERROR);
+    CHECK(!ability_get_car_jump() && G.spawn_i == 0);
+    bf_reset(1);
+    int removed = fuel_index("C_cookie_00");
+    CHECK(removed >= 0);
+    if (removed >= 0) {
+        G.fuel_present[removed] = 0;
+        G.fuel_pool.alive[removed] = 0;
+        CHECK(bf_restore_progress("cross.toml") == AME_SAVE_ERROR);
+        CHECK(!ability_get_car_jump() && G.spawn_i == 0);
+    }
+    bf_reset(1);
+    triggers_add_spawn(1000, 1000, "S_new_spawn");
+    CHECK(spawn_index("S_new_spawn") >= 0);
+    CHECK(bf_restore_progress("cross.toml") == AME_SAVE_ERROR);
+    CHECK(!ability_get_car_jump() && G.spawn_i == 0);
+    bf_reset(1);
+    int cp_changed = spawn_index("S_spawn_10");
+    CHECK(cp_changed > 0);
+    if (cp_changed > 0) {
+        strcpy(G.spawn_id[cp_changed], "S_renamed");
+        CHECK(bf_restore_progress("cross.toml") == AME_SAVE_ERROR);
+        CHECK(!ability_get_car_jump() && G.spawn_i == 0);
+    }
+    bf_reset(1);
+    int cp_removed = spawn_index("S_spawn_10");
+    CHECK(cp_removed > 0);
+    if (cp_removed > 0) {
+        for (int i = cp_removed; i + 1 < G.n_spawn; ++i) {
+            memcpy(G.spawn_id[i], G.spawn_id[i + 1], AME_MESH_NAME_MAX);
+            G.spawn_pt_x[i] = G.spawn_pt_x[i + 1];
+            G.spawn_pt_y[i] = G.spawn_pt_y[i + 1];
+        }
+        --G.n_spawn;
+        CHECK(bf_restore_progress("cross.toml") == AME_SAVE_ERROR);
+        CHECK(!ability_get_car_jump() && G.spawn_i == 0);
+    }
+    /* Content identity changes are not schema-version changes. The saved
+     * file must be rejected before any durable state is committed. */
+    bf_reset(1);
+    jump = fuel_index("J_jump_04");
+    CHECK(jump >= 0);
+    if (jump >= 0) {
+        strcpy(G.fuel_id[jump], "J_renamed");
+        CHECK(bf_restore_progress("cross.toml") == AME_SAVE_ERROR);
+        CHECK(!ability_get_car_jump() && G.spawn_i == 0 && G.fuel_pool.alive[jump] &&
+              G.car.fuel == G.car.max_fuel);
+    }
+    bf_reset(1);
+    CHECK(write_text("legacy.toml", "[save]\nversion=1\n[game]\nlevel='biscuit_fuel_demo'\n"
+                                    "checkpoint='S_spawn_10'\n[pickups]\n"));
+    CHECK(bf_restore_progress("legacy.toml") == AME_SAVE_ERROR);
+    CHECK(!ability_get_car_jump() && G.spawn_i == 0);
     /* Whole-file failure and newer versions leave the freshly rebuilt state intact. */
     bf_reset(1);
     CHECK(write_text("bad.toml", "[save]\nversion=9\n"));
@@ -127,14 +251,43 @@ int main(void) {
         "bad.toml",
         "[save]\nversion=1\n[game]\nlevel='biscuit_fuel_demo'\ncheckpoint='unknown'\n[pickups]\n"));
     CHECK(bf_restore_progress("bad.toml") == AME_SAVE_ERROR && G.spawn_i == 0);
-    CHECK(write_text("bad.toml", "[save]\nversion=1\n[game]\nlevel='biscuit_fuel_demo'\ncheckpoint="
-                                 "'S_spawn_10'\nfuel=9999.0\ncar_hp='bad'\n[pickups]\n"));
+    CHECK(replace_once(edited, sizeof edited, saved, "\"fuel\" = 37.5", "\"fuel\" = 9999.0"));
+    CHECK(replace_once(edited2, sizeof edited2, edited, "\"car_hp\" = 45.0", "\"car_hp\" = 'bad'"));
+    CHECK(write_text("bad.toml", edited2));
     CHECK(bf_restore_progress("bad.toml") == 0);
     CHECK(G.car.fuel == G.car.max_fuel && G.car.hp == G.car.max_hp);
     bf_reset(1);
     CHECK(jump >= 0 && cookie >= 0);
     memcpy(G.fuel_id[jump], G.fuel_id[cookie], AME_MESH_NAME_MAX);
     CHECK(bf_save_progress("progress.toml") == AME_SAVE_ERROR); /* duplicate IDs */
+    /* Largest supported identity list and maximum-length IDs round-trip.
+     * Length-prefixing also handles punctuation used by runtime OBJ IDs. */
+    bf_reset(1);
+    for (int i = 0; i < BF_MAX_FUEL; ++i)
+        if (!G.fuel_present[i])
+            triggers_add_fuel(2000 + (float)i, 1000, 1, "temporary");
+    while (G.n_spawn < BF_MAX_SPAWN)
+        triggers_add_spawn(2000 + (float)G.n_spawn, 1000, "temporary");
+    for (int i = 0; i < BF_MAX_FUEL; ++i) {
+        CHECK(G.fuel_present[i]);
+        memset(G.fuel_id[i], 'x', AME_MESH_NAME_MAX - 1);
+        G.fuel_id[i][0] = 'P';
+        G.fuel_id[i][1] = (char)('A' + i);
+        G.fuel_id[i][2] = ':';
+        G.fuel_id[i][3] = '"';
+        G.fuel_id[i][AME_MESH_NAME_MAX - 1] = 0;
+    }
+    for (int i = 0; i < BF_MAX_SPAWN; ++i) {
+        memset(G.spawn_id[i], 'y', AME_MESH_NAME_MAX - 1);
+        G.spawn_id[i][0] = 'S';
+        G.spawn_id[i][1] = (char)('A' + i);
+        G.spawn_id[i][2] = ':';
+        G.spawn_id[i][3] = '"';
+        G.spawn_id[i][AME_MESH_NAME_MAX - 1] = 0;
+    }
+    CHECK(bf_save_progress("capacity.toml") == 0);
+    CHECK(bf_restore_progress("capacity.toml") == 0);
+    remove("./biscuit_save_test/capacity.toml");
     bf_reset(1);
     char too_long[AME_MESH_NAME_MAX + 8];
     memset(too_long, 'X', sizeof too_long - 1);
@@ -153,6 +306,8 @@ int main(void) {
     remove("./biscuit_save_test/progress.toml");
     remove("./biscuit_save_test/cross.toml");
     remove("./biscuit_save_test/bad.toml");
+    remove("./biscuit_save_test/legacy.toml");
+    remove("./biscuit_save_test/revision.toml");
     ame_fs_set_ops(NULL);
     printf("biscuit save: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

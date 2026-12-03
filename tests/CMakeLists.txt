@@ -296,7 +296,10 @@ if(_ok_save)
     target_compile_definitions(test_biscuit_save PRIVATE
         BF_LEVEL_OBJ="${CMAKE_SOURCE_DIR}/assets/level/biscuit.obj")
     target_compile_options(test_biscuit_save PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/biscuit_save_work")
     add_test(NAME biscuit_save COMMAND test_biscuit_save)
+    set_tests_properties(biscuit_save PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/biscuit_save_work")
 endif()
 
 

@@ -6,8 +6,15 @@
 #include <ame/save.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #define BF_SAVE_LEVEL "biscuit_fuel_demo"
+/* Manually advanced when authoring changes alter save meaning. This is not
+ * the TOML serialization version. No legacy migration is provided yet. */
+#define BF_CONTENT_REVISION 1
+/* v2 prevents pre-revision v1 readers from rewriting a v2 file. */
+#define BF_SAVE_SCHEMA_VERSION 2
+#define BF_MANIFEST_CAP ((BF_MAX_FUEL + BF_MAX_SPAWN) * (AME_MESH_NAME_MAX + 8) + 16)
 typedef struct SavedPickup {
     char id[AME_MESH_NAME_MAX];
     bool collected;
@@ -16,6 +23,7 @@ typedef struct SavedGame {
     SavedPickup pickup[BF_MAX_FUEL];
     int n_pickup;
     char spawn[BF_MAX_SPAWN][AME_MESH_NAME_MAX];
+    char manifest[BF_MANIFEST_CAP];
     int n_spawn, checkpoint;
     bool jump, won;
     float fuel, hp, human_hp, max_fuel, max_hp, human_max_hp;
@@ -23,6 +31,32 @@ typedef struct SavedGame {
 static int invalid(const char *why) {
     ame_set_errorf(AME_ERR_INVALID_ARGUMENT, "Biscuit save: %s", why);
     return AME_SAVE_ERROR;
+}
+static int compare_id(const void *a, const void *b) {
+    const char *const *x = a, *const *y = b;
+    return strcmp(*x, *y);
+}
+/* Canonical, order-independent exact list: kinds and decimal byte lengths
+ * disambiguate even IDs containing separators. This detects identity set
+ * drift, not semantic reuse, geometry changes, or file tampering. */
+static bool make_manifest(SavedGame *s) {
+    const char *ids[BF_MAX_FUEL > BF_MAX_SPAWN ? BF_MAX_FUEL : BF_MAX_SPAWN];
+    size_t used = 0;
+    s->manifest[0] = 0;
+    for (int kind = 0; kind < 2; ++kind) {
+        int count = kind ? s->n_pickup : s->n_spawn;
+        for (int i = 0; i < count; ++i)
+            ids[i] = kind ? s->pickup[i].id : s->spawn[i];
+        qsort(ids, (size_t)count, sizeof ids[0], compare_id);
+        for (int i = 0; i < count; ++i) {
+            int n = snprintf(s->manifest + used, sizeof s->manifest - used, "%c%zu:%s",
+                             kind ? 'P' : 'S', strlen(ids[i]), ids[i]);
+            if (n < 0 || (size_t)n >= sizeof s->manifest - used)
+                return false;
+            used += (size_t)n;
+        }
+    }
+    return true;
 }
 /* Called only when simulation cannot advance during the whole operation.
  * Take a bounded snapshot under the lock; never do file IO under the lock. */
@@ -73,11 +107,13 @@ static bool capture(SavedGame *out, bool fresh) {
         out->human_hp < 0 || out->human_hp > out->human_max_hp)
         ok = false;
     bf_unlock(&G.mu);
-    return ok;
+    return ok && make_manifest(out);
 }
 static int emit(ame_save_writer *w, void *user) {
     const SavedGame *s = user;
     if (!ame_save_begin_section(w, "game") || !ame_save_put_str(w, "level", BF_SAVE_LEVEL) ||
+        !ame_save_put_i(w, "content_revision", BF_CONTENT_REVISION) ||
+        !ame_save_put_str(w, "content_manifest", s->manifest) ||
         !ame_save_put_str(w, "checkpoint", s->spawn[s->checkpoint]) ||
         !ame_save_put_b(w, "car_jump", s->jump) || !ame_save_put_b(w, "won", s->won) ||
         !ame_save_put_f(w, "fuel", s->fuel) || !ame_save_put_f(w, "car_hp", s->hp) ||
@@ -104,12 +140,24 @@ static float bounded(const ame_save_section *s, const char *key, float fallback,
 static int read_game(const ame_save_reader *r, int version, void *user) {
     SavedGame *s = user;
     ame_save_section game, pickups;
-    if (version != 1 || !ame_save_get_section(r, "game", &game) ||
-        !ame_save_get_section(r, "pickups", &pickups))
+    if (version != BF_SAVE_SCHEMA_VERSION) {
+        ame_log(AME_LOG_WARN, "Biscuit save: legacy schema %d has no supported migration", version);
+        return -1;
+    }
+    if (!ame_save_get_section(r, "game", &game) || !ame_save_get_section(r, "pickups", &pickups))
         return -1;
     const char *level = ame_save_sec_get_str(&game, "level", "");
     if (strcmp(level, BF_SAVE_LEVEL))
         return -1;
+    /* Schema v1 was the pre-revision legacy case and was rejected above.
+     * A missing v2 revision is invalid, not an alias for current. No
+     * unrecognized revision or mismatching manifest is implicitly migrated. */
+    int64_t revision = ame_save_sec_get_i(&game, "content_revision", -1);
+    const char *manifest = ame_save_sec_get_str(&game, "content_manifest", "");
+    if (revision != BF_CONTENT_REVISION || strcmp(manifest, s->manifest)) {
+        ame_log(AME_LOG_WARN, "Biscuit save: incompatible content revision or marker manifest");
+        return -1;
+    }
     const char *checkpoint = ame_save_sec_get_str(&game, "checkpoint", s->spawn[0]);
     int index = -1;
     for (int i = 0; i < s->n_spawn; i++)
@@ -133,14 +181,14 @@ int bf_save_progress(const char *path) {
     SavedGame s;
     if (!capture(&s, false))
         return invalid("missing/duplicate IDs or invalid game state");
-    ame_save_desc d = {.version = 1, .write = emit};
+    ame_save_desc d = {.version = BF_SAVE_SCHEMA_VERSION, .write = emit};
     return ame_save_write_file(path, &d, &s);
 }
 int bf_restore_progress(const char *path) {
     SavedGame s;
     if (!capture(&s, true))
         return invalid("restore needs a freshly reset course with stable IDs");
-    ame_save_desc d = {.version = 1, .read = read_game};
+    ame_save_desc d = {.version = BF_SAVE_SCHEMA_VERSION, .read = read_game};
     int status = ame_save_read_file(path, &d, &s, diag, NULL);
     if (status)
         return status;

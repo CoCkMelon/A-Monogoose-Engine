@@ -16,14 +16,36 @@ kind prefix, ASCII spelling and 63-character limit, and emits the same name
 into OBJ and baked markers. Keep IDs unchanged when inserting or reordering
 markers; renaming/removing one is a schema/content migration decision.
 
-Version 1 stores the level identity, checkpoint's stable marker name, car hop
+Schema version 2 stores the level identity, a separate content revision,
+a canonical marker-ID manifest, checkpoint's stable marker name, car hop
 unlock, win flag, fuel and car/human HP, plus a collected flag for each pickup
 marker name. On load the level and pools are first rebuilt, then saved flags
-are matched by name; no pool handle is saved. A changed or removed marker ID
-is not automatically migrated, and unknown pickup fields are lost on a later
-rewrite. The saved checkpoint must exist in the current level, otherwise load
-fails before modifying game state. Duplicate, absent or overlong marker IDs
-refuse save/restore rather than writing ambiguous data. Missing/invalid
+are matched by name; no pool handle is saved. The currently supported content
+revision is 1. The serialization version is bumped to 2 so older v1 readers
+refuse new files rather than silently dropping compatibility fields. Schema v1
+files from the earlier draft are a named legacy case and are **rejected**,
+not assumed current; v2 files missing revision or manifest are also rejected.
+Other unrecognized revisions are rejected too. No legacy or other migrations,
+aliases, or fallback checkpoints are implemented yet. A rejected restore
+leaves the freshly reset state unchanged and disables F6 for that run.
+
+The manifest is the exact sorted, length-prefixed list of checkpoint and
+pickup IDs captured from the loaded course. Reordering those markers is safe;
+adding, removing, or renaming one changes the manifest and rejects the save,
+even if someone forgot to bump the revision. An addition is **not** silently
+accepted with default values. A future explicit migration must define defaults,
+aliases, collision and removed-marker handling before accepting a transition.
+The checkpoint ID must also exist in the current level. The content revision
+is manually maintained: authors must bump it for incompatible semantic or
+content changes (including reusing an ID for a different object, changes not
+represented by the marker list, or a revised interpretation of a pickup).
+Never reuse IDs for different objects. The manifest is not a hash of the whole
+level or a tamper/security check. Independently injected or unrecognized keys
+in a matching manifest file remain unenumerated by the current save API and
+may be pruned on rewrite; this change does not claim lossless unknown-field
+preservation. Content-version and migration policy remain a review proposal.
+
+Duplicate, absent or overlong marker IDs refuse save/restore rather than writing ambiguous data. Missing/invalid
 individual fields use logged defaults; range-invalid fuel/HP use defaults.
 
 The restore respawns at the checkpoint with reset velocity, wheels, mode,
