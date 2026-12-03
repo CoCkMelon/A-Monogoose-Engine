@@ -872,6 +872,16 @@ jobs:
       # #ifndef; the same pointers unused on the direct path). This is the
       # one-second syntax check that reproduces all three, and it prefers
       # clang because gcc does not report the unused-variable case.
+      # Same job, same reason: pure source analysis, no build, nothing to flake.
+      # PR #118 shipped shaders/geom_expand.comp and its AME_SHADER_FILES entry
+      # but NOT the regenerated generated/shaders_gen.c, and every check passed -
+      # CI re-bakes from a fresh checkout, so only an incremental build saw
+      # "geom_expand.comp is not baked", and only AFTER the merge. This gate
+      # rebakes into a temp dir with a one-file cc invocation and compares bytes.
+      # Three controls run before it was added: the 4bf6d39 tree FAILS, an
+      # in-sync tree PASSES, and a table left stale after a shader edit FAILS.
+      - name: shader bake is current (generated/ matches shaders/)
+        run: tools/shader_bake_check.sh "$GITHUB_WORKSPACE"
       - name: GL binding modes both compile
         run: tools/gl_targets_check.sh "$GITHUB_WORKSPACE"
       # Same job, same reason: pure source analysis, nothing to build, nothing to
