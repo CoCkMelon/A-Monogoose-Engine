@@ -3,6 +3,7 @@ var Module = typeof Module !== 'undefined' ? Module : {};
 Module.preRun = Module.preRun || [];
 Module.preRun.push(function () {
   var original = FS.syncfs.bind(FS), mode = '', held = null;
+  Module.ameTestSyncCallbacks = 0;
   Module.ameTestMode = function (next) { mode = next; };
   Module.ameTestRelease = function () {
     if (!held) throw new Error('no held sync');
@@ -16,16 +17,20 @@ Module.preRun.push(function () {
     original(false, function (err) { Module.ameTestSeedDone = err ? String(err) : true; });
   };
   FS.syncfs = function (populate, cb) {
+    var done = function (err) {
+      if (!populate) Module.ameTestSyncCallbacks++;
+      cb(err);
+    };
     if (populate && new URLSearchParams(location.search).has('failPopulate')) {
-      setTimeout(function () { cb(new Error('injected population failure')); }, 0);
+      setTimeout(function () { done(new Error('injected population failure')); }, 0);
       return;
     }
     if (!populate && mode === 'fail') {
       mode = '';
-      setTimeout(function () { cb(new Error('injected test sync failure')); }, 0);
+      setTimeout(function () { done(new Error('injected test sync failure')); }, 0);
       return;
     }
-    if (!populate && mode === 'hold') { mode = ''; held = cb; return; }
-    return original(populate, cb);
+    if (!populate && mode === 'hold') { mode = ''; held = done; return; }
+    return original(populate, done);
   };
 });

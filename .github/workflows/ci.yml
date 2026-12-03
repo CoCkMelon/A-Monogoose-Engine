@@ -934,6 +934,11 @@ jobs:
         run: |
           for f in docs/games/*.js; do node --check "$f"; done
           test -s docs/index.html
+      - name: build instrumented Biscuit browser test
+        run: sh tests/web/build_biscuit_full.sh "$RUNNER_TEMP/biscuit-browser" --instrument
+      - name: test Biscuit browser persistence
+        timeout-minutes: 5
+        run: python3 tests/web/run_biscuit_full_browser.py "$RUNNER_TEMP/biscuit-browser"
   drift:
     name: spec/code drift (public header -> docs/)
     runs-on: ubuntu-latest

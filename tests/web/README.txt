@@ -93,25 +93,19 @@ repopulates and restores. This harness supplies its own lifecycle wiring; it doe
 Full Biscuit browser app integration probe (separate from adapter tests)
 
 Requires emsdk with the SDL3 port, node, Python 3, Chromium and a compatible
-chromedriver. The script intentionally corrupts storage, so use ONLY a fresh,
-disposable browser profile and a disposable localhost origin, never player
-storage. The test-instrumented bundle exposes dangerous virtual-file hooks and
-must not be deployed. From the repository root, in three terminals:
+chromedriver. The test intentionally corrupts storage. Build the instrumented
+bundle ONLY into a disposable directory and never deploy it or use it with
+player storage. From the repository root:
 
   sh tests/web/build_biscuit_full.sh /tmp/ame-biscuit-web --instrument
-  python3 -m http.server 8765 --directory /tmp/ame-biscuit-web
-  chromedriver --port=9515
+  python3 tests/web/run_biscuit_full_browser.py /tmp/ame-biscuit-web
 
-Then in another terminal:
-
-  python3 tests/web/test_biscuit_full_browser.py
-
-The test creates a fresh headless ChromeDriver session, drives the actual app,
-and exits nonzero on failure. It checks synchronized reload, injected sync
-failure and retry, beforeunload dirty warning, serialization while sync is
-pending, Web Locks rejection in another tab, startup failure, and rejection
-without overwriting of an unknown save field. It is not part of CTest/CI yet.
-A production build excludes --instrument and the test hooks. The normal site
-build remains web/build.sh. Browsers may evict storage and do not guarantee
-power-loss durability; export/backups and storage permissions remain user
-responsibilities.
+The runner starts local HTTP and ChromeDriver servers on ephemeral ports,
+creates a fresh headless browser session, and cleans them up. It exits nonzero
+on failure. It checks synchronized reload, injected sync failure and retry,
+beforeunload dirty warning, serialization while sync is pending, Web Locks
+rejection in another tab, startup failure, and rejection without overwriting
+of an unknown save field. This probe runs in the web CI job. A production
+build excludes --instrument and the test hooks. The normal site build remains
+web/build.sh. Browsers may evict storage and do not guarantee power-loss
+durability; export/backups and storage permissions remain user responsibilities.
