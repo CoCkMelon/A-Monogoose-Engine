@@ -137,12 +137,13 @@ int main(void) {
     CHECK(ame_settings_load_file(s, "ame_settings_values.toml", 4, diagnostic, NULL) == -1);
     CHECK(ame_settings_pending(s, "name", &v) && !strcmp(v.as.s, "still okay"));
     CHECK(write_resolved("ame_settings_values.toml", "previous"));
-    /* A pre-existing temp is never truncated, even if it is stale. */
+    /* A legacy stale temp is preserved but no longer blocks saving. */
     CHECK(write_resolved("ame_settings_values.toml.tmp", "existing temp"));
-    CHECK(!ame_settings_save_file(s, "ame_settings_values.toml"));
-    CHECK(file_equals("./ame_settings_io_pref/ame_settings_values.toml", "previous"));
+    CHECK(ame_settings_save_file(s, "ame_settings_values.toml"));
+    CHECK(!file_equals("./ame_settings_io_pref/ame_settings_values.toml", "previous"));
     CHECK(file_equals("./ame_settings_io_pref/ame_settings_values.toml.tmp", "existing temp"));
     remove("./ame_settings_io_pref/ame_settings_values.toml.tmp");
+    CHECK(write_resolved("ame_settings_values.toml", "previous"));
     CHECK(!ame_settings_save_file(s, "ame_settings_values.toml/no-destination"));
     CHECK(file_equals("./ame_settings_io_pref/ame_settings_values.toml", "previous"));
     /* A successfully written temp cannot replace a directory; its contents

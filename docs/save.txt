@@ -128,9 +128,12 @@ CURRENT SAVE API (separate from gameplay wiring)
   and float formatter require synchronization against concurrent setlocale.
 
   Both reads and writes use the pref/write path, not cwd-first asset lookup.
-  Writes use an exclusively created same-directory .tmp, flush and close it,
-  parse/validate emitted TOML, then replace. The app must serialize writes,
-  avoid interfering with the temp and clean up any abandoned temp itself.
+  Writes use an exclusively created same-directory temp with a per-attempt
+  suffix, flush and close it, parse/validate emitted TOML, then replace. Old
+  temps are not deleted; collisions are retried at most 128 times and then
+  reported as failure. A crash can leave temps for owner cleanup. The app must
+  serialize writes, keep the preference path stable and avoid interfering with
+  temp files while a write is in progress.
   The configured size limit is checked after the app finishes emitting; it
   bounds parsing/accepted output, not bytes a misbehaving callback writes.
   Native sync is not fsync; web must mount/populate IDBFS before load and

@@ -101,9 +101,11 @@ typedef void (*ame_settings_diagnostic)(const char *id, const char *reason, void
 int ame_settings_load_file(ame_settings *settings, const char *path, size_t max_bytes,
                            ame_settings_diagnostic diagnostic, void *user);
 
-/* Write only applied values of bound/implemented rows to <path>.tmp, close,
- * then replace path. The temp is created exclusively: an existing temp is
- * never truncated and must be cleaned up by its owner. Failed writes/replaces
+/* Write only applied values of bound/implemented rows to an exclusively
+ * created same-directory temp with a per-attempt suffix, close, then replace
+ * path. Existing temps are not truncated or removed; up to 128 collisions are
+ * skipped, then the write fails. Crashes can leave temps for owner cleanup.
+ * Caller serializes writers and keeps the pref path stable. Failed writes/replaces
  * do not deliberately alter the old destination. Callers must serialize
  * competing writes and syncs to the same path. Unknown and unavailable values are lost on rewrite;
  * downgrade is lossy. This function does NOT sync IDBFS or fsync: after success the app must call
