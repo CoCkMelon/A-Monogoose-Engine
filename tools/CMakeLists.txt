@@ -104,6 +104,7 @@ set(AME_SHADER_FILES
     dsdf.vert dsdf.frag
     shadow_depth.vert shadow_depth.frag
     post.vert post.frag
+    geom_expand.comp
     common/lighting.glsl common/shadow_recv.glsl common/dsdf.glsl)
 set(AME_SHADER_ARGS "")
 set(AME_SHADER_PATHS "")

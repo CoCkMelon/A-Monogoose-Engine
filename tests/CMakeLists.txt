@@ -288,6 +288,15 @@ if(UNIX AND NOT APPLE)
         target_compile_options(test_compute_transform PRIVATE -Wno-error=implicit-function-declaration)
         add_test(NAME compute_transform COMMAND test_compute_transform)
 
+        # docs/compute_geometry.txt: a compute pass expands quads into
+        # vertices, compared against the C expansion byte for byte.
+        add_executable(test_compute_geometry test_compute_geometry.c)
+        target_link_libraries(test_compute_geometry PRIVATE ame::2d ${AME_EGL_LIBRARY})
+        target_include_directories(test_compute_geometry PRIVATE ${AME_EGL_INCLUDE_DIR})
+        target_compile_definitions(test_compute_geometry PRIVATE AME_2D=1 SDL_MAIN_HANDLED=1)
+        target_compile_options(test_compute_geometry PRIVATE -Wno-error=implicit-function-declaration)
+        add_test(NAME compute_geometry COMMAND test_compute_geometry)
+
         add_test(NAME render COMMAND test_render)
         # WORKING_DIRECTORY is load-bearing, not tidiness: test_render.c writes
         # render_golden.png to its cwd, and ci.yml uploads build/render_golden.png.

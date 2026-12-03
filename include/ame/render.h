@@ -889,6 +889,43 @@ void rp_compute_buffer_free(int buf);
 ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
                               const char *program, int buf);
 
+/* --- compute-side geometry (docs/compute_geometry.txt) -------------------
+ * Expand quads into vertices ON THE GPU. This is the smallest useful version
+ * of "geometry from a compute pass": the app owns the output buffer and the
+ * draw path is untouched, so nothing about frame ordering changes.
+ *
+ * DESKTOP-ONLY, same capability as rp_compute_run: refuses with
+ * AME_ERR_UNSUPPORTED where compute does not exist, and the C expansion stays
+ * the answer there. The engine's own quad expansion is the reference this must
+ * agree with, which is how the test is written.
+ *
+ * INTEGER POSITIONS. .pos and .half are in 1/256 px and .ang indexes a 64-step
+ * 16.16 sin/cos table, because a driver's sinf/cosf is allowed to differ in the
+ * last bits between vendors. Fixed point is what makes "the GPU result equals
+ * the C result" an exact comparison instead of a tolerance, which is the whole
+ * reason this is testable at all.
+ *
+ * The kernel is baked with the engine (shaders/geom_expand.comp), so the
+ * four-corner rule and the vertex layout exist once, not once per app. */
+typedef struct {
+    int32_t pos[2];   /* centre, 1/256 px units */
+    int32_t half[2];  /* half extents, 1/256 px units, non-negative */
+    int32_t ang;      /* rotation index, 0..63 (1/64 turn steps) */
+    int32_t layer;    /* sort layer */
+    int32_t lit;      /* 0 unlit, 1 lit */
+    int32_t col[4];   /* 0..255 per channel */
+    float   uv[4];    /* u0, v0, u1, v1 */
+} ame_rp_compute_quad;
+
+/* Expand `count` quads into `out_buf`. The buffer must hold count*4 vertices
+ * at the kernel's stride of 7 floats (pos.xyz, uv.xy, layer, lit) - checked
+ * here, so an undersized buffer is refused rather than silently overflowed.
+ * `block_x` 0 means 64. Returns AME_ERR_OK, AME_ERR_UNSUPPORTED when compute
+ * is absent, or AME_ERR_INVALID_ARGUMENT for a bad descriptor/handle/size. */
+ame_error_code rp_compute_geometry_quad(const ame_rp_compute_quad *quads,
+                                        int count, int out_buf,
+                                        unsigned block_x);
+
 #ifdef __cplusplus
 }
 #endif
