@@ -865,6 +865,15 @@ jobs:
       # turning an unverified platform into a green one. Needs no network.
       - name: ci_watch verdict rule selftest
         run: tools/ci_watch.sh --selftest
+      # src/render.c compiles under TWO mutually exclusive GL binding modes and
+      # only the loader one was ever built locally. The compute work then
+      # failed CI three times in a row, each a one-line consequence of that
+      # asymmetry (missing GLES3 enums; pointers declared inside the wrong
+      # #ifndef; the same pointers unused on the direct path). This is the
+      # one-second syntax check that reproduces all three, and it prefers
+      # clang because gcc does not report the unused-variable case.
+      - name: GL binding modes both compile
+        run: tools/gl_targets_check.sh "$GITHUB_WORKSPACE"
       # Same job, same reason: pure source analysis, nothing to build, nothing to
       # flake. This one exists because the compiler CANNOT see the bug class -
       # the loader returns void*, so casting it to a mismatched PFNGL*PROC

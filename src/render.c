@@ -11,9 +11,19 @@
 /* AME_GL_DIRECT: targets where the GLES3 entry points LINK directly and
  * no runtime loader table exists - web (WebGL2) and Android (bionic
  * libGLESv3; the NDK sysroot ships no desktop glcorearb.h). */
-#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
-#define AME_GL_DIRECT 1
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__) \
+    || defined(AME_GL_TARGET_CHECK)
+/* AME_GL_TARGET_CHECK is tools/gl_targets_check.sh exercising this branch on a
+ * host with no GLES headers. It still needs SOME header of the right shape:
+ * <GLES3/gl3.h> may be absent on a plain desktop, so the guarded one is used -
+ * it has the same core typedefs and deliberately does NOT define the 4.3
+ * enums, which is the property the check depends on. */
+#if defined(AME_GL_TARGET_CHECK)
+#include "gl_target_check_stub.h"
+#else
 #include <GLES3/gl3.h> /* GLES3 entry points LINK directly; no loader */
+#endif
+#define AME_GL_DIRECT 1
 #elif defined(__APPLE__)
 /* Apple ships no GL/glcorearb.h: the 3.2 core profile lives in
  * <OpenGL/gl3.h>, and its entry points LINK directly against
@@ -141,6 +151,11 @@ AME_GL_FUNCS(AME_GL_DECL)
 #undef AME_GL_DECL
 static ame_gl_getproc_fn g_getproc;
 
+/* defined below, next to the capability block; load_gl() calls it, so the
+ * prototype has to precede BOTH - a forward declaration placed inside the
+ * desktop-only branch is invisible to the shared call site. */
+static void load_compute_gl(void);
+
 /* glClearDepth (the double-precision spelling) is OPTIONAL: GLES3 and WebGL2
  * do not have it at all, so it is not in AME_GL_FUNCS and a target without it
  * still initialises. It is preferred on desktop for a measured reason - see
@@ -148,6 +163,32 @@ static ame_gl_getproc_fn g_getproc;
 #ifndef AME_GL_DIRECT
 static PFNGLCLEARDEPTHPROC glClearDepthD;
 #endif
+
+/* COMPUTE ENTRY POINTS, COMMON SCOPE, on every target.
+ *
+ * Typed by hand rather than with PFNGL*PROC, because those typedefs do not
+ * exist on the GLES3/Apple headers this file also builds against. They are
+ * declared OUTSIDE the AME_GL_DIRECT split on purpose: on those targets they
+ * stay NULL forever, every call site is behind compute_ready(), and the
+ * storage-buffer code still has to COMPILE - which it did not, at first,
+ * because these declarations were one `#ifndef` too deep. CI found that on
+ * the emscripten and android jobs while the desktop build was clean. */
+typedef void (*rp_get_buffer_sub_data_fn)(unsigned, long long, long long, void *);
+typedef void (*rp_dispatch_compute_fn)(unsigned, unsigned, unsigned);
+typedef void (*rp_memory_barrier_fn)(unsigned);
+typedef void (*rp_bind_buffer_base_fn)(unsigned, unsigned, unsigned);
+/* "possibly unused" is the correct state on the targets where compute cannot
+ * exist (they are referenced only from the desktop loader and the call sites
+ * behind compute_ready()). Silencing that here is narrower than dropping
+ * -Wunused-variable for the file. */
+#define RP_MAYBE_UNUSED __attribute__((unused))
+static RP_MAYBE_UNUSED rp_get_buffer_sub_data_fn glGetBufferSubData_;
+static RP_MAYBE_UNUSED rp_dispatch_compute_fn   glDispatchCompute_;
+static RP_MAYBE_UNUSED rp_memory_barrier_fn     glMemoryBarrier_;
+static RP_MAYBE_UNUSED rp_bind_buffer_base_fn   glBindBufferBase_;
+static RP_MAYBE_UNUSED void (*glShaderStorageBlockBinding_)(unsigned, unsigned, unsigned);
+static RP_MAYBE_UNUSED void (*glDispatchComputeIndirect_)(long long);
+static RP_MAYBE_UNUSED void (*glGetIntegeri_v_)(unsigned, unsigned, int *);
 
 /* Set the depth clear value.
  *
@@ -212,6 +253,16 @@ static bool load_gl(void) {
 #undef AME_GL_LOAD
     /* best effort: absent on GLES3-style contexts, which is not an error */
     glClearDepthD = (PFNGLCLEARDEPTHPROC)g_getproc("glClearDepth");
+    glGetBufferSubData_ = (rp_get_buffer_sub_data_fn)
+        g_getproc("glGetBufferSubData");
+    /* compute: ALL-OR-NOTHING and never fatal. A context without compute
+     * (GLES 3.0, WebGL2, macOS at its 4.1 ceiling) must still initialise and
+     * still draw; the only consequence is that rp_compute_caps() reports
+     * compute_available = false and every rp_compute_* call refuses. Loading
+     * these like the mandatory table would turn "this driver has no compute"
+     * into "the engine will not start", which is the failure mode the whole
+     * capabilities system exists to avoid. */
+    load_compute_gl();
     return true;
 #endif
 }
@@ -1613,6 +1664,120 @@ static bool cam_is_installed(const ame_camera *c) {
 static void rp_shutdown_resources(void);
 static int load_texture_inner(const uint8_t *pixels, int w, int h, int comps,
                               bool nearest_sampling);
+
+/* ------------------------------------------------------------------ */
+/* compute capability (docs/compute.txt)                               */
+/* ------------------------------------------------------------------ */
+/* The decisions this encodes, all of them the app's or the driver's:
+ *
+ *   - Compute is DESKTOP-ONLY for now. The engine's own 3.3 core request is
+ *     a MINIMUM - measured, a Mesa driver answers it with a 4.5 context - so
+ *     on Linux and Windows the capability is often already present with no
+ *     configuration at all. On the platforms whose ceiling is below what
+ *     compute needs (WebGL2 is capped at GLES 3.0 by spec; Apple caps at GL
+ *     4.1) the capability is simply false. Nothing is emulated.
+ *   - It is DETECTED, never assumed, and goes through the same injected
+ *     loader as every other entry point. A NULL function pointer is the test,
+ *     not a version string: drivers lie about versions, but they cannot lie
+ *     about a symbol they do not export.
+ *   - A failed load is NOT an error. load_gl() below stays all-or-nothing on
+ *     the mandatory table; compute is the one group allowed to be absent, so
+ *     that "this driver has no compute" never becomes "the engine will not
+ *     start".
+ *
+ * Entry points are kept OUT of AME_GL_FUNCS on purpose: that table is
+ * mandatory-by-construction (AME_GL_LOAD fails the whole init on a NULL), and
+ * putting an optional feature in it would make every GLES 3.0 phone and every
+ * WebGL2 browser fail to start. */
+#ifdef AME_GL_DIRECT
+/* GLES3/WebGL2/Apple: compute entry points do not exist in the headers these
+ * targets build against, so they cannot be resolved by name here. The
+ * capability is reported false unconditionally - which is the truth for the
+ * targets in this branch, not a limitation of the design. */
+static bool g_compute_ok;
+static int  g_compute_major, g_compute_minor;
+#define C_SSBO_CAP  0
+#define C_MAX_DISPATCH 0
+RP_MAYBE_UNUSED static void load_compute_gl(void) {
+    /* Nothing to resolve on these targets: the pointers above stay NULL and
+     * every call site is behind compute_ready(), which is false here. */
+    g_compute_ok = false;
+}
+RP_MAYBE_UNUSED static void *compute_proc(const char *name) { (void)name; return NULL; }
+#else
+/* Desktop: resolve by name through the same getter the mandatory table uses.
+ * Declared by hand rather than through the table because they are optional. */
+/* the pointers themselves are declared in the common scope above */
+static bool g_compute_ok;
+static int  g_compute_major, g_compute_minor;
+static int  C_SSBO_CAP, C_MAX_DISPATCH;
+
+static void *compute_proc(const char *name) {
+    return g_getproc ? (void *)g_getproc(name) : NULL;
+}
+
+/* Ask the DRIVER what it can do, not the version string. Two independent
+ * facts have to hold: the entry points are actually exported, and the caps
+ * say the workgroup limits are usable. GL_MAX_COMPUTE_WORK_GROUP_COUNT and
+ * GL_MAX_COMPUTE_WORK_GROUP_SIZE are GL 4.3 enums (0x91BE, 0x91BF); a driver
+ * that rejects them as invalid enums does not have compute, whatever it
+ * claims its version is. */
+static void load_compute_gl(void) {
+    g_compute_ok = false;
+    g_compute_major = g_compute_minor = 0;
+    C_SSBO_CAP = C_MAX_DISPATCH = 0;
+    glDispatchCompute_ = (rp_dispatch_compute_fn)compute_proc("glDispatchCompute");
+    glMemoryBarrier_ = (rp_memory_barrier_fn)compute_proc("glMemoryBarrier");
+    glBindBufferBase_ = (rp_bind_buffer_base_fn)compute_proc("glBindBufferBase");
+    glShaderStorageBlockBinding_ = (void (*)(unsigned, unsigned, unsigned))
+        compute_proc("glShaderStorageBlockBinding");
+    glDispatchComputeIndirect_ = (void (*)(long long))
+        compute_proc("glDispatchComputeIndirect");
+    glGetIntegeri_v_ = (void (*)(unsigned, unsigned, int *))
+        compute_proc("glGetIntegeri_v");
+    if (!glDispatchCompute_ || !glMemoryBarrier_ || !glBindBufferBase_
+        || !glGetBufferSubData_)
+        return;   /* no readback == no tracking == do not advertise compute */
+
+    /* GL 4.3 is the first version where compute exists at all; the engine's
+     * request is 3.3, and a driver may hand back anything >= that. Read the
+     * real numbers rather than the request. */
+    GLint major = 0, minor = 0;
+    glGetIntegerv(GL_MAJOR_VERSION, &major);
+    glGetIntegerv(GL_MINOR_VERSION, &minor);
+    g_compute_major = major;
+    g_compute_minor = minor;
+    if (major < 4 || (major == 4 && minor < 3)) {
+        /* Entry points present but version too low: do not trust the
+         * pointers alone. This is the GLES/compat-profile case where the
+         * symbols exist but dispatch is not legal. */
+        return;
+    }
+    /* GL_SHADER_STORAGE_BUFFER_BINDING per binding point tells us how many
+     * SSBOs the context will actually hold - 0 means none, so compute with
+     * SSBOs (the only shape this engine needs) is not usable. */
+    {
+        GLint ssbo = 0;
+        /* GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS == 0x90DD is a PLAIN integer
+         * query, not an INDEXED one. Asking it through glGetIntegeri_v
+         * returns 0 on a driver that has plenty of compute, which marks the
+         * capability unavailable on exactly the machines that have it -
+         * measured here before the fix: GL 4.5, 65535 work groups, and
+         * "compute_available = 0". test_compute_caps is what caught it. */
+        glGetIntegerv(0x90DD, &ssbo);
+        C_SSBO_CAP = ssbo;
+        GLint disp[3] = {0, 0, 0};
+        /* GL_MAX_COMPUTE_WORK_GROUP_COUNT == 0x91BE */
+        for (int i = 0; i < 3; i++)
+            glGetIntegeri_v_(0x91BE, i, &disp[i]);
+        C_MAX_DISPATCH = disp[0] < disp[1] ? (disp[0] < disp[2] ? disp[0] : disp[2])
+                                           : (disp[1] < disp[2] ? disp[1] : disp[2]);
+    }
+    if (C_SSBO_CAP <= 0)
+        return;
+    g_compute_ok = true;
+}
+#endif
 
 ame_error_code rp_init(const ame_rp_desc *desc) {
     ame_clear_error();
@@ -3351,6 +3516,292 @@ bool rp_read_pixels(uint8_t *rgba_out, int w, int h) {
 /* the caps this session actually runs with (resolved once, in rp_init).
  * Read-only: an app that wants different numbers passes them in the
  * descriptor and inits again. */
+/* ------------------------------------------------------------------ */
+/* compute passes: storage buffers + dispatch (docs/compute.txt)       */
+/* ------------------------------------------------------------------ */
+/* Design rules this follows, each with a reason:
+ *
+ *  - STORAGE BUFFERS LIVE IN THEIR OWN REGISTRY, not the texture one. A
+ *    texture id in the draw path means "sample this"; a storage buffer must
+ *    never be sampled, and letting the two share a namespace is how an app
+ *    ends up pushing a sprite whose texture is a SSBO.
+ *  - EVERY ENTRY POINT REFUSES when compute is absent, with
+ *    AME_ERR_UNSUPPORTED. Silently doing nothing would leave an app that
+ *    forgot to check rp_caps() running on stale CPU state with no symptom.
+ *  - THE DISPATCH IS ALWAYS THE SAME FOR THE SAME count/block. No map-and-
+ *    round-up on the device, no "as many groups as fit": reproducibility
+ *    depends on the dispatch being a function of the data shape alone.
+ *  - READBACK IS A SYNC AND IS DOCUMENTED AS ONE. It exists so GPU state can
+ *    be OBSERVED (tracking, golden comparison, debugging) - the user's point
+ *    that GPU logic is trackable only holds if there is a way to look at it.
+ *    Per-frame readback would cost more than the CPU loop it replaces, and
+ *    the header says so.
+ */
+/* GL 4.3 enums used by the compute path. The GLES3/WebGL2/Apple headers this
+ * file builds against predate compute entirely, and on those targets the
+ * capability is false anyway - but the symbols still have to COMPILE, because
+ * the storage-buffer functions are ordinary code that simply refuses at
+ * runtime. Hardcoding the spec values is what lets one implementation serve
+ * every target instead of growing an #ifdef per function. */
+#ifndef GL_SHADER_STORAGE_BUFFER
+#define GL_SHADER_STORAGE_BUFFER 0x90D2
+#endif
+#ifndef GL_COMPUTE_SHADER
+#define GL_COMPUTE_SHADER 0x91B9
+#endif
+#ifndef GL_ALL_BARRIER_BITS
+#define GL_ALL_BARRIER_BITS 0xFFFFFFFFu
+#endif
+
+#define RP_COMPUTE_BUFFERS 32
+
+typedef struct {
+    GLuint id;
+    size_t bytes;
+} rp_storage_buf;
+
+static struct {
+    rp_storage_buf buf[RP_COMPUTE_BUFFERS];
+    GLuint prog_cache[8];
+    const char *prog_src[8];   /* identity for the cache */
+    int prog_count;
+} C;
+
+static bool compute_ready(void) {
+    return S.inited && g_compute_ok;
+}
+
+/* Find or create the buffer entry; -1 if the handle is not live. */
+static int cbuf_index(int handle) {
+    if (handle <= 0 || handle > RP_COMPUTE_BUFFERS)
+        return -1;
+    if (!C.buf[handle - 1].id)
+        return -1;
+    return handle - 1;
+}
+
+int rp_compute_buffer(size_t bytes) {
+    if (!compute_ready()) {
+        /* Covers the AME_GL_DIRECT targets too: g_compute_ok is false there by
+         * construction, so no storage-buffer call is ever reached. The GL
+         * calls below are compiled everywhere and executed nowhere. */
+        ame_set_error(AME_ERR_UNSUPPORTED,
+                      "rp_compute_buffer: compute is not available on this "
+                      "context (check rp_caps()->compute_available)");
+        return -1;
+    }
+    if (bytes == 0) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_compute_buffer: zero bytes");
+        return -1;
+    }
+    for (int i = 0; i < RP_COMPUTE_BUFFERS; i++) {
+        if (C.buf[i].id)
+            continue;
+        GLuint id = 0;
+        glGenBuffers(1, &id);
+        if (!id) {
+            ame_set_error(AME_ERR_OUT_OF_MEMORY,
+                          "rp_compute_buffer: glGenBuffers returned 0");
+            return -1;
+        }
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, id);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)bytes, NULL,
+                     GL_DYNAMIC_DRAW);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+        C.buf[i].id = id;
+        C.buf[i].bytes = bytes;
+        return i + 1;
+    }
+    ame_set_errorf(AME_ERR_UNSUPPORTED,
+                   "rp_compute_buffer: all %d storage buffers are live",
+                   RP_COMPUTE_BUFFERS);
+    return -1;
+}
+
+void rp_compute_buffer_free(int handle) {
+    int i = cbuf_index(handle);
+    if (i < 0)
+        return;
+    GLuint id = C.buf[i].id;
+    glDeleteBuffers(1, &id);
+    C.buf[i].id = 0;
+    C.buf[i].bytes = 0;
+}
+
+bool rp_compute_buffer_size(int handle, size_t *bytes) {
+    int i = cbuf_index(handle);
+    if (i < 0)
+        return false;
+    if (bytes)
+        *bytes = C.buf[i].bytes;
+    return true;
+}
+
+bool rp_compute_write(int handle, const void *data, size_t bytes) {
+    int i = cbuf_index(handle);
+    if (i < 0) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_compute_write: handle is not a live storage buffer");
+        return false;
+    }
+    if (!data || bytes != C.buf[i].bytes) {
+        /* A short write would leave the tail of the buffer holding whatever
+         * the previous dispatch put there, and the kernel would read it as
+         * valid state. Refusing is the only honest answer. */
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rp_compute_write: %zu bytes given, buffer is %zu",
+                       bytes, C.buf[i].bytes);
+        return false;
+    }
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, C.buf[i].id);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)bytes, data);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    return true;
+}
+
+bool rp_compute_read_back(int handle, void *out, size_t bytes) {
+    int i = cbuf_index(handle);
+    if (i < 0) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_compute_read_back: handle is not a live buffer");
+        return false;
+    }
+    if (!out || bytes != C.buf[i].bytes) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rp_compute_read_back: %zu bytes asked, buffer is %zu",
+                       bytes, C.buf[i].bytes);
+        return false;
+    }
+    /* glGetBufferSubData is a full pipeline sync. Documented, not hidden:
+     * this is the debugging/golden path, and the caller pays for it. */
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, C.buf[i].id);
+    glGetBufferSubData_(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)bytes, out);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    return true;
+}
+
+/* Compile (or fetch) the kernel for `src`. Cached by pointer identity: an app
+ * passes a string literal or a table entry, and recompiling per frame would
+ * dwarf the work being done. Pointer identity is enough because the source is
+ * expected to be static; a caller that builds sources dynamically must keep
+ * them alive, which the header states. */
+static GLuint compute_program(const char *src) {
+    for (int i = 0; i < C.prog_count; i++)
+        if (C.prog_src[i] == src)
+            return C.prog_cache[i];
+    if (C.prog_count >= (int)(sizeof C.prog_cache / sizeof C.prog_cache[0])) {
+        ame_set_error(AME_ERR_UNSUPPORTED,
+                      "compute program cache is full (8 distinct sources)");
+        return 0;
+    }
+    /* The live context's version line is prepended here, exactly as the draw
+     * path does for its shaders - a kernel written once must run on whatever
+     * the driver actually gave us (measured: a 3.3 request often yields 4.5). */
+    char head[64];
+    snprintf(head, sizeof head, "#version %d%d0 core\n",
+             g_compute_major, g_compute_minor);
+    GLuint sh = glCreateShader(0x91B9 /* GL_COMPUTE_SHADER */);
+    const char *parts[2] = { head, src };
+    glShaderSource(sh, 2, parts, NULL);
+    glCompileShader(sh);
+    GLint ok = 0;
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[1024];
+        log[0] = 0;
+        glGetShaderInfoLog(sh, sizeof log, NULL, log);
+        ame_set_errorf(AME_ERR_SHADER_COMPILE, "compute kernel: %s", log);
+        ame_log(AME_LOG_ERROR, "ame rp: compute kernel failed to compile: %s",
+                log);
+        glDeleteShader(sh);
+        return 0;
+    }
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, sh);
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[1024];
+        log[0] = 0;
+        glGetProgramInfoLog(prog, sizeof log, NULL, log);
+        ame_set_errorf(AME_ERR_SHADER_LINK, "compute kernel: %s", log);
+        glDeleteShader(sh);
+        glDeleteProgram(prog);
+        return 0;
+    }
+    glDeleteShader(sh);
+    C.prog_src[C.prog_count] = src;
+    C.prog_cache[C.prog_count] = prog;
+    C.prog_count++;
+    return prog;
+}
+
+ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
+                              const char *program, int buf) {
+    if (!compute_ready()) {
+        ame_set_error(AME_ERR_UNSUPPORTED,
+                      "rp_compute_run: compute is not available on this "
+                      "context - keep the CPU path");
+        return AME_ERR_UNSUPPORTED;
+    }
+    if (!desc || !program) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_compute_run: NULL descriptor or program");
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+    int bi = cbuf_index(buf);
+    if (bi < 0) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_compute_run: buffer handle is not live");
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+    if (desc->count < 0) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_compute_run: negative count");
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+    unsigned bx = desc->block_x ? desc->block_x : 64u;
+    unsigned groups;
+    if (desc->group_count) {
+        groups = desc->group_count;
+    } else {
+        /* Derived ONLY from the data shape - see the design note above. */
+        groups = desc->count ? ((unsigned)desc->count + bx - 1u) / bx : 0u;
+    }
+    if (groups == 0) {
+        /* A zero-count dispatch is legal and a no-op; say so rather than
+         * dispatching nothing and letting the caller wonder. */
+        return AME_ERR_OK;
+    }
+    if (C_MAX_DISPATCH > 0 && (int)groups > C_MAX_DISPATCH) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rp_compute_run: %u groups exceeds the device limit %d",
+                       groups, C_MAX_DISPATCH);
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+    GLuint prog = compute_program(program);
+    if (!prog)
+        return ame_last_error_code();
+
+    glUseProgram(prog);
+    glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, C.buf[bi].id);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, C.buf[bi].id);
+    glDispatchCompute_(groups, 1, 1);
+    /* Every consumer of the buffer after this point - readback, a later
+     * dispatch, or the draw path - needs the writes visible, so the barrier
+     * is part of the operation and not the caller's job to remember. */
+    glMemoryBarrier_(GL_ALL_BARRIER_BITS);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, 0);
+    glUseProgram(0);
+    if (glGetError() != GL_NO_ERROR) {
+        ame_set_error(AME_ERR_PLATFORM, "rp_compute_run: GL error on dispatch");
+        return AME_ERR_PLATFORM;
+    }
+    return AME_ERR_OK;
+}
+
 const ame_rp_caps *rp_caps(void) {
     static ame_rp_caps c;
     c.passes = S.pass_cap;
@@ -3361,6 +3812,11 @@ const ame_rp_caps *rp_caps(void) {
      * slots I already freed" - which is what made the exhaustion above silent.
      * registry_live_count() is guarded, so this is 0 before rp_init. */
     c.live_textures = registry_live_count();
+    c.compute_available = g_compute_ok;
+    c.compute_gl_major = g_compute_major;
+    c.compute_gl_minor = g_compute_minor;
+    c.compute_ssbo_bindings = C_SSBO_CAP;
+    c.compute_max_work_groups = C_MAX_DISPATCH;
     return &c;
 }
 

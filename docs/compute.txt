@@ -1,8 +1,10 @@
 COMPUTE PASSES AND GPU GAME LOGIC - feasibility, measurements, proposal
 =======================================================================
 
-Status: NOT IMPLEMENTED. This document is the design and the evidence for
-why it is not a small change. Written 2026-12-02 against trunk 49eb17d.
+Status: CAPABILITY + TRANSFORM PASS IMPLEMENTED for desktop. Sections 1-3 are
+the feasibility evidence (two of their conclusions were corrections to the
+first draft); section 4 is now what is built; section 6 lists what is not.
+Written 2026-12-02 against trunk 49eb17d, implemented the same day.
 
 The goal, in the words of the request: "compute shaders for object transform
 and other app state mutation on GPU". Two separable things are hidden in
@@ -230,3 +232,77 @@ behind the capability, then (A), then revisit (B).
       batch sizes? If not, section 3 comes first.
 
 None of these is answerable from the code alone; each is a product decision.
+
+
+6. WHAT IS BUILT (2026-12-02)
+--------------------------------------------------------------------------
+
+DECISIONS TAKEN BY THE PROJECT OWNER, which settle Q1-Q4:
+  - Desktop-only compute is acceptable for now.
+  - Detect-and-use is the right shape even though it means two
+    implementations, BECAUSE the C implementation already exists and is the
+    reference. The GPU one is only trusted where the two agree.
+  - llvmpipe numbers are not evidence against compute: a software
+    rasteriser is expected to be no faster than the CPU it runs on.
+  - GPU logic IS trackable - readback, intermediate buffer state, shader
+    debuggers - so the determinism objection in section 2 is an
+    implementation duty, not a reason to avoid the feature.
+  - Integer state is the recommended representation, precisely because it
+    removes the driver's freedom to differ.
+
+IMPLEMENTED, in render.c / render.h:
+
+  rp_caps()->compute_available    detected, never assumed. Requires the
+                                  entry points to be exported AND the version
+                                  to be >= 4.3 AND an SSBO ceiling > 0 AND
+                                  readback to be available. false on WebGL2,
+                                  macOS and GLES 3.0 as a fact, not a check
+                                  that was skipped.
+  rp_compute_buffer/write/
+  read_back/size/free()           a storage-buffer registry, deliberately
+                                  separate from the texture registry so a
+                                  SSBO handle can never be pushed as a
+                                  sprite texture.
+  rp_compute_run()                dispatch with the version line taken from
+                                  the LIVE context (measured: a 3.3 request
+                                  often yields 4.5), the buffer bound at
+                                  binding 0, and a memory barrier after the
+                                  dispatch so the caller cannot forget one.
+
+Two defects were found by the new tests and fixed before landing:
+  - GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS (0x90DD) is a PLAIN query, not an
+    indexed one. Asked through glGetIntegeri_v it returns 0, which marked
+    compute unavailable on precisely the machines that have it: measured
+    "GL 4.5, 65535 work groups, compute_available = 0".
+  - glGetBufferSubData was not loaded at all, so readback - the thing that
+    makes GPU state observable - would have been the missing piece. It is
+    now required for the capability to be advertised.
+
+TESTS (ctest: compute_caps, compute_transform):
+  compute_caps      the capability is reported consistently, rp_init still
+                    succeeds when compute is absent, and the renderer still
+                    draws. The absent case is FORCED with a loader that
+                    refuses the compute symbols, so the WebGL2/macOS/GLES3
+                    path is exercised on a desktop that has compute.
+  compute_transform a 256-object integer fixed-point transform runs on the
+                    GPU and matches the C reference BYTE FOR BYTE; two
+                    identical dispatches produce identical bytes; a bad
+                    handle, a negative count and a non-compiling kernel are
+                    each refused with a distinct error.
+
+  All five golden captures are unchanged after this work - the compute path
+  does not touch the draw path, which is why they had to stay identical for
+  this to be a clean addition.
+
+NOT BUILT, deliberately:
+  - compute that writes the QUAD BATCH. The transform above mutates app state
+    in a buffer the app owns; making the renderer's own batch GPU-resident
+    would put the draw path behind a capability, and the measured CPU cost
+    (section 3) does not justify it yet.
+  - GPU-resident collision/spawn logic. Trackable is not the same as
+    reproducible-by-construction: integer state makes it reproducible, and
+    readback makes it observable, but the engine still has no test that
+    compares a multi-step GPU simulation against a C one. That test is the
+    prerequisite, and it does not exist yet.
+  - any use of compute on web, macOS or GLES 3.0. Those stay CPU, and the
+    capability flag is how an app knows without a #ifdef.
