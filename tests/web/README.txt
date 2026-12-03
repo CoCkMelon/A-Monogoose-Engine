@@ -115,3 +115,15 @@ A production build excludes --instrument and the test hooks. The normal site
 build remains web/build.sh. Browsers may evict storage and do not guarantee
 power-loss durability; export/backups and storage permissions remain user
 responsibilities.
+
+Biscuit reset full-app probe (manual, instrumented bundle):
+
+  sh tests/web/build_biscuit_full.sh /tmp/ame-biscuit-reset --instrument
+  python3 -m http.server 8773 --directory /tmp/ame-biscuit-reset
+  # in another terminal: chromedriver --port=9515
+  # then: python3 tests/web/test_biscuit_reset_browser.py
+
+Use a disposable localhost origin and browser profile; the probe seeds an
+unknown field. It tests that reset changes only the live value until explicit
+save, that a saved reset restores, and that reset cannot bypass an unsafe-file
+write guard. The instrumented bundle must never be deployed.

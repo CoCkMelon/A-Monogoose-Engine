@@ -1,0 +1,115 @@
+"""Manual full-app reset test; run ONLY with an instrumented disposable origin.
+
+Serve an --instrument bundle at localhost:8773 and ChromeDriver at :9515.
+The test intentionally seeds an unknown setting and must not use player data.
+"""
+import json
+import time
+import urllib.request
+
+root = 'http://127.0.0.1:9515'
+app = 'http://127.0.0.1:8773/index.html'
+
+
+def req(path, data=None, method=None):
+    request = urllib.request.Request(root + path,
+        data=None if data is None else json.dumps(data).encode(),
+        headers={'Content-Type': 'application/json'}, method=method)
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return json.load(response)['value']
+
+
+session = req('/session', {'capabilities': {'alwaysMatch': {
+    'browserName': 'chrome', 'goog:chromeOptions': {'args': [
+        '--headless=new', '--no-sandbox', '--disable-dev-shm-usage',
+        '--enable-webgl', '--use-gl=angle', '--use-angle=swiftshader',
+        '--enable-unsafe-swiftshader', '--window-size=1280,900']}}}})
+base = '/session/' + session['sessionId']
+
+
+def js(script, args=None):
+    return req(base + '/execute/sync', {'script': script, 'args': args or []})
+
+
+def wait(message, pred):
+    deadline = time.monotonic() + 35
+    while time.monotonic() < deadline:
+        result = js('let c=document.querySelector("[data-factory=AmeBiscuit]");'
+                    'return {ready:!!c._mod,status:c.querySelector(".st").textContent, '
+                    'dirty:!!(c._mod&&c._mod.ameBiscuitDirty)}')
+        if pred(result):
+            print(message, result, flush=True)
+            return
+        time.sleep(.2)
+    raise RuntimeError((message, result))
+
+
+def start():
+    js('let c=document.querySelector("[data-factory=AmeBiscuit]");'
+       'c.scrollIntoView();c.querySelector("button").click()')
+    wait('started', lambda s: s['ready'])
+
+
+def click(action):
+    js('document.querySelector("[data-action="+arguments[0]+"]").click()',
+       ['_biscuit_request_' + action])
+
+
+def read():
+    return js('return document.querySelector("[data-factory=AmeBiscuit]")._mod.'
+              'ameTestRead("/biscuit-prefs/biscuit-settings.toml")')
+
+
+def save():
+    click('watch_save')
+    wait('saved', lambda s: 'Saved to browser storage' in s['status'] and not s['dirty'])
+
+
+def reset():
+    click('watch_reset')
+    wait('reset', lambda s: 'reset to default' in s['status'].lower())
+
+
+def refresh():
+    req(base + '/refresh', {})
+    start()
+
+
+try:
+    req(base + '/url', {'url': app})
+    start()
+    click('watch_toggle')
+    time.sleep(.5)
+    save()
+    assert 'false' in read()
+    refresh()
+    reset()
+    assert 'false' in read(), 'reset must not implicitly save'
+    refresh()
+    assert 'false' in read(), 'unsaved reset must not persist'
+    reset()
+    save()
+    assert 'true' in read()
+    refresh()
+    assert 'true' in read(), 'saved reset must restore'
+    bad = '[settings]\n"debug.watch"=false\nfuture=2\n'
+    js('let m=document.querySelector("[data-factory=AmeBiscuit]")._mod;'
+       'm.ameTestSeed("/biscuit-prefs/biscuit-settings.toml",arguments[0])', [bad])
+    for _ in range(100):
+        done = js('return document.querySelector("[data-factory=AmeBiscuit]")._mod.ameTestSeedDone')
+        if done is True:
+            break
+        if done:
+            raise RuntimeError(('seed failed', done))
+        time.sleep(.1)
+    else:
+        raise RuntimeError('seed timeout')
+    refresh()
+    reset()
+    wait('reset reports protected file', lambda s: 'save disabled to protect' in s['status'].lower())
+    click('watch_save')
+    wait('unknown settings protected', lambda s: 'settings save failed or is disabled' in s['status'].lower())
+    assert read() == bad
+    print('PASS Biscuit reset, explicit persistence and unknown-settings protection', flush=True)
+finally:
+    req(base, method='DELETE')

@@ -16,10 +16,12 @@
 #include <emscripten.h>
 /* Browser buttons request actions; app_fixed remains the sole writer. */
 static int web_save_request, web_watch_toggle_request, web_watch_save_request, web_retry_request;
+static int web_watch_reset_request;
 EMSCRIPTEN_KEEPALIVE void biscuit_request_save(void) { web_save_request = 1; }
 EMSCRIPTEN_KEEPALIVE void biscuit_request_watch_toggle(void) { web_watch_toggle_request = 1; }
 EMSCRIPTEN_KEEPALIVE void biscuit_request_watch_save(void) { web_watch_save_request = 1; }
 EMSCRIPTEN_KEEPALIVE void biscuit_request_sync_retry(void) { web_retry_request = 1; }
+EMSCRIPTEN_KEEPALIVE void biscuit_request_watch_reset(void) { web_watch_reset_request = 1; }
 #endif
 #ifdef BF_WITH_SAVE
 #include "save_game.h"
@@ -164,14 +166,17 @@ int app_fixed(float dt)
 #ifdef BF_WEB_PERSIST
     int web_save = web_save_request, web_toggle = web_watch_toggle_request;
     int web_watch_save = web_watch_save_request, web_retry = web_retry_request;
-    (void)web_save; (void)web_toggle; (void)web_watch_save;
+    int web_reset = web_watch_reset_request;
+    (void)web_save; (void)web_toggle; (void)web_watch_save; (void)web_reset;
     web_save_request = web_watch_toggle_request = web_watch_save_request = web_retry_request = 0;
+    web_watch_reset_request = 0;
     if (web_retry)
         bf_web_persist_retry();
 #else
 #define web_save 0
 #define web_toggle 0
 #define web_watch_save 0
+#define web_reset 0
 #endif
 #if defined(BF_WITH_SETTINGS) && APP_DEBUG_DRAW
     if (in_pressed(BF_ACT_WATCH_TOGGLE) || web_toggle) {
@@ -180,6 +185,21 @@ int app_fixed(float dt)
         else
             ame_log(AME_LOG_INFO, "Biscuit: debug watch %s (F8 saves)",
                     bf_watch_visible(&WATCH_SETTINGS) ? "on" : "off");
+    }
+    if (in_pressed(BF_ACT_WATCH_RESET) || web_reset) {
+        if (!bf_watch_reset(&WATCH_SETTINGS)) {
+            ame_log_last_error();
+#ifdef BF_WEB_PERSIST
+            bf_web_persist_notice("Could not reset the debug-watch setting.");
+#endif
+        } else {
+            ame_log(AME_LOG_INFO, "Biscuit: debug watch reset to default (F8 saves)");
+#ifdef BF_WEB_PERSIST
+            bf_web_persist_notice(WATCH_SETTINGS.writable
+                ? "Debug watch reset to default. Save setting to keep it."
+                : "Debug watch reset to default in memory; settings save disabled to protect the file.");
+#endif
+        }
     }
     if (in_pressed(BF_ACT_WATCH_SAVE) || web_watch_save) {
 #ifdef BF_WEB_PERSIST
@@ -232,6 +252,7 @@ int app_fixed(float dt)
 #undef web_save
 #undef web_toggle
 #undef web_watch_save
+#undef web_reset
 #endif
     if (in_pressed(BF_ACT_RELOAD)) {
         /* dev hot reload (levels.txt): rebuild the immutable mesh and the

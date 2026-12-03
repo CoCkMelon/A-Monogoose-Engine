@@ -18,6 +18,8 @@ typedef struct BfWatchSettings {
 int bf_watch_settings_init(BfWatchSettings *watch, const char *path);
 bool bf_watch_visible(const BfWatchSettings *watch);
 bool bf_watch_toggle(BfWatchSettings *watch);
+/* Reset and apply the live default in memory; saving remains explicit. */
+bool bf_watch_reset(BfWatchSettings *watch);
 bool bf_watch_save(BfWatchSettings *watch, const char *path);
 void bf_watch_settings_shutdown(BfWatchSettings *watch);
 #endif
