@@ -52,6 +52,68 @@ target_link_libraries(test_math PRIVATE ame)
 find_package(Threads REQUIRED)
 add_executable(test_snap   test_snap.c)
 target_link_libraries(test_snap PRIVATE ame)
+ame_test_needs(_ok_settings settings)
+if(_ok_settings)
+    add_executable(test_settings test_settings.c)
+    target_link_libraries(test_settings PRIVATE ame::settings_3d)
+    target_compile_options(test_settings PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME settings COMMAND test_settings)
+    add_executable(test_settings_2d test_settings.c)
+    target_link_libraries(test_settings_2d PRIVATE ame::settings_2d)
+    target_compile_options(test_settings_2d PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME settings_2d COMMAND test_settings_2d)
+    # Compile a private copy with only settings allocations fault-injected.
+    add_executable(test_settings_oom test_settings_oom.c)
+    target_link_libraries(test_settings_oom PRIVATE ame_toml_private ame::core_3d)
+    target_compile_options(test_settings_oom PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME settings_oom COMMAND test_settings_oom)
+    if(UNIX AND NOT EMSCRIPTEN)
+        add_executable(test_settings_crash test_settings_crash.c)
+        target_link_libraries(test_settings_crash PRIVATE ame_toml_private ame::core_3d)
+        target_compile_options(test_settings_crash PRIVATE -Wall -Wextra -Werror)
+        file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/settings_crash_work")
+        add_test(NAME settings_crash COMMAND test_settings_crash)
+        set_tests_properties(settings_crash PROPERTIES
+            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/settings_crash_work" TIMEOUT 15)
+    endif()
+    add_executable(test_settings_io test_settings_io.c)
+    target_link_libraries(test_settings_io PRIVATE ame::settings_3d)
+    target_compile_options(test_settings_io PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME settings_io COMMAND test_settings_io)
+    add_executable(test_biscuit_settings test_biscuit_settings.c
+        ${CMAKE_SOURCE_DIR}/examples/biscuit/watch_settings.c)
+    target_include_directories(test_biscuit_settings PRIVATE ${CMAKE_SOURCE_DIR}/examples/biscuit)
+    target_link_libraries(test_biscuit_settings PRIVATE ame::settings_2d)
+    target_compile_options(test_biscuit_settings PRIVATE -Wall -Wextra -Werror)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/biscuit_settings_work")
+    add_test(NAME biscuit_settings COMMAND test_biscuit_settings)
+    set_tests_properties(biscuit_settings PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/biscuit_settings_work")
+endif()
+
+ame_test_needs(_ok_save save)
+if(_ok_save)
+    foreach(dim 2 3)
+        add_executable(test_save_${dim}d test_save.c)
+        target_link_libraries(test_save_${dim}d PRIVATE ame::save_${dim}d)
+        target_compile_options(test_save_${dim}d PRIVATE -Wall -Wextra -Werror)
+        add_test(NAME save_${dim}d COMMAND test_save_${dim}d)
+    endforeach()
+    add_executable(test_save_fault test_save_fault.c)
+    target_link_libraries(test_save_fault PRIVATE ame_toml_private ame::core_3d)
+    target_compile_options(test_save_fault PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME save_fault COMMAND test_save_fault)
+    if(UNIX AND NOT EMSCRIPTEN)
+        add_executable(test_save_crash test_save_crash.c)
+        target_link_libraries(test_save_crash PRIVATE ame_toml_private ame::core_3d)
+        target_compile_options(test_save_crash PRIVATE -Wall -Wextra -Werror)
+        file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/save_crash_work")
+        add_test(NAME save_crash COMMAND test_save_crash)
+        set_tests_properties(save_crash PROPERTIES
+            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/save_crash_work" TIMEOUT 15)
+    endif()
+endif()
+
 add_executable(test_toml test_toml.c)
 target_link_libraries(test_toml PRIVATE ame_toml_private)
 target_compile_options(test_toml PRIVATE -Wall -Wextra -Werror)
@@ -246,6 +308,27 @@ target_compile_definitions(test_biscuit_sim PRIVATE
 target_compile_options(test_biscuit_sim PRIVATE
     -Wall -Wextra -Werror -ffp-contract=off)
 add_test(NAME biscuit_sim COMMAND test_biscuit_sim)
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME biscuit_marker_ids COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_level_marker_ids.py)
+endif()
+
+if(_ok_save)
+    add_executable(test_biscuit_save test_biscuit_save.c
+        ${BF}/save_game.c ${BF}/abilities.c ${BF}/bf_audio.c ${BF}/dialogue_manager.c
+        ${BF}/gameplay.c ${BF}/level_gen.c ${BF}/phys_geo.c ${BF}/physics.c
+        ${BF}/triggers.c ${BF}/entities/car.c ${BF}/entities/human.c)
+    target_include_directories(test_biscuit_save PRIVATE ${BF} ${BF}/render)
+    target_link_libraries(test_biscuit_save PRIVATE ame::2d Threads::Threads)
+    target_compile_definitions(test_biscuit_save PRIVATE
+        BF_LEVEL_OBJ="${CMAKE_SOURCE_DIR}/assets/level/biscuit.obj")
+    target_compile_options(test_biscuit_save PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/biscuit_save_work")
+    add_test(NAME biscuit_save COMMAND test_biscuit_save)
+    set_tests_properties(biscuit_save PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/biscuit_save_work")
+endif()
+
 
 # golden render: headless EGL surfaceless + llvmpipe (Linux CI job).
 # Keep this capability-gated: a developer machine without EGL development

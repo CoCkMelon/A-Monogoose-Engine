@@ -6,25 +6,41 @@
 #include "pools.h"
 
 #include <math.h>
+#include <string.h>
 
 void triggers_reset_items(void)
 {
     G.n_saw = 0;
     G.n_spawn = 0;
     G.spawn_i = 0;
+    for (int i = 0; i < BF_MAX_FUEL; ++i) {
+        G.fuel_id[i][0] = 0;
+        G.fuel_present[i] = 0;
+    }
+    for (int i = 0; i < BF_MAX_SPAWN; ++i) G.spawn_id[i][0] = 0;
     bf_fuel_slots_reset(&G.fuel_pool);
     bf_mine_slots_reset(&G.mine_pool);
 }
 
-void triggers_add_spawn(float x, float y)
+static void copy_marker_id(char dst[AME_MESH_NAME_MAX], const char *id)
+{
+    size_t n = id ? strlen(id) : 0;
+    /* Do not turn a too-long identity into a different, colliding one. */
+    if (n >= AME_MESH_NAME_MAX) n = 0;
+    if (n) memcpy(dst, id, n);
+    dst[n] = 0;
+}
+
+void triggers_add_spawn(float x, float y, const char *id)
 {
     if (G.n_spawn >= BF_MAX_SPAWN) return;
     int i = G.n_spawn++;
     G.spawn_pt_x[i] = x;
     G.spawn_pt_y[i] = y;
+    copy_marker_id(G.spawn_id[i], id);
 }
 
-static void add_fuel_kind(float x, float y, float amt, uint8_t kind)
+static void add_fuel_kind(float x, float y, float amt, uint8_t kind, const char *id)
 {
     ame_handle h = bf_fuel_slots_alloc(&G.fuel_pool);
     if (!ame_handle_valid(h)) return;
@@ -32,16 +48,18 @@ static void add_fuel_kind(float x, float y, float amt, uint8_t kind)
     G.fuel_h[i] = h;
     G.fuel_x[i] = x; G.fuel_y[i] = y; G.fuel_amt[i] = amt;
     G.fuel_kind[i] = kind;
+    G.fuel_present[i] = 1;
+    copy_marker_id(G.fuel_id[i], id);
 }
 
-void triggers_add_fuel(float x, float y, float amt)
+void triggers_add_fuel(float x, float y, float amt, const char *id)
 {
-    add_fuel_kind(x, y, amt, 0);
+    add_fuel_kind(x, y, amt, 0, id);
 }
 
-void triggers_add_jump_cookie(float x, float y, float amt)
+void triggers_add_jump_cookie(float x, float y, float amt, const char *id)
 {
-    add_fuel_kind(x, y, amt, 1);
+    add_fuel_kind(x, y, amt, 1, id);
 }
 
 void triggers_add_mine(float x, float y)

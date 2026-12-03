@@ -293,3 +293,82 @@ CHECK
   and import/export round-trip values via TOML. Full taxonomy is
   present but feature-gated (disabled items show a reason). Same on
   native and web. No per-frame allocation.
+
+DATA LAYER (settings.h / settings.c)
+  The current increment parses a caller-supplied byte span containing
+  [[category]] and [[category.setting]] arrays. create_file also opens a
+  definitions file through ame_fs.
+  Each category requires a non-empty name. Each supported row requires
+  non-empty id, label and type, and a typed default. The implemented data
+  types are bool, int (signed 64-bit), float (finite double), string and
+  enum (non-empty array of unique string options). Other schema/control
+  types are rejected explicitly, not silently advertised as implemented.
+  Duplicate IDs, invalid TOML/UTF-8, embedded NULs in strings, invalid
+  ranges/defaults and wrong field types fail the whole creation with a
+  diagnostic; no partial catalog is returned. int and float min/max/step
+  must have the exact corresponding TOML type; min/max constrain values,
+  step must be positive but is UI metadata, not a quantization rule.
+  help/unit are optional strings; live is an optional bool (false default).
+  Missing support defaults to not_implemented. Recognized support strings:
+  supported / implemented, unsupported_build, not_implemented, hidden.
+  Other definition fields are currently ignored and not exposed.
+
+  A declared supported row remains effectively not_implemented until the
+  app binds it. Binding a non-live row requires an applier; binding a live
+  row declares an app live reader and takes no applier. Binding does not call
+  the applier; apply skips clean values. The app must establish the initial
+  subsystem state separately, including the definition default. Unsupported,
+  hidden, and not_implemented rows cannot be bound or edited. Values have separate
+  defaults, pending and applied slots. effective() reads pending for live
+  rows, applied for other rows; edits validate before changing pending.
+  apply() commits independently, reports the number of failures, leaves each
+  failed applier's entry dirty, and continues. The last callback result per
+  row is queryable; revert restores all pending values from applied, and is
+  transactional on allocation failure. Neither apply nor revert writes a
+  file automatically. Strings returned by queries are borrowed (see settings.h).
+  Callbacks must not mutate/destroy/reenter the same settings object; these
+  attempts are refused. App threads must synchronize access to each object.
+  Parsing allocates; getters allocate nothing; editing/applying/reverting
+  string values can allocate. No app or engine feature is wired by this
+  increment; catalog support does not imply runtime backing.
+
+  FILE PERSISTENCE (explicit, not automatic on apply):
+    create_file uses normal ame_fs read resolution for definitions. The
+    values loader uses the writable pref-path resolution on reads, not the
+    cwd-first asset search. Default file limit is 1 MiB; callers may supply a
+    different byte limit up to the parser's INT_MAX length. A missing user
+    values file returns -2; malformed/unreadable/oversize files return -1 and
+    do not change pending settings.
+
+    Values file: a [settings] table mapping quoted stable IDs to values.
+    Bind the rows first, then load: valid values are staged into pending;
+    unknown, unbound/unavailable and invalid individual values are skipped,
+    counted and reported through the optional per-ID diagnostic callback and
+    error detail. Load does not apply them; call apply separately. The app must
+    initialize subsystem defaults independently, since bind and apply of clean
+    defaults do not invoke appliers. Failed appliers stay dirty as above.
+
+    save_file writes applied values of bound/implemented settings to a temp
+    alongside the destination, closes it, then replaces the destination. It
+    never writes pending values from failed appliers. The emitter uses a
+    conservative TOML 1.0 subset with escaped keys/strings and round-trip
+    float precision; the parser accepts 1.1. The destination is not
+    deliberately removed/truncated on a failed write or replacement. The
+    temp is created exclusively using a per-attempt same-directory name;
+    existing temps are never overwritten or automatically removed. A stale
+    fixed .tmp or a colliding candidate does not prevent retry unless 128
+    candidates collide. Crashes can leave temp files for owner cleanup.
+    Unknown and unavailable data are NOT preserved and will be lost on
+    rewrite, including when an older app opens a newer config. Callers must
+    serialize writers to a path and keep the preference path stable during
+    each write. Unique temp names do not serialize destination replacement.
+
+    save_file does not call ame_fs_sync; the app must explicitly call it and
+    wait for its callback after saving on web. The app must already link,
+    mount and populate IDBFS at the pref path. A successful native callback
+    is a no-op, not fsync; neither it nor rename proves power-loss durability.
+    No automatic sync, startup mount/population, or settings screen is wired.
+
+  Deferred: automatic persistence orchestration, actual supported appliers/
+  live reads, device/color/action controls, UI, presets/profiles, reset,
+  save-game module and fresh-game integration.

@@ -181,7 +181,7 @@ set(AME_BOOTSTRAP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/app_sdl.c")
 set(AME_ABSENT_COMPONENTS "" CACHE STRING
     "components absent from this build (AME_WITH_*=OFF, or a dependency is off)")
 set(AME_WITH_COMPONENTS render audio dialogue audio_ray text mesh input prefab
-                        particles tilemap obj debug_watch events time camera)
+                        particles tilemap obj debug_watch events time camera settings save)
 foreach(_c ${AME_WITH_COMPONENTS})
     string(TOUPPER "${_c}" _C)
     set(_opt "AME_WITH_${_C}")
@@ -285,7 +285,7 @@ ame_require_dep("${FYAML_FOUND}" "libfyaml"
 set(AME_CORE_SRC error fs)
 set(AME_COMPONENT_SRC audio audio_ray geometry camera render text
                        time events prefab input input_asyncinput mesh
-                       particles tilemap debug_watch dialogue obj)
+                       particles tilemap debug_watch dialogue obj settings save)
 
 function(ame_component name dim)
     set(src "${CMAKE_CURRENT_SOURCE_DIR}/src/${name}.c")
@@ -365,6 +365,18 @@ function(ame_core_lib dim)
 endfunction()
 
 function(ame_components_for dim)
+    # Settings embeds its private parser in the component archive so installed
+    # and component-only consumers do not need a separate parser target.
+    ame_component(settings ${dim})
+    if(TARGET ame_comp_settings_${dim}d)
+        target_sources(ame_comp_settings_${dim}d PRIVATE src/internal/toml_private.c)
+        target_link_libraries(ame_comp_settings_${dim}d PUBLIC ame_core_${dim}d)
+    endif()
+    ame_component(save ${dim})
+    if(TARGET ame_comp_save_${dim}d)
+        target_sources(ame_comp_save_${dim}d PRIVATE src/internal/toml_private.c)
+        target_link_libraries(ame_comp_save_${dim}d PUBLIC ame_core_${dim}d)
+    endif()
     # audio: the device + command ring + decode. Self-contained except fs.
     ame_component(audio ${dim})
     if(TARGET ame_comp_audio_${dim}d)
@@ -814,8 +826,8 @@ if(AME_BUILD_TESTS AND NOT AME_BUILD_EXAMPLES AND NOT WIN32)
     set(AME_MEM_SERVER_INTERNAL ON CACHE INTERNAL "mem_server built here")
 endif()
 
-# The vendored parser is only exercised by the dependency test and benchmark
-# in this increment. Settings/save production integration is a later change.
+# Separate parser target for dependency tests and the parser benchmark.
+# Production settings/save components embed the same private implementation.
 if(AME_BUILD_TESTS OR AME_BUILD_BENCHES)
     add_library(ame_toml_private STATIC src/internal/toml_private.c)
     if(AME_ENABLE_ASAN)
@@ -877,6 +889,8 @@ install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/templates/game"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/ame/templates")
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/ame")
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/external/tomlc17/LICENSE"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/ame/licenses" RENAME "tomlc17-LICENSE")
 install(EXPORT ameTargets
     FILE ameTargets.cmake
     NAMESPACE ame::

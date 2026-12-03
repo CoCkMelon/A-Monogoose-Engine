@@ -17,6 +17,9 @@ enum {
     BF_ACT_JUMP,
     BF_ACT_QUIT,
     BF_ACT_RELOAD, /* dev: re-read the level OBJ (levels.txt hot reload) */
+    BF_ACT_SAVE,   /* optional native save, bound only when adapter is built */
+    BF_ACT_WATCH_TOGGLE, /* optional native settings example */
+    BF_ACT_WATCH_SAVE,
     BF_ACT_COUNT
 };
 

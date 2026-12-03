@@ -11,15 +11,16 @@ formalize/generate from the Lean model. Parse with the vendored
 single-file TOML parser (tomlc99-style, MIT, external/); emit with
 plain fprintf - a TOML writer is trivial, a YAML emitter is not.
 
-PARSER DEPENDENCY (preparatory, not yet used by settings/save)
+PARSER DEPENDENCY
   external/tomlc17 is the maintained MIT successor to tomlc99; its
   revision and local strict-UTF-8 patch are recorded in AME-VENDOR.txt.
   It accepts TOML 1.1, including syntax that strict 1.0 readers reject;
   an eventual writer must consider interoperability. The parser has
   resource limits and a global option struct; engine code must not
   change options while parsing or while any parse result is alive.
-  The parser is currently built only for dependency tests and a parse
-  benchmark: it is not yet wired into an installed engine component.
+  Settings and save components each embed the namespaced parser in their
+  archives. The reader accepts TOML 1.1; the writer emits compatible TOML
+  1.0 syntax. This compatibility choice remains a proposal for review.
   See AME-VENDOR.txt for limits and ownership/threading considerations.
 
 WHAT TO SERIALIZE (keep it SMALL and durable)
@@ -87,3 +88,61 @@ CENSUS (S1, tests-only surface)
   Intended consumers for fs.h tests-only functions (ame_fs_pref_path,
   ame_fs_read_path, ame_fs_write_path, ame_fs_set_ops): app-facing
   save/settings storage (S20 settings module and S26 puzzle saves).
+
+FILESYSTEM PRIMITIVE (replacement only)
+  ame_fs_replace_file(tmp, dst) replaces a destination with an already written,
+  closed temp file. Relative names use the pref-path WRITE resolver for BOTH
+  paths; absolute paths pass through. Place the temp on the same filesystem.
+  A failed replacement does not deliberately truncate or remove the old dst;
+  callers own temp naming, cleanup, flushing and error handling. Rename alone
+  does not guarantee survival after power loss. A web filesystem rename alone
+  is not persistence across reload. Browser sync/IDBFS and the save module
+  are not supplied by this primitive and need their own implementation/proof.
+
+SYNC PRIMITIVE (not a complete save system)
+  ame_fs_sync(cb, user) invokes cb(1, user) immediately on native; this is a
+  no-op and does not fsync data or directories. On web, the app must first
+  link `-lidbfs.js`, mount and populate IDBFS at its pref path, and keep
+  callback data alive. This API does not perform the initial mount/population.
+  sync starts an async FS.syncfs(false) and reports the callback result;
+  a missing/non-IDBFS pref mount, concurrent sync or JS failure reports 0.
+  It must be invoked on the browser main thread. A successful callback reports
+  the browser sync result, not a guarantee against every storage failure.
+  A browser must successfully initialize/populate before settings/saves load.
+
+
+CURRENT SAVE API (separate from gameplay wiring)
+  include/ame/save.h exposes an app-owned callback interface. The write
+  callback emits typed fields under named sections; the engine reserves
+  [save].version. Names are quoted literal keys, not dotted paths. Duplicate
+  sections or keys, invalid UTF-8, non-finite values, failed callbacks, write
+  errors, and outputs above the configured limit fail before replacement.
+  The reader parses a bounded file, rejects newer versions and passes older
+  versions to the app's callback. Typed getters report missing/invalid fields
+  and return defaults. Vector getters return the source count and copy up to
+  capacity after validating all elements; the app chooses 2D/3D policy.
+  Borrowed readers, sections and strings live only during the read callback.
+  The app must load into temporary state and commit/rebuild only on success;
+  callback failures cannot roll back arbitrary changes the app already made.
+  Read callbacks can enumerate immediate root keys and direct section keys,
+  including the reserved [save] header, to implement a reject-unknown policy.
+  Key order is unspecified, keys are borrowed, and a key containing embedded
+  NUL returns NULL rather than a truncated alias; fail closed on NULL. Enumeration
+  does not automatically validate nested tables or preserve unknown fields.
+  Unknown fields are not preserved automatically on later saves. The parser
+  and float formatter require synchronization against concurrent setlocale.
+
+  Both reads and writes use the pref/write path, not cwd-first asset lookup.
+  Writes use an exclusively created same-directory temp with a per-attempt
+  suffix, flush and close it, parse/validate emitted TOML, then replace. Old
+  temps are not deleted; collisions are retried at most 128 times and then
+  reported as failure. A crash can leave temps for owner cleanup. The app must
+  serialize writes, keep the preference path stable and avoid interfering with
+  temp files while a write is in progress.
+  The configured size limit is checked after the app finishes emitting; it
+  bounds parsing/accepted output, not bytes a misbehaving callback writes.
+  Native sync is not fsync; web must mount/populate IDBFS before load and
+  await a successful ame_fs_sync after writes. Neither platform guarantees
+  power-loss durability from rename or the sync callback alone.
+  No game integration, save screen, automatic rebuild, or benchmark claim is
+  provided by this generic component.

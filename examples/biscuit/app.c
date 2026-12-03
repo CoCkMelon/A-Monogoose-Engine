@@ -11,6 +11,13 @@
 #include "input.h"
 #include "render/pipeline.h"
 #include "ui.h"
+#ifdef BF_WITH_SAVE
+#include "save_game.h"
+#include <ame/save.h>
+#endif
+#if defined(BF_WITH_SETTINGS) && APP_DEBUG_DRAW
+#include "watch_settings.h"
+#endif
 
 #include <ame/ame.h>
 #include <ame/app.h>
@@ -24,6 +31,15 @@ AME_SNAP_DEFINE(BfSnap)
 static bf_view VIEW;
 static BfSnap_snap SNAP;
 static double T0;
+#if defined(BF_WITH_SETTINGS) && APP_DEBUG_DRAW
+static BfWatchSettings WATCH_SETTINGS;
+static const char *const SETTINGS_PATH = "biscuit-settings.toml";
+#endif
+#ifdef BF_WITH_SAVE
+static const char *const PROGRESS_PATH = "biscuit-progress.toml";
+/* Never silently overwrite a malformed/newer file after failed restoration. */
+static int g_progress_writable;
+#endif
 
 /* live watch floats for the trunk debug overlay (ame/debug.h): the sim
  * snapshot feeds them per frame, the overlay reads the pinned pointers. */
@@ -46,6 +62,19 @@ int app_init(void)
     ame_debug_watch("fuel", &g_w_fuel);
     ame_debug_watch("hp", &g_w_hp);
     bf_reset(1);
+#ifdef BF_WITH_SAVE
+    int load_status = bf_restore_progress(PROGRESS_PATH);
+    g_progress_writable = load_status == 0 || load_status == AME_SAVE_NOT_FOUND;
+    if (load_status == AME_SAVE_NOT_FOUND) {
+        ame_clear_error();
+        ame_log(AME_LOG_INFO, "Biscuit: no saved progress; F6 saves this run");
+    } else if (load_status == 0) {
+        ame_log(AME_LOG_INFO, "Biscuit: progress restored; F6 saves");
+    } else {
+        ame_log_last_error();
+        ame_log(AME_LOG_WARN, "Biscuit: save disabled to protect the unreadable/newer file");
+    }
+#endif
     game_input_reset();
     bf_set_input_ok(1);
 
@@ -73,6 +102,18 @@ int app_init(void)
         return 1;
 
     bf_audio_init();
+#if defined(BF_WITH_SETTINGS) && APP_DEBUG_DRAW
+    int settings_status = bf_watch_settings_init(&WATCH_SETTINGS, SETTINGS_PATH);
+    if (settings_status == -2)
+        ame_log(AME_LOG_INFO, "Biscuit: default watch; F7 toggles, F8 saves settings");
+    else if (settings_status < 0) {
+        ame_log_last_error();
+        ame_log(AME_LOG_WARN, "Biscuit: settings save disabled after load failure");
+    } else if (settings_status > 0)
+        ame_log(AME_LOG_WARN, "Biscuit: settings save disabled after skipped fields");
+    else
+        ame_log(AME_LOG_INFO, "Biscuit: watch setting restored; F7 toggles, F8 saves");
+#endif
     BfSnap_snap_init(&SNAP);
     BfSnap s;
     bf_snapshot(&s);
@@ -84,6 +125,31 @@ int app_init(void)
 int app_fixed(float dt)
 {
     game_input_poll();
+#if defined(BF_WITH_SETTINGS) && APP_DEBUG_DRAW
+    if (in_pressed(BF_ACT_WATCH_TOGGLE)) {
+        if (!bf_watch_toggle(&WATCH_SETTINGS))
+            ame_log_last_error();
+        else
+            ame_log(AME_LOG_INFO, "Biscuit: debug watch %s (F8 saves)",
+                    bf_watch_visible(&WATCH_SETTINGS) ? "on" : "off");
+    }
+    if (in_pressed(BF_ACT_WATCH_SAVE)) {
+        if (!bf_watch_save(&WATCH_SETTINGS, SETTINGS_PATH))
+            ame_log_last_error();
+        else
+            ame_log(AME_LOG_INFO, "Biscuit: settings saved (no power-loss guarantee)");
+    }
+#endif
+#ifdef BF_WITH_SAVE
+    if (in_pressed(BF_ACT_SAVE)) {
+        if (!g_progress_writable)
+            ame_log(AME_LOG_WARN, "Biscuit: save disabled after restore failure");
+        else if (bf_save_progress(PROGRESS_PATH) != 0)
+            ame_log_last_error();
+        else
+            ame_log(AME_LOG_INFO, "Biscuit: progress saved (no power-loss guarantee)");
+    }
+#endif
     if (in_pressed(BF_ACT_RELOAD)) {
         /* dev hot reload (levels.txt): rebuild the immutable mesh and the
          * course exactly once, the same way a cold load does */
@@ -110,25 +176,30 @@ int app_render(void)
     bf_view_draw(&VIEW, &frame);
     ui_render_hud(&frame, VIEW.vw, VIEW.vh); /* same batch as the world */
 #if APP_DEBUG_DRAW
-    g_w_car_x = frame.car_x;
-    g_w_car_y = frame.car_y;
-    g_w_speed = frame.car_vx;
-    g_w_fuel = frame.fuel;
-    g_w_hp = frame.hp;
-    {   /* anchored by measurement, not by magic offset: the block ends
-         * `margin` px from the right edge at any viewport width/scale */
-        ame_debug_watch_style st = {
-            .scale = 1.5f,
-            .tint = { 0.75f, 0.95f, 0.75f, 1.0f },
-            .value_tint = { 0.93f, 1.0f, 0.93f, 1.0f },
-            .bg = { 0.02f, 0.04f, 0.06f, 0.55f },
-            .pad = 8.0f,
-            .layer = 60.0f,
-        };
-        float ww = 0.0f;
-        ame_debug_watch_size(st.scale, &ww, NULL);
-        ame_debug_watch_draw((float)VIEW.vw - 12.0f - ww - st.pad,
-                           12.0f + st.pad, &st);
+#if defined(BF_WITH_SETTINGS)
+    if (bf_watch_visible(&WATCH_SETTINGS))
+#endif
+    {
+        g_w_car_x = frame.car_x;
+        g_w_car_y = frame.car_y;
+        g_w_speed = frame.car_vx;
+        g_w_fuel = frame.fuel;
+        g_w_hp = frame.hp;
+        {   /* anchored by measurement, not by magic offset: the block ends
+             * `margin` px from the right edge at any viewport width/scale */
+            ame_debug_watch_style st = {
+                .scale = 1.5f,
+                .tint = { 0.75f, 0.95f, 0.75f, 1.0f },
+                .value_tint = { 0.93f, 1.0f, 0.93f, 1.0f },
+                .bg = { 0.02f, 0.04f, 0.06f, 0.55f },
+                .pad = 8.0f,
+                .layer = 60.0f,
+            };
+            float ww = 0.0f;
+            ame_debug_watch_size(st.scale, &ww, NULL);
+            ame_debug_watch_draw((float)VIEW.vw - 12.0f - ww - st.pad,
+                               12.0f + st.pad, &st);
+        }
     }
 #endif
     bf_view_present(&VIEW);
@@ -137,6 +208,9 @@ int app_render(void)
 
 void app_quit(void)
 {
+#if defined(BF_WITH_SETTINGS) && APP_DEBUG_DRAW
+    bf_watch_settings_shutdown(&WATCH_SETTINGS);
+#endif
     bf_audio_shutdown();
     bf_view_shutdown(&VIEW);
     rp_shutdown();
