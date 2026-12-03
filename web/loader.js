@@ -28,6 +28,7 @@ async function amePlay(card) {
   const btn = card.querySelector("button");
   const file = card.dataset.js, factory = card.dataset.factory;
   btn.disabled = true;
+  let moduleOptions = null;
   try {
     const glProblem = ameProbeGL();
     if (glProblem) throw new Error(glProblem);
@@ -36,13 +37,22 @@ async function amePlay(card) {
     const create = window[factory];
     if (!create) throw new Error("factory " + factory + " missing after load");
     status.textContent = "starting…";
-    const mod = await create({ canvas, noExitRuntime: true });
+    moduleOptions = { canvas, noExitRuntime: true,
+      ameBiscuitStatus: (message) => { status.textContent = message; } };
+    const mod = await create(moduleOptions);
+    if (mod.ameBiscuitStorageError) throw new Error(mod.ameBiscuitStorageError);
+    if (mod.ameBiscuitStartupError) throw new Error(mod.ameBiscuitStartupError);
     card._mod = mod;
+    card.querySelectorAll("[data-action]").forEach((control) => { control.disabled = false; });
     if (mod._ame_audio_resume) mod._ame_audio_resume();
     btn.style.display = "none";
-    status.textContent = "";
+    if (factory !== "AmeBiscuit") status.textContent = "";
     canvas.focus();
   } catch (e) {
+    if (moduleOptions && typeof moduleOptions.ameBiscuitRelease === "function") {
+      moduleOptions.ameBiscuitRelease();
+      moduleOptions.ameBiscuitRelease = null;
+    }
     status.textContent = "error: " + (e && e.message ? e.message : e);
     btn.disabled = false;
   }
@@ -57,10 +67,17 @@ function ameWatch(card) {
 
 document.querySelectorAll(".game").forEach((card) => {
   card.querySelector("button").addEventListener("click", () => amePlay(card));
+  card.querySelectorAll("[data-action]").forEach((control) => {
+    control.addEventListener("click", () => {
+      const action = card._mod && card._mod[control.dataset.action];
+      if (typeof action === "function") action();
+      card.querySelector("canvas").focus();
+    });
+  });
   ameWatch(card);
 });
 
-/* deep link (also the headless-test hook): ?play=AmeMemory|AmeRm|AmeLine */
+/* deep link (also the headless-test hook): ?play=AmeMemory|AmeRm|AmeLine|AmeBiscuit */
 (function () {
   const want = new URLSearchParams(location.search).get("play");
   if (!want) return;

@@ -66,11 +66,9 @@ save and level reload. File I/O happens after capturing a bounded sim snapshot,
 not while the sim spinlock is held. This native example does not fsync, so a
 successful write is not a power-loss durability guarantee.
 
-`AME_WITH_SAVE=OFF` leaves the game available without this feature. This F6
-and startup path is not enabled for Android or Emscripten; browser
-mount/population/sync lifecycle and UI are still to be integrated. The manual
-browser probe in `tests/web/` exercises the same game sim and adapter (with
-render/audio stubbed), not the full game application.
+`AME_WITH_SAVE=OFF` leaves the native game available without this feature.
+The Android app does not yet wire the save path. The separate Emscripten site
+build enables it; see Browser storage below.
 
 ## One settings binding
 
@@ -94,7 +92,24 @@ candidate names collide, the owner must resolve the cause before retrying.
 Native sync is not fsync.
 
 `AME_WITH_SETTINGS=OFF` leaves the game available without these controls; if
-`APP_DEBUG_DRAW=0` the watch setting is not exposed. Android and Emscripten
-app wiring, settings UI, additional rows and browser mount/sync orchestration
-remain separate work. The browser adapter probe under `tests/web/` exercises
-IDBFS with the same one-setting adapter, not the full game app.
+`APP_DEBUG_DRAW=0` the watch setting is not exposed. Android app wiring,
+broader settings UI and additional rows remain separate work.
+
+## Browser storage
+
+`web/build.sh` builds Biscuit with the save and debug-watch settings enabled.
+Use F6/F7/F8 or the matching buttons beneath the canvas. Startup acquires an
+exclusive Web Lock and populates an app-owned IDBFS mount before reading;
+a secure context and Web Locks are required. Another Biscuit tab is refused
+rather than racing the first writer. Browser storage is local to this origin
+and profile; it can be denied, cleared or evicted by the browser.
+
+Each explicit save starts asynchronous IDBFS synchronization. Wait for the
+visible success message before closing the tab. When sync fails, further
+writes and in-app quit are blocked; use Retry storage sync and wait for success.
+The page requests a browser warning on navigation while data is unsynchronized,
+but browsers may suppress such warnings or terminate without warning. An
+unreadable or incompatible file disables the corresponding save for that run
+rather than intentionally replacing it. No backup/export UI or power-loss
+persistence guarantee is provided. Adapter and full-app browser probes are
+described in `tests/web/README.txt`.
