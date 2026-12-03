@@ -76,3 +76,24 @@ CENSUS (S1, tests-only surface)
   Intended consumers for fs.h tests-only functions (ame_fs_pref_path,
   ame_fs_read_path, ame_fs_write_path, ame_fs_set_ops): app-facing
   save/settings storage (S20 settings module and S26 puzzle saves).
+
+FILESYSTEM PRIMITIVE (replacement only)
+  ame_fs_replace_file(tmp, dst) replaces a destination with an already written,
+  closed temp file. Relative names use the pref-path WRITE resolver for BOTH
+  paths; absolute paths pass through. Place the temp on the same filesystem.
+  A failed replacement does not deliberately truncate or remove the old dst;
+  callers own temp naming, cleanup, flushing and error handling. Rename alone
+  does not guarantee survival after power loss. A web filesystem rename alone
+  is not persistence across reload. Browser sync/IDBFS and the save module
+  are not supplied by this primitive and need their own implementation/proof.
+
+SYNC PRIMITIVE (not a complete save system)
+  ame_fs_sync(cb, user) invokes cb(1, user) immediately on native; this is a
+  no-op and does not fsync data or directories. On web, the app must first
+  link `-lidbfs.js`, mount and populate IDBFS at its pref path, and keep
+  callback data alive. This API does not perform the initial mount/population.
+  sync starts an async FS.syncfs(false) and reports the callback result;
+  a missing/non-IDBFS pref mount, concurrent sync or JS failure reports 0.
+  It must be invoked on the browser main thread. A successful callback reports
+  the browser sync result, not a guarantee against every storage failure.
+  A browser must successfully initialize/populate before settings/saves load.
