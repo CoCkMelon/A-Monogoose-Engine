@@ -3507,6 +3507,22 @@ bool rp_read_pixels(uint8_t *rgba_out, int w, int h) {
  *    Per-frame readback would cost more than the CPU loop it replaces, and
  *    the header says so.
  */
+/* GL 4.3 enums used by the compute path. The GLES3/WebGL2/Apple headers this
+ * file builds against predate compute entirely, and on those targets the
+ * capability is false anyway - but the symbols still have to COMPILE, because
+ * the storage-buffer functions are ordinary code that simply refuses at
+ * runtime. Hardcoding the spec values is what lets one implementation serve
+ * every target instead of growing an #ifdef per function. */
+#ifndef GL_SHADER_STORAGE_BUFFER
+#define GL_SHADER_STORAGE_BUFFER 0x90D2
+#endif
+#ifndef GL_COMPUTE_SHADER
+#define GL_COMPUTE_SHADER 0x91B9
+#endif
+#ifndef GL_ALL_BARRIER_BITS
+#define GL_ALL_BARRIER_BITS 0xFFFFFFFFu
+#endif
+
 #define RP_COMPUTE_BUFFERS 32
 
 typedef struct {
@@ -3536,6 +3552,9 @@ static int cbuf_index(int handle) {
 
 int rp_compute_buffer(size_t bytes) {
     if (!compute_ready()) {
+        /* Covers the AME_GL_DIRECT targets too: g_compute_ok is false there by
+         * construction, so no storage-buffer call is ever reached. The GL
+         * calls below are compiled everywhere and executed nowhere. */
         ame_set_error(AME_ERR_UNSUPPORTED,
                       "rp_compute_buffer: compute is not available on this "
                       "context (check rp_caps()->compute_available)");

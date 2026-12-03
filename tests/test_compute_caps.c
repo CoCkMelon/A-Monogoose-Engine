@@ -146,13 +146,18 @@ int main(void) {
         .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
         .tint = { 1, 1, 1, 1 }, .layer = 0 });
     rp_end_frame();
-    uint8_t px[W * H * 4];
-    UT_ASSERT(rp_read_pixels(px, W, H));
-    uint32_t sum = 0;
-    for (size_t i = 0; i < sizeof px; i++)
-        sum += px[i];
-    UT_ASSERTF(sum > 0, "nothing was drawn");
-    printf("  drew a frame, pixel sum %u\n", sum);
+    /* NOT a pixel assertion. An EGL SURFACELESS context has no default
+     * framebuffer (test_render.c creates an FBO for exactly this reason), so
+     * rp_read_pixels() reads memory that was never rendered into. The first
+     * version of this test asserted "pixel sum > 0" and PASSED locally by
+     * reading uninitialised bytes - under ASan the same memory is zeroed and
+     * the assertion failed with "nothing was drawn". A test that passes for
+     * the wrong reason is worse than no test; the honest question here is
+     * only whether the renderer still ACCEPTED and completed a frame. */
+    int quads = rp_quads_last_frame();
+    UT_ASSERTF(quads == 1, "the frame did not take the pushed quad (%d)", quads);
+    printf("  frame completed with %d quad, renderer unaffected by compute\n",
+           quads);
 
     rp_shutdown();
 
@@ -195,12 +200,9 @@ int main(void) {
         .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
         .tint = { 1, 1, 1, 1 }, .layer = 0 });
     rp_end_frame();
-    UT_ASSERT(rp_read_pixels(px, W, H));
-    sum = 0;
-    for (size_t i = 0; i < sizeof px; i++)
-        sum += px[i];
-    UT_ASSERTF(sum > 0, "compute absent and nothing was drawn");
-    printf("  drew a frame anyway, pixel sum %u\n", sum);
+    UT_ASSERTF(rp_quads_last_frame() == 1,
+               "compute absent broke the ordinary draw path");
+    printf("  frame completed anyway - absence cost nothing\n");
 
     rp_shutdown();
     printf("=== test_compute_caps: all checks passed ===\n");
