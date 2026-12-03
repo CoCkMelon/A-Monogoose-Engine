@@ -11,6 +11,17 @@ formalize/generate from the Lean model. Parse with the vendored
 single-file TOML parser (tomlc99-style, MIT, external/); emit with
 plain fprintf - a TOML writer is trivial, a YAML emitter is not.
 
+PARSER DEPENDENCY (preparatory, not yet used by settings/save)
+  external/tomlc17 is the maintained MIT successor to tomlc99; its
+  revision and local strict-UTF-8 patch are recorded in AME-VENDOR.txt.
+  It accepts TOML 1.1, including syntax that strict 1.0 readers reject;
+  an eventual writer must consider interoperability. The parser has
+  resource limits and a global option struct; engine code must not
+  change options while parsing or while any parse result is alive.
+  The parser is currently built only for dependency tests and a parse
+  benchmark: it is not yet wired into an installed engine component.
+  See AME-VENDOR.txt for limits and ownership/threading considerations.
+
 WHAT TO SERIALIZE (keep it SMALL and durable)
   A save holds DURABLE, mostly-small state, NOT a full dump of the
   whole runtime every frame:
