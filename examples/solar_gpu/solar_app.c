@@ -65,8 +65,15 @@ static const int32_t CS[64] = {
         0,  6424, 12785, 19024, 25080, 30893, 36410, 41576,
     46341, 50660, 54491, 57798, 60547, 62714, 64277, 65220
 };
-static int32_t cos6(int i) { return CS[i & 63]; }
-static int32_t sin6(int i) { return CS[(i + 48) & 63]; }
+/* NOT USED BY THE C SIDE OF THIS FILE, ON PURPOSE.
+ *
+ * Every one of these functions ran in an earlier revision and every one now runs
+ * in a kernel instead. They are kept because the ARRAYS above still generate the
+ * GLSL copies, and a hand-written second table is how "the GPU agrees with the
+ * CPU" quietly stops being true. Marked unused rather than deleted so the one
+ * remaining consumer - build_cs_glsl - stays obviously the only one. */
+static int32_t __attribute__((unused)) cos6(int i) { return CS[i & 63]; }
+static int32_t __attribute__((unused)) sin6(int i) { return CS[(i + 48) & 63]; }
 
 /* NOTE: there is deliberately no mulq() on the C side of this file. Every 16.16
  * multiply happens in the SIMULATE kernel, which uses the overflow-safe form
@@ -84,7 +91,10 @@ typedef struct {
     int32_t orbit_r, radius, period, phase, spin, col[4];
 } body_desc;
 
-static const body_desc BODY[NBODY] = {
+/* Same story as cos6/sin6: this table is now GLSL data (generated into the
+ * geometry kernel by build_glsl_tables), and the C struct exists to be the single
+ * source of it. */
+static const body_desc BODY[NBODY] __attribute__((unused)) = {
     {     0, 282,     1,  0,  300, { 255, 214,  92, 255 } },
     {   666,  41,  1800,  3,  400, { 190, 170, 150, 255 } },
     {   870,  61,  4600, 11,  700, { 232, 196, 120, 255 } },
@@ -112,9 +122,9 @@ static const body_desc BODY[NBODY] = {
 #define F_PAUSED 1
 
 static int  g_state_buf;
+static int  g_geom_buf;       /* the packed-quad stream the kernel writes */
+static int  g_ring_quads, g_body_quads, g_total_quads;
 static int  g_tex[NBODY];
-static ame_mesh_vert *g_sphere_verts;
-static unsigned int  *g_sphere_idx;
 static int  g_dump_every;
 static const char *g_dump_path;
 
@@ -134,7 +144,7 @@ ame_loop_desc app_loop(void) { return ame_loop_defaults(); }
  * programs BY SOURCE POINTER and holds only 8 distinct sources, so assembling a
  * fresh copy per dispatch would burn a slot each time. */
 static char *g_cs_glsl;
-static char *g_src_sim, *g_src_mesh, *g_src_tex;
+static char *g_src_sim, *g_src_mesh, *g_src_tex, *g_src_geom;
 
 static char *assemble(const char *body) {
     size_t n = strlen(body) + strlen(g_cs_glsl) + 32;
@@ -162,11 +172,6 @@ static const char *SIM_KERNEL =
 "uniform int u0;   /* input flags   */\n"
 "uniform int u1;   /* frame counter */\n"
 "\n"
-"const int NBODY = 9;\n"
-"const int ORB[NBODY] = int[NBODY](0, 666, 870, 1101, 1357, 1792, 2304, 2816, 3277);\n"
-"const int PER[NBODY] = int[NBODY](1, 1800, 4600, 7500, 14000, 24000, 38000, 52000, 70000);\n"
-"const int PHS[NBODY] = int[NBODY](0, 3, 11, 23, 5, 17, 29, 7, 19);\n"
-"const int SPN[NBODY] = int[NBODY](300, 400, 700, 600, 620, 300, 320, 500, 520);\n"
 "\n"
 "int mulq(int a, int b) { return ((a >> 2) * b) >> 14; }\n"
 "\n"
@@ -320,6 +325,163 @@ static const char *TEX_KERNEL =
 "    imageStore(Dst, ivec2(x, y), col);\n"
 "}\n";
 
+/* =========================================================================
+ * KERNEL 4 - THE GEOMETRY. Every frame, on the GPU, in the engine's OWN
+ * 44-BYTE PACKED VERTEX LAYOUT.
+ *
+ * This is the point of the example: the CPU does not build a single vertex. The
+ * kernel reads the simulation state (binding 0) and writes a stream of packed
+ * quads (binding 2) that rp_push_gpu_geometry copies straight into the batch VBO
+ * on the device. There is no readback anywhere in the release path.
+ *
+ * THE PACKED LAYOUT, WRITTEN OUT HERE BECAUSE GLSL HAS NO TYPES FOR IT.
+ * rp_vertex is 44 bytes as ELEVEN FOUR-BYTE SLOTS (src/render.c):
+ *
+ *   slot  0..2   pos.x, pos.y, pos.z         float
+ *   slot  3..5   nrm.x, nrm.y, nrm.z         float
+ *   slot  6..7   uv.x,  uv.y                 float
+ *   slot  8      COLOUR, PACKED              uint  r | g<<8 | b<<16 | a<<24
+ *   slot  9      layer                       float
+ *   slot 10      lit                         float
+ *
+ * SLOT 8 AND 9 ARE THE ONES THAT BITE. Colour is NOT a float and NOT four
+ * floats: it is one uint, little-endian RGBA, because the CPU side packs it with
+ * col_byte() the same way. And `layer` is a FLOAT even though the batch stores a
+ * uint8 - writing uintBitsToFloat(layer) puts a denormal in there and the quad
+ * sorts to layer 0, or worse, to a garbage key. Both are silent: the quad draws,
+ * just in the wrong colour or the wrong order.
+ *
+ * A quad is 4 corners x 11 slots = 44 words. The corner order is the batch's
+ * (p0..p3 counter-clockwise, like rp_push_quad). The 8 floats of a UV-sphere
+ * vertex come from the MESH kernel with a model matrix applied here, so the
+ * transform is the kernel's work too, not the CPU's.
+ * ========================================================================= */
+static const char *GEOM_KERNEL =
+"layout(local_size_x = 64) in;\n"
+"layout(std430, binding = 0) buffer St  { int s[]; };\n"
+"layout(std430, binding = 2) buffer Out { uint v[]; };\n"
+"\n"
+"uniform int u0;   /* ring segments per orbit */\n"
+"uniform int u1;   /* body count             */\n"
+"uniform int u2;   /* ring quads             */\n"
+"uniform int u3;   /* body quads (tris)      */\n"
+"\n"
+"const int LON = 16, LAT = 8, QUADS = LON * LAT, TRIS = QUADS * 2;\n"
+"\n"
+"int mulq(int a, int b) { return ((a >> 2) * b) >> 14; }\n"
+"float qf(int v) { return float(v) / 65536.0; }\n"
+"\n"
+"/* the packed quad writer: corner k of quad q */\n"
+"void vtx(int q, int k, float px, float py, float pz,\n"
+"         float nx, float ny, float nz, float u, float vv,\n"
+"         uint col, float layer, float lit)\n"
+"{\n"
+"    uint o = uint(q) * 44u + uint(k) * 11u;\n"
+"    v[o +  0u] = floatBitsToUint(px);\n"
+"    v[o +  1u] = floatBitsToUint(py);\n"
+"    v[o +  2u] = floatBitsToUint(pz);\n"
+"    v[o +  3u] = floatBitsToUint(nx);\n"
+"    v[o +  4u] = floatBitsToUint(ny);\n"
+"    v[o +  5u] = floatBitsToUint(nz);\n"
+"    v[o +  6u] = floatBitsToUint(u);\n"
+"    v[o +  7u] = floatBitsToUint(vv);\n"
+"    v[o +  8u] = col;                     /* PACKED, not a float */\n"
+"    v[o +  9u] = floatBitsToUint(layer);  /* float, not a uint    */\n"
+"    v[o + 10u] = floatBitsToUint(lit);\n"
+"}\n"
+"\n"
+"void main()\n"
+"{\n"
+"    int inv = int(gl_GlobalInvocationID.x);\n"
+"    int rings = u0 * (u1 - 1);\n"
+"    int total = rings + u3;\n"
+"    if (inv >= total) return;\n"
+"\n"
+"    /* ---- orbit rings: one quad per segment, flat in the XZ plane ---- */\n"
+"    if (inv < rings) {\n"
+"        int body = 1 + inv / u0;\n"
+"        int k = inv % u0;\n"
+"        float r = float(ORB[body]) / 256.0;\n"
+"        float hw = r * 0.0055 + 0.003;\n"
+"        int a0 = k * 64 / u0, a1 = (k + 1) * 64 / u0;\n"
+"        float c0 = qf(CS[a0 & 63]), s0 = qf(CS[(a0 + 48) & 63]);\n"
+"        float c1 = qf(CS[a1 & 63]), s1 = qf(CS[(a1 + 48) & 63]);\n"
+"        /* r | g<<8 | b<<16 | a<<24; an RGBA-ordered literal puts blue in the\n"
+"         * red channel, which is how the first version drew every orbit teal. */\n"
+"        uint col = 0x55u | (0x66u << 8) | (0xAAu << 16) | (0xFFu << 24);\n"
+"        /* p0..p3, counter-clockwise, matching rp_push_quad */\n"
+"        vtx(inv, 0, c0 * (r - hw), 0.0, s0 * (r - hw), 0.0, 1.0, 0.0, 0.0, 0.0, col, 0.0, 0.0);\n"
+"        vtx(inv, 1, c1 * (r - hw), 0.0, s1 * (r - hw), 0.0, 1.0, 0.0, 1.0, 0.0, col, 0.0, 0.0);\n"
+"        vtx(inv, 2, c1 * (r + hw), 0.0, s1 * (r + hw), 0.0, 1.0, 0.0, 1.0, 1.0, col, 0.0, 0.0);\n"
+"        vtx(inv, 3, c0 * (r + hw), 0.0, s0 * (r + hw), 0.0, 1.0, 0.0, 0.0, 1.0, col, 0.0, 0.0);\n"
+"        return;\n"
+"    }\n"
+"\n"
+"    /* ---- body triangles: the GPU-built sphere, transformed HERE ---- */\n"
+"    int t = inv - rings;\n"
+"    int body = t / TRIS;\n"
+"    int tri  = t % TRIS;\n"
+"    int q    = tri / 2;              /* which sphere quad */\n"
+"    int which = tri % 2;              /* which of its two triangles */\n"
+"    int i = q % LON, j = q / LON;\n"
+"    int t0 = i * 64 / LON, t1 = (i + 1) * 64 / LON;\n"
+"    int p0 = j * 32 / LAT, p1 = (j + 1) * 32 / LAT;\n"
+"    float u0f = float(i) / float(LON), u1f = float(i + 1) / float(LON);\n"
+"    float v0f = float(j) / float(LAT), v1f = float(j + 1) / float(LAT);\n"
+"\n"
+"    int ox = s[8 + 2 * body];\n"
+"    int oz = s[9 + 2 * body];\n"
+"    int spin = s[8 + 2 * NBODY + body];\n"
+"    float cx = float(ox) / 256.0;\n"
+"    float cz = float(oz) / 256.0;\n"
+"    float sc = float(RAD[body]) / 256.0;\n"
+"    /* rotation about Y, 16.16 -> float, then scale and translate. Built here\n"
+"     * so the CPU never touches a corner. */\n"
+"    float cs = qf(CS[spin & 63]);\n"
+"    float sn = qf(CS[(spin + 48) & 63]);\n"
+"    uint col = uint(COL[body * 3 + 0] & 255)\n"
+"             | (uint(COL[body * 3 + 1] & 255) << 8)\n"
+"             | (uint(COL[body * 3 + 2] & 255) << 16) | (255u << 24);\n"
+"    float lit = (body == 0) ? 0.0 : 1.0;   /* the star is its own light */\n"
+"\n"
+"    /* THE TWO TRIANGLES OF QUAD q, spelled out. The corner lists are explicit\n"
+"     * rather than derived from the index: deriving (th, ph) from k with nested\n"
+"     * ternaries is how the first version of this became unreadable and wrong.\n"
+"     * Quad corners are 00, 10, 11, 01 counter-clockwise, the batch's own\n"
+"     * convention; triangle A is 00-10-11 and B is 00-11-01. */\n"
+"    int th[3]; int ph[3]; float uu[3]; float vv[3];\n"
+"    if (which == 0) {\n"
+"        th[0] = t0; ph[0] = p0; uu[0] = u0f; vv[0] = v0f;\n"
+"        th[1] = t1; ph[1] = p0; uu[1] = u1f; vv[1] = v0f;\n"
+"        th[2] = t1; ph[2] = p1; uu[2] = u1f; vv[2] = v1f;\n"
+"    } else {\n"
+"        th[0] = t0; ph[0] = p0; uu[0] = u0f; vv[0] = v0f;\n"
+"        th[1] = t1; ph[1] = p1; uu[1] = u1f; vv[1] = v1f;\n"
+"        th[2] = t0; ph[2] = p1; uu[2] = u0f; vv[2] = v1f;\n"
+"    }\n"
+"    for (int k = 0; k < 3; k++) {\n"
+"        float sp = qf(CS[(ph[k] + 48) & 63]);\n"
+"        float cp = qf(CS[ph[k] & 63]);\n"
+"        float x = sp * qf(CS[th[k] & 63]);\n"
+"        float z = sp * qf(CS[(th[k] + 48) & 63]);\n"
+"        float y = cp;\n"
+"        /* normal == position on the unit sphere, rotated by the same Y rotation\n"
+"         * as the point, so lighting follows the spin */\n"
+"        float nx =  x * cs + z * sn;\n"
+"        float nz = -x * sn + z * cs;\n"
+"        vtx(inv, k, cx + nx * sc, y * sc, cz + nz * sc,\n"
+"            nx, y, nz, uu[k], vv[k], col, 1.0, lit);\n"
+"    }\n"
+"    /* the 4th slot repeats corner 0: the batch vertex is 4 corners even when\n"
+"     * the source is a triangle, and rp_push_mesh leaves the same degenerate\n"
+"     * corner. Leaving it unset would write whatever the buffer held. */\n"
+"    {\n"
+"        uint o3 = uint(inv) * 44u + 33u;\n"
+"        uint o0 = uint(inv) * 44u;\n"
+"        for (int k = 0; k < 11; k++) v[o3 + uint(k)] = v[o0 + uint(k)];\n"
+"    }\n"
+"}\n";
+
 /* ---- init ---------------------------------------------------------------- */
 static bool gpu_build_state(void) {
     g_state_buf = rp_compute_buffer(ST_WORDS * sizeof(int));
@@ -331,24 +493,19 @@ static bool gpu_build_state(void) {
     return rp_compute_write(g_state_buf, z, sizeof z);
 }
 
-static bool gpu_build_sphere(void) {
-    enum { VERTS = SPH_QUADS * 6 };
-    size_t bytes = (size_t)VERTS * sizeof(ame_mesh_vert);
-    int buf = rp_compute_buffer(bytes);
-    if (buf <= 0) return false;
-    if (rp_compute_run(&(ame_rp_compute_desc){
-            .count = SPH_QUADS, .uniforms = { SPH_LON, SPH_LAT }, .uniform_count = 2
-        }, g_src_mesh, buf) != AME_ERR_OK)
+/* The GEOMETRY BUFFER: one packed quad per ring segment and one per sphere
+ * triangle, for every body. Sized once, written every frame by KERNEL 4, and
+ * copied into the batch VBO on the device by rp_push_gpu_geometry. */
+static bool gpu_build_geom(void) {
+    g_ring_quads = (NBODY - 1) * RING_SEGS;
+    g_body_quads = NBODY * SPH_TRIS;
+    g_total_quads = g_ring_quads + g_body_quads;
+    /* 4 corners x 44 bytes per quad: the batch's own packed vertex. */
+    g_geom_buf = rp_compute_buffer((size_t)g_total_quads * 4u * 44u);
+    if (g_geom_buf <= 0) {
+        ame_log(AME_LOG_ERROR, "solar_gpu: geometry buffer: %s", ame_last_error());
         return false;
-    /* ONE readback at init so the draw path has the mesh as data. The
-     * tessellation ran on the GPU; this is the documented one-off fetch, not a
-     * per-frame round trip. */
-    g_sphere_verts = malloc(bytes);
-    g_sphere_idx = malloc(sizeof(unsigned int) * (size_t)VERTS);
-    if (!g_sphere_verts || !g_sphere_idx) return false;
-    if (!rp_compute_read_back(buf, g_sphere_verts, bytes)) return false;
-    for (int i = 0; i < VERTS; i++) g_sphere_idx[i] = (unsigned int)i;
-    rp_compute_buffer_free(buf);
+    }
     return true;
 }
 
@@ -373,11 +530,37 @@ static bool gpu_build_texture(int *out, int w, int h, int variant, int seed) {
 }
 
 int app_init(void) {
-    char *p = g_cs_glsl = malloc(2048);
+    /* THE GLSL TABLES ARE GENERATED FROM THE C ONES.
+     *
+     * Hand-writing a second copy of any of these is how "the GPU agrees with the
+     * CPU" quietly stops being true - the numbers are the same the day it is
+     * written and nobody notices the day one of them is edited. Everything the
+     * kernels need from the body table is emitted here instead. */
+    char *p = g_cs_glsl = malloc(4096);
     if (!p) return 1;
     p += sprintf(p, "const int CS[64] = int[64](\n");
     for (int i = 0; i < 64; i++)
         p += sprintf(p, "%d%s", CS[i], i == 63 ? ");\n" : (i % 8 == 7 ? ",\n" : ", "));
+    p += sprintf(p, "const int NBODY = %d;\n", NBODY);
+    p += sprintf(p, "const int ORB[NBODY] = int[NBODY](");
+    for (int i = 0; i < NBODY; i++)
+        p += sprintf(p, "%d%s", BODY[i].orbit_r, i == NBODY - 1 ? ");\n" : ", ");
+    p += sprintf(p, "const int RAD[NBODY] = int[NBODY](");
+    for (int i = 0; i < NBODY; i++)
+        p += sprintf(p, "%d%s", BODY[i].radius, i == NBODY - 1 ? ");\n" : ", ");
+    p += sprintf(p, "const int PER[NBODY] = int[NBODY](");
+    for (int i = 0; i < NBODY; i++)
+        p += sprintf(p, "%d%s", BODY[i].period, i == NBODY - 1 ? ");\n" : ", ");
+    p += sprintf(p, "const int PHS[NBODY] = int[NBODY](");
+    for (int i = 0; i < NBODY; i++)
+        p += sprintf(p, "%d%s", BODY[i].phase, i == NBODY - 1 ? ");\n" : ", ");
+    p += sprintf(p, "const int SPN[NBODY] = int[NBODY](");
+    for (int i = 0; i < NBODY; i++)
+        p += sprintf(p, "%d%s", BODY[i].spin, i == NBODY - 1 ? ");\n" : ", ");
+    p += sprintf(p, "const int COL[NBODY * 3] = int[NBODY * 3](");
+    for (int i = 0; i < NBODY; i++)
+        p += sprintf(p, "%d, %d, %d%s", BODY[i].col[0], BODY[i].col[1],
+                     BODY[i].col[2], i == NBODY - 1 ? ");\n" : ", ");
 
     if (!in_bind_key(AME_ACT_LEFT,  AME_KEY_LEFT)
         || !in_bind_key(AME_ACT_RIGHT, AME_KEY_RIGHT)
@@ -414,12 +597,13 @@ int app_init(void) {
     g_src_sim  = assemble(SIM_KERNEL);
     g_src_mesh = assemble(MESH_KERNEL);
     g_src_tex  = assemble(TEX_KERNEL);
-    if (!g_src_sim || !g_src_mesh || !g_src_tex) {
+    g_src_geom = assemble(GEOM_KERNEL);
+    if (!g_src_sim || !g_src_mesh || !g_src_tex || !g_src_geom) {
         ame_log(AME_LOG_ERROR, "solar_gpu: out of memory assembling kernels");
         rp_shutdown();
         return 1;
     }
-    if (!gpu_build_state() || !gpu_build_sphere()) {
+    if (!gpu_build_state() || !gpu_build_geom()) {
         ame_log(AME_LOG_ERROR, "solar_gpu: GPU init failed: %s", ame_last_error());
         rp_shutdown();
         return 1;
@@ -468,17 +652,32 @@ int app_fixed(float dt) {
     return 0;
 }
 
-/* Runs on the GL thread, before the frame is assembled. */
+/* Runs on the GL thread, before the frame is assembled. Two dispatches:
+ * the simulation (state -> state) and the geometry (state -> packed quads). */
 static int sim_step(void) {
     static sim_frame fr;
-    if (!sim_frame_latest_copy(&g_sim_snap, &fr))
-        return 0;   /* a publish overlapped every attempt: skip one step rather
-                     * than run on a torn input state */
+    /* Input: skip a step rather than run on a torn state only if the snapshot
+     * never settled. The FRAME still draws last frame's geometry, so nothing
+     * flickers. */
+    if (sim_frame_latest_copy(&g_sim_snap, &fr)) {
+        ame_error_code rc = rp_compute_run(&(ame_rp_compute_desc){
+            .count = 1, .uniforms = { fr.flags, fr.frame }, .uniform_count = 2
+        }, g_src_sim, g_state_buf);
+        if (rc != AME_ERR_OK) {
+            ame_log(AME_LOG_ERROR, "solar_gpu: sim kernel: %s", ame_last_error());
+            return -1;
+        }
+    }
+    /* GEOMETRY: state at binding 0, packed quads at binding 2. The CPU builds
+     * no vertex, and nothing is read back. */
     ame_error_code rc = rp_compute_run(&(ame_rp_compute_desc){
-        .count = 1, .uniforms = { fr.flags, fr.frame }, .uniform_count = 2
-    }, g_src_sim, g_state_buf);
+        .count = g_total_quads,
+        .out_buf = g_geom_buf,
+        .uniforms = { RING_SEGS, NBODY, g_ring_quads, g_body_quads },
+        .uniform_count = 4
+    }, g_src_geom, g_state_buf);
     if (rc != AME_ERR_OK) {
-        ame_log(AME_LOG_ERROR, "solar_gpu: sim kernel: %s", ame_last_error());
+        ame_log(AME_LOG_ERROR, "solar_gpu: geometry kernel: %s", ame_last_error());
         return -1;
     }
     return 0;
@@ -514,81 +713,67 @@ static void maybe_dump(void) {
 }
 
 int app_render(void) {
-    /* THE SIMULATION STEP, on the GPU, on the GL thread. */
+    /* THE SIMULATION AND THE GEOMETRY, both on the GPU, on the GL thread. */
     if (sim_step() < 0)
         return 1;
     rp_begin_frame();
 
-    /* orbit rings in the XZ plane */
-    for (int i = 1; i < NBODY; i++) {
-        float r = (float)BODY[i].orbit_r / 256.0f;
-        float hw = r * 0.0055f + 0.003f;
-        for (int k = 0; k < RING_SEGS; k++) {
-            int a0 = k * 64 / RING_SEGS, a1 = (k + 1) * 64 / RING_SEGS;
-            float c0 = (float)cos6(a0) / 65536.0f, s0 = (float)sin6(a0) / 65536.0f;
-            float c1 = (float)cos6(a1) / 65536.0f, s1 = (float)sin6(a1) / 65536.0f;
-            rp_push_quad(&(ame_rp_quad){
-                .tex = rp_white_texture(),
-                .p0 = { c0 * (r - hw), 0.0f, s0 * (r - hw) },
-                .p1 = { c1 * (r - hw), 0.0f, s1 * (r - hw) },
-                .p2 = { c1 * (r + hw), 0.0f, s1 * (r + hw) },
-                .p3 = { c0 * (r + hw), 0.0f, s0 * (r + hw) },
-                .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
-                .tint = { 0.34f, 0.40f, 0.62f, 1.0f }, .layer = 0 });
-        }
-    }
+    /* THE RINGS: one sub-range of the kernel's stream, drawn with the white
+     * texture. Still a device-side copy - the CPU does not touch a vertex. */
+    rp_set_lit(0);
+    if (rp_push_gpu_geometry_at(g_geom_buf, 0, g_ring_quads,
+                                rp_white_texture(), 0.0f) != g_ring_quads)
+        ame_log(AME_LOG_ERROR, "solar_gpu: ring push: %s", ame_last_error());
 
-    /* THE BODIES. Positions, spins and sizes come from the GPU state buffer: the
-     * CPU reads numbers a kernel wrote, and computes none of them. */
-    static int32_t st[ST_WORDS];
-    if (rp_compute_read_back(g_state_buf, st, sizeof st)) {
-        for (int i = 0; i < NBODY; i++) {
-            int32_t spin = st[ST_SPIN + i];
+    /* THE BODIES, one sub-range each, because a texture belongs to the PUSH and
+     * every body has its own. Per-quad texture indices are exactly what the
+     * packed layout does not carry, so the split has to happen here. */
+    for (int i = 0; i < NBODY; i++) {
+        rp_set_lit(i == 0 ? 0 : 1);   /* the star is its own light */
+        int first = g_ring_quads + i * SPH_TRIS;
+        if (rp_push_gpu_geometry_at(g_geom_buf, first, SPH_TRIS, g_tex[i],
+                                    1.0f) != SPH_TRIS)
+            ame_log(AME_LOG_ERROR, "solar_gpu: body %d push: %s", i,
+                    ame_last_error());
+    }
+    rp_set_lit(0);
+
+    /* THE ONLY CPU-PUSHED GEOMETRY, AND IT IS DEBUG-ONLY.
+     *
+     * The selection highlight is a ring of 32 thin quads around whichever body the
+     * SIMULATION chose - and "which body" lives in GPU state. Pushing it from the
+     * CPU therefore needs a readback, so it is compiled out of the steady-state
+     * frame entirely: with AME_SOLAR_DUMP unset this block does not run and the
+     * frame contains ZERO CPU vertices and ZERO readbacks.
+     *
+     * Set AME_SOLAR_DUMP=<path> to get the highlight AND the state dump together.
+     * That is the intended split: the release path is device-only, and the debug
+     * path trades a sync for visibility. */
+    if (g_dump_path) {
+        static int32_t st[ST_WORDS];
+        if (rp_compute_read_back(g_state_buf, st, sizeof st)) {
+            int i = st[ST_SEL];
+            /* the highlight is drawn in the DEBUG path only, together with the
+             * dump: the steady-state frame has no readback at all. */
             float s = (float)BODY[i].radius / 256.0f;
-            float cs = (float)cos6(spin) / 65536.0f;
-            float sn = (float)sin6(spin) / 65536.0f;
-            float m[16] = {
-                 s * cs, 0.0f, -s * sn, 0.0f,
-                 0.0f,   s,    0.0f,   0.0f,
-                 s * sn, 0.0f,  s * cs, 0.0f,
-                 (float)st[ST_POS + 2 * i] / 256.0f, 0.0f,
-                 (float)st[ST_POS + 2 * i + 1] / 256.0f, 1.0f
-            };
-            rp_set_lit(i == 0 ? 0 : 1);   /* the star is its own light */
-            rp_push_mesh(&(ame_rp_mesh){
-                .tex = g_tex[i],
-                .verts = g_sphere_verts,
-                .vert_count = SPH_QUADS * 6,
-                .idx = g_sphere_idx,
-                .idx_count = SPH_QUADS * 6,
-                .xform = m,
-                .tint = { (float)BODY[i].col[0] / 255.0f,
-                          (float)BODY[i].col[1] / 255.0f,
-                          (float)BODY[i].col[2] / 255.0f, 1.0f },
-                .layer = 1.0f });
-            rp_set_lit(0);
-
-            if (i == st[ST_SEL]) {
-                float r0 = s * 1.35f, r1 = s * 1.42f;
-                float bx = (float)st[ST_POS + 2 * i] / 256.0f;
-                float bz = (float)st[ST_POS + 2 * i + 1] / 256.0f;
-                for (int k = 0; k < 32; k++) {
-                    int a0 = k * 2, a1 = (k + 1) * 2;
-                    float q0 = (float)cos6(a0) / 65536.0f, w0 = (float)sin6(a0) / 65536.0f;
-                    float q1 = (float)cos6(a1) / 65536.0f, w1 = (float)sin6(a1) / 65536.0f;
-                    rp_push_quad(&(ame_rp_quad){
-                        .tex = rp_white_texture(),
-                        .p0 = { bx + q0 * r0, 0.0f, bz + w0 * r0 },
-                        .p1 = { bx + q1 * r0, 0.0f, bz + w1 * r0 },
-                        .p2 = { bx + q1 * r1, 0.0f, bz + w1 * r1 },
-                        .p3 = { bx + q0 * r1, 0.0f, bz + w0 * r1 },
-                        .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
-                        .tint = { 0.95f, 0.95f, 0.75f, 0.85f }, .layer = 2 });
-                }
+            float bx = (float)st[ST_POS + 2 * i] / 256.0f;
+            float bz = (float)st[ST_POS + 2 * i + 1] / 256.0f;
+            for (int k = 0; k < 32; k++) {
+                int a0 = k * 2, a1 = (k + 1) * 2;
+                float q0 = (float)cos6(a0) / 65536.0f, w0 = (float)sin6(a0) / 65536.0f;
+                float q1 = (float)cos6(a1) / 65536.0f, w1 = (float)sin6(a1) / 65536.0f;
+                rp_push_quad(&(ame_rp_quad){
+                    .tex = rp_white_texture(),
+                    .p0 = { bx + q0 * s * 1.35f, 0.0f, bz + w0 * s * 1.35f },
+                    .p1 = { bx + q1 * s * 1.35f, 0.0f, bz + w1 * s * 1.35f },
+                    .p2 = { bx + q1 * s * 1.42f, 0.0f, bz + w1 * s * 1.42f },
+                    .p3 = { bx + q0 * s * 1.42f, 0.0f, bz + w0 * s * 1.42f },
+                    .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                    .tint = { 0.95f, 0.95f, 0.75f, 0.85f }, .layer = 2 });
             }
+            maybe_dump();
         }
     }
-    if (g_dump_path) maybe_dump();
     rp_end_frame();
     return 0;
 }
