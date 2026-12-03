@@ -852,12 +852,51 @@ typedef struct {
      * engine does not interpret it - it only owns the buffer and the
      * dispatch - so a compute pass can carry any per-object state, not just
      * a matrix. */
+    /* 1-D DISPATCH ONLY. rp_compute_run dispatches (groups, 1, 1), so a kernel
+     * that wants a 2-D domain must index 1-D: `x = i % W; y = i / W` with
+     * local_size_x only. A kernel declaring `local_size_x = 16, local_size_y =
+     * 16` and a group_count of 16 therefore covers 16 groups x 16 invocations =
+     * 256 work items, NOT 16x16 pixels - measured, which is why a 64x64 image
+     * fill wrote only its first row band while reporting success. Making the
+     * dispatch 2-D is a descriptor change, not a kernel change; until then this
+     * field and `count` describe X only. */
     unsigned block_x;    /* workgroup size; 0 => 64 (a sane default that is
                           * a divisor of the common maxima) */
     unsigned group_count;/* dispatch exactly this many groups; 0 => derive from
                           * count and block_x. Stating it is how an app keeps
                           * the dispatch INDEPENDENT of any timing decision,
                           * which is what makes the result reproducible. */
+    /* OPTIONAL TEXTURE OUTPUT. 0 = none (every pre-existing kernel). Otherwise
+     * the texture `out_tex` is bound as an IMAGE at binding point 1, so a
+     * kernel can generate image data where a sampler reads it:
+     *
+     *     layout(rgba8, binding = 1) uniform image2D Dst;
+     *     ... imageStore(Dst, ivec2(x, y), value);
+     *
+     * Without this a kernel could only fill a BUFFER, which is why "generate
+     * the texture on the GPU" was not possible before it existed. Binding 1
+     * and not 0 keeps every existing kernel working: binding 0 stays the
+     * state buffer they already assume.
+     *
+     * image_format is GL_RGBA32F (0x8814) or GL_RGBA8 (0x8058) and must match
+     * the texture's internal format or the driver refuses the bind. */
+    int      out_tex;
+    int      image_format;
+    /* OPTIONAL INT UNIFORMS, set as u0, u1, u2... in order.
+     *
+     * A kernel that processes "W by H" or "N elements" has to be TOLD those
+     * numbers, and before this existed there was no way to tell it: a declared
+     * `uniform int W;` was simply 0, every invocation returned early, and the
+     * dispatch reported success. (Measured: a 64x64 image-fill kernel wrote
+     * nothing for exactly that reason.) Zero is a legal loop bound, so this is
+     * not a mistake a test catches by looking for an error - it produces a
+     * correctly-sized, silently empty result.
+     *
+     * Ints only, deliberately: every dispatch shape so far is a count, a size or
+     * an index, and a float uniform would reintroduce the vendor-dependent
+     * rounding that the integer state format exists to avoid. */
+    int      uniforms[6];
+    int      uniform_count;   /* how many of `uniforms` to set; 0 = none */
 } ame_rp_compute_desc;
 
 /* Create a storage buffer holding `bytes`. Returns a handle > 0 or -1.
@@ -886,6 +925,10 @@ void rp_compute_buffer_free(int buf);
  * stays the answer), AME_ERR_INVALID_ARGUMENT on a bad descriptor, or the
  * shader compile/link error. The program is compiled once per distinct
  * source pointer and cached. */
+/* `buf` is the state buffer bound at SSBO 0. It may be 0 WHEN .out_tex names a
+ * live texture: a kernel that only produces pixels has no state to hold, and
+ * requiring a dummy buffer would make every texture generator allocate, bind
+ * and free one that is never read. With no image output `buf` is mandatory. */
 ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
                               const char *program, int buf);
 

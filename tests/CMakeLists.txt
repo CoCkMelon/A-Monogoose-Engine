@@ -303,6 +303,14 @@ if(UNIX AND NOT APPLE)
 
 
 
+
+
+
+
+
+
+
+
         add_test(NAME render COMMAND test_render)
         # WORKING_DIRECTORY is load-bearing, not tidiness: test_render.c writes
         # render_golden.png to its cwd, and ci.yml uploads build/render_golden.png.

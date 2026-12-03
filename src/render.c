@@ -182,6 +182,13 @@ typedef void (*rp_bind_buffer_base_fn)(unsigned, unsigned, unsigned);
  * call would not compile there and a NULL pointer is the honest runtime test. */
 typedef void (*rp_copy_buffer_sub_data_fn)(unsigned, unsigned, long long,
                                            long long, long long);
+/* Compute writing a TEXTURE. Without this a kernel can only fill a buffer, so
+ * "generate the texture on the GPU" was impossible until it existed: an app
+ * could synthesise pixel data but had nowhere to put it that a sampler reads. */
+/* unit, texture, level, layered, layer, access, format - SEVEN, matching
+ * glBindImageTexture. (Declared with eight first, which the compiler caught.) */
+typedef void (*rp_bind_image_texture_fn)(unsigned, unsigned, int, unsigned,
+                                         int, unsigned, unsigned);
 
 /* "possibly unused" is the correct state on the targets where compute cannot
  * exist (they are referenced only from the desktop loader and the call sites
@@ -193,6 +200,7 @@ static RP_MAYBE_UNUSED rp_dispatch_compute_fn   glDispatchCompute_;
 static RP_MAYBE_UNUSED rp_memory_barrier_fn     glMemoryBarrier_;
 static RP_MAYBE_UNUSED rp_bind_buffer_base_fn   glBindBufferBase_;
 static RP_MAYBE_UNUSED rp_copy_buffer_sub_data_fn glCopyBufferSubData_;
+static RP_MAYBE_UNUSED rp_bind_image_texture_fn glBindImageTexture_;
 
 static RP_MAYBE_UNUSED void (*glShaderStorageBlockBinding_)(unsigned, unsigned, unsigned);
 static RP_MAYBE_UNUSED void (*glDispatchComputeIndirect_)(long long);
@@ -376,6 +384,17 @@ static char *shader_compose(const char *src) {
 /* The sort key is pass*pages*layers + tex*layers + layer, so "pages" is just
  * tex_cap now. Kept as one name so the key formula reads as the key. */
 #define RP_PAGES(tex_cap) ((tex_cap))
+
+/* Sized internal formats: GLES3 headers name these, but the direct-bind build
+ * is compiled against headers that do not always, and the texture upload below
+ * needs them by name. Guarded, not #ifdef'd out, so both modes compile the same
+ * code and only the values differ. */
+#ifndef GL_RGB8
+#define GL_RGB8  0x8051
+#endif
+#ifndef GL_RGBA8
+#define GL_RGBA8 0x8058
+#endif
 
 typedef struct {
     float pos[3];
@@ -1756,6 +1775,8 @@ static void load_compute_gl(void) {
     glBindBufferBase_ = (rp_bind_buffer_base_fn)compute_proc("glBindBufferBase");
     glCopyBufferSubData_ = (rp_copy_buffer_sub_data_fn)
         compute_proc("glCopyBufferSubData");
+    glBindImageTexture_ = (rp_bind_image_texture_fn)
+        compute_proc("glBindImageTexture");
 
     glShaderStorageBlockBinding_ = (void (*)(unsigned, unsigned, unsigned))
         compute_proc("glShaderStorageBlockBinding");
@@ -1766,6 +1787,10 @@ static void load_compute_gl(void) {
     if (!glDispatchCompute_ || !glMemoryBarrier_ || !glBindBufferBase_
         || !glGetBufferSubData_)
         return;   /* no readback == no tracking == do not advertise compute */
+    /* glBindImageTexture is NOT in that list on purpose: it is needed only by
+     * kernels that write a texture, and a driver missing it still runs buffer
+     * kernels. rp_compute_run refuses out_tex != 0 in that case instead of
+     * failing the whole capability. */
 
     /* GL 4.3 is the first version where compute exists at all; the engine's
      * request is 3.3, and a driver may hand back anything >= that. Read the
@@ -2271,7 +2296,28 @@ static int load_texture_inner(const uint8_t *pixels, int w, int h, int comps,
                     nearest_sampling ? GL_NEAREST : GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, (GLint)fmt, w, h, 0, fmt, GL_UNSIGNED_BYTE,
+    /* THE 3rd ARGUMENT IS THE SIZED INTERNAL FORMAT, AND IT IS NOT `fmt`.
+     *
+     * This read `glTexImage2D(..., 0, (GLint)fmt, ...)`, i.e. GL_RGBA (0x1908)
+     * as the internal format. GL accepts an unsized internal format and the
+     * driver then picks one, so every texture uploaded this way sampled
+     * correctly and nothing ever looked wrong - measured, the resulting
+     * GL_TEXTURE_INTERNAL_FORMAT was 0x1908, NOT 0x8058.
+     *
+     * The cost appeared later: glBindImageTexture (compute image load/store)
+     * requires the binding format to match a SIZED format, so these textures
+     * could never be written by a kernel and every attempt raised
+     * GL_INVALID_OPERATION with no hint that the upload was the cause. A
+     * compute feature therefore could not work on any engine texture, and the
+     * bug was in the texture upload, not in the compute code.
+     *
+     * COLOUR: sized. COVERAGE (comps == 1) keeps the unsized form because the
+     * driver's expansion of a coverage mask to RGBA is the documented behaviour
+     * for that path and changing it would alter text rendering. */
+    GLint internal_fmt = (comps == 1) ? (GLint)fmt
+                      : (comps == 3) ? GL_RGB8
+                                     : GL_RGBA8;
+    glTexImage2D(GL_TEXTURE_2D, 0, internal_fmt, w, h, 0, fmt, GL_UNSIGNED_BYTE,
                  up);
     free(exp);
     S.tex_w[id] = w;
@@ -3696,6 +3742,18 @@ bool rp_read_pixels(uint8_t *rgba_out, int w, int h) {
 #ifndef GL_COPY_WRITE_BUFFER
 #define GL_COPY_WRITE_BUFFER 0x8F37
 #endif
+#ifndef GL_TEXTURE_2D
+#define GL_TEXTURE_2D 0x0DE1
+#endif
+#ifndef GL_RGBA32F
+#define GL_RGBA32F 0x8814
+#endif
+#ifndef GL_RGBA8
+#define GL_RGBA8 0x8058
+#endif
+#ifndef GL_READ_WRITE
+#define GL_READ_WRITE 0x88BA
+#endif
 #ifndef GL_COMPUTE_SHADER
 #define GL_COMPUTE_SHADER 0x91B9
 #endif
@@ -3852,6 +3910,22 @@ static GLuint compute_program(const char *src) {
     snprintf(head, sizeof head, "#version %d%d0 core\n",
              g_compute_major, g_compute_minor);
     GLuint sh = glCreateShader(0x91B9 /* GL_COMPUTE_SHADER */);
+    if (!sh) {
+        /* glCreateShader returning 0 with no GL error is what a call from a
+         * thread WITHOUT THE CONTEXT CURRENT looks like - it is not a driver
+         * quirk and not a compile failure, and the info log is empty because no
+         * shader object exists to log into. Name that possibility, because
+         * "compute kernel failed to compile: <empty>" sent a whole example down
+         * a shader-debugging path when the real answer was that it was being
+         * dispatched from the step thread. */
+        ame_set_error(AME_ERR_PLATFORM,
+                      "rp_compute_run: glCreateShader returned 0 - the GL "
+                      "context is not current on this thread. Compute must be "
+                      "dispatched from app_render (the GL thread), not from "
+                      "app_fixed, which runs on the step thread.");
+        ame_log(AME_LOG_ERROR, "ame rp: %s", ame_last_error());
+        return 0;
+    }
     const char *parts[2] = { head, src };
     glShaderSource(sh, 2, parts, NULL);
     glCompileShader(sh);
@@ -4171,10 +4245,22 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
                       "rp_compute_run: NULL descriptor or program");
         return AME_ERR_INVALID_ARGUMENT;
     }
+    /* THE STATE BUFFER IS OPTIONAL WHEN THE KERNEL WRITES AN IMAGE.
+     *
+     * A kernel whose entire output is pixels - "generate this texture" - has no
+     * state to keep in a buffer, and requiring a dummy one would make the caller
+     * allocate, bind and free a buffer that is never read. That is exactly the
+     * shape a texture-generating example has, so `buf = 0` is legal when
+     * desc->out_tex names a live texture; binding SSBO 0 then simply does not
+     * happen, and a kernel that declared one gets a GL error instead of silence.
+     *
+     * With no image output, `buf` is still required: a dispatch with no inputs
+     * and no outputs can only be a mistake. */
     int bi = cbuf_index(buf);
-    if (bi < 0) {
+    if (bi < 0 && !(buf == 0 && desc->out_tex > 0)) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT,
-                      "rp_compute_run: buffer handle is not live");
+                      "rp_compute_run: buffer handle is not live (a dispatch "
+                      "needs a state buffer, or an image output to write)");
         return AME_ERR_INVALID_ARGUMENT;
     }
     if (desc->count < 0) {
@@ -4206,9 +4292,79 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
         return ame_last_error_code();
 
     gl_drain_errors("rp_compute_run");
+    /* A TEXTURE OUTPUT goes to binding point 1, so binding 0 stays the state
+     * buffer every existing kernel already assumes. Image load/store needs
+     * GL 4.2 / GLES 3.1, which is NEWER than compute itself (4.3) only in
+     * name - any context with compute has it in practice - but the entry
+     * point is resolved on its own so a driver without it refuses this
+     * specific call rather than the whole capability. */
+    int use_image = desc->out_tex > 0;
+    if (use_image) {
+        if (!glBindImageTexture_) {
+            ame_set_error(AME_ERR_UNSUPPORTED,
+                          "rp_compute_run: this driver has no glBindImageTexture, "
+                          "so a kernel cannot write a texture (out_tex)");
+            return AME_ERR_UNSUPPORTED;
+        }
+        if (desc->out_tex >= S.tex_count || !S.tex[desc->out_tex]) {
+            ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                          "rp_compute_run: out_tex is not a live texture");
+            return AME_ERR_INVALID_ARGUMENT;
+        }
+        if (desc->image_format != GL_RGBA32F && desc->image_format != GL_RGBA8) {
+            ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                          "rp_compute_run: image_format must be GL_RGBA32F "
+                          "(0x8814) or GL_RGBA8 (0x8058)");
+            return AME_ERR_INVALID_ARGUMENT;
+        }
+    }
     glUseProgram(prog);
-    glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, C.buf[bi].id);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, C.buf[bi].id);
+    /* INT UNIFORMS: `desc->uniforms` are set as u0.u1.u2... in order.
+     *
+     * Without this a kernel could not be told HOW MANY elements to touch. The
+     * first version of the solar example declared `uniform int W; uniform int H;`
+     * and got W = H = 0 - every invocation returned immediately and the dispatch
+     * still reported success, because an unset uniform is zero and zero is a
+     * legal loop bound. A kernel whose bounds come from the caller needs them to
+     * ARRIVE, and there was no path for that.
+     *
+     * Only ints: every dispatch shape so far is a count, a size or an index, and
+     * a float would reintroduce the reproducibility problem the integer state is
+     * there to avoid. -1 marks "not present", which is the same convention
+     * glGetUniformLocation uses. */
+    for (int u = 0; u < 6 && u < desc->uniform_count; u++) {
+        char nm[8];
+        snprintf(nm, sizeof nm, "u%d", u);
+        GLint loc = glGetUniformLocation(prog, nm);
+        if (loc >= 0)
+            glUniform1i(loc, desc->uniforms[u]);
+    }
+    if (bi >= 0)
+        glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, C.buf[bi].id);
+    if (use_image) {
+        glBindImageTexture_(1u, S.tex[desc->out_tex], 0, GL_FALSE, 0,
+                            GL_READ_WRITE, (unsigned)desc->image_format);
+        /* A REJECTED IMAGE BIND MUST BE REPORTED AS THAT, not as a later
+         * dispatch failure. The binding format has to match the texture's SIZED
+         * internal format; when it does not, GL raises InvalidOperation here and
+         * the kernel then silently writes nowhere. Checking at the bind names
+         * the actual problem; checking after the dispatch reported "GL error on
+         * dispatch" and sent three probes down the wrong path. */
+        GLenum ie = glGetError();
+        if (ie != GL_NO_ERROR) {
+            ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                           "rp_compute_run: binding texture %d as an image "
+                           "failed (GL 0x%04x). The image_format must match the "
+                           "texture's SIZED internal format - GL_RGBA8 (0x8058) "
+                           "for an RGBA8 texture. Textures uploaded before the "
+                           "sized-internal-format fix are unsized and cannot be "
+                           "image targets.", desc->out_tex, (unsigned)ie);
+            glUseProgram(0);
+            return AME_ERR_INVALID_ARGUMENT;
+        }
+    }
+    if (bi >= 0)
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, C.buf[bi].id);
     glDispatchCompute_(groups, 1, 1);
     /* Every consumer of the buffer after this point - readback, a later
      * dispatch, or the draw path - needs the writes visible, so the barrier
@@ -4216,10 +4372,24 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
     glMemoryBarrier_(GL_ALL_BARRIER_BITS);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
     glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, 0);
+    /* UNBINDING IS NOT OPTIONAL, AND IS NOT WHAT DROPS THE WRITE. The shader's
+     * image binding is captured by the dispatch, so clearing unit 1 here only
+     * stops a LATER dispatch from inheriting it. (A probe that queried
+     * GL_IMAGE_BINDING_NAME after the call saw 0 and wrongly blamed this line:
+     * querying the binding after the dispatch says nothing about what the
+     * dispatch saw.) */
+    if (use_image)
+        glBindImageTexture_(1u, 0u, 0, GL_FALSE, 0, GL_READ_WRITE, 0x8814u);
     glUseProgram(0);
-    if (glGetError() != GL_NO_ERROR) {
-        ame_set_error(AME_ERR_PLATFORM, "rp_compute_run: GL error on dispatch");
-        return AME_ERR_PLATFORM;
+    {
+        GLenum ge = glGetError();
+        if (ge != GL_NO_ERROR) {
+            ame_set_errorf(AME_ERR_PLATFORM,
+                           "rp_compute_run: GL error 0x%04x on dispatch "
+                           "(image output: %s)", (unsigned)ge,
+                           use_image ? "yes" : "no");
+            return AME_ERR_PLATFORM;
+        }
     }
     return AME_ERR_OK;
 }

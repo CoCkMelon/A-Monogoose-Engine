@@ -283,6 +283,65 @@ int main(void) {
         rp_compute_buffer_free(pbuf);
     }
 
+    /* A KERNEL CAN WRITE A TEXTURE. Compute image load/store is what lets a
+     * pass GENERATE image data where a sampler reads it, and it only became
+     * possible once rp_load_texture started passing a SIZED internal format:
+     * it used to upload as unsized GL_RGBA, which samples fine but can never be
+     * an image target, so every image bind was rejected and the failure showed
+     * up as "GL error on dispatch" three call sites away. */
+    UT_CASE("a kernel can write a texture, and the bytes are what it wrote");
+    {
+        enum { TW = 16, TH = 16 };
+        static unsigned char seed[TW * TH * 4];
+        memset(seed, 7, sizeof seed);          /* a value no gradient produces */
+        int tex = rp_load_texture(seed, TW, TH, 4, true);
+        UT_ASSERTF(tex > 0, "texture upload failed: %s", ame_last_error());
+
+        /* one kernel: write a gradient, then read it back into the SSBO */
+        static const char *K =
+            "layout(local_size_x = 64) in;\n"
+            "layout(rgba8, binding = 1) uniform image2D Img;\n"
+            "layout(std430, binding = 0) buffer Out { uint v[]; };\n"
+            "uniform int u0;\n"
+            "#define N u0\n"
+            "void main() {\n"
+            "    uint i = gl_GlobalInvocationID.x;\n"
+            "    if (i >= uint(N)) return;\n"
+            "    ivec2 p = ivec2(int(i) % 16, int(i) / 16);\n"
+            "    imageStore(Img, p, vec4(float(p.x) / 15.0, 0.25, 0.0, 1.0));\n"
+            "    memoryBarrier();\n"
+            "    vec4 c = imageLoad(Img, p);\n"
+            "    v[int(i)] = uint(c.r * 255.0 + 0.5);\n"
+            "}\n";
+        int ib = rp_compute_buffer(TW * TH * 4);
+        UT_ASSERT(ib > 0);
+        ame_error_code irc = rp_compute_run(&(ame_rp_compute_desc){
+            .count = TW * TH, .out_tex = tex,
+            .image_format = 0x8058 /* GL_RGBA8 */,
+            .uniforms = { TW * TH }, .uniform_count = 1 }, K, ib);
+        UT_ASSERTF(irc == AME_ERR_OK, "image dispatch failed: %s",
+                   ame_last_error());
+        static unsigned got[TW * TH];
+        UT_ASSERT(rp_compute_read_back(ib, got, sizeof got));
+        int wrong = 0;
+        for (int y = 0; y < TH; y++)
+            for (int x = 0; x < TW; x++)
+                if (abs((int)got[y * TW + x] - x * 255 / 15) > 2)
+                    wrong++;
+        UT_ASSERTF(wrong == 0, "%d of %d texels are not what the kernel stored",
+                   wrong, TW * TH);
+
+        /* a format that does not match the texture's sized format must be
+         * REFUSED at the bind, not left to fail silently later */
+        UT_ASSERTF(rp_compute_run(&(ame_rp_compute_desc){
+                       .count = TW * TH, .out_tex = tex,
+                       .image_format = 0x1908 /* unsized GL_RGBA */ }, K, ib)
+                   == AME_ERR_INVALID_ARGUMENT,
+                   "a mismatched image_format was not refused");
+        rp_compute_buffer_free(ib);
+        rp_free_texture(tex);
+    }
+
     UT_CASE("two identical passes produce identical bytes");
     float gpu2[NQ * 4 * 14];
     UT_ASSERT(rp_compute_geometry_quad(gq, NQ, out, 0) == AME_ERR_OK);
