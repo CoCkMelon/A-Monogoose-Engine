@@ -483,6 +483,7 @@ typedef struct {
     bool app_samplers;  /* any binding set: skipped entirely when false */
     /* this pass's span of the sorted batch (computed per frame) */
     int span_first, span_count;
+    bool target_fell_back; /* self-sample degraded to window this frame */
 } rp_pass;
 
 static bool pass_has_batch(int kind) {
@@ -1338,7 +1339,7 @@ void rp_pass_clear(int pass, int clear, const float *color, float depth) {
                       "call rp_init before setting pass clear");
         return;
     }
-    if (pass < 0 || pass >= S.pass_count) {
+    if (pass < 0 || pass >= S.pass_count || !S.passes[pass].used) {
         ame_set_error(AME_ERR_PASS_KIND, "rp_pass_clear: unknown pass handle");
         return;
     }
@@ -1712,6 +1713,7 @@ static void rp_shutdown_resources(void);
 static void batch_reset_dirty(void);   /* dirty upload tracking, defined below */
 static void batch_mark_dirty(int q);
 static void geom_release(void);   /* compute geometry teardown, defined below */
+static void compute_release(void); /* compute buffer/program cache teardown */
 static int load_texture_inner(const uint8_t *pixels, int w, int h, int comps,
                               bool nearest_sampling);
 
@@ -2231,6 +2233,7 @@ static void rp_shutdown_resources(void) {
     if (S.post_vao) glDeleteVertexArrays(1, &S.post_vao);
     rp_free_batch();
     geom_release();   /* compute geometry: kernel programs, input buffer */
+    compute_release(); /* compute SSBOs and cached kernel programs */
     /* the app-sized tables (rp_init allocates, rp_shutdown releases; a
      * rp_shutdown without a matching init frees NULL, which is fine) */
     free(S.passes);       S.passes = NULL;
@@ -2591,7 +2594,7 @@ static bool push_quad_common(int tex,
                       "sprite texture (bind it as a sampler in a CUSTOM pass)");
         return false;
     }
-    if (tex < 0 || tex >= S.tex_count)
+    if (tex < 0 || tex >= S.tex_count || !S.tex[tex])
         tex = 0;
     int q = S.batch.quad_count++;
     S.batch.q_gpu[q] = 0;          /* CPU-written: this slot must be uploaded */
@@ -3230,8 +3233,10 @@ static void bind_pass_target(int h) {
                 ame_log_last_error();
                 P->feedback_target = want;
             }
+            P->target_fell_back = true;
             glBindFramebuffer(GL_FRAMEBUFFER, FRAME_TARGET_FBO());
             glViewport(0, 0, S.vw, S.vh);
+            S.frame_fbo_pass = -1;
             return;
         }
     }
@@ -3299,7 +3304,7 @@ static void bind_pass_target(int h) {
 static bool target_touched_earlier(int di, int target) {
     for (int dj = 0; dj < di; dj++) {
         const rp_pass *Q = &S.passes[S.draw_seq[dj]];
-        if (Q->target != target)
+        if (Q->target != target || Q->target_fell_back)
             continue;
         if (Q->span_count > 0
             || Q->clear == AME_RP_CLEAR_COLOR
@@ -3335,8 +3340,10 @@ void rp_end_frame(void) {
                  * still blit/restore, and the scene target must NEVER stay
                  * bound past this call) */
 
-    for (int h = 0; h < S.pass_count; h++)
+    for (int h = 0; h < S.pass_count; h++) {
         S.passes[h].span_first = S.passes[h].span_count = 0;
+        S.passes[h].target_fell_back = false;
+    }
 
     if (n > 0) {
     /* WHICH SORT. RP_SORT_CPU (the default) is the code below, unchanged.
@@ -3629,10 +3636,15 @@ order_ready:
         S.frame_fbo_pass = -1;
     }
     if (S.post_pass >= 0) {
-        /* compose: back to the default framebuffer, no depth, no blend;
-         * the fullscreen triangle is exactly the offscreen image at
-         * identity settings (u_tint=1, u_vig=0) */
-        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)S.present_fbo);
+        /* compose: into the active present target (if any, so the present
+         * blit or manual readback sees the post-processed frame) or directly
+         * to the default/host framebuffer; no depth, no blend; the fullscreen
+         * triangle is exactly the offscreen image at identity settings
+         * (u_tint=1, u_vig=0) */
+        GLuint compose_fb = S.present_active
+                                ? S.target_fbo[S.present_target]
+                                : (GLuint)S.present_fbo;
+        glBindFramebuffer(GL_FRAMEBUFFER, compose_fb);
         glViewport(0, 0, S.vw, S.vh);
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_BLEND);
@@ -3702,7 +3714,7 @@ int rp_push_mesh(const ame_rp_mesh *m) {
                       "mesh texture (bind it as a sampler in a CUSTOM pass)");
         return 0;
     }
-    if (tex < 0 || tex >= S.tex_count)
+    if (tex < 0 || tex >= S.tex_count || !S.tex[tex])
         tex = 0;
     const float *M = m->xform;
     /* packed tint once per MESH (not per tri): same bytes out */
@@ -3911,9 +3923,22 @@ typedef struct {
 static struct {
     rp_storage_buf buf[RP_COMPUTE_BUFFERS];
     GLuint prog_cache[8];
-    const char *prog_src[8];   /* identity for the cache */
+    char  *prog_src[8];        /* owned copy of kernel source for cache lookup */
     int prog_count;
 } C;
+
+static void compute_release(void) {
+    for (int i = 0; i < RP_COMPUTE_BUFFERS; i++) {
+        if (C.buf[i].id)
+            glDeleteBuffers(1, &C.buf[i].id);
+    }
+    for (int i = 0; i < C.prog_count; i++) {
+        if (C.prog_cache[i])
+            glDeleteProgram(C.prog_cache[i]);
+        free(C.prog_src[i]);
+    }
+    memset(&C, 0, sizeof C);
+}
 
 static bool compute_ready(void) {
     return S.inited && g_compute_ok;
@@ -4320,14 +4345,13 @@ bool rp_compute_read_back(int handle, void *out, size_t bytes) {
     return true;
 }
 
-/* Compile (or fetch) the kernel for `src`. Cached by pointer identity: an app
- * passes a string literal or a table entry, and recompiling per frame would
- * dwarf the work being done. Pointer identity is enough because the source is
- * expected to be static; a caller that builds sources dynamically must keep
- * them alive, which the header states. */
+/* Compile (or fetch) the kernel for `src`. Cached by source content in an
+ * owned copy: an app passes a string literal, a table entry, or a dynamically
+ * constructed buffer, and comparing content avoids both dangling pointers and
+ * silent cache hits if a buffer is reused with different source. */
 static GLuint compute_program(const char *src) {
     for (int i = 0; i < C.prog_count; i++)
-        if (C.prog_src[i] == src)
+        if (C.prog_src[i] && strcmp(C.prog_src[i], src) == 0)
             return C.prog_cache[i];
     if (C.prog_count >= (int)(sizeof C.prog_cache / sizeof C.prog_cache[0])) {
         ame_set_error(AME_ERR_UNSUPPORTED,
@@ -4386,7 +4410,15 @@ static GLuint compute_program(const char *src) {
         return 0;
     }
     glDeleteShader(sh);
-    C.prog_src[C.prog_count] = src;
+    size_t slen = strlen(src) + 1;
+    char *copy = malloc(slen);
+    if (!copy) {
+        glDeleteProgram(prog);
+        ame_set_error(AME_ERR_OUT_OF_MEMORY, "compute kernel source cache");
+        return 0;
+    }
+    memcpy(copy, src, slen);
+    C.prog_src[C.prog_count] = copy;
     C.prog_cache[C.prog_count] = prog;
     C.prog_count++;
     return prog;
@@ -4576,13 +4608,15 @@ int rp_push_gpu_geometry_at(int quad_buf, int first_quad, int quad_count,
                       "rp_push_gpu_geometry_at: negative first_quad");
         return 0;
     }
-    const size_t need = (size_t)(first_quad + quad_count) * 4u * sizeof(rp_vertex);
-    if (C.buf[bi].bytes < need) {
+    const uint64_t total_quads = (uint64_t)(unsigned)first_quad
+                               + (uint64_t)(unsigned)quad_count;
+    const uint64_t need64 = total_quads * 4u * (uint64_t)sizeof(rp_vertex);
+    if ((uint64_t)C.buf[bi].bytes < need64) {
         ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
-                       "rp_push_gpu_geometry: buffer holds %zu of the %zu bytes "
+                       "rp_push_gpu_geometry: buffer holds %zu of the %llu bytes "
                        "%d packed quads need (build it with "
                        "rp_compute_geometry_quad_packed)",
-                       C.buf[bi].bytes, need, quad_count);
+                       C.buf[bi].bytes, (unsigned long long)need64, quad_count);
         return 0;
     }
     if (!cam_ok_for_draw("render"))
@@ -4593,7 +4627,7 @@ int rp_push_gpu_geometry_at(int quad_buf, int first_quad, int quad_count,
                       "a DEPTH_ONLY render target cannot be sampled as a texture");
         return 0;
     }
-    if (tex < 0 || tex >= S.tex_count)
+    if (tex < 0 || tex >= S.tex_count || !S.tex[tex])
         tex = 0;
     int room = S.batch.quad_cap - S.batch.quad_count;
     if (quad_count > room) {
@@ -4697,26 +4731,31 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
      *
      * With no image output, `buf` is still required: a dispatch with no inputs
      * and no outputs can only be a mistake. */
+    /* SECOND BUFFER at binding 2: the write-only geometry stream of a kernel
+     * that also reads state from binding 0. Same buffer twice is refused - the
+     * program would see two objects aliasing one range, and an in-place
+     * read-modify-write through both is undefined. */
     int bi = cbuf_index(buf);
-    if (bi < 0 && !(buf == 0 && desc->out_tex > 0)) {
+    int bo = desc->out_buf ? cbuf_index(desc->out_buf) : -1;
+    if (desc->out_buf && bo < 0) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_compute_run: desc.out_buf is not a live buffer");
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+    if (desc->out_tex < 0) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_compute_run: out_tex is not a live texture");
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+    if (bi < 0 && !(buf == 0 && (desc->out_tex > 0 || bo >= 0))) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT,
                       "rp_compute_run: buffer handle is not live (a dispatch "
-                      "needs a state buffer, or an image output to write)");
+                      "needs a state buffer, out_buf, or an image output to write)");
         return AME_ERR_INVALID_ARGUMENT;
     }
     if (desc->count < 0) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT,
                       "rp_compute_run: negative count");
-        return AME_ERR_INVALID_ARGUMENT;
-    }
-    /* SECOND BUFFER at binding 2: the write-only geometry stream of a kernel
-     * that also reads state from binding 0. Same buffer twice is refused - the
-     * program would see two objects aliasing one range, and an in-place
-     * read-modify-write through both is undefined. */
-    int bo = desc->out_buf ? cbuf_index(desc->out_buf) : -1;
-    if (desc->out_buf && bo < 0) {
-        ame_set_error(AME_ERR_INVALID_ARGUMENT,
-                      "rp_compute_run: desc.out_buf is not a live buffer");
         return AME_ERR_INVALID_ARGUMENT;
     }
     if (bo >= 0 && bo == bi) {
@@ -4740,12 +4779,13 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
                           "0, so one axis of the grid is unknown; state both");
             return AME_ERR_INVALID_ARGUMENT;
         }
-        unsigned long wx = (unsigned long)bx * by;
-        if (wx > (unsigned long)C_WORKGROUP_CAP) {
+        uint64_t wx = (uint64_t)bx * (uint64_t)by;
+        int wg_cap = C_WORKGROUP_CAP;
+        if (wg_cap > 0 && wx > (uint64_t)(unsigned)wg_cap) {
             ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
-                           "rp_compute_run: workgroup %ux%u = %lu invocations "
+                           "rp_compute_run: workgroup %ux%u = %llu invocations "
                            "exceeds this device's limit of %d",
-                           bx, by, wx, C_WORKGROUP_CAP);
+                           bx, by, (unsigned long long)wx, wg_cap);
             return AME_ERR_INVALID_ARGUMENT;
         }
         groups = desc->group_count;         /* X, stated */
@@ -4755,11 +4795,14 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
                           "rp_compute_run: block_y is set but group_count is 0");
             return AME_ERR_INVALID_ARGUMENT;
         }
-        if ((int)groups > C_MAX_DISPATCH || (int)groups_y > C_MAX_DISPATCH) {
+        int max_dispatch = C_MAX_DISPATCH;
+        if (max_dispatch > 0
+            && ((uint64_t)groups > (uint64_t)(unsigned)max_dispatch
+                || (uint64_t)groups_y > (uint64_t)(unsigned)max_dispatch)) {
             ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
                            "rp_compute_run: grid %ux%u exceeds the device's "
                            "per-axis limit of %d workgroups",
-                           groups, groups_y, C_MAX_DISPATCH);
+                           groups, groups_y, max_dispatch);
             return AME_ERR_INVALID_ARGUMENT;
         }
     } else if (desc->group_count_y) {
@@ -4769,28 +4812,31 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
                       "rp_compute_run: group_count_y is set but block_y is 0 - "
                       "set block_y to make the dispatch 2-D");
         return AME_ERR_INVALID_ARGUMENT;
-    } else if (desc->group_count) {
-        groups = desc->group_count;
     } else {
-        /* Derived ONLY from the data shape - see the design note above. */
-        groups = desc->count ? ((unsigned)desc->count + bx - 1u) / bx : 0u;
+        uint64_t groups64;
+        if (desc->group_count) {
+            groups64 = (uint64_t)desc->group_count;
+        } else {
+            /* Derived ONLY from the data shape - see the design note above. */
+            groups64 = desc->count
+                ? ((uint64_t)(unsigned)desc->count + (uint64_t)bx - 1u) / (uint64_t)bx
+                : 0u;
+        }
+        int max_dispatch = C_MAX_DISPATCH;
+        if (groups64 > (uint64_t)UINT32_MAX) {
+            ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                           "rp_compute_run: %llu groups exceeds uint32 range",
+                           (unsigned long long)groups64);
+            return AME_ERR_INVALID_ARGUMENT;
+        }
+        if (max_dispatch > 0 && groups64 > (uint64_t)(unsigned)max_dispatch) {
+            ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                           "rp_compute_run: %llu groups exceeds the device limit %d",
+                           (unsigned long long)groups64, max_dispatch);
+            return AME_ERR_INVALID_ARGUMENT;
+        }
+        groups = (unsigned)groups64;
     }
-    if (groups == 0 && groups_y == 0) {
-        /* A zero-count dispatch is legal and a no-op; say so rather than
-         * dispatching nothing and letting the caller wonder. */
-        return AME_ERR_OK;
-    }
-    if (C_MAX_DISPATCH > 0 && (int)groups > C_MAX_DISPATCH) {
-        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
-                       "rp_compute_run: %u groups exceeds the device limit %d",
-                       groups, C_MAX_DISPATCH);
-        return AME_ERR_INVALID_ARGUMENT;
-    }
-    GLuint prog = compute_program(program);
-    if (!prog)
-        return ame_last_error_code();
-
-    gl_drain_errors("rp_compute_run");
     /* A TEXTURE OUTPUT goes to binding point 1, so binding 0 stays the state
      * buffer every existing kernel already assumes. Image load/store needs
      * GL 4.2 / GLES 3.1, which is NEWER than compute itself (4.3) only in
@@ -4817,6 +4863,16 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
             return AME_ERR_INVALID_ARGUMENT;
         }
     }
+    GLuint prog = compute_program(program);
+    if (!prog)
+        return ame_last_error_code();
+    if (groups == 0) {
+        /* A zero-count dispatch is legal and a no-op once inputs and program
+         * have been validated. */
+        return AME_ERR_OK;
+    }
+
+    gl_drain_errors("rp_compute_run");
     glUseProgram(prog);
     /* INT UNIFORMS: `desc->uniforms` are set as u0.u1.u2... in order.
      *
@@ -4860,6 +4916,10 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
                            "for an RGBA8 texture. Textures uploaded before the "
                            "sized-internal-format fix are unsized and cannot be "
                            "image targets.", desc->out_tex, (unsigned)ie);
+            if (bi >= 0)
+                glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, 0);
+            if (bo >= 0)
+                glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 2, 0);
             glUseProgram(0);
             return AME_ERR_INVALID_ARGUMENT;
         }
@@ -5015,17 +5075,16 @@ static ame_error_code geom_expand(const ame_rp_compute_quad *quads, int count,
     /* The output must hold 4 vertices per quad at the kernel's vertex stride.
      * Checking it here turns "the kernel silently wrote past the end of the
      * buffer" into a refused call. */
-    const size_t need = (size_t)count * 4u * (packed ? 11u : 14u) * sizeof(float);
-    if (C.buf[oi].bytes < need) {
+    const uint64_t need64 = (uint64_t)(unsigned)count * 4u
+                          * (packed ? 11u : 14u) * (uint64_t)sizeof(float);
+    if ((uint64_t)C.buf[oi].bytes < need64) {
         ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
                        "rp_compute_geometry_quad: output buffer is %zu bytes, "
-                       "needs %zu for %d %s quads", C.buf[oi].bytes, need, count,
+                       "needs %llu for %d %s quads", C.buf[oi].bytes,
+                       (unsigned long long)need64, count,
                        packed ? "packed" : "debug");
         return AME_ERR_INVALID_ARGUMENT;
     }
-    GLuint prog = compute_geometry_program();
-    if (!prog)
-        return ame_last_error_code();
 
     /* block_x says how many INVOCATIONS one work group runs, so the dispatch
      * has to be divided by the local size, not by the caller's number. The
@@ -5047,8 +5106,26 @@ static ame_error_code geom_expand(const ame_rp_compute_quad *quads, int count,
                        "kernel is compiled with 64.", block_x);
         return AME_ERR_INVALID_ARGUMENT;
     }
-    const unsigned bx = 64u;
-    unsigned groups = ((unsigned)count + bx - 1u) / bx;
+    const uint64_t bx = 64u;
+    uint64_t groups64 = ((uint64_t)(unsigned)count + bx - 1u) / bx;
+    int max_dispatch = C_MAX_DISPATCH;
+    if (groups64 > (uint64_t)UINT32_MAX) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rp_compute_geometry_quad: %llu groups exceeds uint32 range",
+                       (unsigned long long)groups64);
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+    if (max_dispatch > 0 && groups64 > (uint64_t)(unsigned)max_dispatch) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rp_compute_geometry_quad: %llu groups exceeds the device limit %d",
+                       (unsigned long long)groups64, max_dispatch);
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+    unsigned groups = (unsigned)groups64;
+
+    GLuint prog = compute_geometry_program();
+    if (!prog)
+        return ame_last_error_code();
 
     /* Upload the descriptors into a buffer the app never sees: they are inputs
      * for one dispatch, and lending the app a handle it did not ask for would
@@ -5059,7 +5136,14 @@ static ame_error_code geom_expand(const ame_rp_compute_quad *quads, int count,
      * member's alignment, so the GPU read a 64-byte stride against the C
      * 60-byte one and every field after `lit` shifted. The two layouts are
      * now written out on both sides and a test compares them. */
-    size_t need_ints = (size_t)count * 15u;
+    size_t ucount = (size_t)count;
+    size_t need_ints = ucount * 15u;
+    size_t need_bytes = need_ints * sizeof(int32_t);
+    if (need_ints / 15u != ucount || need_bytes / sizeof(int32_t) != need_ints) {
+        ame_set_error(AME_ERR_OUT_OF_MEMORY,
+                      "rp_compute_geometry_quad: packing buffer");
+        return AME_ERR_OUT_OF_MEMORY;
+    }
     if (geom_packed_cap < need_ints) {
         free(geom_packed);
         geom_packed = malloc(sizeof(int32_t) * need_ints);
