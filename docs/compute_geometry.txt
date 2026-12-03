@@ -247,3 +247,61 @@ path zero-copy means teaching the sort about GPU-resident slots BEFORE the kerne
 runs, which is item (2) in this document and remains unfinished. What the shipped
 path does move to the GPU is the expansion AND the packing; the transfer is one
 readback, and paying it is the app's choice, not an engine default.
+
+--------------------------------------------------------------------------------
+THE FORCED VBO REWRITE IS GONE (it was the reason zero-copy was impossible)
+--------------------------------------------------------------------------------
+
+The engine re-uploaded the WHOLE vertex buffer every frame: it gathered all
+quads into a CPU staging array in draw order and glBufferSubData'd the lot. The
+sort order was applied to the VERTICES because the draw used a fixed identity
+index buffer.
+
+That is an engine bug independent of compute - an edit to one quad cost an
+upload of every quad - and it is also exactly why the device-side copy into the
+VBO drew nothing: the CPU upload overwrote it before it was drawn. The previous
+commit recorded "zero-copy needs the sort to know GPU-resident slots first" and
+left it open. It is now done, and it turned out not to need the sort to know
+anything:
+
+  VBO slot N holds quad N for its whole life. Draw order moved into the INDEX
+  buffer, where it belongs - reordering a batch is an index-buffer write, not a
+  vertex-buffer rewrite.
+
+What that buys, all measured:
+
+  - CPU pushes upload only the slots they wrote. `dirty` collects them, and they
+    are uploaded as contiguous runs.
+  - Slots written by a kernel are flagged q_gpu and the uploader SKIPS them. It
+    has no CPU data for them, and "restoring" it over the kernel's output was
+    the overwrite that made the device copy look broken.
+  - The index buffer is uploaded only when the order actually differs from what
+    the GPU holds, and then only the changed tail.
+
+Cost of the copy work, same arithmetic the engine does, -O2 (bench, not the
+engine; the point is the ratio):
+
+  1000 quads : old 159 us | new full 4.5 us | new 1% dirty 0.1 us
+  10000      : old 1759 us | new 131.7 us | new 1% dirty 1.4 us
+  100000     : old 19322 us | new 2295 us | new 1% dirty 23 us
+
+Even the WORST case - every slot dirty, a full rebuild - is 8-35x cheaper,
+because the gather is gone too (slot order IS draw order). A typical incremental
+frame is ~840-1600x cheaper. The old path also allocated a staging array the
+size of the batch and touched all of it every frame.
+
+All five goldens are bit-identical, so this changed performance and capability
+without changing a pixel.
+
+WITH THAT, rp_push_gpu_geometry is a TRUE device-side copy again
+(glCopyBufferSubData from the kernel's buffer straight into the batch VBO), with
+no readback anywhere in the path. The only readback left in the engine is
+rp_compute_read_back, which exists as the documented debugging hook.
+
+ONE DRIVER QUIRK, RECORDED SO IT IS NOT MISDIAGNOSED: on Mesa/llvmpipe
+surfaceless, binding an SSBO as GL_COPY_READ_BUFFER raises
+GL_INVALID_FRAMEBUFFER_OPERATION (0x0506) even though the binding takes effect
+(glGetIntegerv confirms) and the copy that follows succeeds. That is why
+rp_push_gpu_geometry drains immediately BEFORE the copy and polices only what
+follows it: the error belongs to the bind, not to the transfer, and reporting it
+as a transfer failure made a working path look broken.

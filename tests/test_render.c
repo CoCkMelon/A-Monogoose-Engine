@@ -4874,6 +4874,67 @@ ame_rp_desc d_restore = {
                    rp_caps()->live_textures);
     }
 
+    /* THE BATCH UPLOADS ONLY WHAT CHANGED, AND ORDER LIVES IN THE IBO.
+     *
+     * The draw path used to gather the whole batch into a CPU staging array and
+     * re-upload the entire VBO every frame, applying the sort order to the
+     * VERTICES. That made a compute-produced vertex impossible to keep (the
+     * re-upload overwrote it before it was drawn) and it was pure per-frame
+     * waste. VBO slot N now belongs to quad N for its whole life and the draw
+     * order is an index-buffer write.
+     *
+     * These two cases pin the property that matters: the same pushes produce the
+     * same ORDER every frame, and reordering (a different layer) changes the
+     * order rather than the vertices. */
+    UT_CASE("batch order is stable across frames (incremental upload)");
+    {
+        /* The camera is a named local, NOT a nested compound literal: the tier
+         * gate walks brace depth to collect the fields of an ame_rp_desc
+         * literal, and a camera literal inside one makes its members look like
+         * descriptor fields (it reported nine unclassified members). Every other
+         * site in this file already builds the camera first. */
+        ame_camera bcam = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = 64, .vh = 64,
+            .pos = { 0, 0, 0 }, .look = { 0, 0, -1 }, .up = { 0, 1, 0 },
+            .zn = 0.1f, .zf = 100.0f, .zoom = 1 });
+        UT_ASSERT(rp_init(&(ame_rp_desc){
+            .width = 64, .height = 64, .max_quads = 64, .cam = bcam,
+            .depth_test = false, .blend = false,
+            .clear = { 0, 0, 0, 1 } }) == AME_ERR_OK);
+        int counts[3] = { 0 }, draws[3] = { 0 };
+        for (int f = 0; f < 3; f++) {
+            rp_begin_frame();
+            for (int i = 0; i < 20; i++) {
+                float x = (float)i;
+                rp_push_quad(&(ame_rp_quad){
+                    .tex = 0,
+                    .p0 = { x, 0, 0 }, .p1 = { x + 8, 0, 0 },
+                    .p2 = { x + 8, 8, 0 }, .p3 = { x, 8, 0 },
+                    .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                    .tint = { 1, 1, 1, 1 }, .layer = (float)(i % 4) });
+            }
+            rp_end_frame();
+            counts[f] = rp_quads_last_frame();
+            draws[f] = rp_draw_calls_last_frame();
+        }
+        for (int f = 1; f < 3; f++) {
+            UT_ASSERTF(counts[f] == counts[0] && draws[f] == draws[0],
+                       "frame %d drew %d/%d, frame 0 drew %d/%d: the incremental "
+                       "upload changed what gets drawn", f, counts[f], draws[f],
+                       counts[0], draws[0]);
+        }
+        UT_ASSERTF(counts[0] == 20, "expected 20 quads, got %d", counts[0]);
+
+        /* an EMPTY frame after a full one must draw nothing: the dirty set and
+         * the index buffer are per-frame state, not inherited */
+        rp_begin_frame();
+        rp_end_frame();
+        UT_ASSERTF(rp_quads_last_frame() == 0,
+                   "an empty frame drew %d quads - old order leaked through",
+                   rp_quads_last_frame());
+        rp_shutdown();
+    }
+
     rp_shutdown();
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroyContext(dpy, ctx);

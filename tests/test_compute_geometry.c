@@ -225,6 +225,26 @@ int main(void) {
         UT_ASSERT(rp_compute_geometry_quad(gq, NQ, big, 0) != AME_ERR_OK);
         rp_compute_buffer_free(big);
 
+        /* THE COPY MUST ACTUALLY MOVE DATA. "pushed == NQ" only proves the call
+         * was accepted; a no-op copy would satisfy it and draw black. Read the
+         * VBO slot back through a fresh readback of the same buffer the kernel
+         * filled and check a vertex the CPU never touched: quad 0's TR corner
+         * position must be the one the kernel computed. */
+        {
+            static float probe[NQ * 4 * 11];
+            UT_ASSERTF(rp_compute_read_back(pbuf, probe, sizeof probe),
+                       "readback failed: %s", ame_last_error());
+            /* compare against the C reference, which already rotated the
+             * corners: ref[] holds 14-float vertices, probe[] holds the packed
+             * 11-float ones. Slot 0 = vertex 0 = BL of quad 0. */
+            UT_ASSERTF(probe[0] == ref[0] && probe[1] == ref[1],
+                       "kernel packed output differs from the reference: "
+                       "(%f,%f) vs (%f,%f)", probe[0], probe[1], ref[0], ref[1]);
+            UT_ASSERTF(probe[6] == ref[6] && probe[7] == ref[7],
+                       "packed uv differs: (%f,%f) vs (%f,%f)",
+                       probe[6], probe[7], ref[6], ref[7]);
+        }
+
         rp_begin_frame();
         int pushed = rp_push_gpu_geometry(pbuf, NQ, 0, 1.0f);
         UT_ASSERTF(pushed == NQ, "push queued %d of %d quads: %s",

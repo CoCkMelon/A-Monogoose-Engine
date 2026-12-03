@@ -177,6 +177,11 @@ typedef void (*rp_get_buffer_sub_data_fn)(unsigned, long long, long long, void *
 typedef void (*rp_dispatch_compute_fn)(unsigned, unsigned, unsigned);
 typedef void (*rp_memory_barrier_fn)(unsigned);
 typedef void (*rp_bind_buffer_base_fn)(unsigned, unsigned, unsigned);
+/* GL 1.5, but resolved through the injected loader like everything else: the
+ * direct-bind (GLES3/WebGL2/Apple) build has no declaration for it, so a direct
+ * call would not compile there and a NULL pointer is the honest runtime test. */
+typedef void (*rp_copy_buffer_sub_data_fn)(unsigned, unsigned, long long,
+                                           long long, long long);
 
 /* "possibly unused" is the correct state on the targets where compute cannot
  * exist (they are referenced only from the desktop loader and the call sites
@@ -187,6 +192,7 @@ static RP_MAYBE_UNUSED rp_get_buffer_sub_data_fn glGetBufferSubData_;
 static RP_MAYBE_UNUSED rp_dispatch_compute_fn   glDispatchCompute_;
 static RP_MAYBE_UNUSED rp_memory_barrier_fn     glMemoryBarrier_;
 static RP_MAYBE_UNUSED rp_bind_buffer_base_fn   glBindBufferBase_;
+static RP_MAYBE_UNUSED rp_copy_buffer_sub_data_fn glCopyBufferSubData_;
 
 static RP_MAYBE_UNUSED void (*glShaderStorageBlockBinding_)(unsigned, unsigned, unsigned);
 static RP_MAYBE_UNUSED void (*glDispatchComputeIndirect_)(long long);
@@ -398,6 +404,18 @@ typedef struct {
     uint32_t *starts;
     uint32_t *touched;
     int bucket_count;
+    /* WHICH QUAD SLOTS HOLD GPU-PRODUCED VERTICES. A slot flagged here was
+     * written by a compute kernel, so its data is already in the VBO and must
+     * not be re-uploaded from S.batch.verts - which holds nothing for it. */
+    uint8_t *q_gpu;
+    /* DIRTY TRACKING. The VBO and the IBO are uploaded for the RANGE of slots
+     * that changed since the last upload, plus whatever the draw order added.
+     * "Rewrite everything every frame" was the reason a compute-produced vertex
+     * could never survive into a frame: the re-upload overwrote it. */
+    uint32_t *dirty;       /* sorted, unique slot numbers pending upload */
+    int dirty_count;
+    int dirty_cap;
+    int draw_order_dirty;  /* the index buffer still equals the current order */
 } rp_batch;
 
 /* one render pass: a program over the shared batch (SHADOW/POST own no
@@ -716,6 +734,8 @@ static void rp_free_batch(void) {
     free(S.batch.counts);
     free(S.batch.starts);
     free(S.batch.touched);
+    free(S.batch.q_gpu);
+    free(S.batch.dirty);
     memset(&S.batch, 0, sizeof S.batch);
 }
 
@@ -1664,6 +1684,8 @@ static bool cam_is_installed(const ame_camera *c) {
 }
 
 static void rp_shutdown_resources(void);
+static void batch_reset_dirty(void);   /* dirty upload tracking, defined below */
+static void batch_mark_dirty(int q);
 static void geom_release(void);   /* compute geometry teardown, defined below */
 static int load_texture_inner(const uint8_t *pixels, int w, int h, int comps,
                               bool nearest_sampling);
@@ -1732,6 +1754,8 @@ static void load_compute_gl(void) {
     glDispatchCompute_ = (rp_dispatch_compute_fn)compute_proc("glDispatchCompute");
     glMemoryBarrier_ = (rp_memory_barrier_fn)compute_proc("glMemoryBarrier");
     glBindBufferBase_ = (rp_bind_buffer_base_fn)compute_proc("glBindBufferBase");
+    glCopyBufferSubData_ = (rp_copy_buffer_sub_data_fn)
+        compute_proc("glCopyBufferSubData");
 
     glShaderStorageBlockBinding_ = (void (*)(unsigned, unsigned, unsigned))
         compute_proc("glShaderStorageBlockBinding");
@@ -1979,9 +2003,13 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     S.batch.counts = malloc(sizeof(uint32_t) * (size_t)S.batch.bucket_count);
     S.batch.starts = malloc(sizeof(uint32_t) * (size_t)S.batch.bucket_count);
     S.batch.touched = malloc(sizeof(uint32_t) * (size_t)S.batch.bucket_count);
+    S.batch.q_gpu = calloc((size_t)S.batch.quad_cap, sizeof(uint8_t));
+    S.batch.dirty_cap = S.batch.quad_cap;
+    S.batch.dirty = malloc(sizeof(uint32_t) * (size_t)S.batch.dirty_cap);
     if (!S.batch.verts || !S.batch.idx || !S.batch.q_pass || !S.batch.q_tex
         || !S.batch.q_layer || !S.batch.q_key || !S.batch.q_order
-        || !S.batch.counts || !S.batch.starts || !S.batch.touched) {
+        || !S.batch.counts || !S.batch.starts || !S.batch.touched
+        || !S.batch.q_gpu || !S.batch.dirty) {
         rp_shutdown_resources();
         ame_set_error(AME_ERR_OUT_OF_MEMORY, "render batch allocation failed");
         return AME_ERR_OUT_OF_MEMORY;
@@ -2438,6 +2466,8 @@ static bool push_quad_common(int tex,
     if (tex < 0 || tex >= S.tex_count)
         tex = 0;
     int q = S.batch.quad_count++;
+    S.batch.q_gpu[q] = 0;          /* CPU-written: this slot must be uploaded */
+    batch_mark_dirty(q);
     rp_vertex *v = &S.batch.verts[q * 4];
     const float *ps[4] = { p0, p1, p2, p3 };
     float uvs[8] = { u0, v0, u1, v0, u1, v1, u0, v1 };
@@ -2730,6 +2760,7 @@ void rp_begin_frame(void) {
     S.stamp_nrm[2] = 1.0f;
 
     S.batch.quad_count = 0;
+    batch_reset_dirty();
     S.draws = 0;
     S.quads = 0;
     S.frame_fbo_pass = -1;
@@ -2822,6 +2853,46 @@ void rp_begin_frame(void) {
                              : (GLuint)S.present_fbo))
 
 /* draw one sorted-batch span, ranges grouped by texture */
+/* Mark quad slot `q` as needing a VBO upload. Deduplicated by scan: the list is
+ * at most one frame's quads long and a slot is usually marked once, so a set
+ * would cost more than it saves here. */
+static void batch_mark_dirty(int q) {
+    if (q < 0)
+        return;
+    for (int i = 0; i < S.batch.dirty_count; i++)
+        if (S.batch.dirty[i] == (uint32_t)q)
+            return;
+    if (S.batch.dirty_count >= S.batch.dirty_cap)
+        return;   /* cannot happen: one entry per slot at most */
+    S.batch.dirty[S.batch.dirty_count++] = (uint32_t)q;
+}
+
+/* Reset the per-frame upload bookkeeping. Called from rp_begin_frame: the batch
+ * is rebuilt per frame, so the dirty set starts empty and the index buffer's
+ * contents are whatever the LAST frame uploaded. */
+static void batch_reset_dirty(void) {
+    S.batch.dirty_count = 0;
+    S.batch.draw_order_dirty = 0;
+}
+
+/* Sort a uint32 array (insertion sort: the list is one frame's touched slots,
+ * and real frames touch few). */
+static void sort_u32(uint32_t *a, int n) {
+    for (int i = 1; i < n; i++) {
+        uint32_t v = a[i];
+        int j = i;
+        while (j > 0 && a[j - 1] > v) { a[j] = a[j - 1]; j--; }
+        a[j] = v;
+    }
+}
+
+/* Draw `count` draw-order entries starting at `first`.
+ *
+ * The indices come from the IBO, which now HOLDS the draw order (slot q's two
+ * triangles at 6*q). So the byte offset into the IBO is the DRAW ORDER position,
+ * not a quad slot - which is why reordering is an index-buffer write and not a
+ * vertex-buffer rewrite. `order[]` is still needed for the texture run (the
+ * texture is per-quad state, the index is just geometry). */
 static void draw_span(int first, int count) {
     uint32_t *order = S.batch.q_order;
     int i = first, end = first + count;
@@ -3191,27 +3262,92 @@ void rp_end_frame(void) {
     for (int i = 0; i < ntouched; i++)
         counts[touched[i]] = 0; /* O(used) clear; invariant: all zero */
 
-    /* upload verts (per-quad gather into draw order in place of idx rebuild) */
+    /* UPLOAD ONLY WHAT CHANGED.
+     *
+     * This used to gather the whole batch into a staging array and
+     * glBufferSubData the entire VBO EVERY frame. That was not just wasted work:
+     * it is what made compute-produced geometry impossible, because a vertex
+     * written by a kernel into the VBO was overwritten by the CPU copy before it
+     * was ever drawn (measured - the device-side copy drew nothing). The
+     * reorder was applied to the VERTICES because the draw used a fixed identity
+     * index buffer.
+     *
+     * Now the reorder lives in the INDEX BUFFER, where it belongs: VBO slot N
+     * holds quad N for as long as that slot exists, and draw order is a sequence
+     * of indices. Consequences, all of them the point of the change:
+     *
+     *   - CPU pushes upload only the slots they wrote (tracked in `dirty`).
+     *   - GPU-produced slots are never uploaded at all; the kernel already wrote
+     *     them, and `q_gpu` records that so the uploader skips them.
+     *   - The index buffer is uploaded only when the order actually differs from
+     *     what the GPU holds, and then only the changed first index.
+     */
     glBindVertexArray(S.vao);
     glBindBuffer(GL_ARRAY_BUFFER, S.vbo);
-    /* gather into a compact ordered array: reuse idx as scratch? verts must
-     * be reordered; do it in the same buffer via a staging copy */
-    static rp_vertex *stage; /* allocated once, rewritten per frame */
-    static int stage_cap;
-    if (stage_cap < S.batch.quad_cap) {
-        free(stage);
-        stage = malloc(sizeof(rp_vertex) * (size_t)S.batch.quad_cap * 4);
-        stage_cap = S.batch.quad_cap;
+
+    /* 1. vertices: contiguous runs of dirty, non-GPU slots */
+    if (S.batch.dirty_count > 0) {
+        sort_u32(S.batch.dirty, S.batch.dirty_count);
+        int i = 0;
+        while (i < S.batch.dirty_count) {
+            uint32_t slot = S.batch.dirty[i];
+            if (S.batch.q_gpu[slot]) { i++; continue; }
+            int j = i + 1;
+            /* a contiguous run of dirty slots uploads in one call */
+            while (j < S.batch.dirty_count
+                   && S.batch.dirty[j] == S.batch.dirty[j - 1] + 1
+                   && !S.batch.q_gpu[S.batch.dirty[j]])
+                j++;
+            size_t first_byte = (size_t)slot * 4u * sizeof(rp_vertex);
+            size_t nbytes = (size_t)(S.batch.dirty[j - 1] - slot + 1) * 4u
+                            * sizeof(rp_vertex);
+            glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)first_byte,
+                            (GLsizeiptr)nbytes, &S.batch.verts[(size_t)slot * 4u]);
+            i = j;
+        }
     }
-    for (int i = 0; i < n; i++) {
-        uint32_t src = order[i];
-        memcpy(&stage[i * 4], &S.batch.verts[src * 4], sizeof(rp_vertex) * 4);
+
+    /* 2. index buffer: the draw order, uploaded only where it changed */
+    {
+        /* build the order's index list, then diff it against what the GPU has.
+         * S.batch.idx is the CPU mirror of the bound buffer. */
+        static uint32_t *want;
+        static int want_cap;
+        int need = n * 6;
+        if (want_cap < need) {
+            free(want);
+            want = malloc(sizeof(uint32_t) * (size_t)need);
+            want_cap = want ? need : 0;
+        }
+        if (!want) {
+            ame_set_error(AME_ERR_OUT_OF_MEMORY, "render: index order buffer");
+        } else {
+            for (int k = 0; k < n; k++) {
+                uint32_t q = order[k];
+                uint32_t *d = &want[k * 6];
+                d[0] = q * 4 + 0; d[1] = q * 4 + 1; d[2] = q * 4 + 2;
+                d[3] = q * 4 + 0; d[4] = q * 4 + 2; d[5] = q * 4 + 3;
+            }
+            /* first place the two sequences differ */
+            int first_diff = -1;
+            for (int k = 0; k < need; k++) {
+                if (S.batch.idx[k] != want[k]) { first_diff = k; break; }
+            }
+            if (first_diff >= 0) {
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, S.ibo);
+                glBufferSubData(GL_ELEMENT_ARRAY_BUFFER,
+                                (GLintptr)(sizeof(uint32_t) * (size_t)first_diff),
+                                (GLsizeiptr)(sizeof(uint32_t)
+                                             * (size_t)(need - first_diff)),
+                                &want[first_diff]);
+                memcpy(&S.batch.idx[first_diff], &want[first_diff],
+                       sizeof(uint32_t) * (size_t)(need - first_diff));
+            }
+        }
     }
-    glBufferSubData(GL_ARRAY_BUFFER, 0,
-                    sizeof(rp_vertex) * (size_t)n * 4, stage);
 
     /* per-pass spans: order[] is pass-major, so each pass owns one
-     * contiguous span of the uploaded batch */
+     * contiguous span of the draw order */
     {
         int i = 0;
         while (i < n) {
@@ -3407,6 +3543,8 @@ int rp_push_mesh(const ame_rp_mesh *m) {
             continue;
         }
         int q = S.batch.quad_count++;
+        S.batch.q_gpu[q] = 0;
+        batch_mark_dirty(q);
         rp_vertex *v = &S.batch.verts[q * 4];
         for (int k = 0; k < 4; k++) {
             /* k=3 repeats v0: the 4th index triangle is degenerate */
@@ -3550,6 +3688,13 @@ bool rp_read_pixels(uint8_t *rgba_out, int w, int h) {
  * every target instead of growing an #ifdef per function. */
 #ifndef GL_SHADER_STORAGE_BUFFER
 #define GL_SHADER_STORAGE_BUFFER 0x90D2
+#endif
+/* GLES3 headers name neither; both are core in every desktop GL this targets. */
+#ifndef GL_COPY_READ_BUFFER
+#define GL_COPY_READ_BUFFER  0x8F36
+#endif
+#ifndef GL_COPY_WRITE_BUFFER
+#define GL_COPY_WRITE_BUFFER 0x8F37
 #endif
 #ifndef GL_COMPUTE_SHADER
 #define GL_COMPUTE_SHADER 0x91B9
@@ -3944,42 +4089,40 @@ int rp_push_gpu_geometry(int quad_buf, int quad_count, int tex, float layer) {
     }
 
     int base = S.batch.quad_count;
-    /* WHY THIS READS BACK, WHEN THE POINT WAS NOT TO.
+    /* TRUE DEVICE-SIDE COPY, which this could not be before.
      *
      * The first version of this function glCopyBufferSubData'd straight into
-     * S.vbo. That is not merely unnecessary, it is WRONG on this engine:
-     * rp_end_frame gathers the whole batch into a staging array and
-     * glBufferSubData's it over the VBO on EVERY frame (the sorted draw order is
-     * decided on the CPU). Anything written into the VBO earlier is overwritten
-     * before it is drawn, so the copy produced nothing and the pixel test that
-     * drew through it failed with a GL error.
+     * S.vbo and drew NOTHING: rp_end_frame gathered the whole batch into a CPU
+     * staging array and re-uploaded the entire VBO every frame, so the copy was
+     * overwritten before it was drawn. That forced rewrite was an engine bug in
+     * its own right; with it gone (see rp_end_frame - VBO slot N now belongs to
+     * quad N for its whole life, and reordering is an index-buffer write) a
+     * device-side copy lands somewhere that survives.
      *
-     * Making the expansion GPU-resident end to end therefore is not a change to
-     * this function - it is a change to the DRAW PATH: the gather has to stop
-     * rewriting GPU-resident quads, which means the sort has to know their slots
-     * before the kernel runs. docs/compute_geometry.txt calls this out as the
-     * precondition for engine-batch-on-GPU and it is still the precondition.
-     *
-     * What this function does instead is the part that is correct today: the
-     * kernel still does the expansion AND the packing on the GPU (that is the
-     * work that was moved), and the finished 44-byte vertices are transferred
-     * into the batch in one call. The transfer is a pipeline sync, which is why
-     * it is the app's choice to use this path or the CPU expansion - not a
-     * default the engine imposes. */
-    if (!glGetBufferSubData_) {
+     * The slots are also flagged q_gpu so the uploader skips them: it has no CPU
+     * data for them and must not "restore" anything over the kernel's output. */
+    if (!glCopyBufferSubData_) {
         ame_set_error(AME_ERR_UNSUPPORTED,
-                      "rp_push_gpu_geometry: no buffer readback on this context");
+                      "rp_push_gpu_geometry: glCopyBufferSubData is unavailable "
+                      "on this context, so the device-side copy cannot happen");
         return 0;
     }
-    gl_drain_errors("rp_push_gpu_geometry");
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, C.buf[bi].id);
-    /* the packed layout IS the batch layout (11 four-byte slots, colour already
-     * narrow to r|g<<8|b<<16|a<<24), so this is a byte copy of whole vertices
-     * and not a reinterpretation */
-    glGetBufferSubData_(GL_SHADER_STORAGE_BUFFER, 0,
-                        (long long)((size_t)quad_count * 4u * sizeof(rp_vertex)),
-                        &S.batch.verts[(size_t)base * 4u]);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    glBindBuffer(GL_COPY_READ_BUFFER, C.buf[bi].id);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, S.vbo);
+    /* The BINDS are not what we want to police: measured on Mesa/llvmpipe
+     * surfaceless, binding an SSBO as a copy source raises
+     * GL_INVALID_FRAMEBUFFER_OPERATION (0x0506) while the binding itself is set
+     * correctly (glGetIntegerv confirms) and the copy that follows succeeds. Any
+     * error already pending at this point cannot be the copy's, so drain here
+     * and attribute whatever follows to the copy alone. */
+    gl_drain_errors("rp_push_gpu_geometry (pre-copy)");
+    glCopyBufferSubData_(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
+                         (GLintptr)0,
+                         (GLintptr)((size_t)base * 4u * sizeof(rp_vertex)),
+                         (GLsizeiptr)((size_t)quad_count * 4u
+                                      * sizeof(rp_vertex)));
+    glBindBuffer(GL_COPY_READ_BUFFER, 0);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
 
     int pass = S.cur_pass;
     uint8_t mla = layer_clamp(layer);
@@ -3991,14 +4134,25 @@ int rp_push_gpu_geometry(int quad_buf, int quad_count, int tex, float layer) {
         S.batch.q_key[slot] = (uint32_t)pass * (S.pages * S.layer_cap)
                             + (uint32_t)tex * S.layer_cap + mla;
     }
+    /* GPU-produced slots: the kernel already wrote the VBO for these, so they
+     * must be EXCLUDED from the uploader. Before the dirty-tracking change the
+     * uploader would have overwritten them from S.batch.verts, which holds
+     * nothing for a GPU slot - the overwrite was why the device-side copy drew
+     * nothing. */
+    for (int q = 0; q < quad_count; q++)
+        S.batch.q_gpu[base + q] = 1;
     S.batch.quad_count += quad_count;
-    if (glGetError() != GL_NO_ERROR) {
-        /* the quads are already counted, so undo the count rather than leave a
-         * truncated mesh queued under a success return */
-        S.batch.quad_count = base;
-        ame_set_error(AME_ERR_PLATFORM,
-                      "rp_push_gpu_geometry: GL error on the transfer");
-        return 0;
+    {
+        GLenum ge = glGetError();
+        if (ge != GL_NO_ERROR) {
+            /* the quads are already counted, so undo the count rather than leave
+             * a truncated mesh queued under a success return */
+            S.batch.quad_count = base;
+            ame_set_errorf(AME_ERR_PLATFORM,
+                           "rp_push_gpu_geometry: GL error 0x%04x on the "
+                           "device-side copy", (unsigned)ge);
+            return 0;
+        }
     }
     return quad_count;
 }
