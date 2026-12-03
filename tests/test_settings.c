@@ -94,6 +94,10 @@ int main(void) {
     CHECK(ame_settings_info_at(s, 7, &info) && info.support == AME_SETTING_UNSUPPORTED_BUILD);
     CHECK(ame_settings_info_at(s, 8, &info) && info.support == AME_SETTING_HIDDEN);
     CHECK(ame_settings_bind(s, "video.flag", NULL, NULL));
+    /* Binding and applying clean defaults never synchronize hardware. */
+    CHECK(calls_good == 0 && calls_bad == 0);
+    CHECK(ame_settings_apply(s) == 0);
+    CHECK(calls_good == 0 && calls_bad == 0);
     ame_setting_value flag = {.type = AME_SETTING_BOOL, .as.b = true};
     CHECK(ame_settings_set(s, "video.flag", &flag));
     CHECK(ame_settings_effective(s, "video.flag", &out) && out.as.b);

@@ -314,8 +314,10 @@ DATA-LAYER INCREMENT (settings.h / settings.c; persistence is NOT yet wired)
 
   A declared supported row remains effectively not_implemented until the
   app binds it. Binding a non-live row requires an applier; binding a live
-  row declares an app live reader and takes no applier. Unsupported, hidden,
-  and not_implemented rows cannot be bound or edited. Values have separate
+  row declares an app live reader and takes no applier. Binding does not call
+  the applier; apply skips clean values. The app must establish the initial
+  subsystem state separately, including the definition default. Unsupported,
+  hidden, and not_implemented rows cannot be bound or edited. Values have separate
   defaults, pending and applied slots. effective() reads pending for live
   rows, applied for other rows; edits validate before changing pending.
   apply() commits independently, reports the number of failures, leaves each

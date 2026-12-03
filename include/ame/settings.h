@@ -64,7 +64,9 @@ const char *ame_settings_option_at(const ame_settings *settings, const char *id,
 /* A supported non-live setting becomes implemented only when a non-NULL
  * applier is bound; a supported live setting is bound with a NULL applier and
  * the app reads its pending value via effective(). Other support states cannot
- * be bound. Callback returns 0 on success; it must not mutate this object. */
+ * be bound. Binding does not invoke the callback, and apply skips clean rows:
+ * the app must establish the initial applied/default state in the subsystem
+ * separately. Callback returns 0 on success; it must not mutate this object. */
 typedef int (*ame_setting_applier)(const char *id, const ame_setting_value *value, void *user);
 bool ame_settings_bind(ame_settings *settings, const char *id, ame_setting_applier fn, void *user);
 bool ame_settings_default(const ame_settings *settings, const char *id, ame_setting_value *out);
