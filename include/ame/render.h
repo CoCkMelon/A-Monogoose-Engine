@@ -36,6 +36,10 @@ extern "C" {
 #endif
 
 /* --- setup: the descriptor (rp_init's ONE argument) ----------------------- */
+/* ame_rp_desc.sort_mode */
+#define RP_SORT_CPU       0   /* C counting sort in the draw path (default) */
+#define RP_SORT_PIPELINE  1   /* phases split: COUNT on the GPU when present */
+
 typedef struct {
     bool  depth_test;
     bool  blend;
@@ -63,6 +67,27 @@ typedef struct {
     int   max_passes;    /* passes creatable at once; default 8, max 64 */
     int   max_textures;  /* texture registry size; default 32 */
     int   max_layers;    /* distinct sort layers; default 256, max 256 */
+    /* WHICH SORT THE BATCH USES.
+     *
+     * RP_SORT_CPU (0, the zero default): the counting sort the draw path has
+     * always run, written in C in render.c's end-of-frame. Nothing changes for
+     * an all-zero descriptor.
+     *
+     * RP_SORT_PIPELINE: the same three phases through rp_sort_batch_*(), with
+     * COUNT on a kernel where compute exists and SCAN/SCATTER on the CPU. The
+     * ORDER MUST BE IDENTICAL - the pipeline is not a different sort, it is the
+     * same sort with one phase on another processor - and the golden gate is
+     * what proves it.
+     *
+     * RP_SORT_AUTO is deliberately absent. "Pick the faster one at runtime"
+     * would need a measurement to decide, and a decision that varies by machine
+     * makes the draw order vary by machine. The app states what it wants.
+     *
+     * REFUSED LOUDLY at rp_init when the pipeline is asked for and cannot be
+     * honoured: no compute, or a batch larger than the workspace cap. A silent
+     * fallback to the CPU would make the mode meaningless - the app would
+     * believe it was testing the GPU path while drawing through C. */
+    int   sort_mode;     /* 0 = RP_SORT_CPU, 1 = RP_SORT_PIPELINE */
     int   width, height; /* viewport px (required: rp_init fails on <= 0) */
     ame_camera cam;      /* initial camera (rp_set_camera updates later) */
 } ame_rp_desc;

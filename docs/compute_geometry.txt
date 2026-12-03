@@ -86,30 +86,43 @@ Not built, and the prerequisites are specific:
      (GL 4.4, so a NEW capability floor above compute's) or double-buffered
      with fences. Neither exists in this tree.
 
-  b. THE SORT MOVES, OR THE KERNEL LEARNS IT. ONE PHASE OF THREE HAS MOVED.
-     The counting sort is COUNT -> SCAN -> SCATTER, and only COUNT is
-     order-free, so only COUNT went to a kernel. The SCATTER is sequential by
-     construction: several keys in one bucket must take distinct slots in
-     ARRIVAL order, and arrival order is the definition of a stable sort. Two
-     translucent quads sharing a texture and a layer differ ONLY in arrival
-     order, so an unordered parallel scatter does not make the sort faster - it
-     draws a different picture, correctly on opaque geometry and wrongly on the
-     frame that adds transparency.
+  b. THE SORT MOVES, OR THE KERNEL LEARNS IT. ONE PHASE OF THREE HAS MOVED,
+     AND THE BATCH CAN NOW USE IT. rp_init's .sort_mode states which sort the
+     batch runs; RP_SORT_PIPELINE routes the counting sort through
+     rp_sort_batch_count() so COUNT runs on a kernel. The classic counting sort
+     is COUNT -> SCAN -> SCATTER, and only COUNT is order-free:
 
-     rp_sort_batch_caps() reports the split rather than leaving it implied:
-     count_on_gpu / scan_on_gpu (false - no scan kernel yet) /
-     scatter_on_gpu (ALWAYS false). tests/test_sort_pipeline.c requires the GPU
-     count to match a C counting sort EXACTLY over batches that collide hard,
-     requires three consecutive runs to agree (the histogram is self-clearing,
-     so a missing clear cannot hide), and requires the full pipeline to produce
-     byte-identical draw ORDER, not merely a valid one.
+       COUNT    histogram keys into buckets   order-free          -> kernel
+       SCAN     exclusive prefix sum          a scan, still CPU   -> CPU
+       SCATTER  order[starts[key]++] = i      SEQUENTIAL           -> CPU, always
 
-     The draw path still runs its own CPU sort. Making this pipeline the path
-     the batch actually uses is a separate step and is NOT done: the golden gate
-     below has to catch that switch, and until the switch happens the pipeline
-     is a tested alternative rather than the live one.
+     The SCATTER does not move because several keys in one bucket must take
+     distinct slots in ARRIVAL order - that is the definition of a stable sort,
+     and two translucent quads sharing a texture and a layer differ ONLY in
+     arrival order. An unordered parallel scatter draws opaque geometry
+     correctly and transparent geometry wrongly. rp_sort_batch_caps() reports
+     scatter_on_gpu = false, always, and the test requires it to say so.
 
-    c. THE GOLDEN GATE MUST CATCH IT. All five captures are pinned. A GPU batch
+     .sort_mode is a DEMAND, not a preference: RP_SORT_PIPELINE with no compute,
+     or with a batch past the workspace cap, is REFUSED at rp_init with the
+     reason named. It never silently falls back to the CPU, because a fallback
+     leaves the app believing it is exercising the GPU path while drawing
+     through C.
+
+     THE PROOF IS PIXELS, NOT ORDER ARRAYS. tests/test_sort_switch.c draws three
+     scenes - same-key translucent overlap, 200 distinct layers, and both
+     together - through BOTH modes in separate init/shutdown cycles, and
+     requires the framebuffers to be BYTE-IDENTICAL on two consecutive frames
+     each. Byte-identical, no tolerance: this is the same sort with one phase on
+     another processor, not an approximation of it. The scenes are built so that
+     an unstable scatter changes pixels (translucent same-key overlap), and a
+     lum>0 assertion rejects the vacuous compare of two black frames - which is
+     what a missing framebuffer produces, and did.
+
+     Mutation-checked: reversing the scatter, an off-by-one in the scan, and
+     dropping the scan entirely each change the pixels and fail by name.
+
+  c. THE GOLDEN GATE MUST CATCH IT. All five captures are pinned. A GPU batch
      path that produces even a one-ULP difference in a vertex changes pixels
      and fails the gate - which is the point, and also means (2) cannot land
      "gradually": the first commit that switches the path has to be exact.
