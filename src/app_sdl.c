@@ -154,8 +154,12 @@ static void sdl_sensor_disable(int sensor) {
 static bool sdl_gamepad_rumble(int slot, float low, float high, int ms) {
     if (slot < 0 || slot >= AME_GAMEPAD_MAX || !g_gp[slot])
         return false;
-    return SDL_RumbleGamepad(g_gp[slot], (Uint16)(low * 0xFFFFu),
-                             (Uint16)(high * 0xFFFFu), (Uint32)ms);
+    if (ms < 0 || low != low || high != high)
+        return false;
+    if (low < 0.0f) low = 0.0f; else if (low > 1.0f) low = 1.0f;
+    if (high < 0.0f) high = 0.0f; else if (high > 1.0f) high = 1.0f;
+    return SDL_RumbleGamepad(g_gp[slot], (Uint16)(low * 65535.0f + 0.5f),
+                             (Uint16)(high * 65535.0f + 0.5f), (Uint32)ms);
 }
 
 static const ame_input_backend g_sdl_input_backend = {
@@ -376,6 +380,10 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
         ame_log_last_error();
         return SDL_APP_FAILURE;
     }
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD))
+        ame_log(AME_LOG_WARN, "SDL_INIT_GAMEPAD failed: %s", SDL_GetError());
+    if (!SDL_InitSubSystem(SDL_INIT_SENSOR))
+        ame_log(AME_LOG_WARN, "SDL_INIT_SENSOR failed: %s", SDL_GetError());
 #ifdef __ANDROID__
     /* Android EGL speaks GLES 2.0/3.0/3.1/3.2 - asking for the desktop
      * 3.3 numbers makes eglCreateContext fail with EGL_BAD_CONFIG.
@@ -648,8 +656,11 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event) {
     case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
         int slot = gp_slot_of_instance(event->gaxis.which);
         int axis = gp_map_axis(event->gaxis.axis);
-        if (slot >= 0 && axis >= 0)
-            in_on_gamepad_axis(slot, axis, (float)event->gaxis.value / 32767.0f);
+        if (slot >= 0 && axis >= 0) {
+            Sint16 v = event->gaxis.value;
+            float norm = v < 0 ? (float)v / 32768.0f : (float)v / 32767.0f;
+            in_on_gamepad_axis(slot, axis, norm);
+        }
         break;
     }
     case SDL_EVENT_SENSOR_UPDATE:
