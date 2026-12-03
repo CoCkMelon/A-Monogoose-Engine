@@ -2059,6 +2059,9 @@ static void vbo_write(size_t offset, size_t bytes, const void *src) {
 }
 
 ame_error_code rp_init(const ame_rp_desc *desc) {
+    /* the descriptor is const, and the environment override above can raise the
+     * requested sort; everything below reads mode_req, never desc->sort_mode */
+    int mode_req = desc ? desc->sort_mode : RP_SORT_CPU;
     ame_clear_error();
     if (S.inited)
         rp_shutdown();
@@ -2119,6 +2122,35 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
                        "RP_SORT_PIPELINE (%d)", desc->sort_mode,
                        RP_SORT_CPU, RP_SORT_PIPELINE);
         return AME_ERR_INVALID_ARGUMENT;
+    }
+
+    /* AME_SORT_PIPELINE=1 OVERRIDES the descriptor for the whole engine.
+     *
+     * WHY AN ENGINE-LEVEL SWITCH, when ame_rp_desc.sort_mode already exists: the
+     * descriptor is per-app, so proving the pipeline draws the same pixels as
+     * the CPU sort required editing EVERY capture app to read an environment
+     * variable - and only line_draw ever got that patch, so tests/test_sort_scan
+     * covered one app's scene and the other four captures proved nothing about
+     * the switch (docs/compute_geometry.txt (c)).
+     *
+     * Here it costs one read and applies to any app, existing or future, with no
+     * per-app hook to forget. It can only ever ask for MORE than the app asked
+     * for - it raises CPU to PIPELINE and never lowers a pipeline request - so it
+     * cannot weaken an app's own guarantee. And like every other cap, the
+     * pipeline is still REFUSED below if compute is missing: the override names
+     * a demand, not a wish.
+     *
+     * AME_NO_COMPUTE=1 therefore wins over this, by construction, because the
+     * refusal happens after the capability is known. */
+    {
+        const char *pipe = getenv("AME_SORT_PIPELINE");
+        if (pipe && pipe[0] && strcmp(pipe, "0") != 0
+            && desc->sort_mode == RP_SORT_CPU) {
+            ame_log(AME_LOG_INFO,
+                    "rp_init: AME_SORT_PIPELINE=1 raised sort_mode from the CPU "
+                    "counting sort to the pipeline FOR THIS SESSION");
+            mode_req = RP_SORT_PIPELINE;
+        }
     }
 
     /* --- the app's caps: validated into locals before touching S -------- */
@@ -2183,7 +2215,7 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
      * preparing here silently produced no buffers at all (measured - every
      * frame then failed with "handle is not a live storage buffer" and the
      * frame drew black). */
-    if (desc->sort_mode == RP_SORT_PIPELINE && !g_compute_ok) {
+    if (mode_req == RP_SORT_PIPELINE && !g_compute_ok) {
         ame_set_error(AME_ERR_UNSUPPORTED,
                       "rp_init: sort_mode RP_SORT_PIPELINE needs compute, which "
                       "this context does not have - run with RP_SORT_CPU, or "
@@ -2284,7 +2316,7 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     S.batch.bucket_count = S.pass_cap * S.pages * S.layer_cap + 1;
     /* Keep what the app asked for. Honoured below, once the GL loader has run
      * and the capability is known - it cannot be checked here. */
-    S.sort_mode = desc->sort_mode;
+    S.sort_mode = mode_req;
     S.batch.counts = malloc(sizeof(uint32_t) * (size_t)S.batch.bucket_count);
     S.batch.starts = malloc(sizeof(uint32_t) * (size_t)S.batch.bucket_count);
     S.batch.touched = malloc(sizeof(uint32_t) * (size_t)S.batch.bucket_count);
@@ -2385,7 +2417,7 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
      * can actually allocate. A failure here is a REFUSAL, not a downgrade: the
      * app asked for the pipeline and the pipeline is not available at this
      * size, so it is told, with the cap named by rp_sort_batch_prepare. */
-    if (desc->sort_mode == RP_SORT_PIPELINE) {
+    if (mode_req == RP_SORT_PIPELINE) {
         ame_error_code pr = rp_sort_batch_prepare(S.batch.quad_cap,
                                                   S.batch.bucket_count);
         if (pr != AME_ERR_OK) {

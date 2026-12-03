@@ -201,6 +201,28 @@ Not built, and the prerequisites are specific:
      "gradually": the first commit that switches the path has to be exact.
      Fixed point is what makes that achievable; float is not.
 
+     THE COVERAGE GAP WAS NEVER THE PINS, IT WAS THE SWITCH. Pinning a capture
+     proves the DEFAULT path is stable; it says nothing about the pipeline unless
+     the same scene is drawn through both. That used to be wired per app:
+     AME_SORT_PIPELINE was read by line_draw's app_init, so exactly one scene
+     compared the two paths and the other four captures proved nothing about the
+     switch. Adding a fourth per-app patch would have left the same hole open for
+     the next app, so the override moved into rp_init:
+
+       AME_SORT_PIPELINE=1 raises ANY app's RP_SORT_CPU to RP_SORT_PIPELINE
+
+     It can only ask for MORE than the app asked and never less, so it cannot
+     weaken an app's own guarantee, and a device without compute still REFUSES.
+     CI now sweeps every capture app through both sorts and compares byte for
+     byte - measured on all four: line_draw 76cfd78a..., text_pad 0c10f8bf...,
+     biscuit ff026e79..., identical under both.
+
+     biscuit NEEDS AME_FIXED_FRAME_DT to be comparable at all: without it two
+     runs of the SAME sort differ, which is indistinguishable from a sort bug.
+     That was measured (two identical runs at 0.0166667) before the comparison
+     was trusted, because a check that fails for an unrelated reason is worse
+     than no check.
+
   d. A CPU FALLBACK THAT IS THE SAME CODE PATH. DONE AND NOW EXERCISED. The
      engine has always branched on the capability, but until now the fallback
      was only ever run on devices that never had compute - so "the CPU path is
