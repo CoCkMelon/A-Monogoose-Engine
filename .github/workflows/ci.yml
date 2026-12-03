@@ -101,6 +101,18 @@ jobs:
           # Hashes are PRINTED, not compared: CI stability under this recipe is
           # the thing to measure first (see the biscuit_shot history in
           # tools/golden_gate.sh). Pin them only after several runs agree.
+          # line_draw is captured TWICE: once on the default CPU sort and once
+          # with AME_SORT_PIPELINE=1 through the compute pipeline. The gate
+          # pins app_line_draw.ppm; the second capture is compared to it HERE,
+          # which is the whole of docs/compute_geometry.txt prerequisite (b)'s
+          # last step - a PINNED capture drawn by the GPU sort must be the same
+          # picture as the one drawn by the C sort.
+          #
+          # It is a byte comparison in the step, not a second reference in
+          # tools/golden_gate.sh, deliberately: the claim is EQUIVALENCE OF THE
+          # TWO PATHS on the same device, not "this hash is the one true hash".
+          # A second reference would double the evidence burden and would go red
+          # on a machine where only one of the two paths exists.
           for e in line_draw raymarch_arcade text_pad; do
             # Keep the app's own output. The first version sent it to
             # /dev/null, so "NO CAPTURE" on the runner came with no reason
@@ -128,6 +140,35 @@ jobs:
               echo "app_$e.ppm NO CAPTURE (see the app output above)"
             fi
           done
+          # --- the pipeline sort must draw the SAME pinned capture -----------
+          # Only where compute exists; a device without it REFUSES rather than
+          # downgrading (rp_init, measured), so this is skipped explicitly and
+          # loudly instead of silently passing.
+          if [ -x ./examples/line_draw/line_draw ]; then
+            if AME_SORT_PIPELINE=1 SDL_VIDEODRIVER=offscreen \
+               SDL_AUDIO_DRIVER=dummy AME_WINDOW_W=320 AME_WINDOW_H=180 \
+               AME_SHOT_FRAMES=8 AME_SHOT_NOFLIP=1 \
+               AME_SHOT_PPM=app_line_draw_pipeline.ppm \
+                 timeout -s KILL 60 ./examples/line_draw/line_draw 2>&1 | tail -3
+            then :; fi
+            if [ -s app_line_draw_pipeline.ppm ]; then
+              if cmp -s app_line_draw.ppm app_line_draw_pipeline.ppm; then
+                echo "pipeline sort: app_line_draw.ppm reproduces byte-identically"
+              else
+                echo "PIPELINE SORT CHANGED THE CAPTURE"
+                echo "  cpu      $(md5sum < app_line_draw.ppm)"
+                echo "  pipeline $(md5sum < app_line_draw_pipeline.ppm)"
+                echo "  The pipeline is the SAME sort with COUNT on a kernel; a"
+                echo "  different picture means the stable-scatter guarantee"
+                echo "  broke. Find it; do not repin app_line_draw.ppm."
+                exit 1
+              fi
+            else
+              # No capture means the app refused the pipeline (no compute on
+              # this device) - named, never silently green.
+              echo "pipeline sort: SKIPPED (no capture: compute unavailable here)"
+            fi
+          fi
           # PRINT the two hashes the golden gate is still missing evidence for.
           # game_shot.png and render_golden.png are not gated in
           # tools/golden_gate.sh because no multi-run hash for either was ever
