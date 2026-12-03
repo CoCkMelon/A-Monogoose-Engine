@@ -51,21 +51,10 @@ command -v "$CC" >/dev/null 2>&1 || { echo "gl_targets: no compiler ($CC)"; exit
 # path when the host has none, so this runs on a plain desktop checkout.
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-# GLES3/gl3.h is on the DEFAULT search path when it exists; passing
-# -I/usr/include explicitly was what broke the first version, because it makes
-# GCC treat a system directory as a user one and the header's own includes
-# stop resolving.
-if [ -f /usr/include/GLES3/gl3.h ]; then
-    :
-else
-    # No GLES3 header on this host. A hand-written stand-in is NOT good enough:
-    # it has to cover the whole GL surface this file uses, and an incomplete one
-    # reports failures that are artifacts of the stand-in rather than defects
-    # (measured - the first version of this script did exactly that). Refusing
-    # is honest; a check that reports invented failures gets ignored.
-    echo "gl_targets: no /usr/include/GLES3/gl3.h (apt install libgles-dev)" >&2
-    exit 2
-fi
+# No host GLES3 header required: the direct-bind configuration is compiled
+# against src/gl_target_check_stub.h (see AME_GL_TARGET_CHECK in render.c). A
+# check that needs a header it does not test is a check that refuses to run on
+# most CI jobs - measured, the drift job has no GLES headers and exited 2.
 
 fails=0
 check() {
@@ -92,7 +81,8 @@ check "desktop: loader table"
 # binding mode. Defining only one of them skips the GLES3 header entirely and
 # every GL call becomes an implicit declaration - which is what this script
 # reported on itself before it was fixed.
-check "direct-bind: web / android / apple" -DAME_GL_DIRECT=1 -D__ANDROID__=1
+check "direct-bind: web / android / apple" -DAME_GL_DIRECT=1 -D__ANDROID__=1 \
+      -DAME_GL_TARGET_CHECK=1
 
 if [ "$fails" -ne 0 ]; then
     echo "GL TARGET CHECK: FAIL ($fails configuration(s))"

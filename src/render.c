@@ -11,9 +11,19 @@
 /* AME_GL_DIRECT: targets where the GLES3 entry points LINK directly and
  * no runtime loader table exists - web (WebGL2) and Android (bionic
  * libGLESv3; the NDK sysroot ships no desktop glcorearb.h). */
-#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
-#define AME_GL_DIRECT 1
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__) \
+    || defined(AME_GL_TARGET_CHECK)
+/* AME_GL_TARGET_CHECK is tools/gl_targets_check.sh exercising this branch on a
+ * host with no GLES headers. It still needs SOME header of the right shape:
+ * <GLES3/gl3.h> may be absent on a plain desktop, so the guarded one is used -
+ * it has the same core typedefs and deliberately does NOT define the 4.3
+ * enums, which is the property the check depends on. */
+#if defined(AME_GL_TARGET_CHECK)
+#include "gl_target_check_stub.h"
+#else
 #include <GLES3/gl3.h> /* GLES3 entry points LINK directly; no loader */
+#endif
+#define AME_GL_DIRECT 1
 #elif defined(__APPLE__)
 /* Apple ships no GL/glcorearb.h: the 3.2 core profile lives in
  * <OpenGL/gl3.h>, and its entry points LINK directly against
