@@ -796,11 +796,98 @@ typedef struct {
                         * texture). rp_load_texture and rp_render_target refuse
                         * with AME_ERR_TEXTURE_LIMIT once this reaches
                         * .textures, and freeing brings it back down. */
+    /* --- compute (docs/compute.txt) ------------------------------------
+     * DESKTOP-ONLY. true only when the live context both exports the compute
+     * entry points and reports a usable SSBO/work-group ceiling; never
+     * assumed from a version string, because drivers cannot lie about a
+     * symbol they fail to export. false on WebGL2 (capped at GLES 3.0 by
+     * spec), on macOS (Apple caps at GL 4.1) and on GLES 3.0 devices.
+     *
+     * An app that wants compute on every platform keeps its CPU path and
+     * branches on this flag - which is the intended shape, because the CPU
+     * implementation already exists and is the reference the GPU one must
+     * agree with. Nothing is emulated. */
+    bool compute_available;
+    int  compute_gl_major;      /* what the driver actually gave, not what
+                                 * rp_init asked for (a 3.3 request commonly
+                                 * resolves to 4.5) */
+    int  compute_gl_minor;
+    int  compute_ssbo_bindings; /* usable SSBO binding points; 0 when absent */
+    int  compute_max_work_groups; /* smallest of the three work-group-count
+                                   * limits; 0 when absent */
 } ame_rp_caps;
 const ame_rp_caps *rp_caps(void);
 
 int  rp_draw_calls_last_frame(void);
 int  rp_quads_last_frame(void);
+
+/* --- compute passes (docs/compute.txt) -----------------------------------
+ * DESKTOP-ONLY, and gated on rp_caps()->compute_available. Nothing here is
+ * emulated: on a platform without compute every call below refuses with
+ * AME_ERR_UNSUPPORTED and the app keeps its CPU path. The intended shape is
+ * DUAL IMPLEMENTATION - the CPU version already exists and is the reference,
+ * so the GPU one is only trusted where the two agree (see the golden gate).
+ *
+ * WHAT A COMPUTE PASS IS FOR HERE: object transform and other per-object
+ * state mutation that would otherwise be a CPU loop. It reads and writes
+ * STORAGE BUFFERS, not the quad batch - the batch is the draw path and is
+ * unchanged by any of this.
+ *
+ * INTEGER STATE IS THE RECOMMENDED REPRESENTATION for anything that has to
+ * stay reproducible. Integer arithmetic in a shader is exact: the same
+ * integers in give the same integers out on every driver, which floating
+ * point does not guarantee (a driver may fuse, reorder or use different
+ * intermediate precision). The engine's determinism contract therefore holds
+ * for GPU logic that is written in fixed point; it does not hold for raw
+ * shader floats, and no amount of testing will make it.
+ *
+ * TRACKING GPU STATE: rp_compute_read_back() is the observation point.
+ * Between dispatches the CPU can read the whole buffer - the state is not
+ * trapped on the GPU. Dumping it next to a CPU reference run is what makes a
+ * GPU logic divergence a diff instead of a mystery. */
+
+typedef struct {
+    int    count;        /* elements to process; must be <= the buffer's */
+    /* The transform is applied per element by the app's own shader. The
+     * engine does not interpret it - it only owns the buffer and the
+     * dispatch - so a compute pass can carry any per-object state, not just
+     * a matrix. */
+    unsigned block_x;    /* workgroup size; 0 => 64 (a sane default that is
+                          * a divisor of the common maxima) */
+    unsigned group_count;/* dispatch exactly this many groups; 0 => derive from
+                          * count and block_x. Stating it is how an app keeps
+                          * the dispatch INDEPENDENT of any timing decision,
+                          * which is what makes the result reproducible. */
+} ame_rp_compute_desc;
+
+/* Create a storage buffer holding `bytes`. Returns a handle > 0 or -1.
+ * The handle is independent of the texture registry: a storage buffer is not
+ * a texture and must never be sampled. */
+int  rp_compute_buffer(size_t bytes);
+/* Upload/replace CPU data. Fails loudly on a size mismatch. */
+bool rp_compute_write(int buf, const void *data, size_t bytes);
+/* Read the buffer back to the CPU. THIS is the tracking hook: it is a full
+ * pipeline sync, so it is for debugging, golden comparison and one-off
+ * initialisation - not for per-frame feedback, which would cost more than
+ * the CPU loop being replaced. */
+bool rp_compute_read_back(int buf, void *out, size_t bytes);
+bool rp_compute_buffer_size(int buf, size_t *bytes);
+void rp_compute_buffer_free(int buf);
+
+/* Run `program` over the buffer. `program` is GLSL compute source; the
+ * engine prepends the version line the live context needs and binds `buf` at
+ * binding point 0 as a std430 SSBO, so a kernel starts
+ *
+ *     layout(local_size_x = 64) in;
+ *     layout(std430, binding = 0) buffer State { int v[]; };
+ *     void main() { ... }
+ *
+ * Returns AME_ERR_UNSUPPORTED when compute is not available (the CPU path
+ * stays the answer), AME_ERR_INVALID_ARGUMENT on a bad descriptor, or the
+ * shader compile/link error. The program is compiled once per distinct
+ * source pointer and cached. */
+ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
+                              const char *program, int buf);
 
 #ifdef __cplusplus
 }

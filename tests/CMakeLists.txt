@@ -265,6 +265,29 @@ if(UNIX AND NOT APPLE)
         target_compile_options(test_render_2d PRIVATE -Wno-error=implicit-function-declaration)
         add_test(NAME render_2d COMMAND test_render_2d)
 
+        # docs/compute.txt: the capability half of compute, on every
+        # platform. Asserted both ways - a machine with compute proves the
+        # fields are self-consistent and the ordinary render path is
+        # unchanged; a machine without it proves rp_init still succeeds and
+        # reports the absence instead of failing or pretending.
+        add_executable(test_compute_caps test_compute_caps.c)
+        target_link_libraries(test_compute_caps PRIVATE ame::2d ${AME_EGL_LIBRARY})
+        target_include_directories(test_compute_caps PRIVATE ${AME_EGL_INCLUDE_DIR})
+        target_compile_definitions(test_compute_caps PRIVATE AME_2D=1 SDL_MAIN_HANDLED=1)
+        target_compile_options(test_compute_caps PRIVATE -Wno-error=implicit-function-declaration)
+        add_test(NAME compute_caps COMMAND test_compute_caps)
+
+        # docs/compute.txt, the working half: a compute pass mutates object
+        # state in INTEGER fixed point, and the result is compared against a C
+        # reference byte for byte. Integers because shader floats are not
+        # reproducible in general (a driver may fuse or reorder legally).
+        add_executable(test_compute_transform test_compute_transform.c)
+        target_link_libraries(test_compute_transform PRIVATE ame::2d ${AME_EGL_LIBRARY})
+        target_include_directories(test_compute_transform PRIVATE ${AME_EGL_INCLUDE_DIR})
+        target_compile_definitions(test_compute_transform PRIVATE AME_2D=1 SDL_MAIN_HANDLED=1)
+        target_compile_options(test_compute_transform PRIVATE -Wno-error=implicit-function-declaration)
+        add_test(NAME compute_transform COMMAND test_compute_transform)
+
         add_test(NAME render COMMAND test_render)
         # WORKING_DIRECTORY is load-bearing, not tidiness: test_render.c writes
         # render_golden.png to its cwd, and ci.yml uploads build/render_golden.png.
