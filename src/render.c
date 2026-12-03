@@ -225,6 +225,10 @@ typedef void (*rp_bind_image_texture_fn)(unsigned, unsigned, int, unsigned,
 #endif
 #define RP_MAYBE_UNUSED __attribute__((unused))
 static RP_MAYBE_UNUSED rp_get_buffer_sub_data_fn glGetBufferSubData_;
+/* defined below load_gl(); declared here because load_gl() calls it */
+#ifndef AME_GL_DIRECT
+static void load_buffer_storage_gl(void);
+#endif
 static RP_MAYBE_UNUSED rp_buffer_storage_fn    glBufferStorage_;
 static RP_MAYBE_UNUSED void *(*glMapBufferRange_)(unsigned, long long, long long,
                                                   unsigned);
@@ -312,9 +316,32 @@ static bool load_gl(void) {
      * into "the engine will not start", which is the failure mode the whole
      * capabilities system exists to avoid. */
     load_compute_gl();
+    /* BUFFER STORAGE IS NOT A COMPUTE FEATURE, and separating them is
+     * deliberate: the VBO uses immutable storage in every build, while compute
+     * is optional. Folding these into load_compute_gl() made AME_NO_COMPUTE=1
+     * silently disable the VBO fast path too - caught by test_vbo_storage's
+     * "mode 0 must be justified" case, which is exactly the coupling it exists
+     * to find. Defined here, inside the desktop branch, because the direct-bind
+     * targets have no immutable storage: their call is inside the #else this
+     * line already sits in. */
+    load_buffer_storage_gl();
     return true;
 #endif
 }
+
+#ifndef AME_GL_DIRECT
+/* Immutable storage + persistent mapping. Desktop only: the direct-bind targets
+ * compile against headers without it and link no such entry points, so there is
+ * nothing to resolve there and the pointers stay NULL (vbo_storage_init then
+ * takes its documented fallback). */
+static void load_buffer_storage_gl(void) {
+    glBufferStorage_ = (rp_buffer_storage_fn)g_getproc("glBufferStorage");
+    glMapBufferRange_ = (void *(*)(unsigned, long long, long long, unsigned))
+        g_getproc("glMapBufferRange");
+    glFlushMappedBufferRange_ = (rp_flush_mapped_fn)
+        g_getproc("glFlushMappedBufferRange");
+}
+#endif
 
 /* ------------------------------------------------------------------ */
 /* shader modules (baked into shaders_gen from shaders/)               */
@@ -1794,7 +1821,8 @@ static int  g_compute_major, g_compute_minor;
  * simply unavailable there and rp_init falls back. The globals come from the
  * common scope above; each call site is behind a NULL check. */
 #define RP_NO_BUFFER_STORAGE 1
-RP_MAYBE_UNUSED static void load_compute_gl(void) {
+
+static void load_compute_gl(void) {
     /* Nothing to resolve on these targets: the pointers above stay NULL and
      * every call site is behind compute_ready(), which is false here. */
     g_compute_ok = false;
@@ -1824,14 +1852,31 @@ static void *compute_proc(const char *name) {
  * claims its version is. */
 static void load_compute_gl(void) {
     g_compute_ok = false;
+    /* AME_NO_COMPUTE=1 forces the capability FALSE, so the CPU fallback can be
+     * EXERCISED on a machine that has compute.
+     *
+     * WHY THIS EXISTS (docs/compute_geometry.txt (d): "a CPU fallback that is
+     * the same code path"). Without it, the fallback is only ever tested on
+     * devices that never had compute - CI's llvmpipe does have it - so every
+     * "the CPU path is the answer there" claim rests on code nobody ran. A
+     * one-line override turns that into a job.
+     *
+     * It disables the capability at the SOURCE, before anything is queried, so
+     * every downstream branch (rp_compute_run, sort_mode, the geometry entry
+     * points) sees exactly what a GLES3 device sees. It is not a mock: no code
+     * is bypassed, only the driver answer is replaced. */
+    {
+        const char *no = getenv("AME_NO_COMPUTE");
+        if (no && no[0] && strcmp(no, "0") != 0) {
+            ame_log(AME_LOG_INFO,
+                    "compute: forced OFF by AME_NO_COMPUTE=1 - every compute "
+                    "call will refuse and the CPU paths are what runs");
+            return;   /* g_compute_ok stays false; nothing is resolved */
+        }
+    }
     g_compute_major = g_compute_minor = 0;
     C_SSBO_CAP = C_MAX_DISPATCH = 0;
     C_WORKGROUP_CAP = 0;
-    glBufferStorage_ = (rp_buffer_storage_fn)compute_proc("glBufferStorage");
-    glMapBufferRange_ = (void *(*)(unsigned, long long, long long, unsigned))
-        compute_proc("glMapBufferRange");
-    glFlushMappedBufferRange_ = (rp_flush_mapped_fn)
-        compute_proc("glFlushMappedBufferRange");
     glDispatchCompute_ = (rp_dispatch_compute_fn)compute_proc("glDispatchCompute");
     glMemoryBarrier_ = (rp_memory_barrier_fn)compute_proc("glMemoryBarrier");
     glBindBufferBase_ = (rp_bind_buffer_base_fn)compute_proc("glBindBufferBase");

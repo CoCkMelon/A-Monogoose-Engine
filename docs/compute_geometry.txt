@@ -175,12 +175,26 @@ Not built, and the prerequisites are specific:
      "gradually": the first commit that switches the path has to be exact.
      Fixed point is what makes that achievable; float is not.
 
-  d. A CPU FALLBACK THAT IS THE SAME CODE PATH. The engine already branches on
-     the capability, and (2) must keep that: the batch build stays the C
-     implementation and the compute version is the alternative. Two
-     implementations is the accepted cost (compute.txt section 6), but for the
-     DRAW path the two must agree byte for byte or the golden hashes diverge
-     between machines - so the CPU one stays authoritative.
+  d. A CPU FALLBACK THAT IS THE SAME CODE PATH. DONE AND NOW EXERCISED. The
+     engine has always branched on the capability, but until now the fallback
+     was only ever run on devices that never had compute - so "the CPU path is
+     the answer there" rested on code nobody ran on a compute-capable runner.
+
+     AME_NO_COMPUTE=1 forces the capability FALSE at the source, before anything
+     is queried, so every downstream branch sees exactly what a GLES3 device
+     sees. It is not a mock: no code is bypassed, only the driver's answer is
+     replaced. ci.yml then asserts two things with it:
+
+       - the CPU sort still draws the SAME pinned capture, byte for byte
+         (measured: app_line_draw.ppm reproduces at 76cfd78a...);
+       - asking for RP_SORT_PIPELINE with compute disabled REFUSES and writes
+         NO capture, so a pipeline-labelled image cannot be a CPU frame wearing
+         a label.
+
+     Buffer storage is deliberately NOT gated by that switch: the VBO uses
+     immutable storage in every build, and compute is optional. Coupling them
+     made AME_NO_COMPUTE=1 silently disable the VBO fast path as well - caught by
+     test_vbo_storage's "mode 0 must be justified" case.
 
 None of these is a reason not to do (2). They are the reason (2) is not a
 single commit, and writing them down now is cheaper than discovering them one

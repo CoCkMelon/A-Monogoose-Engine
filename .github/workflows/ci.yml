@@ -169,6 +169,50 @@ jobs:
               echo "pipeline sort: SKIPPED (no capture: compute unavailable here)"
             fi
           fi
+          # --- the CPU fallback, EXERCISED rather than assumed --------------
+          # docs/compute_geometry.txt (d): "a CPU fallback that is the same code
+          # path". Until now the fallback was only ever run on devices that
+          # never had compute, so the claim rested on code nobody ran on this
+          # runner. AME_NO_COMPUTE=1 forces the capability false at the source,
+          # and the CPU sort must still draw the SAME pinned capture.
+          if [ -x ./examples/line_draw/line_draw ]; then
+            if AME_NO_COMPUTE=1 SDL_VIDEODRIVER=offscreen \
+               SDL_AUDIO_DRIVER=dummy AME_WINDOW_W=320 AME_WINDOW_H=180 \
+               AME_SHOT_FRAMES=8 AME_SHOT_NOFLIP=1 \
+               AME_SHOT_PPM=app_line_draw_nocompute.ppm \
+                 timeout -s KILL 60 ./examples/line_draw/line_draw 2>&1 | tail -3
+            then :; fi
+            if [ -s app_line_draw_nocompute.ppm ]; then
+              if cmp -s app_line_draw.ppm app_line_draw_nocompute.ppm; then
+                echo "cpu fallback (AME_NO_COMPUTE=1): reproduces byte-identically"
+              else
+                echo "CPU FALLBACK DREW A DIFFERENT FRAME"
+                echo "  compute  $(md5sum < app_line_draw.ppm)"
+                echo "  fallback $(md5sum < app_line_draw_nocompute.ppm)"
+                echo "  These must be the same picture: the fallback IS the same"
+                echo "  code path with the capability forced off."
+                exit 1
+              fi
+            else
+              echo "CPU FALLBACK WROTE NO CAPTURE - it must draw, not refuse"
+              exit 1
+            fi
+            # ...and asking for the pipeline WITH compute disabled must REFUSE.
+            # A silent downgrade here would make the pipeline label a lie.
+            if AME_NO_COMPUTE=1 AME_SORT_PIPELINE=1 SDL_VIDEODRIVER=offscreen \
+               SDL_AUDIO_DRIVER=dummy AME_WINDOW_W=320 AME_WINDOW_H=180 \
+               AME_SHOT_FRAMES=8 \
+               AME_SHOT_PPM=app_line_draw_mustnotexist.ppm \
+                 timeout -s KILL 60 ./examples/line_draw/line_draw >/dev/null 2>&1
+            then :; fi
+            if [ -s app_line_draw_mustnotexist.ppm ]; then
+              echo "PIPELINE WAS SILENTLY DOWNGRADED WITH COMPUTE DISABLED"
+              exit 1
+            else
+              echo "pipeline + no compute: refused, wrote no capture (correct)"
+              rm -f app_line_draw_mustnotexist.ppm
+            fi
+          fi
           # PRINT the two hashes the golden gate is still missing evidence for.
           # game_shot.png and render_golden.png are not gated in
           # tools/golden_gate.sh because no multi-run hash for either was ever
