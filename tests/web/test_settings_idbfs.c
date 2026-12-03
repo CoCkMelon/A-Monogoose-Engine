@@ -76,6 +76,15 @@ int main(void) {
                  ame_settings_pending(s, "name", &v) && !strcmp(v.as.s, "web \"save\" ☃") &&
                  ame_settings_apply(s) == 0 && calls == 1 && ame_settings_applied(s, "score", &v) &&
                  v.as.i == 42;
+        const char invalid[] = "[settings]\nscore=9\nunknown=true\n";
+        const char preset[] = "[settings]\nscore=7\nname='preset'\n";
+        ok = ok && ame_settings_stage_toml(s, invalid, sizeof invalid - 1, true, NULL, NULL) == 1 &&
+             ame_settings_pending(s, "score", &v) && v.as.i == 42 &&
+             ame_settings_stage_toml(s, preset, sizeof preset - 1, true, NULL, NULL) == 0 &&
+             ame_settings_pending(s, "score", &v) && v.as.i == 7 &&
+             ame_settings_effective(s, "score", &v) && v.as.i == 42 &&
+             ame_settings_effective(s, "name", &v) && !strcmp(v.as.s, "preset") &&
+             ame_settings_revert(s) && ame_settings_pending(s, "score", &v) && v.as.i == 42;
         ame_settings_destroy(s);
         title(ok ? "PASS settings IDBFS reload" : "FAIL restored settings");
         return ok ? 0 : 1;
