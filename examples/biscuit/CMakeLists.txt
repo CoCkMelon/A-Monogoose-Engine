@@ -41,6 +41,11 @@ if(TARGET ame_comp_save_2d AND NOT EMSCRIPTEN AND NOT ANDROID)
     target_sources(biscuit PRIVATE save_game.c)
     target_compile_definitions(biscuit PRIVATE BF_WITH_SAVE=1)
 endif()
+# One native desktop settings binding; no browser IDBFS lifecycle here.
+if(TARGET ame_comp_settings_2d AND NOT EMSCRIPTEN AND NOT ANDROID)
+    target_sources(biscuit PRIVATE watch_settings.c)
+    target_compile_definitions(biscuit PRIVATE BF_WITH_SETTINGS=1)
+endif()
 # dev path: the level OBJ straight from the source tree, so editing the
 # export + hot reload needs no recompile and no rebake (levels.txt)
 target_compile_definitions(biscuit PRIVATE

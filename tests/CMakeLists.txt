@@ -71,6 +71,15 @@ if(_ok_settings)
     target_link_libraries(test_settings_io PRIVATE ame::settings_3d)
     target_compile_options(test_settings_io PRIVATE -Wall -Wextra -Werror)
     add_test(NAME settings_io COMMAND test_settings_io)
+    add_executable(test_biscuit_settings test_biscuit_settings.c
+        ${CMAKE_SOURCE_DIR}/examples/biscuit/watch_settings.c)
+    target_include_directories(test_biscuit_settings PRIVATE ${CMAKE_SOURCE_DIR}/examples/biscuit)
+    target_link_libraries(test_biscuit_settings PRIVATE ame::settings_2d)
+    target_compile_options(test_biscuit_settings PRIVATE -Wall -Wextra -Werror)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/biscuit_settings_work")
+    add_test(NAME biscuit_settings COMMAND test_biscuit_settings)
+    set_tests_properties(biscuit_settings PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/biscuit_settings_work")
 endif()
 
 ame_test_needs(_ok_save save)

@@ -1,6 +1,7 @@
 #include "input.h"
 
 #include "gameplay.h"
+#include "config.h"
 
 #include <ame/app.h>
 #include <ame/input.h>
@@ -26,6 +27,10 @@ void game_input_bindings(void)
     in_bind_key(BF_ACT_RELOAD, AME_KEY_F5);
 #ifdef BF_WITH_SAVE
     in_bind_key(BF_ACT_SAVE, AME_KEY_F6);
+#endif
+#if defined(BF_WITH_SETTINGS) && APP_DEBUG_DRAW
+    in_bind_key(BF_ACT_WATCH_TOGGLE, AME_KEY_F7);
+    in_bind_key(BF_ACT_WATCH_SAVE, AME_KEY_F8);
 #endif
     /* gamepad parity (docs/input.txt CHECK): stick lean + dpad steer,
      * right trigger boosts, face buttons for the kb-only extras.

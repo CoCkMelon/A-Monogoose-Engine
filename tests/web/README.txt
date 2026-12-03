@@ -71,3 +71,16 @@ Serve as above with a fresh browser profile. The title must be PASS Biscuit
 IDBFS reload. It collects real sim pickups, reaches a checkpoint, saves, syncs,
 reloads, rebuilds the baked course and checks durable fields. This manual
 harness supplies IDBFS lifecycle that the full Biscuit app does not yet have.
+
+Biscuit debug-watch setting adapter browser probe (not the full web app):
+
+  emcc -std=c23 -Wall -Wextra -Werror -Iinclude -Iexamples/biscuit \
+    src/fs.c src/error.c src/settings.c src/internal/toml_private.c \
+    examples/biscuit/watch_settings.c tests/web/test_biscuit_watch_idbfs.c \
+    -lidbfs.js --pre-js tests/web/test_fs_idbfs_pre.js -sASSERTIONS=1 \
+    -o /tmp/ame-fs-web-test/index.html
+
+Serve with a fresh browser profile. Required title: PASS Biscuit watch IDBFS
+reload. It mounts/populates, loads defaults, toggles, saves, syncs, reloads,
+repopulates and restores. This harness supplies lifecycle wiring that the
+full Biscuit web app does not yet have.

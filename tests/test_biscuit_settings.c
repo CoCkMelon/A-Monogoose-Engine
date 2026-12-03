@@ -1,0 +1,127 @@
+#include "watch_settings.h"
+#include <SDL3/SDL.h>
+#include <ame/fs.h>
+#include <stdio.h>
+#include <string.h>
+static int failures;
+#define CHECK(x)                                                                                   \
+    do {                                                                                           \
+        if (!(x)) {                                                                                \
+            fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #x);                            \
+            ++failures;                                                                            \
+        }                                                                                          \
+    } while (0)
+static const char *pref(void) { return "./biscuit_watch_test/"; }
+static int write_text(const char *p, const char *s) {
+    FILE *f = ame_fs_fopen(p, "wb");
+    if (!f)
+        return 0;
+    int ok = fputs(s, f) >= 0;
+    if (fclose(f))
+        ok = 0;
+    return ok;
+}
+static int same(const char *p, const char *s) {
+    char b[512];
+    FILE *f = fopen(p, "rb");
+    if (!f)
+        return 0;
+    size_t n = fread(b, 1, sizeof b - 1, f);
+    fclose(f);
+    b[n] = 0;
+    return !strcmp(b, s);
+}
+typedef struct WatchRace {
+    BfWatchSettings *watch;
+    atomic_int request;
+    atomic_int observed;
+} WatchRace;
+static int render_reader(void *arg) {
+    WatchRace *r = arg;
+    for (int i = 1; i <= 1000; ++i) {
+        while (atomic_load_explicit(&r->request, memory_order_acquire) != i)
+            SDL_Delay(0);
+        bool shown = bf_watch_visible(r->watch);
+        atomic_store_explicit(&r->observed, 2 * i + (shown ? 1 : 0), memory_order_release);
+    }
+    return 0;
+}
+static void test_render_thread(BfWatchSettings *w) {
+    WatchRace r = {.watch = w};
+    atomic_init(&r.request, 0);
+    atomic_init(&r.observed, 0);
+    SDL_Thread *t = SDL_CreateThread(render_reader, "watch-reader", &r);
+    CHECK(t != NULL);
+    if (!t)
+        return;
+    for (int i = 1; i <= 1000; ++i) {
+        CHECK(bf_watch_toggle(w));
+        atomic_store_explicit(&r.request, i, memory_order_release);
+        int expected = 2 * i + ((i % 2) == 0);
+        while (atomic_load_explicit(&r.observed, memory_order_acquire) < 2 * i)
+            SDL_Delay(0);
+        CHECK(atomic_load_explicit(&r.observed, memory_order_relaxed) == expected);
+    }
+    SDL_WaitThread(t, NULL);
+}
+int main(void) {
+    const char *file = "watch.toml";
+    ame_fs_ops ops = {.pref_path = pref};
+    ame_fs_set_ops(&ops);
+    remove("./biscuit_watch_test/watch.toml");
+    remove("./biscuit_watch_test/watch.toml.tmp");
+    FILE *decoy = fopen(file, "wb");
+    CHECK(decoy);
+    if (decoy) {
+        fputs("cwd sentinel", decoy);
+        fclose(decoy);
+    }
+    BfWatchSettings a;
+    CHECK(bf_watch_settings_init(&a, file) == -2 && bf_watch_visible(&a) && a.writable);
+    test_render_thread(&a);
+    CHECK(bf_watch_visible(&a));
+    CHECK(bf_watch_toggle(&a) && !bf_watch_visible(&a));
+    CHECK(bf_watch_save(&a, file));
+    CHECK(same(file, "cwd sentinel"));
+    CHECK(bf_watch_toggle(&a) && bf_watch_visible(&a)); /* no save after edit */
+    bf_watch_settings_shutdown(&a);
+    BfWatchSettings b;
+    CHECK(bf_watch_settings_init(&b, file) == 0 && !bf_watch_visible(&b));
+    CHECK(bf_watch_toggle(&b) && bf_watch_visible(&b));
+    CHECK(write_text("watch.toml.tmp", "stale temp"));
+    CHECK(!bf_watch_save(&b, file));
+    CHECK(same("./biscuit_watch_test/watch.toml.tmp", "stale temp"));
+    remove("./biscuit_watch_test/watch.toml.tmp");
+    bf_watch_settings_shutdown(&b);
+    BfWatchSettings c;
+    CHECK(bf_watch_settings_init(&c, file) == 0 && !bf_watch_visible(&c));
+    bf_watch_settings_shutdown(&c);
+    const char *unknown = "[settings]\n\"debug.watch\"=false\nfuture=2\n";
+    CHECK(write_text(file, unknown));
+    BfWatchSettings d;
+    CHECK(bf_watch_settings_init(&d, file) == 1 && !bf_watch_visible(&d) && !d.writable);
+    CHECK(bf_watch_toggle(&d) && bf_watch_visible(&d));
+    CHECK(!bf_watch_save(&d, file));
+    CHECK(same("./biscuit_watch_test/watch.toml", unknown));
+    bf_watch_settings_shutdown(&d);
+    const char *invalid = "[settings]\n\"debug.watch\"='wrong'\n";
+    CHECK(write_text(file, invalid));
+    BfWatchSettings e;
+    CHECK(bf_watch_settings_init(&e, file) == 1 && bf_watch_visible(&e) && !e.writable);
+    CHECK(!bf_watch_save(&e, file));
+    CHECK(same("./biscuit_watch_test/watch.toml", invalid));
+    bf_watch_settings_shutdown(&e);
+    const char *malformed = "[settings]\n\"debug.watch\"=[\n";
+    CHECK(write_text(file, malformed));
+    BfWatchSettings f;
+    CHECK(bf_watch_settings_init(&f, file) == -1 && bf_watch_visible(&f) && !f.writable);
+    CHECK(bf_watch_toggle(&f) && !bf_watch_visible(&f));
+    CHECK(!bf_watch_save(&f, file));
+    CHECK(same("./biscuit_watch_test/watch.toml", malformed));
+    bf_watch_settings_shutdown(&f);
+    remove(file);
+    remove("./biscuit_watch_test/watch.toml");
+    ame_fs_set_ops(NULL);
+    printf("Biscuit settings: %s\n", failures ? "FAIL" : "PASS");
+    return failures ? 1 : 0;
+}
