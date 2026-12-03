@@ -299,11 +299,31 @@ NOT BUILT, deliberately:
     in a buffer the app owns; making the renderer's own batch GPU-resident
     would put the draw path behind a capability, and the measured CPU cost
     (section 3) does not justify it yet.
-  - GPU-resident collision/spawn logic. Trackable is not the same as
-    reproducible-by-construction: integer state makes it reproducible, and
-    readback makes it observable, but the engine still has no test that
-    compares a multi-step GPU simulation against a C one. That test is the
-    prerequisite, and it does not exist yet.
+  - GPU-resident collision/spawn logic as an ENGINE feature. The prerequisite
+    now EXISTS: tests/test_compute_sim.c runs a 450-step simulation in a kernel
+    with a scripted input stream (held keys, edge presses, pause/unpause cycles,
+    and a stretch where every input is held at once) and compares every word of
+    the state against a C reference AT EVERY STEP, naming the first divergent
+    step and the words that differ.
+
+    It is mutation-checked, because a comparison that passes proves nothing on
+    its own. Three deliberate kernel bugs were injected and each was caught at
+    the step it first bit:
+      - pause made LEVEL-triggered instead of edge-triggered -> step 194
+      - the overflowing (a*b)>>16 multiply instead of ((a>>2)*b)>>14 -> step 39
+      - the selection rate limit dropped -> step 20
+    Two further cases guard the shape of the whole thing: the same script run
+    twice must reach identical bytes (reproducible, separately from "matches the
+    model"), and a DIFFERENT script must reach different bytes - otherwise a
+    kernel that ignored its input would still "agree" with a reference that also
+    ignored it. That last one initially failed for a good reason: a one-step
+    change is a no-op under a rate limit, which is a property of the rate limit
+    and not of the kernel.
+
+    What this does NOT give you is the gameplay code itself: collision and spawn
+    rules are the app's, and the engine still ships no GPU-side implementation of
+    them. What it gives you is the guarantee that such an implementation can be
+    checked rather than trusted.
   - any use of compute on web, macOS or GLES 3.0. Those stay CPU, and the
     capability flag is how an app knows without a #ifdef.
 
