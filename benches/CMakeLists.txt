@@ -40,3 +40,11 @@ if(NOT "text" IN_LIST AME_ABSENT_COMPONENTS)
     list(APPEND _bench_tests bench_core)
 endif()
 set_tests_properties(${_bench_tests} PROPERTIES LABELS "bench")
+
+# Dependency cost only; no fs, settings validation, application or I/O work.
+# Configure Release to optimize the linked parser as well as the bench.
+add_executable(bench_toml bench_toml.c)
+target_link_libraries(bench_toml PRIVATE ame_toml_private)
+target_compile_options(bench_toml PRIVATE -O3 -Wall -Wextra -Werror)
+add_test(NAME bench_toml COMMAND bench_toml)
+set_tests_properties(bench_toml PROPERTIES LABELS "bench")

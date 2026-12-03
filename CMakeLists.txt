@@ -814,6 +814,16 @@ if(AME_BUILD_TESTS AND NOT AME_BUILD_EXAMPLES AND NOT WIN32)
     set(AME_MEM_SERVER_INTERNAL ON CACHE INTERNAL "mem_server built here")
 endif()
 
+# The vendored parser is only exercised by the dependency test and benchmark
+# in this increment. Settings/save production integration is a later change.
+if(AME_BUILD_TESTS OR AME_BUILD_BENCHES)
+    add_library(ame_toml_private STATIC src/internal/toml_private.c)
+    if(AME_ENABLE_ASAN)
+        target_compile_options(ame_toml_private PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(ame_toml_private PUBLIC -fsanitize=address,undefined)
+    endif()
+endif()
+
 if(AME_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)

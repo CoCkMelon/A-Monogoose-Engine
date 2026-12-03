@@ -1,0 +1,23 @@
+tomlc17, MIT, Copyright (c) 2024-2026 CK Tan.
+Source: https://github.com/cktan/tomlc17
+Pinned commit: 93f6a3eedeaeba594cd6b8831222e1e036823142
+Files copied: src/tomlc17.c, src/tomlc17.h, LICENSE.
+
+Local patch: enable check_utf8 in both the static options initializer and
+returned default options, and update the header's default-value comment.
+Strict UTF-8 is important for corrupt configuration detection. Unlike a
+call to toml_set_option at runtime, this does not mutate options on a parse
+path. No other upstream code changes are intended.
+
+src/internal/toml_private.{h,c} prefixes the exported parser symbols to avoid
+collisions with applications' other TOML libraries; neither is a public API.
+The parser still has process-global mutable options for its private instance.
+Do not call toml_set_option while results are alive or any parse runs, and
+never change allocators between allocating and freeing a result. Settings/save
+code must not change them dynamically. LC_NUMERIC changes by other threads
+also require the application's normal setlocale synchronization.
+
+Upstream supports TOML 1.1 rather than strict 1.0: some inputs rejected by
+1.0 (e.g. byte escapes and multiline inline tables) are accepted. The tested
+parser also has bounded nesting, key-part, numeric literal and container
+sizes (see source); do not claim unrestricted TOML support.
