@@ -127,7 +127,8 @@ static int emit(ame_save_writer *w, void *user) {
     return 0;
 }
 static void diag(const char *section, const char *key, const char *reason, void *user) {
-    (void)user;
+    if (user)
+        ++*(int *)user;
     ame_log(AME_LOG_WARN, "Biscuit save: %s%s%s: %s", section, key ? "/" : "", key ? key : "",
             reason);
 }
@@ -139,6 +140,58 @@ static float bounded(const ame_save_section *s, const char *key, float fallback,
     }
     return (float)v;
 }
+static bool named(const char *key, const char *const *names, size_t count) {
+    if (!key)
+        return false;
+    for (size_t i = 0; i < count; ++i)
+        if (!strcmp(key, names[i]))
+            return true;
+    return false;
+}
+static bool only_keys(const ame_save_section *section, const char *const *names, size_t count) {
+    int n = ame_save_sec_key_count(section);
+    if (n < 0)
+        return false;
+    for (int i = 0; i < n; ++i)
+        if (!named(ame_save_sec_key_at(section, i), names, count))
+            return false;
+    return true;
+}
+static bool known_layout(const ame_save_reader *r, const ame_save_section *game,
+                         const ame_save_section *pickups, const SavedGame *s) {
+    static const char *const roots[] = {"save", "game", "pickups"};
+    static const char *const header[] = {"version"};
+    static const char *const fields[] = {"level",      "content_revision", "content_manifest",
+                                         "checkpoint", "car_jump",         "won",
+                                         "fuel",       "car_hp",           "human_hp"};
+    int n = ame_save_root_key_count(r);
+    if (n < 0)
+        return false;
+    for (int i = 0; i < n; ++i)
+        if (!named(ame_save_root_key_at(r, i), roots, sizeof roots / sizeof roots[0]))
+            return false;
+    ame_save_section save;
+    if (!ame_save_get_section(r, "save", &save) ||
+        !only_keys(&save, header, sizeof header / sizeof header[0]) ||
+        !only_keys(game, fields, sizeof fields / sizeof fields[0]))
+        return false;
+    n = ame_save_sec_key_count(pickups);
+    if (n < 0)
+        return false;
+    for (int i = 0; i < n; ++i) {
+        const char *key = ame_save_sec_key_at(pickups, i);
+        bool found = false;
+        if (key)
+            for (int j = 0; j < s->n_pickup; ++j)
+                if (!strcmp(key, s->pickup[j].id)) {
+                    found = true;
+                    break;
+                }
+        if (!found)
+            return false;
+    }
+    return true;
+}
 static int read_game(const ame_save_reader *r, int version, void *user) {
     SavedGame *s = user;
     ame_save_section game, pickups;
@@ -148,6 +201,10 @@ static int read_game(const ame_save_reader *r, int version, void *user) {
     }
     if (!ame_save_get_section(r, "game", &game) || !ame_save_get_section(r, "pickups", &pickups))
         return -1;
+    if (!known_layout(r, &game, &pickups, s)) {
+        ame_log(AME_LOG_WARN, "Biscuit save: unknown or unrepresentable field");
+        return -1;
+    }
     const char *level = ame_save_sec_get_str(&game, "level", "");
     if (strcmp(level, BF_SAVE_LEVEL))
         return -1;
@@ -191,9 +248,14 @@ int bf_restore_progress(const char *path) {
     if (!capture(&s, true))
         return invalid("restore needs a freshly reset course with stable IDs");
     ame_save_desc d = {.version = BF_SAVE_SCHEMA_VERSION, .read = read_game};
-    int status = ame_save_read_file(path, &d, &s, diag, NULL);
+    int diagnostics = 0;
+    int status = ame_save_read_file(path, &d, &s, diag, &diagnostics);
     if (status)
         return status;
+    /* Even a known key may hide a nested table or have an invalid type; do
+     * not silently default and overwrite it. No commit on diagnostics. */
+    if (diagnostics)
+        return invalid("missing or invalid field; original file protected");
     /* The caller serializes reset/ticks/restore: identity was captured before
      * parsing, and the course remains unchanged through this commit. */
     bf_lock(&G.mu);

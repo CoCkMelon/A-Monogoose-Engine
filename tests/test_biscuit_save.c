@@ -179,6 +179,29 @@ int main(void) {
                        "\"checkpoint\" = \"S_missing\""));
     rejected_unchanged(edited); /* valid manifest cannot authorize unknown checkpoint */
 
+    CHECK(replace_once(edited, sizeof edited, saved, "\"fuel\" = 37.5", "\"fuel\" = {future=1}"));
+    rejected_unchanged(edited);
+    CHECK(replace_once(edited, sizeof edited, saved, "[\"pickups\"]\n",
+                       "[\"pickups\"]\n\"C_future\" = true\n"));
+    rejected_unchanged(edited);
+    CHECK(replace_once(edited, sizeof edited, saved, "[\"game\"]\n",
+                       "[\"game\"]\n\"future\" = 123\n"));
+    rejected_unchanged(edited);
+    CHECK(replace_once(edited, sizeof edited, saved, "[save]\n", "[save]\nfuture = true\n"));
+    rejected_unchanged(edited);
+    CHECK(snprintf(edited, sizeof edited, "%s\n[future]\nvalue = 1\n", saved) < (int)sizeof edited);
+    rejected_unchanged(edited);
+    CHECK(replace_once(edited, sizeof edited, saved, "[\"pickups\"]\n",
+                       "[\"pickups\"]\n\"C_cookie_00\\u0000suffix\" = true\n"));
+    rejected_unchanged(edited);
+    CHECK(replace_once(edited, sizeof edited, saved, "\"C_cookie_00\" = true",
+                       "\"C_cookie_00\" = {future=1}"));
+    rejected_unchanged(edited);
+    CHECK(replace_once(edited, sizeof edited, saved, "\"C_cookie_00\" = true\n", ""));
+    rejected_unchanged(edited);
+    CHECK(snprintf(edited, sizeof edited, "\"future\\u0000root\" = 1\n%s", saved) <
+          (int)sizeof edited);
+    rejected_unchanged(edited);
     /* New or removed marker identities do not become compatible merely
      * because somebody forgot to bump the revision. */
     bf_reset(1);
@@ -254,8 +277,8 @@ int main(void) {
     CHECK(replace_once(edited, sizeof edited, saved, "\"fuel\" = 37.5", "\"fuel\" = 9999.0"));
     CHECK(replace_once(edited2, sizeof edited2, edited, "\"car_hp\" = 45.0", "\"car_hp\" = 'bad'"));
     CHECK(write_text("bad.toml", edited2));
-    CHECK(bf_restore_progress("bad.toml") == 0);
-    CHECK(G.car.fuel == G.car.max_fuel && G.car.hp == G.car.max_hp);
+    CHECK(bf_restore_progress("bad.toml") == AME_SAVE_ERROR);
+    CHECK(G.spawn_i == 0 && G.car.fuel == G.car.max_fuel && G.car.hp == G.car.max_hp);
     bf_reset(1);
     CHECK(jump >= 0 && cookie >= 0);
     memcpy(G.fuel_id[jump], G.fuel_id[cookie], AME_MESH_NAME_MAX);

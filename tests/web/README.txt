@@ -69,5 +69,7 @@ Biscuit web app):
 
 Serve as above with a fresh browser profile. The title must be PASS Biscuit
 IDBFS reload. It collects real sim pickups, reaches a checkpoint, saves, syncs,
-reloads, rebuilds the baked course and checks durable fields. This manual
-harness supplies IDBFS lifecycle that the full Biscuit app does not yet have.
+reloads, rebuilds the baked course and checks durable fields. It then adds an
+unknown pickup field and verifies the adapter rejects without applying state
+or deleting the field. This manual harness supplies IDBFS lifecycle that the
+full Biscuit app does not yet have; it does not test the full app F6 guard.

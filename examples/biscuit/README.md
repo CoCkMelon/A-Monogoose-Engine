@@ -40,13 +40,18 @@ is manually maintained: authors must bump it for incompatible semantic or
 content changes (including reusing an ID for a different object, changes not
 represented by the marker list, or a revised interpretation of a pickup).
 Never reuse IDs for different objects. The manifest is not a hash of the whole
-level or a tamper/security check. Independently injected or unrecognized keys
-in a matching manifest file remain unenumerated by the current save API and
-may be pruned on rewrite; this change does not claim lossless unknown-field
-preservation. Content-version and migration policy remain a review proposal.
+level or a tamper/security check. Content-version and migration policy remain
+a review proposal.
 
-Duplicate, absent or overlong marker IDs refuse save/restore rather than writing ambiguous data. Missing/invalid
-individual fields use logged defaults; range-invalid fuel/HP use defaults.
+Before committing a restore, the app rejects unrecognized top-level keys,
+unknown keys in the reserved save header, game section or pickup section,
+and names containing embedded NUL. Missing or wrong-type expected fields also
+reject instead of being silently defaulted, including nested tables substituted
+for scalar fields. Startup then leaves F6 disabled to protect the original.
+Known, finite but out-of-range fuel/HP values still use logged defaults and may
+be rewritten; this is not a byte-preserving editor, security boundary, or
+general unknown-field preservation mechanism. Duplicate, absent or overlong
+marker IDs refuse save/restore rather than writing ambiguous data.
 
 The restore respawns at the checkpoint with reset velocity, wheels, mode,
 dialogue, hazards and other transient state; these are intentionally not a

@@ -5,7 +5,9 @@
 #include "save_game.h"
 #include "sim.h"
 #include <ame/fs.h>
+#include <ame/save.h>
 #include <emscripten.h>
+#include <stdio.h>
 #include <string.h>
 void bf_cue_push(int kind) { (void)kind; }
 void bf_cues_clear(void) {}
@@ -49,7 +51,38 @@ int main(void) {
         int ok = bf_restore_progress("biscuit.toml") == 0 && ability_get_car_jump() &&
                  !G.fuel_pool.alive[j] && !G.fuel_pool.alive[c] && G.spawn_i == cp &&
                  G.car.x == G.spawn_pt_x[cp] && G.car.fuel == 37.5f && G.car.hp == 45.0f;
-        title(ok ? "PASS Biscuit IDBFS reload" : "FAIL Biscuit restored state");
+        if (ok) {
+            /* The browser harness supplies sync; this check is adapter-level,
+             * not the full app's F6 guard. An unknown field must not commit. */
+            FILE *f = ame_fs_fopen("biscuit.toml", "ab");
+            if (!f)
+                ok = 0;
+            else {
+                if (fputs("\"C_future\" = true\n", f) < 0)
+                    ok = 0;
+                if (fclose(f) != 0)
+                    ok = 0;
+            }
+            bf_reset(1);
+            int j2 = fuel_index("J_jump_04");
+            if (bf_restore_progress("biscuit.toml") != AME_SAVE_ERROR || ability_get_car_jump() ||
+                G.spawn_i != 0 || j2 < 0 || !G.fuel_pool.alive[j2])
+                ok = 0;
+            f = ame_fs_fopen("biscuit.toml", "rb");
+            char data[8192] = {0};
+            if (!f)
+                ok = 0;
+            else {
+                size_t n = fread(data, 1, sizeof data - 1, f);
+                data[n] = 0;
+                if (ferror(f))
+                    ok = 0;
+                fclose(f);
+            }
+            if (!strstr(data, "\"C_future\" = true"))
+                ok = 0;
+        }
+        title(ok ? "PASS Biscuit IDBFS reload" : "FAIL Biscuit restored state or unknown field");
         return ok ? 0 : 1;
     }
     bf_teleport(G.fuel_x[c], G.fuel_y[c]);
