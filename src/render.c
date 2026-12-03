@@ -177,6 +177,7 @@ typedef void (*rp_get_buffer_sub_data_fn)(unsigned, long long, long long, void *
 typedef void (*rp_dispatch_compute_fn)(unsigned, unsigned, unsigned);
 typedef void (*rp_memory_barrier_fn)(unsigned);
 typedef void (*rp_bind_buffer_base_fn)(unsigned, unsigned, unsigned);
+
 /* "possibly unused" is the correct state on the targets where compute cannot
  * exist (they are referenced only from the desktop loader and the call sites
  * behind compute_ready()). Silencing that here is narrower than dropping
@@ -186,6 +187,7 @@ static RP_MAYBE_UNUSED rp_get_buffer_sub_data_fn glGetBufferSubData_;
 static RP_MAYBE_UNUSED rp_dispatch_compute_fn   glDispatchCompute_;
 static RP_MAYBE_UNUSED rp_memory_barrier_fn     glMemoryBarrier_;
 static RP_MAYBE_UNUSED rp_bind_buffer_base_fn   glBindBufferBase_;
+
 static RP_MAYBE_UNUSED void (*glShaderStorageBlockBinding_)(unsigned, unsigned, unsigned);
 static RP_MAYBE_UNUSED void (*glDispatchComputeIndirect_)(long long);
 static RP_MAYBE_UNUSED void (*glGetIntegeri_v_)(unsigned, unsigned, int *);
@@ -1730,6 +1732,7 @@ static void load_compute_gl(void) {
     glDispatchCompute_ = (rp_dispatch_compute_fn)compute_proc("glDispatchCompute");
     glMemoryBarrier_ = (rp_memory_barrier_fn)compute_proc("glMemoryBarrier");
     glBindBufferBase_ = (rp_bind_buffer_base_fn)compute_proc("glBindBufferBase");
+
     glShaderStorageBlockBinding_ = (void (*)(unsigned, unsigned, unsigned))
         compute_proc("glShaderStorageBlockBinding");
     glDispatchComputeIndirect_ = (void (*)(long long))
@@ -3760,19 +3763,43 @@ static GLuint compute_program(const char *src) {
 /* Kernel state, file scope so rp_shutdown_resources can release it: a program
  * and a buffer that outlive the context they were made in are a leak the next
  * rp_init inherits. */
-static GLuint geom_prog[8];
-static int    geom_prog_count[8];
-static int    geom_prog_n;
+static GLuint geom_prog;
+static GLint  geom_prog_count_loc = -1;
+static GLint  geom_prog_packed_loc = -1;
 static GLuint geom_qbuf;
 static size_t geom_qbuf_cap;
 static int32_t *geom_packed;
 static size_t geom_packed_cap;
 
+/* ANY GL ERROR REPORTED BY THIS FILE MUST BE ONE THIS FILE CAUSED.
+ *
+ * Every "check glGetError() after the operation" in the compute paths reports the
+ * FIRST error the context holds, which may have been left by an unrelated call
+ * earlier in the frame. Measured: rp_compute_geometry_quad returned
+ * AME_ERR_PLATFORM ?GL error on dispatch? on a frame where the dispatch was
+ * perfectly fine, because the app had touched an incomplete framebuffer first.
+ * A check that cannot name its own error is worse than no check: it sends the
+ * reader to the wrong line, and it makes a working path look broken.
+ *
+ * Draining before the operation is the contract: whatever was already there is
+ * reported as a warning against its own (unknown) cause, and what remains
+ * afterwards belongs to the operation that just ran. */
+static void gl_drain_errors(const char *who) {
+    GLenum e = glGetError();
+    while (e != GL_NO_ERROR) {
+        ame_log(AME_LOG_WARN,
+                "ame rp: %s: a GL error 0x%04x was already pending before this "
+                "call; not attributing it to the operation", who, (unsigned)e);
+        e = glGetError();
+    }
+}
+
 static void geom_release(void) {
-    for (int i = 0; i < geom_prog_n; i++)
-        if (geom_prog[i])
-            glDeleteProgram(geom_prog[i]);
-    geom_prog_n = 0;
+    if (geom_prog)
+        glDeleteProgram(geom_prog);
+    geom_prog = 0;
+    geom_prog_count_loc = -1;
+    geom_prog_packed_loc = -1;
     if (geom_qbuf) {
         glDeleteBuffers(1, &geom_qbuf);
         geom_qbuf = 0;
@@ -3783,27 +3810,31 @@ static void geom_release(void) {
     geom_packed_cap = 0;
 }
 
-static GLuint compute_geometry_program(int count) {
-    for (int i = 0; i < geom_prog_n; i++)
-        if (geom_prog_count[i] == count)
-            return geom_prog[i];
-    if (geom_prog_n >= (int)(sizeof geom_prog / sizeof geom_prog[0])) {
-        ame_set_error(AME_ERR_UNSUPPORTED,
-                      "geometry kernel cache is full (8 distinct counts)");
-        return 0;
-    }
+/* One program, compiled once, with COUNT as a UNIFORM.
+ *
+ * The first version injected the count as a #define and cached one program per
+ * count, in 8 slots. Measured: an app whose batch size varies per frame (100,
+ * 101, 102, ...) got eight successes and then AME_ERR_UNSUPPORTED on EVERY
+ * later frame - a permanent failure, since the cache never evicts and the
+ * counts keep changing. That is a defect an app would meet on its first minute
+ * of normal use, and it existed only because the compile-time constant was
+ * chosen for a bounds test that a uniform does exactly as well.
+ *
+ * The cost of the uniform is one glGetUniformLocation and one glUniform1i per
+ * call. The benefit is that the number of programs is ONE regardless of how the
+ * app batches, so there is no cache to fill, no eviction policy to justify and
+ * no count-dependent refusal path. */
+static GLuint compute_geometry_program(void) {
+    if (geom_prog)
+        return geom_prog;
     const char *src = shader_find("geom_expand.comp");
     if (!src) {
         ame_set_error(AME_ERR_SHADER_SOURCE, "geom_expand.comp is not baked");
         return 0;
     }
-    char head[128];
-    /* The count is injected as a #define rather than uploaded as a uniform:
-     * the kernel's bounds test is then a compile-time constant, and - more
-     * importantly - the source is fully determined by (version, count), which
-     * is what lets the program be cached by count alone. */
-    snprintf(head, sizeof head, "#version %d%d0 core\n#define COUNT %d\n#define VSTRIDE 14\n",
-             g_compute_major, g_compute_minor, count);
+    char head[64];
+    snprintf(head, sizeof head, "#version %d%d0 core\n",
+             g_compute_major, g_compute_minor);
     GLuint sh = glCreateShader(GL_COMPUTE_SHADER);
     const char *parts[2] = { head, src };
     glShaderSource(sh, 2, parts, NULL);
@@ -3832,115 +3863,146 @@ static GLuint compute_geometry_program(int count) {
         glDeleteProgram(prog);
         return 0;
     }
-    geom_prog[geom_prog_n] = prog;
-    geom_prog_count[geom_prog_n] = count;
-    geom_prog_n++;
-    return prog;
+    geom_prog = prog;
+    geom_prog_count_loc = glGetUniformLocation(prog, "COUNT");
+    geom_prog_packed_loc = glGetUniformLocation(prog, "PACKED");
+    /* A -1 here is NOT fatal: it means the driver optimised the uniform away,
+     * which it may legitimately do when the bound test is provably redundant.
+     * Log it, because silently dispatching a kernel that cannot see the count
+     * is the kind of thing that only shows up as missing geometry later. */
+    if (geom_prog_count_loc < 0)
+        ame_log(AME_LOG_WARN,
+                "ame rp: geometry kernel: COUNT uniform not found; the driver "
+                "removed the bounds test, so dispatch sizes must stay exact");
+    return geom_prog;
 }
 
-ame_error_code rp_compute_geometry_quad(const ame_rp_compute_quad *quads,
-                                        int count, int out_buf,
-                                        unsigned block_x) {
-    if (!compute_ready()) {
-        ame_set_error(AME_ERR_UNSUPPORTED,
-                      "rp_compute_geometry_quad: compute is not available on "
-                      "this context - keep the CPU expansion");
-        return AME_ERR_UNSUPPORTED;
+/* THE CONSUMER. rp_compute_geometry_quad produces kernel output; this turns it
+ * into drawable triangles without ever bringing the bytes back to the CPU.
+ *
+ * WHY THIS EXISTS. The first version of the geometry pass ended at the buffer:
+ * the kernel wrote 14 floats per vertex and NOTHING could draw them. The only
+ * interleaved type the draw path accepts is ame_mesh_vert (32 bytes, pos/nrm/uv,
+ * no colour - per-vertex colour does not exist in it at all), so handing it a
+ * VOut array would have read col/layer/lit as the next vertex's position. A
+ * pass whose output nothing consumes is not geometry on the GPU, it is a buffer
+ * on the GPU, so the conversion lives here and is the reason GL_QUADS is enough
+ * of an index buffer for the whole batch.
+ *
+ * The kernel emits corners in BL, BR, TR, TL order - the same order the CPU
+ * expansion uses - so the static index buffer is exactly the one the quad path
+ * already builds: (q0,q1,q2) and (q0,q2,q3). No second convention is invented.
+ *
+ * BUDGETED LIKE EVERY OTHER PUSH. The batch has a fixed quad capacity and a
+ * dispatch that overflows it is refused BEFORE anything is queued, because a
+ * partial push would draw a truncated mesh and report success. */
+int rp_push_gpu_geometry(int quad_buf, int quad_count, int tex, float layer) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before pushing geometry");
+        return 0;
     }
-    if (!quads || count <= 0) {
+    if (quad_count <= 0) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT,
-                      "rp_compute_geometry_quad: no quads");
-        return AME_ERR_INVALID_ARGUMENT;
+                      "rp_push_gpu_geometry: quad_count must be > 0");
+        return 0;
     }
-    int oi = cbuf_index(out_buf);
-    if (oi < 0) {
+    int bi = cbuf_index(quad_buf);
+    if (bi < 0) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT,
-                      "rp_compute_geometry_quad: output handle is not live");
-        return AME_ERR_INVALID_ARGUMENT;
+                      "rp_push_gpu_geometry: buffer handle is not live");
+        return 0;
     }
-    /* The output must hold 4 vertices per quad at the kernel's vertex stride.
-     * Checking it here turns "the kernel silently wrote past the end of the
-     * buffer" into a refused call. */
-    const size_t need = (size_t)count * 4u * 14u * sizeof(float);
-    if (C.buf[oi].bytes < need) {
+    /* The buffer must hold the PACKED 44-byte vertex, not the 56-byte VOut:
+     * this consumer reads bytes that are already in the batch's own layout, so
+     * the copy below is a copy and not a reinterpretation. */
+    const size_t need = (size_t)quad_count * 4u * sizeof(rp_vertex);
+    if (C.buf[bi].bytes < need) {
         ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
-                       "rp_compute_geometry_quad: output buffer is %zu bytes, "
-                       "needs %zu for %d quads", C.buf[oi].bytes, need, count);
-        return AME_ERR_INVALID_ARGUMENT;
+                       "rp_push_gpu_geometry: buffer holds %zu of the %zu bytes "
+                       "%d packed quads need (build it with "
+                       "rp_compute_geometry_quad_packed)",
+                       C.buf[bi].bytes, need, quad_count);
+        return 0;
     }
-    GLuint prog = compute_geometry_program(count);
-    if (!prog)
-        return ame_last_error_code();
-
-    unsigned bx = block_x ? block_x : 64u;
-    unsigned groups = ((unsigned)count + bx - 1u) / bx;
-
-    /* Upload the descriptors into a buffer the app never sees: they are inputs
-     * for one dispatch, and lending the app a handle it did not ask for would
-     * put an engine-owned buffer in its registry. */
-    /* PACK TO THE KERNEL'S FLAT LAYOUT - 15 ints per quad, indices as
-     * documented in shaders/geom_expand.comp. Uploading the C struct directly
-     * is what broke the first version: std430 pads a struct to its largest
-     * member's alignment, so the GPU read a 64-byte stride against the C
-     * 60-byte one and every field after `lit` shifted. The two layouts are
-     * now written out on both sides and a test compares them. */
-    size_t need_ints = (size_t)count * 15u;
-    if (geom_packed_cap < need_ints) {
-        free(geom_packed);
-        geom_packed = malloc(sizeof(int32_t) * need_ints);
-        geom_packed_cap = geom_packed ? need_ints : 0;
+    if (!cam_ok_for_draw("render"))
+        return 0;
+    if (tex > 0 && tex < S.target_cap && S.target_fbo[tex]
+        && S.target_kind[tex] == AME_RP_TARGET_DEPTH_ONLY) {
+        ame_set_error(AME_ERR_TEXTURE_FORMAT,
+                      "a DEPTH_ONLY render target cannot be sampled as a texture");
+        return 0;
     }
-    int32_t *packed = geom_packed;
-    if (!packed) {
-        ame_set_error(AME_ERR_OUT_OF_MEMORY,
-                      "rp_compute_geometry_quad: packing buffer");
-        return AME_ERR_OUT_OF_MEMORY;
-    }
-    for (int i = 0; i < count; i++) {
-        int32_t *o = &packed[(size_t)i * 15u];
-        o[0] = quads[i].pos[0];  o[1] = quads[i].pos[1];
-        o[2] = quads[i].half[0]; o[3] = quads[i].half[1];
-        o[4] = quads[i].ang;
-        o[5] = quads[i].layer;
-        o[6] = quads[i].lit;
-        o[7] = quads[i].col[0];  o[8] = quads[i].col[1];
-        o[9] = quads[i].col[2];  o[10] = quads[i].col[3];
-        /* uv travels bit-cast: same bits, no float/int conversion anywhere */
-        memcpy(&o[11], &quads[i].uv[0], sizeof(float));
-        memcpy(&o[12], &quads[i].uv[1], sizeof(float));
-        memcpy(&o[13], &quads[i].uv[2], sizeof(float));
-        memcpy(&o[14], &quads[i].uv[3], sizeof(float));
+    if (tex < 0 || tex >= S.tex_count)
+        tex = 0;
+    int room = S.batch.quad_cap - S.batch.quad_count;
+    if (quad_count > room) {
+        ame_set_errorf(AME_ERR_BATCH_FULL,
+                       "rp_push_gpu_geometry: %d quads do not fit, %d left in the "
+                       "batch (max_quads is the app's)", quad_count, room);
+        return 0;
     }
 
-    if (!geom_qbuf) {
-        glGenBuffers(1, &geom_qbuf);
-        geom_qbuf_cap = 0;
+    int base = S.batch.quad_count;
+    /* WHY THIS READS BACK, WHEN THE POINT WAS NOT TO.
+     *
+     * The first version of this function glCopyBufferSubData'd straight into
+     * S.vbo. That is not merely unnecessary, it is WRONG on this engine:
+     * rp_end_frame gathers the whole batch into a staging array and
+     * glBufferSubData's it over the VBO on EVERY frame (the sorted draw order is
+     * decided on the CPU). Anything written into the VBO earlier is overwritten
+     * before it is drawn, so the copy produced nothing and the pixel test that
+     * drew through it failed with a GL error.
+     *
+     * Making the expansion GPU-resident end to end therefore is not a change to
+     * this function - it is a change to the DRAW PATH: the gather has to stop
+     * rewriting GPU-resident quads, which means the sort has to know their slots
+     * before the kernel runs. docs/compute_geometry.txt calls this out as the
+     * precondition for engine-batch-on-GPU and it is still the precondition.
+     *
+     * What this function does instead is the part that is correct today: the
+     * kernel still does the expansion AND the packing on the GPU (that is the
+     * work that was moved), and the finished 44-byte vertices are transferred
+     * into the batch in one call. The transfer is a pipeline sync, which is why
+     * it is the app's choice to use this path or the CPU expansion - not a
+     * default the engine imposes. */
+    if (!glGetBufferSubData_) {
+        ame_set_error(AME_ERR_UNSUPPORTED,
+                      "rp_push_gpu_geometry: no buffer readback on this context");
+        return 0;
     }
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, geom_qbuf);
-    size_t qbytes = sizeof(int32_t) * need_ints;
-    if (geom_qbuf_cap < qbytes) {
-        geom_qbuf_cap = qbytes;
-        glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)geom_qbuf_cap, NULL,
-                     GL_DYNAMIC_DRAW);
-    }
-    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)qbytes, packed);
-
-    glUseProgram(prog);
-    glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, geom_qbuf);
-    glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 1, C.buf[oi].id);
-    glDispatchCompute_(groups, 1, 1);
-    glMemoryBarrier_(GL_ALL_BARRIER_BITS);
-    glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 1, 0);
-    glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, 0);
+    gl_drain_errors("rp_push_gpu_geometry");
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, C.buf[bi].id);
+    /* the packed layout IS the batch layout (11 four-byte slots, colour already
+     * narrow to r|g<<8|b<<16|a<<24), so this is a byte copy of whole vertices
+     * and not a reinterpretation */
+    glGetBufferSubData_(GL_SHADER_STORAGE_BUFFER, 0,
+                        (long long)((size_t)quad_count * 4u * sizeof(rp_vertex)),
+                        &S.batch.verts[(size_t)base * 4u]);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-    glUseProgram(0);
-    if (glGetError() != GL_NO_ERROR) {
-        ame_set_error(AME_ERR_PLATFORM,
-                      "rp_compute_geometry_quad: GL error on dispatch");
-        return AME_ERR_PLATFORM;
+
+    int pass = S.cur_pass;
+    uint8_t mla = layer_clamp(layer);
+    for (int q = 0; q < quad_count; q++) {
+        int slot = base + q;
+        S.batch.q_pass[slot] = (uint8_t)pass;
+        S.batch.q_tex[slot] = (uint16_t)tex;
+        S.batch.q_layer[slot] = mla;
+        S.batch.q_key[slot] = (uint32_t)pass * (S.pages * S.layer_cap)
+                            + (uint32_t)tex * S.layer_cap + mla;
     }
-    return AME_ERR_OK;
+    S.batch.quad_count += quad_count;
+    if (glGetError() != GL_NO_ERROR) {
+        /* the quads are already counted, so undo the count rather than leave a
+         * truncated mesh queued under a success return */
+        S.batch.quad_count = base;
+        ame_set_error(AME_ERR_PLATFORM,
+                      "rp_push_gpu_geometry: GL error on the transfer");
+        return 0;
+    }
+    return quad_count;
 }
+
 
 ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
                               const char *program, int buf) {
@@ -3989,6 +4051,7 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
     if (!prog)
         return ame_last_error_code();
 
+    gl_drain_errors("rp_compute_run");
     glUseProgram(prog);
     glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, C.buf[bi].id);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, C.buf[bi].id);
@@ -4086,4 +4149,148 @@ void rp_lighting_off(void) {
     memset(S.p_pos, 0, sizeof S.p_pos);
     memset(S.p_col, 0, sizeof S.p_col);
     S.p_range = 0;
+}
+static ame_error_code geom_expand(const ame_rp_compute_quad *quads, int count,
+                                  int out_buf, unsigned block_x, bool packed);
+
+ame_error_code rp_compute_geometry_quad(const ame_rp_compute_quad *quads,
+                                        int count, int out_buf,
+                                        unsigned block_x) {
+    return geom_expand(quads, count, out_buf, block_x, false);
+}
+
+ame_error_code rp_compute_geometry_quad_packed(const ame_rp_compute_quad *quads,
+                                               int count, int out_buf) {
+    /* packed: the batch's own 44-byte vertex, 11 four-byte slots, so the
+     * result can go straight into the batch VBO with a device-side copy */
+    return geom_expand(quads, count, out_buf, 0u, true);
+}
+
+static ame_error_code geom_expand(const ame_rp_compute_quad *quads, int count,
+                                  int out_buf, unsigned block_x, bool packed) {
+    if (!compute_ready()) {
+        ame_set_error(AME_ERR_UNSUPPORTED,
+                      "rp_compute_geometry_quad: compute is not available on "
+                      "this context - keep the CPU expansion");
+        return AME_ERR_UNSUPPORTED;
+    }
+    if (!quads || count <= 0) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_compute_geometry_quad: no quads");
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+    int oi = cbuf_index(out_buf);
+    if (oi < 0) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_compute_geometry_quad: output handle is not live");
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+    /* The output must hold 4 vertices per quad at the kernel's vertex stride.
+     * Checking it here turns "the kernel silently wrote past the end of the
+     * buffer" into a refused call. */
+    const size_t need = (size_t)count * 4u * (packed ? 11u : 14u) * sizeof(float);
+    if (C.buf[oi].bytes < need) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rp_compute_geometry_quad: output buffer is %zu bytes, "
+                       "needs %zu for %d %s quads", C.buf[oi].bytes, need, count,
+                       packed ? "packed" : "debug");
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+    GLuint prog = compute_geometry_program();
+    if (!prog)
+        return ame_last_error_code();
+
+    /* block_x says how many INVOCATIONS one work group runs, so the dispatch
+     * has to be divided by the local size, not by the caller's number. The
+     * first version divided by block_x and silently under-dispatched: measured,
+     * a 200-quad batch with block_x=128 expanded 128 quads and returned
+     * AME_ERR_OK, and with block_x=256 it expanded 64. Over-dispatching was
+     * harmless (the kernel's bounds test caught the extras), which is exactly
+     * why the loss was invisible - only the lossy direction fails, and it fails
+     * with a success code.
+     *
+     * local_size_x is fixed at 64 in the kernel, so block_x cannot change it;
+     * asking for anything else is a request this kernel cannot honour. Saying
+     * so is better than quietly doing something the app did not ask for. */
+    if (block_x != 0 && block_x != 64) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rp_compute_geometry_quad: block_x must be 0 or 64 (the "
+                       "kernel's local_size_x); got %u. A different value would "
+                       "change how many invocations run per group, and the "
+                       "kernel is compiled with 64.", block_x);
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+    const unsigned bx = 64u;
+    unsigned groups = ((unsigned)count + bx - 1u) / bx;
+
+    /* Upload the descriptors into a buffer the app never sees: they are inputs
+     * for one dispatch, and lending the app a handle it did not ask for would
+     * put an engine-owned buffer in its registry. */
+    /* PACK TO THE KERNEL'S FLAT LAYOUT - 15 ints per quad, indices as
+     * documented in shaders/geom_expand.comp. Uploading the C struct directly
+     * is what broke the first version: std430 pads a struct to its largest
+     * member's alignment, so the GPU read a 64-byte stride against the C
+     * 60-byte one and every field after `lit` shifted. The two layouts are
+     * now written out on both sides and a test compares them. */
+    size_t need_ints = (size_t)count * 15u;
+    if (geom_packed_cap < need_ints) {
+        free(geom_packed);
+        geom_packed = malloc(sizeof(int32_t) * need_ints);
+        geom_packed_cap = geom_packed ? need_ints : 0;
+    }
+    int32_t *qrec = geom_packed;
+    if (!qrec) {
+        ame_set_error(AME_ERR_OUT_OF_MEMORY,
+                      "rp_compute_geometry_quad: packing buffer");
+        return AME_ERR_OUT_OF_MEMORY;
+    }
+    for (int i = 0; i < count; i++) {
+        int32_t *o = &qrec[(size_t)i * 15u];
+        o[0] = quads[i].pos[0];  o[1] = quads[i].pos[1];
+        o[2] = quads[i].half[0]; o[3] = quads[i].half[1];
+        o[4] = quads[i].ang;
+        o[5] = quads[i].layer;
+        o[6] = quads[i].lit;
+        o[7] = quads[i].col[0];  o[8] = quads[i].col[1];
+        o[9] = quads[i].col[2];  o[10] = quads[i].col[3];
+        /* uv travels bit-cast: same bits, no float/int conversion anywhere */
+        memcpy(&o[11], &quads[i].uv[0], sizeof(float));
+        memcpy(&o[12], &quads[i].uv[1], sizeof(float));
+        memcpy(&o[13], &quads[i].uv[2], sizeof(float));
+        memcpy(&o[14], &quads[i].uv[3], sizeof(float));
+    }
+
+    if (!geom_qbuf) {
+        glGenBuffers(1, &geom_qbuf);
+        geom_qbuf_cap = 0;
+    }
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, geom_qbuf);
+    size_t qbytes = sizeof(int32_t) * need_ints;
+    if (geom_qbuf_cap < qbytes) {
+        geom_qbuf_cap = qbytes;
+        glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)geom_qbuf_cap, NULL,
+                     GL_DYNAMIC_DRAW);
+    }
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)qbytes, qrec);
+
+    gl_drain_errors("rp_compute_geometry_quad");
+    glUseProgram(prog);
+    if (geom_prog_count_loc >= 0)
+        glUniform1i(geom_prog_count_loc, count);
+    if (geom_prog_packed_loc >= 0)
+        glUniform1i(geom_prog_packed_loc, packed ? 1 : 0);
+    glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, geom_qbuf);
+    glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 1, C.buf[oi].id);
+    glDispatchCompute_(groups, 1, 1);
+    glMemoryBarrier_(GL_ALL_BARRIER_BITS);
+    glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 1, 0);
+    glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, 0);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    glUseProgram(0);
+    if (glGetError() != GL_NO_ERROR) {
+        ame_set_error(AME_ERR_PLATFORM,
+                      "rp_compute_geometry_quad: GL error on dispatch");
+        return AME_ERR_PLATFORM;
+    }
+    return AME_ERR_OK;
 }
