@@ -122,6 +122,30 @@ Not built, and the prerequisites are specific:
      Mutation-checked: reversing the scatter, an off-by-one in the scan, and
      dropping the scan entirely each change the pixels and fail by name.
 
+     A PINNED CAPTURE NOW RUNS THROUGH IT, which was the last gap. line_draw
+     reads AME_SORT_PIPELINE at init and passes RP_SORT_PIPELINE, and ci.yml
+     captures it TWICE - once on the C sort, once on the pipeline - then
+     compares the two files with cmp. Measured here: both produce
+     76cfd78a64c90a93fa2bef85ac7f05b8, the pinned reference, byte for byte.
+
+     The comparison is IN THE CI STEP rather than a second reference entry in
+     golden_gate.sh, deliberately: the claim is EQUIVALENCE OF THE TWO PATHS on
+     one device, not "this hash is the one true hash". A second reference would
+     double the evidence burden and would go red on any machine where only one
+     of the two paths exists.
+
+     The app REPORTS which sort drew the frame ("line_draw: sort=pipeline
+     compute=yes renderer=...") to STDERR, because the capture harness kills it
+     with SIGKILL after the frame is written, so a stdout line in a pipe is
+     discarded at exit - measured: the line printed nothing until it moved.
+     Without that line a capture's provenance is an assumption; with it, the CI
+     log states which path produced the pixels.
+
+     And the refusal is exercised rather than trusted: with compute removed the
+     app exits with "rp_init failed (pipeline sort): ... needs compute" and
+     writes NO capture, so a pipeline-labelled golden can never be a CPU-sorted
+     frame.
+
   c. THE GOLDEN GATE MUST CATCH IT. All five captures are pinned. A GPU batch
      path that produces even a one-ULP difference in a vertex changes pixels
      and fails the gate - which is the point, and also means (2) cannot land

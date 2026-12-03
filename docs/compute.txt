@@ -650,3 +650,38 @@ the touched list "for consistency" and cleared it at the end; deleting the clear
 changed nothing, which is what dead code looks like when it is arranged to look
 load-bearing. It is gone, and the comment in render.c says why rather than
 leaving an absence.
+
+
+=== A PINNED CAPTURE RUNS THROUGH THE PIPELINE SORT ===
+
+The proof in test_sort_switch used scenes of its own. That left the honest
+question "does a SHIPPED capture survive the pipeline", and it now has a real
+answer rather than an assumed one.
+
+line_draw reads AME_SORT_PIPELINE at init. ci.yml captures it twice - the
+default C sort into app_line_draw.ppm, then the pipeline into
+app_line_draw_pipeline.ppm - and `cmp`s them. Measured locally on this tree:
+both are 76cfd78a64c90a93fa2bef85ac7f05b8, the pinned reference, byte for byte.
+
+WHY THE COMPARISON LIVES IN THE STEP, NOT IN golden_gate.sh. The claim is
+EQUIVALENCE OF TWO PATHS ON ONE DEVICE. A second reference hash would double the
+evidence burden and would go red on any machine where only one path exists -
+the opposite of what the check is for.
+
+TWO THINGS THAT HAD TO BE GOT RIGHT, both found by running it:
+
+  - The app must NOT test the capability before rp_init. glGetString and the
+    caps are meaningless before the loader runs; an early check reported
+    "compute unavailable (renderer '(none)')" on a machine that has compute.
+    rp_init is the authority - it refuses the pipeline when compute is absent -
+    so the app states intent and reports the outcome afterwards.
+
+  - Provenance goes to STDERR. The capture harness ends with
+    `timeout -s KILL`, so stdout is block-buffered into a pipe and never
+    flushed: the line was written and thrown away. The CI log now carries
+    "line_draw: sort=pipeline compute=yes renderer=..." for every capture, so
+    which sort drew a golden is a fact in the log rather than an assumption.
+
+THE REFUSAL IS EXERCISED, NOT TRUSTED. With compute unavailable the app exits
+with "rp_init failed (pipeline sort): ... needs compute" and writes NO capture,
+so a pipeline-labelled image can never be a CPU-sorted frame wearing a label.
