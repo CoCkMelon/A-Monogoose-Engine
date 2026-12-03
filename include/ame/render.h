@@ -862,10 +862,46 @@ typedef struct {
      * field and `count` describe X only. */
     unsigned block_x;    /* workgroup size; 0 => 64 (a sane default that is
                           * a divisor of the common maxima) */
+    /* OPTIONAL SECOND DIMENSION. 0 (the default) leaves the dispatch exactly as
+     * it was - (group_count or count-derived, 1, 1) - so every kernel written
+     * before this field behaves identically.
+     *
+     * Nonzero says "this is a 2-D dispatch" and gives the WORKGROUP HEIGHT. The
+     * grid is then (group_count, group_count_y, 1) and the kernel declares
+     * local_size_x AND local_size_y, reading gl_GlobalInvocationID.xy.
+     *
+     * THE GRID IS STATED, NOT DERIVED, and that is the whole point. `count` is a
+     * total, so the old API could only flatten a 2-D kernel (x = i % W; y = i/W).
+     * Written the natural way instead - local_size 16x16, group_count 16 - the
+     * dispatch covered 16 groups x 16 invocations = 256 work items, which is
+     * 16x16 PIXELS only if you assume one pixel per invocation and the grid
+     * happens to be square. Measured, a 64x64 image fill wrote its first row
+     * band and nothing else, and reported SUCCESS, because a half-covered grid
+     * was never an error.
+     *
+     * Deriving the grid from `count` cannot fix that: a total does not say how
+     * wide the data is. So the caller states both axes, exactly as
+     * glDispatchCompute does, and nothing is inferred:
+     *
+     *     block_x x block_y      invocations per workgroup
+     *     group_count            workgroups along X
+     *     group_count_y          workgroups along Y  (requires block_y != 0)
+     *
+     * A shape past the device's workgroup limit is REFUSED rather than clamped:
+     * a partially-covered grid is the same silent-empty-output failure this
+     * field exists to prevent. group_count_y MAY exceed the per-axis group
+     * limit - the engine refuses it with the limit named rather than quietly
+     * dropping the overflow. */
+    unsigned block_y;
     unsigned group_count;/* dispatch exactly this many groups; 0 => derive from
                           * count and block_x. Stating it is how an app keeps
                           * the dispatch INDEPENDENT of any timing decision,
-                          * which is what makes the result reproducible. */
+                          * which is what makes the result reproducible.
+                          * With block_y != 0 this is the X axis of the grid. */
+    unsigned group_count_y; /* 2-D only: workgroups along Y. Read ONLY when
+                             * block_y != 0; a nonzero value with block_y == 0
+                             * is refused rather than ignored, because a caller
+                             * that set it meant to get a 2-D dispatch. */
     /* OPTIONAL TEXTURE OUTPUT. 0 = none (every pre-existing kernel). Otherwise
      * the texture `out_tex` is bound as an IMAGE at binding point 1, so a
      * kernel can generate image data where a sampler reads it:

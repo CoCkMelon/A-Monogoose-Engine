@@ -434,3 +434,71 @@ A NOTE ON `half`. It is a GLSL reserved word. A kernel variable named `half`
 fails to compile with "illegal use of reserved word", which is a plain compile
 error and therefore the least dangerous trap in this file - listed because it
 cost a build cycle here.
+
+=== THE DISPATCH GRID IS STATED, NOT DERIVED ===
+
+Until this change `rp_compute_run` could only dispatch (groups, 1, 1): one row of
+workgroups along X. That is enough for a kernel over a flat array, and it is why
+every kernel in this tree until now unpacked its own coordinates out of a single
+invocation index -- `i = inv % LON`, `j = inv / LON`. That unpacking is not
+merely ugly, it is where a specific bug lived.
+
+THE TRAP. A 64x64 fill was written as
+
+    .count = 64 * 64, .block_x = 16
+
+and "worked": it exited zero, wrote nothing out of range, and produced a
+plausible-looking result -- the first 16 rows. `count` is a TOTAL number of
+invocations. It does not say how wide the data is, so no expression of `count`
+and `block_x` can produce a two-axis grid. The first attempt at a fix derived
+
+    groups_y = ceil(count / block_y),  groups = 1
+
+which is wrong in a subtler way: one workgroup covers `block_x` columns and
+`block_y` rows, so with `block_x < block_y` the covered region is a diagonal
+band, not the array. The 64x48 grid wrote 768 of 3072 cells.
+
+THE RULE, and it is the same rule glDispatchCompute itself follows: the grid is
+given, both axes, by the caller.
+
+    .block_x = 16, .block_y = 16,
+    .group_count = 4, .group_count_y = 3        /* 64 x 48 */
+
+Nothing is inferred. The refusals are loud, because each one is a caller that
+meant 2-D and would otherwise get a silently partial result:
+
+  * `block_y != 0` and `group_count_y == 0` -> INVALID_ARGUMENT (one axis of
+    the grid is unknown). Note that `block_y` set with `group_count_y` absent is
+    the *derived* shape that was tried and was wrong, so it is refused rather
+    than tolerated.
+  * `group_count_y != 0` and `block_y == 0` -> INVALID_ARGUMENT. Silently
+    ignoring a Y grid the caller set is how half a result ships.
+  * either axis > GL_MAX_COMPUTE_WORK_GROUP_COUNT -> INVALID_ARGUMENT.
+  * `block_x * block_y` > GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS -> refused. The
+    limit is queried (0x90EB) and falls back to the 128 the spec guarantees;
+    the 64x64 = 4096 case that used to be accepted is now a stated error.
+
+THE 1-D PATH IS UNCHANGED. `block_y == 0` keeps the old meaning exactly:
+`group_count` if given, else derived from `count`, dispatched (groups, 1, 1).
+Existing kernels did not move.
+
+PROOF THAT THE 2-D FORM IS EQUIVALENT, NOT MERELY CLOSE. `examples/solar_gpu`
+was converted: the rings stay 1-D (a flat run of segments is honestly 1-D) and
+the spheres became a genuine 2-D grid, one invocation per (longitude, latitude)
+cell, reading `gl_GlobalInvocationID.xy` instead of unpacking an index. The
+frame rendered before and after the change is BYTE-IDENTICAL
+(md5 360b9845d80a1547517a6b4e1f9226f6), so the tessellation, winding, packed
+vertex slots and normals all survived the rewrite exactly.
+
+Two mutations confirm the test is load-bearing rather than decorative:
+
+  * dispatch reverted to (groups, 1, 1) -> `test_compute_sim` reports
+    "2816 of 3072 cells were never written", AND the example's screenshot hash
+    changes because the spheres disappear. A gate that only exists in the unit
+    test would have let this through to a drawn frame.
+  * a workgroup of 64x64 -> refused with the invocation count in the message.
+
+What a stated grid does NOT fix, and should not be read as fixing: the sort is
+still CPU-side. A 2-D dispatch makes the geometry kernel's *coordinates* honest;
+it does not touch draw order. Prerequisite (b) in compute_geometry.txt is still
+open -- the sort moves, or the kernel learns it.
