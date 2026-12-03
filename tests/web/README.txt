@@ -74,8 +74,8 @@ IDBFS reload. It collects real sim pickups, reaches a checkpoint, saves, syncs,
 reloads, rebuilds the baked course and checks durable fields. It then checks
 that out-of-range and non-finite fuel values reject without committing or
 modifying the virtual file, and that an unknown pickup field also rejects.
-Those invalid fixtures are not synced and reloaded; the checks run in memory. This manual harness supplies IDBFS lifecycle that the
-full Biscuit app does not yet have; it does not test the full app F6 guard.
+Those invalid fixtures are not synced and reloaded; the checks run in memory. This manual adapter harness supplies its own IDBFS lifecycle; it does not
+test the full app F6 guard.
 
 Biscuit debug-watch setting adapter browser probe (not the full web app):
 
@@ -87,5 +87,31 @@ Biscuit debug-watch setting adapter browser probe (not the full web app):
 
 Serve with a fresh browser profile. Required title: PASS Biscuit watch IDBFS
 reload. It mounts/populates, loads defaults, toggles, saves, syncs, reloads,
-repopulates and restores. This harness supplies lifecycle wiring that the
-full Biscuit web app does not yet have.
+repopulates and restores. This harness supplies its own lifecycle wiring; it does not test the full app.
+
+
+Full Biscuit browser app integration probe (separate from adapter tests)
+
+Requires emsdk with the SDL3 port, node, Python 3, Chromium and a compatible
+chromedriver. The script intentionally corrupts storage, so use ONLY a fresh,
+disposable browser profile and a disposable localhost origin, never player
+storage. The test-instrumented bundle exposes dangerous virtual-file hooks and
+must not be deployed. From the repository root, in three terminals:
+
+  sh tests/web/build_biscuit_full.sh /tmp/ame-biscuit-web --instrument
+  python3 -m http.server 8765 --directory /tmp/ame-biscuit-web
+  chromedriver --port=9515
+
+Then in another terminal:
+
+  python3 tests/web/test_biscuit_full_browser.py
+
+The test creates a fresh headless ChromeDriver session, drives the actual app,
+and exits nonzero on failure. It checks synchronized reload, injected sync
+failure and retry, beforeunload dirty warning, serialization while sync is
+pending, Web Locks rejection in another tab, startup failure, and rejection
+without overwriting of an unknown save field. It is not part of CTest/CI yet.
+A production build excludes --instrument and the test hooks. The normal site
+build remains web/build.sh. Browsers may evict storage and do not guarantee
+power-loss durability; export/backups and storage permissions remain user
+responsibilities.

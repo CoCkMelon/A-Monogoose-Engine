@@ -7,9 +7,8 @@
 # cross-compile: plain emcc invocations, one single-file JS+WASM per game.
 #
 # Outputs: docs/index.html docs/games/loader.js docs/games/{memory_game,
-# raymarch,line_draw}.js   (loader.js is the ONLY hand-written JS: ~60
-# lines that probe WebGL2, lazy-load one game bundle, and boot it on a
-# canvas. Everything else is compiled from C.)
+# raymarch,line_draw,biscuit}.js. The loader boots each canvas; Biscuit also
+# has a small pre-run script for its browser storage lifecycle.
 #
 # Requires: emcc on PATH (CI: emsdk setup step in pages.yml).
 set -eu
@@ -95,6 +94,20 @@ build_game raymarch 2D "Raymarch Arcade — ame-next" 1280 720 AmeRm \
     $ENGINE examples/raymarch_arcade/rm_app.c src/app_web.c
 build_game line_draw 2D "Line Draw — ame-next" 800 600 AmeLine \
     $ENGINE examples/line_draw/line_app.c src/app_web.c
+
+# Biscuit uses a dedicated IDBFS mount + cross-tab lock. Only this bundle
+# enables persistence; the other games retain their existing lifecycle.
+build_game biscuit 2D "Biscuit Fuel — ame-next" 1280 720 AmeBiscuit \
+    -DBF_WITH_SAVE=1 -DBF_WITH_SETTINGS=1 -DBF_WEB_PERSIST=1 \
+    -Iexamples/biscuit -Iexamples/biscuit/render \
+    --pre-js web/biscuit_pre.js -lidbfs.js \
+    $ENGINE examples/biscuit/abilities.c examples/biscuit/app.c \
+    examples/biscuit/bf_audio.c examples/biscuit/dialogue_manager.c \
+    examples/biscuit/gameplay.c examples/biscuit/input.c examples/biscuit/level_gen.c \
+    examples/biscuit/phys_geo.c examples/biscuit/physics.c examples/biscuit/triggers.c \
+    examples/biscuit/ui.c examples/biscuit/save_game.c examples/biscuit/watch_settings.c \
+    examples/biscuit/web_persist.c examples/biscuit/entities/car.c \
+    examples/biscuit/entities/human.c examples/biscuit/render/pipeline.c src/app_web.c
 
 # Static page sources (hand-maintained, no build step of their own).
 cp "$ROOT/web/index.html" "$ROOT/docs/index.html"

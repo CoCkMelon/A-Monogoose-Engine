@@ -2,6 +2,9 @@
 
 #include "gameplay.h"
 #include "config.h"
+#ifdef BF_WEB_PERSIST
+#include "web_persist.h"
+#endif
 
 #include <ame/app.h>
 #include <ame/input.h>
@@ -71,8 +74,12 @@ void game_input_poll(void)
     bf_hold_boost(in_held(BF_ACT_BOOST));
 
     /* discrete decisions: exactly one fixed step sees each press */
-    if (in_pressed(BF_ACT_QUIT))
-        ame_request_quit();
+    if (in_pressed(BF_ACT_QUIT)) {
+#ifdef BF_WEB_PERSIST
+        if (bf_web_persist_can_quit())
+#endif
+            ame_request_quit();
+    }
     if (in_pressed(BF_ACT_SWITCH))
         bf_request_switch();
     if (in_pressed(BF_ACT_RESTART))

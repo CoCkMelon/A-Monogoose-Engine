@@ -57,6 +57,19 @@ bundles lazy-load per game.</p>
   <button>Play</button><span class="st"></span>
 </div>
 
+<div class="game" data-js="biscuit.js" data-factory="AmeBiscuit">
+  <h2>Biscuit Fuel</h2>
+  <p>Drive with W/S and A/D. Browser storage needs a secure context and one open Biscuit tab.</p>
+  <div class="wrap"><canvas id="game-biscuit" style="aspect-ratio:16/9" width="1280" height="720" tabindex="0"></canvas></div>
+  <button>Play</button><span class="st" role="status" aria-live="polite"></span>
+  <div class="biscuit-controls">
+    <button type="button" data-action="_biscuit_request_save" disabled>Save progress</button>
+    <button type="button" data-action="_biscuit_request_watch_toggle" disabled>Toggle debug watch</button>
+    <button type="button" data-action="_biscuit_request_watch_save" disabled>Save setting</button>
+    <button type="button" data-action="_biscuit_request_sync_retry" disabled>Retry storage sync</button>
+  </div>
+</div>
+
 <footer>Source: <a href="https://github.com/CoCkMelon/A-Monogoose-Engine">A-Monogoose-Engine</a>
 · build: <code>web/build.sh</code> (emcc, SDL3 port, single-file WASM)</footer>
 <script src="games/loader.js"></script>

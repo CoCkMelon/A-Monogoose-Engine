@@ -11,6 +11,16 @@
 #include "input.h"
 #include "render/pipeline.h"
 #include "ui.h"
+#ifdef BF_WEB_PERSIST
+#include "web_persist.h"
+#include <emscripten.h>
+/* Browser buttons request actions; app_fixed remains the sole writer. */
+static int web_save_request, web_watch_toggle_request, web_watch_save_request, web_retry_request;
+EMSCRIPTEN_KEEPALIVE void biscuit_request_save(void) { web_save_request = 1; }
+EMSCRIPTEN_KEEPALIVE void biscuit_request_watch_toggle(void) { web_watch_toggle_request = 1; }
+EMSCRIPTEN_KEEPALIVE void biscuit_request_watch_save(void) { web_watch_save_request = 1; }
+EMSCRIPTEN_KEEPALIVE void biscuit_request_sync_retry(void) { web_retry_request = 1; }
+#endif
 #ifdef BF_WITH_SAVE
 #include "save_game.h"
 #include <ame/save.h>
@@ -54,6 +64,10 @@ ame_loop_desc app_loop(void) {
 
 int app_init(void)
 {
+#ifdef BF_WEB_PERSIST
+    if (!bf_web_persist_init())
+        return 1;
+#endif
     game_input_bindings();
     /* v1 debug overlay: hand-registered floats, no reflection */
     ame_debug_watch("car_x", &g_w_car_x);
@@ -73,13 +87,20 @@ int app_init(void)
     } else {
         ame_log_last_error();
         ame_log(AME_LOG_WARN, "Biscuit: save disabled to protect the unreadable/newer file");
+#ifdef BF_WEB_PERSIST
+        bf_web_persist_notice("Progress save disabled: the existing file could not be restored.");
+#endif
     }
 #endif
     game_input_reset();
     bf_set_input_ok(1);
 
-    if (!bf_view_init(&VIEW, APP_DEFAULT_WIDTH, APP_DEFAULT_HEIGHT))
+    if (!bf_view_init(&VIEW, APP_DEFAULT_WIDTH, APP_DEFAULT_HEIGHT)) {
+#ifdef BF_WEB_PERSIST
+        bf_web_persist_startup_failed();
+#endif
         return 1;
+    }
 
     /* 2D painter order: `layer` is the draw order; a depth test would clip
      * the layer values (and the ribbon's extruded z) against the ortho
@@ -96,10 +117,18 @@ int app_init(void)
         .cam = VIEW.cam,
         .blend = true,
     };
-    if (rp_init(&d) != 0)
+    if (rp_init(&d) != 0) {
+#ifdef BF_WEB_PERSIST
+        bf_web_persist_startup_failed();
+#endif
         return 1;
-    if (text_init(true) < 0)
+    }
+    if (text_init(true) < 0) {
+#ifdef BF_WEB_PERSIST
+        bf_web_persist_startup_failed();
+#endif
         return 1;
+    }
 
     bf_audio_init();
 #if defined(BF_WITH_SETTINGS) && APP_DEBUG_DRAW
@@ -109,8 +138,15 @@ int app_init(void)
     else if (settings_status < 0) {
         ame_log_last_error();
         ame_log(AME_LOG_WARN, "Biscuit: settings save disabled after load failure");
-    } else if (settings_status > 0)
+#ifdef BF_WEB_PERSIST
+        bf_web_persist_notice("Settings save disabled: the existing file could not be loaded.");
+#endif
+    } else if (settings_status > 0) {
         ame_log(AME_LOG_WARN, "Biscuit: settings save disabled after skipped fields");
+#ifdef BF_WEB_PERSIST
+        bf_web_persist_notice("Settings save disabled: the existing file contains skipped fields.");
+#endif
+    }
     else
         ame_log(AME_LOG_INFO, "Biscuit: watch setting restored; F7 toggles, F8 saves");
 #endif
@@ -125,30 +161,77 @@ int app_init(void)
 int app_fixed(float dt)
 {
     game_input_poll();
+#ifdef BF_WEB_PERSIST
+    int web_save = web_save_request, web_toggle = web_watch_toggle_request;
+    int web_watch_save = web_watch_save_request, web_retry = web_retry_request;
+    (void)web_save; (void)web_toggle; (void)web_watch_save;
+    web_save_request = web_watch_toggle_request = web_watch_save_request = web_retry_request = 0;
+    if (web_retry)
+        bf_web_persist_retry();
+#else
+#define web_save 0
+#define web_toggle 0
+#define web_watch_save 0
+#endif
 #if defined(BF_WITH_SETTINGS) && APP_DEBUG_DRAW
-    if (in_pressed(BF_ACT_WATCH_TOGGLE)) {
+    if (in_pressed(BF_ACT_WATCH_TOGGLE) || web_toggle) {
         if (!bf_watch_toggle(&WATCH_SETTINGS))
             ame_log_last_error();
         else
             ame_log(AME_LOG_INFO, "Biscuit: debug watch %s (F8 saves)",
                     bf_watch_visible(&WATCH_SETTINGS) ? "on" : "off");
     }
-    if (in_pressed(BF_ACT_WATCH_SAVE)) {
-        if (!bf_watch_save(&WATCH_SETTINGS, SETTINGS_PATH))
+    if (in_pressed(BF_ACT_WATCH_SAVE) || web_watch_save) {
+#ifdef BF_WEB_PERSIST
+        if (!bf_web_persist_can_write()) {
+            ame_log(AME_LOG_WARN, "Biscuit: browser storage is not ready for another write");
+        } else
+#endif
+        if (!bf_watch_save(&WATCH_SETTINGS, SETTINGS_PATH)) {
             ame_log_last_error();
-        else
+#ifdef BF_WEB_PERSIST
+            bf_web_persist_notice("Settings save failed or is disabled to protect the existing file.");
+#endif
+        } else {
+#ifdef BF_WEB_PERSIST
+            bf_web_persist_sync();
+#else
             ame_log(AME_LOG_INFO, "Biscuit: settings saved (no power-loss guarantee)");
+#endif
+        }
     }
 #endif
 #ifdef BF_WITH_SAVE
-    if (in_pressed(BF_ACT_SAVE)) {
-        if (!g_progress_writable)
+    if (in_pressed(BF_ACT_SAVE) || web_save) {
+        if (!g_progress_writable) {
             ame_log(AME_LOG_WARN, "Biscuit: save disabled after restore failure");
-        else if (bf_save_progress(PROGRESS_PATH) != 0)
+#ifdef BF_WEB_PERSIST
+            bf_web_persist_notice("Progress save disabled: the existing file could not be restored.");
+#endif
+        }
+#ifdef BF_WEB_PERSIST
+        else if (!bf_web_persist_can_write())
+            ame_log(AME_LOG_WARN, "Biscuit: browser storage is not ready for another write");
+#endif
+        else if (bf_save_progress(PROGRESS_PATH) != 0) {
             ame_log_last_error();
-        else
+#ifdef BF_WEB_PERSIST
+            bf_web_persist_notice("Progress save failed; browser storage was not changed.");
+#endif
+        }
+        else {
+#ifdef BF_WEB_PERSIST
+            bf_web_persist_sync();
+#else
             ame_log(AME_LOG_INFO, "Biscuit: progress saved (no power-loss guarantee)");
+#endif
+        }
     }
+#endif
+#ifndef BF_WEB_PERSIST
+#undef web_save
+#undef web_toggle
+#undef web_watch_save
 #endif
     if (in_pressed(BF_ACT_RELOAD)) {
         /* dev hot reload (levels.txt): rebuild the immutable mesh and the
@@ -208,6 +291,9 @@ int app_render(void)
 
 void app_quit(void)
 {
+#ifdef BF_WEB_PERSIST
+    bf_web_persist_shutdown();
+#endif
 #if defined(BF_WITH_SETTINGS) && APP_DEBUG_DRAW
     bf_watch_settings_shutdown(&WATCH_SETTINGS);
 #endif
