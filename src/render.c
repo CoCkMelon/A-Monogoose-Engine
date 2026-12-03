@@ -408,6 +408,7 @@ typedef struct {
 typedef struct {
     rp_vertex *verts;
     uint32_t *idx;
+    uint32_t *want_idx;    /* scratch buffer for index order diffing */
     int quad_cap;
     int quad_count;
     /* per-quad sort keys; counting sort into draw order */
@@ -427,11 +428,12 @@ typedef struct {
      * written by a compute kernel, so its data is already in the VBO and must
      * not be re-uploaded from S.batch.verts - which holds nothing for it. */
     uint8_t *q_gpu;
+    uint8_t *q_dirty;      /* per-slot membership flag for O(1) batch_mark_dirty */
     /* DIRTY TRACKING. The VBO and the IBO are uploaded for the RANGE of slots
      * that changed since the last upload, plus whatever the draw order added.
      * "Rewrite everything every frame" was the reason a compute-produced vertex
      * could never survive into a frame: the re-upload overwrote it. */
-    uint32_t *dirty;       /* sorted, unique slot numbers pending upload */
+    uint32_t *dirty;       /* unique slot numbers pending upload */
     int dirty_count;
     int dirty_cap;
     int draw_order_dirty;  /* the index buffer still equals the current order */
@@ -751,6 +753,7 @@ static GLuint make_program(const char *vs, const char *fs, bool custom,
 static void rp_free_batch(void) {
     free(S.batch.verts);
     free(S.batch.idx);
+    free(S.batch.want_idx);
     free(S.batch.q_pass);
     free(S.batch.q_tex);
     free(S.batch.q_layer);
@@ -760,6 +763,7 @@ static void rp_free_batch(void) {
     free(S.batch.starts);
     free(S.batch.touched);
     free(S.batch.q_gpu);
+    free(S.batch.q_dirty);
     free(S.batch.dirty);
     memset(&S.batch, 0, sizeof S.batch);
 }
@@ -1711,7 +1715,8 @@ static bool cam_is_installed(const ame_camera *c) {
 static void rp_shutdown_resources(void);
 static void batch_reset_dirty(void);   /* dirty upload tracking, defined below */
 static void batch_mark_dirty(int q);
-static void geom_release(void);   /* compute geometry teardown, defined below */
+static void compute_release(void);     /* compute SSBOs + program cache teardown */
+static void geom_release(void);        /* compute geometry teardown, defined below */
 static int load_texture_inner(const uint8_t *pixels, int w, int h, int comps,
                               bool nearest_sampling);
 
@@ -2072,6 +2077,7 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     S.batch.quad_cap = desc->max_quads;
     S.batch.verts = malloc(sizeof(rp_vertex) * (size_t)S.batch.quad_cap * 4);
     S.batch.idx = malloc(sizeof(uint32_t) * (size_t)S.batch.quad_cap * 6);
+    S.batch.want_idx = malloc(sizeof(uint32_t) * (size_t)S.batch.quad_cap * 6);
     S.batch.q_pass = malloc(sizeof(uint8_t) * (size_t)S.batch.quad_cap);
     S.batch.q_tex = malloc(sizeof(uint16_t) * (size_t)S.batch.quad_cap);
     S.batch.q_layer = malloc(sizeof(uint8_t) * (size_t)S.batch.quad_cap);
@@ -2085,12 +2091,14 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     S.batch.starts = malloc(sizeof(uint32_t) * (size_t)S.batch.bucket_count);
     S.batch.touched = malloc(sizeof(uint32_t) * (size_t)S.batch.bucket_count);
     S.batch.q_gpu = calloc((size_t)S.batch.quad_cap, sizeof(uint8_t));
+    S.batch.q_dirty = calloc((size_t)S.batch.quad_cap, sizeof(uint8_t));
     S.batch.dirty_cap = S.batch.quad_cap;
     S.batch.dirty = malloc(sizeof(uint32_t) * (size_t)S.batch.dirty_cap);
-    if (!S.batch.verts || !S.batch.idx || !S.batch.q_pass || !S.batch.q_tex
-        || !S.batch.q_layer || !S.batch.q_key || !S.batch.q_order
-        || !S.batch.counts || !S.batch.starts || !S.batch.touched
-        || !S.batch.q_gpu || !S.batch.dirty) {
+    if (!S.batch.verts || !S.batch.idx || !S.batch.want_idx || !S.batch.q_pass
+        || !S.batch.q_tex || !S.batch.q_layer || !S.batch.q_key
+        || !S.batch.q_order || !S.batch.counts || !S.batch.starts
+        || !S.batch.touched || !S.batch.q_gpu || !S.batch.q_dirty
+        || !S.batch.dirty) {
         rp_shutdown_resources();
         ame_set_error(AME_ERR_OUT_OF_MEMORY, "render batch allocation failed");
         return AME_ERR_OUT_OF_MEMORY;
@@ -2230,7 +2238,8 @@ static void rp_shutdown_resources(void) {
     if (S.post_vbo) glDeleteBuffers(1, &S.post_vbo);
     if (S.post_vao) glDeleteVertexArrays(1, &S.post_vao);
     rp_free_batch();
-    geom_release();   /* compute geometry: kernel programs, input buffer */
+    geom_release();      /* compute geometry: kernel programs, input buffer */
+    compute_release();   /* compute storage buffers and cached compute programs */
     /* the app-sized tables (rp_init allocates, rp_shutdown releases; a
      * rp_shutdown without a matching init frees NULL, which is fine) */
     free(S.passes);       S.passes = NULL;
@@ -2981,24 +2990,24 @@ void rp_begin_frame(void) {
                              : (GLuint)S.present_fbo))
 
 /* draw one sorted-batch span, ranges grouped by texture */
-/* Mark quad slot `q` as needing a VBO upload. Deduplicated by scan: the list is
- * at most one frame's quads long and a slot is usually marked once, so a set
- * would cost more than it saves here. */
+/* Mark quad slot `q` as needing a VBO upload in O(1) via q_dirty[]. */
 static void batch_mark_dirty(int q) {
-    if (q < 0)
+    if (q < 0 || q >= S.batch.quad_cap)
         return;
-    for (int i = 0; i < S.batch.dirty_count; i++)
-        if (S.batch.dirty[i] == (uint32_t)q)
-            return;
+    if (S.batch.q_dirty[q])
+        return;
     if (S.batch.dirty_count >= S.batch.dirty_cap)
         return;   /* cannot happen: one entry per slot at most */
+    S.batch.q_dirty[q] = 1;
     S.batch.dirty[S.batch.dirty_count++] = (uint32_t)q;
 }
 
 /* Reset the per-frame upload bookkeeping. Called from rp_begin_frame: the batch
- * is rebuilt per frame, so the dirty set starts empty and the index buffer's
- * contents are whatever the LAST frame uploaded. */
+ * is rebuilt per frame, so the dirty set starts empty (cleared in O(dirty_count))
+ * and the index buffer's contents are whatever the LAST frame uploaded. */
 static void batch_reset_dirty(void) {
+    for (int i = 0; i < S.batch.dirty_count; i++)
+        S.batch.q_dirty[S.batch.dirty[i]] = 0;
     S.batch.dirty_count = 0;
     S.batch.draw_order_dirty = 0;
 }
@@ -3497,38 +3506,28 @@ order_ready:
     {
         /* build the order's index list, then diff it against what the GPU has.
          * S.batch.idx is the CPU mirror of the bound buffer. */
-        static uint32_t *want;
-        static int want_cap;
+        uint32_t *want = S.batch.want_idx;
         int need = n * 6;
-        if (want_cap < need) {
-            free(want);
-            want = malloc(sizeof(uint32_t) * (size_t)need);
-            want_cap = want ? need : 0;
+        for (int k = 0; k < n; k++) {
+            uint32_t q = order[k];
+            uint32_t *d = &want[k * 6];
+            d[0] = q * 4 + 0; d[1] = q * 4 + 1; d[2] = q * 4 + 2;
+            d[3] = q * 4 + 0; d[4] = q * 4 + 2; d[5] = q * 4 + 3;
         }
-        if (!want) {
-            ame_set_error(AME_ERR_OUT_OF_MEMORY, "render: index order buffer");
-        } else {
-            for (int k = 0; k < n; k++) {
-                uint32_t q = order[k];
-                uint32_t *d = &want[k * 6];
-                d[0] = q * 4 + 0; d[1] = q * 4 + 1; d[2] = q * 4 + 2;
-                d[3] = q * 4 + 0; d[4] = q * 4 + 2; d[5] = q * 4 + 3;
-            }
-            /* first place the two sequences differ */
-            int first_diff = -1;
-            for (int k = 0; k < need; k++) {
-                if (S.batch.idx[k] != want[k]) { first_diff = k; break; }
-            }
-            if (first_diff >= 0) {
-                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, S.ibo);
-                glBufferSubData(GL_ELEMENT_ARRAY_BUFFER,
-                                (GLintptr)(sizeof(uint32_t) * (size_t)first_diff),
-                                (GLsizeiptr)(sizeof(uint32_t)
-                                             * (size_t)(need - first_diff)),
-                                &want[first_diff]);
-                memcpy(&S.batch.idx[first_diff], &want[first_diff],
-                       sizeof(uint32_t) * (size_t)(need - first_diff));
-            }
+        /* first place the two sequences differ */
+        int first_diff = -1;
+        for (int k = 0; k < need; k++) {
+            if (S.batch.idx[k] != want[k]) { first_diff = k; break; }
+        }
+        if (first_diff >= 0) {
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, S.ibo);
+            glBufferSubData(GL_ELEMENT_ARRAY_BUFFER,
+                            (GLintptr)(sizeof(uint32_t) * (size_t)first_diff),
+                            (GLsizeiptr)(sizeof(uint32_t)
+                                         * (size_t)(need - first_diff)),
+                            &want[first_diff]);
+            memcpy(&S.batch.idx[first_diff], &want[first_diff],
+                   sizeof(uint32_t) * (size_t)(need - first_diff));
         }
     }
 
@@ -3919,6 +3918,22 @@ static bool compute_ready(void) {
     return S.inited && g_compute_ok;
 }
 
+static void compute_release(void) {
+    for (int i = 0; i < RP_COMPUTE_BUFFERS; i++) {
+        if (C.buf[i].id)
+            glDeleteBuffers(1, &C.buf[i].id);
+        C.buf[i].id = 0;
+        C.buf[i].bytes = 0;
+    }
+    for (int i = 0; i < C.prog_count; i++) {
+        if (C.prog_cache[i])
+            glDeleteProgram(C.prog_cache[i]);
+        C.prog_cache[i] = 0;
+        C.prog_src[i] = NULL;
+    }
+    C.prog_count = 0;
+}
+
 /* Find or create the buffer entry; -1 if the handle is not live. */
 static int cbuf_index(int handle) {
     if (handle <= 0 || handle > RP_COMPUTE_BUFFERS)
@@ -4259,6 +4274,8 @@ int rp_compute_buffer(size_t bytes) {
 }
 
 void rp_compute_buffer_free(int handle) {
+    if (!compute_ready())
+        return;
     int i = cbuf_index(handle);
     if (i < 0)
         return;
@@ -4269,6 +4286,8 @@ void rp_compute_buffer_free(int handle) {
 }
 
 bool rp_compute_buffer_size(int handle, size_t *bytes) {
+    if (!compute_ready())
+        return false;
     int i = cbuf_index(handle);
     if (i < 0)
         return false;
@@ -4278,6 +4297,11 @@ bool rp_compute_buffer_size(int handle, size_t *bytes) {
 }
 
 bool rp_compute_write(int handle, const void *data, size_t bytes) {
+    if (!compute_ready()) {
+        ame_set_error(AME_ERR_UNSUPPORTED,
+                      "rp_compute_write: compute is not available on this context");
+        return false;
+    }
     int i = cbuf_index(handle);
     if (i < 0) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT,
@@ -4300,6 +4324,11 @@ bool rp_compute_write(int handle, const void *data, size_t bytes) {
 }
 
 bool rp_compute_read_back(int handle, void *out, size_t bytes) {
+    if (!compute_ready()) {
+        ame_set_error(AME_ERR_UNSUPPORTED,
+                      "rp_compute_read_back: compute is not available on this context");
+        return false;
+    }
     int i = cbuf_index(handle);
     if (i < 0) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT,
