@@ -34,6 +34,7 @@ typedef struct LevelTri {
 typedef struct LevelMarker {
     int kind;
     float x, y, a;
+    const char *id; /* author-owned stable marker name */
 } LevelMarker;
 
 extern const LevelSeg level_segs[];
