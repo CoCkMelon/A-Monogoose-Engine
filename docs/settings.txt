@@ -354,11 +354,14 @@ DATA LAYER (settings.h / settings.c)
     conservative TOML 1.0 subset with escaped keys/strings and round-trip
     float precision; the parser accepts 1.1. The destination is not
     deliberately removed/truncated on a failed write or replacement. The
-    temp is created exclusively; an existing stale temp is not overwritten
-    and must be removed by its owner before retrying.
+    temp is created exclusively using a per-attempt same-directory name;
+    existing temps are never overwritten or automatically removed. A stale
+    fixed .tmp or a colliding candidate does not prevent retry unless 128
+    candidates collide. Crashes can leave temp files for owner cleanup.
     Unknown and unavailable data are NOT preserved and will be lost on
     rewrite, including when an older app opens a newer config. Callers must
-    serialize writers to a path because the temp name is <path>.tmp.
+    serialize writers to a path and keep the preference path stable during
+    each write. Unique temp names do not serialize destination replacement.
 
     save_file does not call ame_fs_sync; the app must explicitly call it and
     wait for its callback after saving on web. The app must already link,

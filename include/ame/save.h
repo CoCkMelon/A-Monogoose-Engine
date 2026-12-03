@@ -33,9 +33,11 @@ typedef void (*ame_save_diagnostic)(const char *section, const char *key, const 
 #define AME_SAVE_NEWER_VERSION (-3)
 
 /* Both paths are resolved as WRITE/pref paths, including on reads. Write calls
- * the app into an exclusively-created <path>.tmp, validates emitted TOML,
- * closes and replaces the destination only on success. A stale temp is not
- * truncated. Caller serializes writers/syncs and owns stale-temp recovery.
+ * the app into an exclusively-created same-directory temp with a unique
+ * per-attempt suffix, validates emitted TOML, closes and replaces only on
+ * success. Existing temps are never truncated or removed; up to 128 collisions
+ * are skipped, then the write fails. A crash can leave temps for the owner to
+ * clean up. Caller serializes writers/syncs and keeps pref-path stable.
  * As with the parser and settings, synchronize concurrent locale changes.
  * Returns 0, or AME_SAVE_ERROR. Does NOT fsync or start IDBFS sync. */
 int ame_save_write_file(const char *path, const ame_save_desc *desc, void *user);

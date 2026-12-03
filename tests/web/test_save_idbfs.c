@@ -3,6 +3,23 @@
 #include "ame/save.h"
 #include <emscripten.h>
 #include <string.h>
+#include <stdio.h>
+static int stale_unchanged(void) {
+    FILE *f = fopen("/prefs/game.toml.tmp", "rb");
+    if (!f) return 0;
+    char b[16] = {0};
+    size_t n = fread(b, 1, sizeof b - 1, f);
+    int ok = !ferror(f) && n == 5 && !strcmp(b, "stale");
+    fclose(f);
+    return ok;
+}
+static int make_stale(void) {
+    FILE *f = ame_fs_fopen("game.toml.tmp", "wb");
+    if (!f) return 0;
+    int ok = fputs("stale", f) >= 0;
+    if (fclose(f) != 0) ok = 0;
+    return ok;
+}
 static const char *pref(void) { return "/prefs/"; }
 EM_JS(void, title, (const char *s), { document.title = UTF8ToString(s); });
 EM_JS(void, reload_verify, (void), { location.search = '?verify=1'; });
@@ -45,11 +62,11 @@ int main(void) {
     ame_fs_set_ops(&ops);
     ame_save_desc desc = {.version = 2, .write = emit, .read = restore};
     if (is_verify()) {
-        int ok = ame_save_read_file("game.toml", &desc, NULL, NULL, NULL) == 0;
+        int ok = stale_unchanged() && ame_save_read_file("game.toml", &desc, NULL, NULL, NULL) == 0;
         title(ok ? "PASS save IDBFS reload" : "FAIL save restore");
         return ok ? 0 : 1;
     }
-    if (ame_save_write_file("game.toml", &desc, NULL) != 0) {
+    if (!make_stale() || ame_save_write_file("game.toml", &desc, NULL) != 0) {
         title("FAIL save write");
         return 1;
     }

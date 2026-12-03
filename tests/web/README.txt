@@ -37,6 +37,7 @@ Serve as above with a fresh profile. The required title is PASS settings IDBFS
 reload. It mounts/populates, writes the applied settings through pref-path,
 checks injected sync failure, performs a real successful sync, reloads,
 populates, constructs a fresh settings object, loads and applies the values.
+A pre-existing legacy .tmp remains intact across this write and reload.
 A successful virtual write before the real sync is not persistence proof.
 
 Game-save browser probe (requires the save, parser and fs increments):
@@ -48,5 +49,6 @@ Game-save browser probe (requires the save, parser and fs increments):
 
 Serve as above with a fresh browser profile. The required title is PASS save
 IDBFS reload. After mount/population it writes representative app-owned state,
-syncs, reloads, repopulates and checks the restored fields. It is a manual
+syncs, reloads, repopulates and checks the restored fields and an untouched
+legacy .tmp. It is a manual
 browser probe, not an automated CTest or a power-loss durability guarantee.

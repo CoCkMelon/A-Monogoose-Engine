@@ -693,13 +693,12 @@ bool ame_settings_save_file(const ame_settings *s, const char *path) {
     if (!s || s->applying || !path || !*path)
         return fail(NULL, "invalid object, path or reentrant save");
     char raw_tmp[1024], tmp[1024], dst[1024];
-    int n = snprintf(raw_tmp, sizeof raw_tmp, "%s.tmp", path);
-    if (n < 0 || (size_t)n >= sizeof raw_tmp || !ame_fs_write_path(path, dst, sizeof dst) ||
-        !ame_fs_write_path(raw_tmp, tmp, sizeof tmp))
+    if (!ame_fs_write_path(path, dst, sizeof dst))
         return fail(path, "unresolvable or overlong output path");
-    FILE *f = ame_persist_open_exclusive_temp(tmp);
+    FILE *f = ame_persist_open_temp(path, raw_tmp, sizeof raw_tmp, tmp, sizeof tmp);
     if (!f) {
-        ame_set_errorf(AME_ERR_FILE_OPEN, "settings temp file: %s", tmp);
+        int err = errno;
+        ame_set_errorf(AME_ERR_FILE_OPEN, "settings temp for %s (errno %d)", path, err);
         return false;
     }
     bool ok = fputs("[settings]\n", f) >= 0;
