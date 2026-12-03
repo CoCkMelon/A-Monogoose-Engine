@@ -275,10 +275,21 @@ int main(int argc, char **argv) {
                         drop_slot(p);
                         break;
                     } else if (m.type == MEM_MSG_OPEN) {
-                        if (!started || mem_over(&G) || G.turn != p
-                            || !mem_pick(&G, m.a)) {
-                            continue; /* not your turn / illegal: ignored */
+                        if (!started || mem_over(&G) || G.turn != p)
+                            continue; /* not your turn / game not active */
+                        if (G.phase == MEM_PHASE_REVEAL1 && m.a < G.count
+                            && !G.card[m.a].matched
+                            && G.card[m.a].state == MEM_CARD_DOWN) {
+                            /* client flip finished ahead of server tick: accept
+                             * the second card instead of silently dropping it */
+                            if (G.first >= 0 && G.first < G.count) {
+                                G.card[G.first].angle = 180.0f;
+                                G.card[G.first].state = MEM_CARD_UP;
+                            }
+                            G.phase = MEM_PHASE_PICK2;
                         }
+                        if (!mem_pick(&G, m.a))
+                            continue; /* illegal pick: ignored */
                         bcast(MEM_MSG_OPENED, (uint8_t)p, (uint8_t)m.a,
                               G.card[m.a].pair, NULL, 0, -1);
                     }
