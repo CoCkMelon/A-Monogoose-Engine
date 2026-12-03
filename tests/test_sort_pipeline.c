@@ -325,13 +325,22 @@ int main(void) {
         uint32_t keys[4] = { 0u, 3u, 99u, 1u };
         uint32_t starts[BUCKETS];
         ame_error_code rc = rp_sort_batch_count(keys, 4, starts, BUCKETS);
+        bool named_99 = ame_last_error() && strstr(ame_last_error(), "99") != NULL;
         UT_ASSERTF(rc == AME_ERR_INVALID_ARGUMENT,
                    "a key of 99 in a 16-bucket sort returned %d", (int)rc);
-        UT_ASSERTF(strstr(ame_last_error(), "99") != NULL,
+        UT_ASSERTF(named_99,
                    "the refusal does not name the offending key: '%s'",
                    ame_last_error());
-        if (rc == AME_ERR_INVALID_ARGUMENT && strstr(ame_last_error(), "99"))
-            UT_OK("refused, and the message names the key");
+        uint32_t neg_keys[2] = { 0u, 0x80000001u };
+        ame_error_code rc_hi = rp_sort_batch_count(neg_keys, 2, starts, BUCKETS);
+        UT_ASSERTF(rc_hi == AME_ERR_INVALID_ARGUMENT,
+                   "high-bit key 0x80000001u returned %d", (int)rc_hi);
+        ame_error_code rc_neg = rp_sort_batch_count(keys, -1, starts, BUCKETS);
+        UT_ASSERTF(rc_neg == AME_ERR_INVALID_ARGUMENT,
+                   "negative count -1 returned %d", (int)rc_neg);
+        if (rc == AME_ERR_INVALID_ARGUMENT && named_99
+            && rc_hi == AME_ERR_INVALID_ARGUMENT && rc_neg == AME_ERR_INVALID_ARGUMENT)
+            UT_OK("refused out-of-range, high-bit, and negative-count requests");
     }
 
     /* ---- case 4: the workspace cap is the app's ---------------------------
@@ -359,8 +368,16 @@ int main(void) {
             UT_OK("both refusals name what to do about them");
     }
 
-    rp_sort_batch_release();
     rp_shutdown();
+    UT_CASE("rp_shutdown releases the sort workspace");
+    {
+        ame_rp_sort_caps sc = rp_sort_batch_caps();
+        UT_ASSERTF(sc.workspace_bytes == 0 && !sc.count_on_gpu,
+                   "workspace still live after rp_shutdown (bytes=%d gpu=%d)",
+                   sc.workspace_bytes, (int)sc.count_on_gpu);
+        if (sc.workspace_bytes == 0 && !sc.count_on_gpu)
+            UT_OK("sort workspace released on rp_shutdown");
+    }
     printf(g_fail ? "\n=== test_sort_pipeline: %d FAILURE(S) ===\n"
                   : "\n=== test_sort_pipeline: all checks passed ===\n", g_fail);
     return g_fail ? 1 : 0;
