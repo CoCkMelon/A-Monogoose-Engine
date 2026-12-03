@@ -49,8 +49,10 @@ static bool make_manifest(SavedGame *s) {
             ids[i] = kind ? s->pickup[i].id : s->spawn[i];
         qsort(ids, (size_t)count, sizeof ids[0], compare_id);
         for (int i = 0; i < count; ++i) {
-            int n = snprintf(s->manifest + used, sizeof s->manifest - used, "%c%zu:%s",
-                             kind ? 'P' : 'S', strlen(ids[i]), ids[i]);
+            /* Marker IDs are bounded below AME_MESH_NAME_MAX (64), so
+             * unsigned is sufficient and portable to MinGW's printf. */
+            int n = snprintf(s->manifest + used, sizeof s->manifest - used, "%c%u:%s",
+                             kind ? 'P' : 'S', (unsigned)strlen(ids[i]), ids[i]);
             if (n < 0 || (size_t)n >= sizeof s->manifest - used)
                 return false;
             used += (size_t)n;
