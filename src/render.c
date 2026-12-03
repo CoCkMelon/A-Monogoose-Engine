@@ -1822,7 +1822,13 @@ static int  g_compute_major, g_compute_minor;
  * common scope above; each call site is behind a NULL check. */
 #define RP_NO_BUFFER_STORAGE 1
 
-static void load_compute_gl(void) {
+/* RP_MAYBE_UNUSED, and it is load-bearing: on these targets GL entry points are
+ * LINKED, so load_gl() returns before reaching the call and nothing references
+ * this function - under -Werror that is an unused-function ERROR, which is what
+ * the web and android jobs reported (src/render.c:1825). A local build could not
+ * see it: the desktop path CALLS it, and tools/gl_targets_check.sh compiles with
+ * the flags below, where -Wunused-function was the only guard. */
+RP_MAYBE_UNUSED static void load_compute_gl(void) {
     /* Nothing to resolve on these targets: the pointers above stay NULL and
      * every call site is behind compute_ready(), which is false here. */
     g_compute_ok = false;
