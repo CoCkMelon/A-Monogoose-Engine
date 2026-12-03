@@ -79,6 +79,20 @@ int main(void) {
     CHECK(ame_settings_set(s, "a", &v));
     v.as.s = "new-b";
     CHECK(ame_settings_set(s, "b", &v));
+    /* Reset must stage the entire selection before changing either row. */
+    for (int n = 1; n <= 3; ++n) {
+        inject(n);
+        CHECK(!ame_settings_reset(s, "text"));
+        CHECK(ame_last_error_code() == AME_ERR_OUT_OF_MEMORY);
+        CHECK(ame_settings_pending(s, "a", &out) && !strcmp(out.as.s, "new-a"));
+        CHECK(ame_settings_pending(s, "b", &out) && !strcmp(out.as.s, "new-b"));
+    }
+    inject(0);
+    CHECK(ame_settings_reset(s, "text"));
+    CHECK(ame_settings_pending(s, "a", &out) && !strcmp(out.as.s, "one"));
+    CHECK(ame_settings_pending(s, "b", &out) && !strcmp(out.as.s, "two"));
+    v.as.s = "new-a"; CHECK(ame_settings_set(s, "a", &v));
+    v.as.s = "new-b"; CHECK(ame_settings_set(s, "b", &v));
     /* allocate staging table + first string, fail while cloning second */
     inject(3);
     CHECK(!ame_settings_revert(s));

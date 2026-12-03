@@ -497,6 +497,61 @@ bool ame_settings_revert(ame_settings *s) {
     return true;
 }
 
+bool ame_settings_reset(ame_settings *s, const char *category) {
+    if (!s || s->applying)
+        return fail(NULL, "invalid object or mutation during apply");
+    if (category) {
+        if (!*category)
+            return fail(NULL, "empty category");
+        toml_datum_t cats = toml_get(s->doc.toptab, "category");
+        bool found = false;
+        for (int i = 0; i < cats.u.arr.size; ++i) {
+            const char *name = toml_get(cats.u.arr.elem[i], "name").u.s;
+            if (!strcmp(name, category)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+            return fail(category, "unknown category");
+    }
+    size_t selected = 0;
+    for (size_t i = 0; i < s->count; ++i) {
+        entry *e = &s->entries[i];
+        if (support(e) == AME_SETTING_IMPLEMENTED &&
+            (!category || !strcmp(e->category, category)))
+            ++selected;
+    }
+    if (!selected)
+        return true;
+    ame_setting_value *next = calloc(s->count, sizeof *next);
+    if (!next)
+        return oom();
+    size_t i = 0;
+    for (; i < s->count; ++i) {
+        entry *e = &s->entries[i];
+        if (support(e) == AME_SETTING_IMPLEMENTED &&
+            (!category || !strcmp(e->category, category)) && !copy_value(&next[i], &e->def))
+            break;
+    }
+    if (i != s->count) {
+        for (size_t j = 0; j < i; ++j)
+            release_value(&next[j]);
+        free(next);
+        return false;
+    }
+    for (i = 0; i < s->count; ++i) {
+        entry *e = &s->entries[i];
+        if (support(e) == AME_SETTING_IMPLEMENTED &&
+            (!category || !strcmp(e->category, category))) {
+            release_value(&e->pending);
+            e->pending = next[i];
+        }
+    }
+    free(next);
+    return true;
+}
+
 /* Read an already opened file completely, up to the caller's bound. */
 static int read_span(FILE *f, const char *path, size_t limit, char **text, size_t *len) {
     if (!limit)

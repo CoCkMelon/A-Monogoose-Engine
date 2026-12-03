@@ -75,7 +75,12 @@ int main(void) {
                  ame_settings_pending(s, "score", &v) && v.as.i == 42 &&
                  ame_settings_pending(s, "name", &v) && !strcmp(v.as.s, "web \"save\" ☃") &&
                  ame_settings_apply(s) == 0 && calls == 1 && ame_settings_applied(s, "score", &v) &&
-                 v.as.i == 42;
+                 v.as.i == 42 && ame_settings_reset(s, "game") &&
+                 ame_settings_pending(s, "score", &v) && v.as.i == 1 &&
+                 ame_settings_effective(s, "score", &v) && v.as.i == 42 &&
+                 ame_settings_effective(s, "name", &v) && !strcmp(v.as.s, "base") &&
+                 ame_settings_revert(s) && ame_settings_pending(s, "score", &v) && v.as.i == 42 &&
+                 ame_settings_effective(s, "name", &v) && !strcmp(v.as.s, "web \"save\" ☃");
         const char invalid[] = "[settings]\nscore=9\nunknown=true\n";
         const char preset[] = "[settings]\nscore=7\nname='preset'\n";
         ok = ok && ame_settings_stage_toml(s, invalid, sizeof invalid - 1, true, NULL, NULL) == 1 &&

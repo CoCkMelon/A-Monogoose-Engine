@@ -81,6 +81,13 @@ bool ame_settings_set(ame_settings *settings, const char *id, const ame_setting_
  * settings. Either may allocate when copying strings. */
 int ame_settings_apply(ame_settings *settings);
 bool ame_settings_revert(ame_settings *settings);
+/* Stage declared defaults for all bound/implemented rows, or only rows in an
+ * exact named category. NULL means all categories; empty/unknown names fail.
+ * An existing empty category succeeds. Unavailable rows are untouched. This
+ * is transactional on allocation failure and invokes no appliers or I/O;
+ * live values take effect immediately, while non-live values need apply().
+ * Dirty flags compare the staged defaults against applied values. */
+bool ame_settings_reset(ame_settings *settings, const char *category);
 
 /* Explicit file operations: apply/revert never perform I/O. A zero max_bytes
  * selects the 1 MiB default; otherwise it must fit in an int. Definition files

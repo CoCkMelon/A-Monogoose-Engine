@@ -324,8 +324,12 @@ DATA LAYER (settings.h / settings.c)
   apply() commits independently, reports the number of failures, leaves each
   failed applier's entry dirty, and continues. The last callback result per
   row is queryable; revert restores all pending values from applied, and is
-  transactional on allocation failure. Neither apply nor revert writes a
-  file automatically. Strings returned by queries are borrowed (see settings.h).
+  transactional on allocation failure. reset stages defaults for all bound,
+  implemented rows, globally or for an exactly named category; unsupported,
+  hidden and unbound rows are left untouched. It is transactional on allocation
+  failure, takes effect immediately for live values, and requires apply for
+  non-live values. An unknown/empty category fails; an existing empty category
+  succeeds. Neither apply, revert nor reset writes a file automatically. Strings returned by queries are borrowed (see settings.h).
   Callbacks must not mutate/destroy/reenter the same settings object; these
   attempts are refused. App threads must synchronize access to each object.
   Parsing allocates; getters allocate nothing; editing/applying/reverting
@@ -380,6 +384,6 @@ DATA LAYER (settings.h / settings.c)
     No automatic sync, startup mount/population, or settings screen is wired.
 
   Deferred: automatic persistence orchestration, actual supported appliers/
-  additional live reads, device/color/action controls, UI, profile selection/
-  import/export UX and reset. See examples/biscuit/README.md for app-specific
+  additional live reads, device/color/action controls, UI and profile selection/
+  import/export UX. See examples/biscuit/README.md for app-specific
   save/settings integration.
