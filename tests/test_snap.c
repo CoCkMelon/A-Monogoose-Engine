@@ -9,7 +9,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "utest.h"
 #include <ame/ame.h>
-#include <pthread.h>
+#include <SDL3/SDL_thread.h>
+#include <SDL3/SDL_timer.h>
 #include <string.h>
 #include <time.h>
 
@@ -25,7 +26,7 @@ static snap_t_snap S;
 static _Atomic int     g_stop;
 static _Atomic uint64_t g_copies, g_bad;
 
-static void *writer_fn(void *unused) {
+static int writer_fn(void *unused) {
     (void)unused;
     snap_t w;
     memset(&w, 0, sizeof w);
@@ -38,13 +39,13 @@ static void *writer_fn(void *unused) {
             w.pos[i] = (float)((uint64_t)n * 7u + (uint64_t)i);
         w.seq_end = n;
         snap_t_publish(&S, &w);
-        struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000 }; /* ~1 MHz worst case */
-        nanosleep(&ts, NULL);
+        SDL_DelayNS(1000); /* ~1 MHz worst case; SDL, not nanosleep, so this
+                            * suite builds where there is no POSIX timer API */
     }
-    return NULL;
+    return 0;
 }
 
-static void *reader_fn(void *unused) {
+static int reader_fn(void *unused) {
     (void)unused;
     while (!atomic_load_explicit(&g_stop, memory_order_relaxed)) {
         snap_t c;
@@ -54,7 +55,7 @@ static void *reader_fn(void *unused) {
                 atomic_fetch_add_explicit(&g_bad, 1, memory_order_relaxed);
         }
     }
-    return NULL;
+    return 0;
 }
 
 int main(void) {
@@ -75,16 +76,15 @@ int main(void) {
     atomic_store(&g_stop, 0);
     atomic_store(&g_copies, 0);
     atomic_store(&g_bad, 0);
-    pthread_t wr, rd0, rd1;
-    pthread_create(&wr, NULL, writer_fn, NULL);
-    pthread_create(&rd0, NULL, reader_fn, NULL);
-    pthread_create(&rd1, NULL, reader_fn, NULL);
-    struct timespec ts = { .tv_sec = 0, .tv_nsec = 300 * 1000 * 1000 };
-    nanosleep(&ts, NULL);
+    SDL_Thread *wr, *rd0, *rd1;
+    wr  = SDL_CreateThread(writer_fn, "snap-wr", NULL);
+    rd0 = SDL_CreateThread(reader_fn, "snap-rd0", NULL);
+    rd1 = SDL_CreateThread(reader_fn, "snap-rd1", NULL);
+    SDL_Delay(300);
     atomic_store(&g_stop, 1);
-    pthread_join(wr, NULL);
-    pthread_join(rd0, NULL);
-    pthread_join(rd1, NULL);
+    SDL_WaitThread(wr, NULL);
+    SDL_WaitThread(rd0, NULL);
+    SDL_WaitThread(rd1, NULL);
     uint64_t copies = atomic_load(&g_copies);
     printf("  copies: %llu, torn: %llu\n",
            (unsigned long long)copies, (unsigned long long)atomic_load(&g_bad));

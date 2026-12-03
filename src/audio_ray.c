@@ -164,6 +164,7 @@ bool ame_audio_ray_compute(const ame_audio_ray_cfg *cfg, float *out_l,
          * spheres were previously occluded by their bounding BOX,
          * over-charging transmission loss near corners */
         ame_aabb seg_box;
+        memset(&seg_box, 0, sizeof seg_box);
         {
             float lo[2], hi[2];
             lo[0] = r.o[0] < cfg->source[0] ? r.o[0] : cfg->source[0];

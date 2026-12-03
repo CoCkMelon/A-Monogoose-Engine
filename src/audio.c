@@ -233,27 +233,14 @@ static bool au_pop(ame_aucmd *c) {
 
 /* --- voice management (logic thread) --------------------------------------- */
 
-int audio_new_decoded(const float *pcm_stereo, int frames, bool loop) {
-    if (!pcm_stereo || frames <= 0)
-        return -1;
-    ame_synth_cfg cfg = { 0 };
-    cfg.wave = AME_WAVE_PCM;
-    cfg.gain = 1.0f;
-    cfg.pan = 0.0f;
-    cfg.loop = loop;
-    int id = audio_new_synth(&cfg);
-    if (id >= 0)
-        (void)au_push((ame_aucmd){ .cmd = AME_AUCMD_SET_PCM,
-                                   .id = (uint8_t)id, .pcm = pcm_stereo,
-                                   .pcm_frames = (int32_t)frames });
-    return id;
-}
-
-int audio_new_synth(const ame_synth_cfg *cfg) {
+static int au_new_voice(const ame_synth_cfg *cfg, const float *pcm,
+                        int32_t pcm_frames) {
     /* Slot selection reads ONLY logic-owned state (used_logic mirror)
      * plus the atomic env publication - never the audio-owned fields.
      * The voice itself is (re)created by the audio thread when it
      * applies AME_AUCMD_NEW: no cross-thread plain writes anywhere. */
+    if (!cfg)
+        return -1;
     int id = -1;
     for (int i = 0; i < AME_AUDIO_VOICES; i++) {
         if (!S.used_logic[i]) { id = i; break; }
@@ -273,10 +260,26 @@ int audio_new_synth(const ame_synth_cfg *cfg) {
                          : (S.steal_rr = (S.steal_rr + 1) % AME_AUDIO_VOICES);
     }
     if (!au_push((ame_aucmd){ .cmd = AME_AUCMD_NEW, .id = (uint8_t)id,
-                              .cfg = *cfg }))
+                              .cfg = *cfg, .pcm = pcm,
+                              .pcm_frames = pcm_frames }))
         return -1; /* ring full: voice NOT created - fail loudly */
     S.used_logic[id] = 1;
     return id;
+}
+
+int audio_new_decoded(const float *pcm_stereo, int frames, bool loop) {
+    if (!pcm_stereo || frames <= 0)
+        return -1;
+    ame_synth_cfg cfg = { 0 };
+    cfg.wave = AME_WAVE_PCM;
+    cfg.gain = 1.0f;
+    cfg.pan = 0.0f;
+    cfg.loop = loop;
+    return au_new_voice(&cfg, pcm_stereo, (int32_t)frames);
+}
+
+int audio_new_synth(const ame_synth_cfg *cfg) {
+    return au_new_voice(cfg, NULL, 0);
 }
 
 void audio_set(int id, const ame_synth_cfg *cfg) {
@@ -359,10 +362,12 @@ static void au_apply_cmd(ame_aucmd c) {
         v->playing = true;
         v->t_start = 0;
         v->env = 0.0f;
+        v->pcm_pos = 0;
         break;
     case AME_AUCMD_STOP:
         v->playing = false;
         v->env = 0.0f;
+        atomic_store_explicit(&v->env_pub, 0u, memory_order_release);
         break;
     case AME_AUCMD_SET_FREQ: v->cfg.freq = c.f1; break;
     case AME_AUCMD_SET_GAIN: v->cfg.gain = c.f1; break;
@@ -370,6 +375,8 @@ static void au_apply_cmd(ame_aucmd c) {
     case AME_AUCMD_QUIT_VOICE:
         v->playing = false;
         v->used = false;
+        v->env = 0.0f;
+        atomic_store_explicit(&v->env_pub, 0u, memory_order_release);
         break;
     case AME_AUCMD_NEW: /* (re)create: the ONLY writer of voice state */
         v->used = true;
@@ -379,10 +386,10 @@ static void au_apply_cmd(ame_aucmd c) {
         v->t_start = 0;
         v->env = 0.0f;
         v->noise = 0x9e3779b9u ^ (uint32_t)(c.id * 2654435761u);
-        v->pcm = NULL;
-        v->pcm_frames = 0;
+        v->pcm = c.pcm;
+        v->pcm_frames = c.pcm_frames;
         v->pcm_pos = 0;
-        v->env_pub = 0;
+        atomic_store_explicit(&v->env_pub, 0u, memory_order_release);
         break;
     case AME_AUCMD_SET_CFG:
         v->cfg = c.cfg;
@@ -426,6 +433,33 @@ void audio_render(float *out, int frames) {
             au_voice *v = &S.v[i];
             if (!v->used || !v->playing)
                 continue;
+            if (v->cfg.wave == AME_WAVE_PCM) {
+                /* decoded sample: stereo passthrough (envelope-free;
+                 * natural end or loop - audio.txt DECODED source) */
+                if (!v->pcm || v->pcm_frames <= 0) {
+                    v->playing = false;
+                    atomic_store_explicit(&v->env_pub, 0u,
+                                          memory_order_release);
+                    continue;
+                }
+                if (v->pcm_pos >= v->pcm_frames) {
+                    if (!v->cfg.loop) {
+                        v->playing = false;
+                        atomic_store_explicit(&v->env_pub, 0u,
+                                              memory_order_release);
+                        continue;
+                    }
+                    v->pcm_pos = 0;
+                }
+                float sl = v->pcm[(size_t)v->pcm_pos * 2] * v->cfg.gain;
+                float sr = v->pcm[(size_t)v->pcm_pos * 2 + 1] * v->cfg.gain;
+                v->pcm_pos++;
+                mix_l += sl * pan_l[i];
+                mix_r += sr * pan_r[i];
+                atomic_store_explicit(&v->env_pub, 1024u,
+                                      memory_order_relaxed);
+                continue;
+            }
             /* envelope: attack -> hold -> release (or loop) */
             float t = (float)v->t_start * dt;
             float atk = v->cfg.attack > 1e-6f ? v->cfg.attack : 1e-6f;
@@ -450,27 +484,7 @@ void audio_render(float *out, int frames) {
             v->env = env;
             atomic_store_explicit(&v->env_pub, (uint32_t)(env * 1024.0f),
                                   memory_order_relaxed);
-            float s;
-            if (v->cfg.wave == AME_WAVE_PCM) {
-                /* decoded sample: stereo passthrough (envelope-free;
-                 * natural end or loop - audio.txt DECODED source) */
-                if (v->pcm_pos >= v->pcm_frames) {
-                    if (!v->cfg.loop) {
-                        v->playing = false;
-                        continue;
-                    }
-                    v->pcm_pos = 0;
-                }
-                s = v->pcm[(size_t)v->pcm_pos * 2] * v->cfg.gain;
-                float sr = v->pcm[(size_t)v->pcm_pos * 2 + 1] * v->cfg.gain;
-                v->pcm_pos++;
-                mix_l += s * pan_l[i];
-                mix_r += sr * pan_r[i];
-                atomic_store_explicit(&v->env_pub, 1024u,
-                                      memory_order_relaxed);
-                continue;
-            }
-            s = au_wave_sample(v) * env * v->cfg.gain;
+            float s = au_wave_sample(v) * env * v->cfg.gain;
             mix_l += s * pan_l[i];
             mix_r += s * pan_r[i];
             /* advance phase: freq cycles/sec * dt sec per sample */
@@ -660,8 +674,12 @@ float *audio_load_opus(const char *path, int *frames_out) {
     if (!path || !frames_out)
         return NULL;
     *frames_out = 0;
+    char resolved[1024];
+    const char *p = ame_fs_read_path(path, resolved, sizeof resolved);
+    if (!p)
+        return NULL;
     int err = 0;
-    OggOpusFile *of = op_open_file(path, &err);
+    OggOpusFile *of = op_open_file(p, &err);
     if (!of)
         return NULL;
     return au_opus_decode(of, frames_out);

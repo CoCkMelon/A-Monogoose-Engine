@@ -186,6 +186,17 @@ int main(void) {
             UT_ASSERTF(out2[1] == ty2,
                        "%dx%d screen (0,0) should be the TOP-left y %.1f, got %.1f",
                        ws[k], hs[k], (double)ty2, (double)out2[1]);
+            /* issue #88: camera_screen_ray must agree with
+             * camera_screen_y_down_to_world_y_up and baked vp on odd snapped viewports */
+            float sw2[2], ro[3], rd[3];
+            camera_screen_y_down_to_world_y_up(&c2, 100.0f, 200.0f, sw2);
+            camera_screen_ray(&c2, 100.0f, 200.0f, ro, rd);
+            UT_ASSERT_NEAR(ro[0], sw2[0], 1e-5f);
+            UT_ASSERT_NEAR(ro[1], sw2[1], 1e-5f);
+            UT_ASSERT_NEAR(rd[2], -1.0f, 1e-5f);
+            ame_v3 sp = proj(&c2, ame_v3_(ro[0], ro[1], 0.0f));
+            UT_ASSERT_NEAR(sp.x, 100.0f, 1e-4f);
+            UT_ASSERT_NEAR(sp.y, 200.0f, 1e-4f);
         }
     }
 
@@ -535,6 +546,143 @@ int main(void) {
         UT_ASSERTF(isfinite(oc.vp.m[0]) && oc.vp.m[0] != 0.0f, "ORTHO2D vp collapsed");
     }
 
+    UT_OK();
+
+    UT_CASE("non-finite camera inputs are rejected; unused 2D fields stay unused");
+    {
+        ame_cam_desc base3 = {
+            .kind = AME_CAM_PERSP3D, .pos = {0,3,4}, .look = {0,0,0},
+            .up = {0,1,0}, .fov_deg = 50, .zn = 0.1f, .zf = 100,
+            .zoom = 1, .snap = 0, .vw = 1280, .vh = 720,
+        };
+        ame_cam_desc base2 = {
+            .kind = AME_CAM_ORTHO2D, .pos = {0,0,0}, .look = {0,0,0},
+            .up = {0,0,0}, .fov_deg = 0, .zn = -1, .zf = 1,
+            .zoom = 1, .snap = 0, .vw = 1280, .vh = 720,
+        };
+        const float invalid[] = {NAN, INFINITY, -INFINITY};
+        /* Use explicit pointers to actual members, not pointer arithmetic across
+         * struct members (the C language does not make those an array). */
+        for (int kind = 0; kind < 2; kind++) {
+            for (int field = 0; field < (kind ? 11 : 4); field++) {
+                for (int j = 0; j < 3; j++) {
+                    ame_cam_desc d = kind ? base3 : base2;
+                    float *p3[] = {&d.pos.x, &d.pos.y, &d.pos.z,
+                                   &d.look.x, &d.look.y, &d.look.z,
+                                   &d.up.x, &d.up.y, &d.up.z, &d.zn, &d.zf};
+                    float *p2[] = {&d.pos.x, &d.pos.y, &d.zn, &d.zf};
+                    *(kind ? p3[field] : p2[field]) = invalid[j];
+                    ame_clear_error();
+                    ame_camera bad = camera_make(&d);
+                    UT_ASSERTF(bad.kind == AME_CAM_INVALID,
+                               "kind %d field %d invalid value %d accepted", kind, field, j);
+                    UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                               "kind %d field %d invalid value %d lacked error", kind, field, j);
+                    for (int k = 0; k < 16; k++)
+                        UT_ASSERTF(bad.vp.m[k] == 0 && bad.vp_inv.m[k] == 0,
+                                   "rejection retained matrix data");
+                }
+            }
+        }
+        /* A zero or parallel up works via the existing fallback; unused 2D
+         * fields have never influenced a mapping and must not become required. */
+        base3.up = ame_v3_(0, 0, 0);
+        ame_clear_error();
+        ame_camera zero_up = camera_make(&base3);
+        UT_ASSERT(zero_up.kind == AME_CAM_PERSP3D);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_OK);
+        base2.pos.z = NAN; base2.look = ame_v3_(NAN, NAN, NAN);
+        base2.up = ame_v3_(NAN, NAN, NAN); base2.fov_deg = NAN;
+        ame_clear_error();
+        ame_camera unused = camera_make(&base2);
+        UT_ASSERT(unused.kind == AME_CAM_ORTHO2D);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_OK);
+        float xy[2]; camera_screen_y_down_to_world_y_up(&unused, 0, 0, xy);
+        UT_ASSERT(isfinite(xy[0]) && isfinite(xy[1]));
+    }
+    UT_OK();
+
+    UT_CASE("queries refuse a camera whose used fields became non-finite");
+    {
+        ame_cam_desc d = {
+            .kind = AME_CAM_PERSP3D, .pos = {0,3,4}, .look = {0,0,0},
+            .up = {0,1,0}, .fov_deg = 50, .zn = 0.1f, .zf = 100,
+            .zoom = 1, .snap = 0, .vw = 1280, .vh = 720,
+        };
+        ame_camera c = camera_make(&d);
+        c.look.x = NAN; /* cameras should be read-only; guards handle bad values */
+        float o[3] = {1,1,1}, r[3] = {1,1,1};
+        ame_clear_error(); camera_screen_ray(&c, 100, 100, o, r);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        UT_ASSERT(o[0] == 0 && o[1] == 0 && o[2] == 0);
+        UT_ASSERT(r[0] == 0 && r[1] == 0 && r[2] == 0);
+    }
+    UT_OK();
+    UT_CASE("ortho zoom must leave at least one world pixel in each dimension");
+    {
+        ame_cam_desc d = { .kind = AME_CAM_ORTHO2D,
+            .pos = {0,0,0}, .look = {0,0,0}, .up = {0,0,0},
+            .fov_deg = 0, .zn = -1, .zf = 1, .zoom = 1, .snap = 0,
+            .vw = 100, .vh = 50 };
+        /* Each dimension can independently become zero after integer division. */
+        const int sizes[3][3] = {{100,50,51}, {50,100,51}, {50,50,51}};
+        for (int i=0; i<3; i++) {
+            d.vw=sizes[i][0]; d.vh=sizes[i][1]; d.zoom=sizes[i][2];
+            ame_clear_error(); ame_camera bad = camera_make(&d);
+            UT_ASSERTF(bad.kind == AME_CAM_INVALID,
+                       "vw=%d vh=%d zoom=%d: zero world extent accepted",
+                       d.vw,d.vh,d.zoom);
+            UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+            for (int j=0; j<16; j++)
+                UT_ASSERT(bad.vp.m[j] == 0 && bad.vp_inv.m[j] == 0);
+        }
+        /* Equality with the smaller dimension is legal: quotient is one. */
+        d.vw=100; d.vh=50; d.zoom=50;
+        ame_clear_error(); ame_camera edge = camera_make(&d);
+        UT_ASSERT(edge.kind == AME_CAM_ORTHO2D);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_OK);
+        for (int j=0; j<16; j++)
+            UT_ASSERT(isfinite(edge.vp.m[j]) && isfinite(edge.vp_inv.m[j]));
+        UT_ASSERT(edge.vp.m[0] == 1.0f && edge.vp.m[5] == 2.0f);
+
+        /* Perspective does not build an ortho projection: retain its existing
+         * zoom behavior rather than imposing a new viewport-sized limit. */
+        d.kind=AME_CAM_PERSP3D; d.pos=ame_v3_(0,3,4); d.look=ame_v3_(0,0,0);
+        d.up=ame_v3_(0,1,0); d.fov_deg=50; d.zn=.1f; d.zf=100; d.zoom=101;
+        ame_clear_error(); ame_camera p = camera_make(&d);
+        UT_ASSERT(p.kind == AME_CAM_PERSP3D);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_OK);
+        for (int j=0; j<16; j++)
+            UT_ASSERT(isfinite(p.vp.m[j]) && isfinite(p.vp_inv.m[j]));
+    }
+    UT_OK();
+
+    UT_CASE("queries reject a malformed ortho camera with zero world extent");
+    {
+        ame_cam_desc d = { .kind=AME_CAM_ORTHO2D,
+            .pos={0,0,0}, .look={0,0,0}, .up={0,0,0}, .fov_deg=0,
+            .zn=-1, .zf=1, .zoom=1, .snap=0, .vw=100, .vh=50 };
+        ame_camera c = camera_make(&d);
+        c.zoom=51; /* value should be read-only; simulate a malformed camera */
+        float x=7, y=7, a[2]={7,7}, o[3]={7,7,7}, r[3]={7,7,7};
+        ame_clear_error(); camera_world_origin_y_up(&c,&x,&y);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        UT_ASSERT(x == 0 && y == 0);
+        x=7; y=7; ame_clear_error(); camera_world_top_left_y_up(&c,&x,&y);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        UT_ASSERT(x == 0 && y == 0);
+        ame_clear_error(); camera_screen_y_down_to_world_y_up(&c,10,20,a);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        UT_ASSERT(a[0] == 0 && a[1] == 0);
+        a[0]=7; a[1]=7; ame_clear_error();
+        camera_world_y_up_to_screen_y_down(&c,10,20,a);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        UT_ASSERT(a[0] == 0 && a[1] == 0);
+        ame_clear_error(); camera_screen_ray(&c,10,20,o,r);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        UT_ASSERT(o[0] == 0 && o[1] == 0 && o[2] == 0);
+        UT_ASSERT(r[0] == 0 && r[1] == 0 && r[2] == 0);
+    }
     UT_OK();
     return ut_done("test_camera");
 }

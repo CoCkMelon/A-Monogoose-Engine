@@ -1,23 +1,72 @@
+# --- ABSENCE GATE (see the AME_WITH_* block in the top-level CMakeLists) ---
+# A suite whose module this build switched off - directly or because a module
+# it draws through is gone - is not built and not registered. A test that
+# cannot link is worse than no test: ctest reports it as a failure of something
+# else entirely. AME_ABSENT_COMPONENTS is computed once, before this directory.
+# STACK SIZE, MSVC ONLY. Windows gives a thread 1 MB of stack by default and
+# Linux gives 8 MB, so portable test code that holds two of something large is
+# fine on one and a stack overflow on the other. test_particles legitimately
+# holds two ame_particles (82 KB each, inline SoA arrays by design - the caps
+# ruling says the pool size belongs to the caller) and died with
+# 0xC00000FD STATUS_STACK_OVERFLOW at -O0 where Linux is comfortable.
+# Matching the platform norm rather than shrinking the test keeps the suite
+# testing the inline-array path, which is the shipped default.
+#
+# Gated on WIN32 AND NOT MINGW, not on MSVC: the native Windows job compiles
+# with clang.exe (clang-style flags, -std=c23), so CMake's MSVC variable is
+# FALSE there and an MSVC gate does nothing - the first attempt at this fix
+# silently skipped the option and the suite still overflowed. WIN32 && !MINGW
+# is the same condition the job's own SDL3/khronos branches use. MinGW is
+# excluded because its gcc drivers do not take a /STACK the same way and the
+# cross job does not run tests.
+# -Xlinker, not the bare flag: clang.exe consumes /STACK:8388608 as an INPUT
+# FILE and fails with "no such file or directory: '/STACK:8388608'" (observed
+# on the runner). The rest of this job's link line already spells linker
+# options that way (/MANIFEST:EMBED, /subsystem:console are all -Xlinker).
+if(WIN32 AND NOT MINGW)
+    add_link_options(-Xlinker /STACK:8388608)
+endif()
+
+function(ame_test_needs out)
+    foreach(dep ${ARGN})
+        if(dep IN_LIST AME_ABSENT_COMPONENTS)
+            set(${out} FALSE PARENT_SCOPE)
+            return()
+        endif()
+    endforeach()
+    set(${out} TRUE PARENT_SCOPE)
+endfunction()
+
 # tests — each suite is a small standalone binary; logic tests run headless
 # on every CI job; render/GL tests run under headless GL where available.
 # Tests build in BOTH dimensions where dimension matters (build.txt).
 
 # dimension-agnostic suites
 add_executable(test_math   test_math.c)
-# snapshot seqlock: real threads (TSan target) - needs pthreads
+target_link_libraries(test_math PRIVATE ame)
+# snapshot seqlock: real threads (TSan target). Threads are SDL's, not raw
+# pthreads: the native Windows job has no pthread.h, and SDL3 is already a
+# PUBLIC dependency of every ame_*d target, so SDL_CreateThread is the portable
+# spelling of "run this on another thread". find_package(Threads) STAYS because
+# test_events and test_biscuit_sim still link it for the TSan job's sake.
 find_package(Threads REQUIRED)
 add_executable(test_snap   test_snap.c)
-target_link_libraries(test_snap PRIVATE ame Threads::Threads)
+target_link_libraries(test_snap PRIVATE ame)
 add_executable(test_fs     test_fs.c)
-add_executable(test_pool   test_pool.c)
-add_executable(test_particles test_particles.c)
-add_executable(test_audio_ray test_audio_ray.c)
-target_link_libraries(test_math PRIVATE ame)
-target_link_libraries(test_pool PRIVATE ame)
 target_link_libraries(test_fs   PRIVATE ame)
-target_link_libraries(test_particles PRIVATE ame)
+add_executable(test_pool   test_pool.c)
+target_link_libraries(test_pool PRIVATE ame)
+add_executable(test_audio_ray test_audio_ray.c)
 target_link_libraries(test_audio_ray PRIVATE ame::2d)
 target_compile_definitions(test_audio_ray PRIVATE AME_2D=1)
+add_executable(test_audio_ray_3d test_audio_ray.c)
+target_link_libraries(test_audio_ray_3d PRIVATE ame::3d)
+target_compile_definitions(test_audio_ray_3d PRIVATE AME_3D=1)
+ame_test_needs(_ok_particles particles)
+if(_ok_particles)
+    add_executable(test_particles test_particles.c)
+    target_link_libraries(test_particles PRIVATE ame)
+endif()
 
 add_executable(test_camera test_camera.c)
 target_link_libraries(test_camera PRIVATE ame::3d)
@@ -35,13 +84,16 @@ add_test(NAME math   COMMAND test_math)
 add_test(NAME snap   COMMAND test_snap)
 add_test(NAME pool   COMMAND test_pool)
 add_test(NAME fs     COMMAND test_fs)
-add_test(NAME particles COMMAND test_particles)
+if(_ok_particles)
+    add_test(NAME particles COMMAND test_particles)
+endif()
 add_test(NAME audio_ray COMMAND test_audio_ray)
+add_test(NAME audio_ray_3d COMMAND test_audio_ray_3d)
 add_test(NAME geo2d  COMMAND test_geometry_2d)
 add_test(NAME geo3d  COMMAND test_geometry_3d)
 
 add_executable(test_input test_input.c)
-target_link_libraries(test_input PRIVATE ame::3d Threads::Threads)
+target_link_libraries(test_input PRIVATE ame::3d)
 add_executable(test_error test_error.c)
 target_link_libraries(test_error PRIVATE ame::3d)
 add_executable(test_audio test_audio.c)
@@ -70,20 +122,53 @@ add_test(NAME mem_config COMMAND test_mem_config)
 # sessions play a REAL server process ($<TARGET_FILE:mem_server>) to a
 # verified winner, one client drops mid-game, a rejoining client gets a
 # mid-game STATE snapshot and the game resumes to completion.
-add_executable(test_mem_net test_mem_net.c
-    ${CMAKE_SOURCE_DIR}/examples/memory_game/mem_sim.c
-    ${CMAKE_SOURCE_DIR}/examples/memory_game/mem_net.c)
-target_include_directories(test_mem_net PRIVATE
-    ${CMAKE_SOURCE_DIR}/examples/memory_game)
-target_link_libraries(test_mem_net PRIVATE ame::3d)
-target_compile_options(test_mem_net PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
-add_test(NAME mem_net COMMAND test_mem_net $<TARGET_FILE:mem_server>)
-set_tests_properties(mem_net PROPERTIES TIMEOUT 180)
+# NOT WIN32: this suite FORKS mem_server, signals it with SIGTERM and reaps it
+# with waitpid - POSIX process control the Win32 API does not offer in the same
+# shape. mem_server is POSIX-only for the same reason (a windows server is later
+# work), so on Windows there is neither a server to play nor a way to script
+# one. The engine's netcode still COMPILES there - mem_net.c is portable by
+# design and that is what the Windows job checks - only this harness does not.
+if(NOT WIN32)
+    add_executable(test_mem_net test_mem_net.c
+        ${CMAKE_SOURCE_DIR}/examples/memory_game/mem_sim.c
+        ${CMAKE_SOURCE_DIR}/examples/memory_game/mem_net.c)
+    target_include_directories(test_mem_net PRIVATE
+        ${CMAKE_SOURCE_DIR}/examples/memory_game)
+    target_link_libraries(test_mem_net PRIVATE ame::3d)
+    target_compile_options(test_mem_net PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+endif()
+
+# mem_server comes from the memory_game example, which is SKIPPED when render
+# is absent. Registering the test anyway fails at GENERATE time with "No target
+# mem_server" - a message that names neither the switch nor the module.
+# mem_server is built by the top level ONLY when examples are off; otherwise it
+# comes from the memory_game example. Either way, if render is absent the
+# example is skipped and there is no server to play.
+if(WIN32)
+    # Registered rather than omitted, with the reason printed at configure
+    # time: a suite that silently disappears from the count is how netcode
+    # coverage vanishes without anyone noticing.
+    message(STATUS "tests: 'mem_net' SKIPPED on Windows - it forks mem_server "
+                   "and signals it (POSIX process control); the netcode itself "
+                   "still compiles and is built here")
+    add_test(NAME mem_net COMMAND ${CMAKE_COMMAND} -E echo
+        "mem_net skipped: forks a POSIX server process")
+    set_tests_properties(mem_net PROPERTIES DISABLED TRUE)
+elseif("render" IN_LIST AME_ABSENT_COMPONENTS AND NOT AME_MEM_SERVER_INTERNAL)
+    message(STATUS "tests: skipping 'mem_net' - it plays the memory_game "
+                   "server, which is absent because render is OFF")
+else()
+    add_test(NAME mem_net COMMAND test_mem_net $<TARGET_FILE:mem_server>)
+    set_tests_properties(mem_net PROPERTIES TIMEOUT 180)
+endif()
 
 # text layout (pure CPU; glyph metrics from the baked atlas)
+ame_test_needs(_ok_text text)
+if(_ok_text)
 add_executable(test_text test_text.c)
 target_link_libraries(test_text PRIVATE ame::3d ame_font)
 add_test(NAME text COMMAND test_text)
+endif()
 
 # runtime OBJ reader (levels.txt dev path): CPU-only; asserts the
 # dual-path contract by memcmp against the assimp2c-baked cube
@@ -113,10 +198,13 @@ add_test(NAME coords COMMAND test_coords)
 # module coverage that was MISSING until now (measured 2026-11-17: both
 # src/tilemap.c and src/events.c shipped with zero tests). Both are pure
 # CPU/logic-thread suites: the tilemap DRAW half stays in test_render_2d.
+ame_test_needs(_ok_tilemap tilemap)
+if(_ok_tilemap)
 add_executable(test_tilemap test_tilemap.c)
 target_link_libraries(test_tilemap PRIVATE ame::2d)
 target_compile_definitions(test_tilemap PRIVATE AME_2D=1)
 add_test(NAME tilemap COMMAND test_tilemap)
+endif()
 
 add_executable(test_events test_events.c)
 target_link_libraries(test_events PRIVATE ame::2d Threads::Threads)
@@ -124,9 +212,12 @@ target_compile_definitions(test_events PRIVATE AME_2D=1)
 add_test(NAME events COMMAND test_events)
 
 # v1 debug overlay registry (watch list -> trunk text at draw time)
+ame_test_needs(_ok_debug_watch debug_watch)
+if(_ok_debug_watch)
 add_executable(test_debug_watch test_debug_watch.c)
 target_link_libraries(test_debug_watch PRIVATE ame::3d)
 add_test(NAME debug_watch COMMAND test_debug_watch)
+endif()
 
 # Biscuit Fuel sim on trunk (GL-free): level via OBJ marker names ->
 # prefab, drive, burn fuel, win. The render half is the headless
@@ -157,7 +248,8 @@ add_test(NAME biscuit_sim COMMAND test_biscuit_sim)
 if(UNIX AND NOT APPLE)
     find_path(AME_EGL_INCLUDE_DIR EGL/egl.h)
     find_library(AME_EGL_LIBRARY NAMES EGL)
-    if(AME_EGL_INCLUDE_DIR AND AME_EGL_LIBRARY)
+    ame_test_needs(_ok_render render)
+    if(AME_EGL_INCLUDE_DIR AND AME_EGL_LIBRARY AND _ok_render)
         add_executable(test_render test_render.c)
         target_link_libraries(test_render PRIVATE ame::3d ame_font
             ${AME_EGL_LIBRARY})
@@ -172,6 +264,77 @@ if(UNIX AND NOT APPLE)
         target_compile_definitions(test_render_2d PRIVATE AME_2D=1 SDL_MAIN_HANDLED=1)
         target_compile_options(test_render_2d PRIVATE -Wno-error=implicit-function-declaration)
         add_test(NAME render_2d COMMAND test_render_2d)
+
+        # docs/compute.txt: the capability half of compute, on every
+        # platform. Asserted both ways - a machine with compute proves the
+        # fields are self-consistent and the ordinary render path is
+        # unchanged; a machine without it proves rp_init still succeeds and
+        # reports the absence instead of failing or pretending.
+        add_executable(test_compute_caps test_compute_caps.c)
+        target_link_libraries(test_compute_caps PRIVATE ame::2d ${AME_EGL_LIBRARY})
+        target_include_directories(test_compute_caps PRIVATE ${AME_EGL_INCLUDE_DIR})
+        target_compile_definitions(test_compute_caps PRIVATE AME_2D=1 SDL_MAIN_HANDLED=1)
+        target_compile_options(test_compute_caps PRIVATE -Wno-error=implicit-function-declaration)
+        add_test(NAME compute_caps COMMAND test_compute_caps)
+
+        # docs/compute.txt, the working half: a compute pass mutates object
+        # state in INTEGER fixed point, and the result is compared against a C
+        # reference byte for byte. Integers because shader floats are not
+        # reproducible in general (a driver may fuse or reorder legally).
+        add_executable(test_compute_transform test_compute_transform.c)
+        target_link_libraries(test_compute_transform PRIVATE ame::2d ${AME_EGL_LIBRARY})
+        target_include_directories(test_compute_transform PRIVATE ${AME_EGL_INCLUDE_DIR})
+        target_compile_definitions(test_compute_transform PRIVATE AME_2D=1 SDL_MAIN_HANDLED=1)
+        target_compile_options(test_compute_transform PRIVATE -Wno-error=implicit-function-declaration)
+        add_test(NAME compute_transform COMMAND test_compute_transform)
+
+        # docs/compute_geometry.txt: a compute pass expands quads into
+        # vertices, compared against the C expansion byte for byte.
+        add_executable(test_compute_geometry test_compute_geometry.c)
+        target_link_libraries(test_compute_geometry PRIVATE ame::2d ${AME_EGL_LIBRARY})
+        target_include_directories(test_compute_geometry PRIVATE ${AME_EGL_INCLUDE_DIR})
+        target_compile_definitions(test_compute_geometry PRIVATE AME_2D=1 SDL_MAIN_HANDLED=1)
+        target_compile_options(test_compute_geometry PRIVATE -Wno-error=implicit-function-declaration)
+        add_test(NAME compute_geometry COMMAND test_compute_geometry)
+
+        # docs/compute.txt: a MULTI-STEP GPU simulation compared against a C
+        # reference, step by step, with an input script. This is the prerequisite
+        # that document listed as missing before GPU-resident gameplay logic can
+        # be trusted.
+        add_executable(test_compute_sim test_compute_sim.c)
+        target_link_libraries(test_compute_sim PRIVATE ame::2d ${AME_EGL_LIBRARY})
+        target_include_directories(test_compute_sim PRIVATE ${AME_EGL_INCLUDE_DIR})
+        target_compile_definitions(test_compute_sim PRIVATE AME_2D=1 SDL_MAIN_HANDLED=1)
+        target_compile_options(test_compute_sim PRIVATE -Wno-error=implicit-function-declaration)
+        add_test(NAME compute_sim COMMAND test_compute_sim)
+
+        add_executable(test_sort_pipeline test_sort_pipeline.c)
+        target_link_libraries(test_sort_pipeline PRIVATE ame::2d ${AME_EGL_LIBRARY})
+        target_include_directories(test_sort_pipeline PRIVATE ${AME_EGL_INCLUDE_DIR})
+        target_compile_definitions(test_sort_pipeline PRIVATE AME_2D=1 SDL_MAIN_HANDLED=1)
+        target_compile_options(test_sort_pipeline PRIVATE -Wno-error=implicit-function-declaration)
+        add_test(NAME sort_pipeline COMMAND test_sort_pipeline)
+
+        add_executable(test_sort_switch test_sort_switch.c)
+        target_link_libraries(test_sort_switch PRIVATE ame::2d ${AME_EGL_LIBRARY})
+        target_include_directories(test_sort_switch PRIVATE ${AME_EGL_INCLUDE_DIR})
+        target_compile_definitions(test_sort_switch PRIVATE AME_2D=1 SDL_MAIN_HANDLED=1)
+        target_compile_options(test_sort_switch PRIVATE -Wno-error=implicit-function-declaration)
+        add_test(NAME sort_switch COMMAND test_sort_switch)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
         add_test(NAME render COMMAND test_render)
         # WORKING_DIRECTORY is load-bearing, not tidiness: test_render.c writes
@@ -259,12 +422,17 @@ endif()
 # editor caret contract - compiled from the REAL app source (not a
 # replica): two-ways law (drawn caret == pen where a new symbol
 # lands; caret left of new ink), determinism, midpoint hit-tests.
-add_executable(test_editor_geom
-    ${CMAKE_SOURCE_DIR}/examples/text_editor/ed_app.c
-    app_services_stub.c)
-target_compile_definitions(test_editor_geom PRIVATE
-    AME_2D=1 AME_INPUT_SDL=1 AME_ED_SELFTEST=1)
-target_link_libraries(test_editor_geom PRIVATE ame::2d ame_font)
-target_compile_options(test_editor_geom PRIVATE
-    -Wall -Wextra -Werror -ffp-contract=off)
-add_test(NAME editor_geom COMMAND test_editor_geom)
+# it is compiled from the editor's own source, so it needs whatever the editor
+# needs (text, and text needs render)
+ame_test_needs(_ok_editor text render)
+if(_ok_editor)
+    add_executable(test_editor_geom
+        ${CMAKE_SOURCE_DIR}/examples/text_editor/ed_app.c
+        app_services_stub.c)
+    target_compile_definitions(test_editor_geom PRIVATE
+        AME_2D=1 AME_INPUT_SDL=1 AME_ED_SELFTEST=1)
+    target_link_libraries(test_editor_geom PRIVATE ame::2d ame_font)
+    target_compile_options(test_editor_geom PRIVATE
+        -Wall -Wextra -Werror -ffp-contract=off)
+    add_test(NAME editor_geom COMMAND test_editor_geom)
+endif()

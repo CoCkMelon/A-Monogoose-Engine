@@ -1,16 +1,22 @@
 /* tests — typed error list, thread-local diagnostic, and logger boundary API. */
 #include "utest.h"
 #include <ame/error.h>
-#include <pthread.h>
+#include <SDL3/SDL_thread.h>
 #include <string.h>
 
 /* the step thread's failure: exactly what a logic step does when its atlas
  * goes bad. The drain reports it by LOGGING it, so the assertions read the
  * captured stderr text - one thread at a time, no race. */
-static void *step_fail(void *ud) {
+static int step_fail(void *ud) {
     (void)ud;
     ame_set_errorf(AME_ERR_TEXT_ATLAS, "hud atlas 0x0");
-    return NULL;
+    return 0;
+}
+
+static int step_fail_plain(void *ud) {
+    (void)ud;
+    ame_set_error(AME_ERR_TEXTURE_DECODE, "plain detail from step thread");
+    return 0;
 }
 
 /* stderr -> file for the duration of a drain, then back to the real stderr */
@@ -62,9 +68,8 @@ int main(void) {
          * slot read OK. The drain reports the OTHER thread's error, with its
          * detail and origin, and leaves the caller's own slot alone. */
         ame_clear_error(); /* start from a clean slot on THIS thread */
-        pthread_t th;
-        pthread_create(&th, NULL, step_fail, NULL);
-        pthread_join(th, NULL);
+        SDL_Thread *th = SDL_CreateThread(step_fail, "err-step", NULL);
+        SDL_WaitThread(th, NULL);
         UT_ASSERT(ame_last_error_code() == AME_ERR_OK); /* my slot untouched */
 
         static char log[4096];
@@ -86,6 +91,26 @@ int main(void) {
         int again = ame_error_drain();
         capture_end();
         UT_ASSERTF(again == 0, "drain re-reported drained entries (%d)", again);
+    }
+
+    UT_CASE("ame_set_error also preserves detail across threads");
+    {
+        ame_clear_error();
+        SDL_Thread *th = SDL_CreateThread(step_fail_plain, "err-plain", NULL);
+        SDL_WaitThread(th, NULL);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_OK);
+
+        static char log[4096];
+        capture_begin("/tmp/ame_test_error.log");
+        int reported = ame_error_drain();
+        capture_end();
+        UT_ASSERTF(reported == 1, "plain step error not reported (%d)",
+                   reported);
+        read_file("/tmp/ame_test_error.log", log, sizeof log);
+        UT_ASSERTF(strstr(log, "plain detail from step thread") != NULL,
+                   "detail lost crossing threads: '%s'", log);
+        UT_ASSERTF(strstr(log, "AME_ERR_TEXTURE_DECODE") != NULL,
+                   "error name missing from the report: '%s'", log);
     }
 
     UT_CASE("the calling thread's own errors are not re-reported");

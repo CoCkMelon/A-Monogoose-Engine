@@ -10,6 +10,7 @@
 #endif
 
 #include "ame/dialogue.h"
+#include "ame/fs.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -251,6 +252,7 @@ static bool parse_doc(struct fy_document *doc, ame_dialogue_scene *out,
     }
     if (!lines || fy_node_get_type(lines) != FYNT_SEQUENCE) {
         set_err(err, err_len, "no lines: sequence");
+        memset(out, 0, sizeof *out);
         return false;
     }
     /* "default speaker: G" may be an ALIAS - resolve to display name */
@@ -259,18 +261,33 @@ static bool parse_doc(struct fy_document *doc, ame_dialogue_scene *out,
         if (d)
             scpy(default_speaker, d, AME_DLG_NAME);
     }
-    if (!parse_lines(lines, out, default_speaker, err, err_len))
+    if (!parse_lines(lines, out, default_speaker, err, err_len)) {
+        memset(out, 0, sizeof *out);
         return false;
-    return out->count > 0;
+    }
+    if (out->count <= 0) {
+        set_err(err, err_len, "dialogue has no lines");
+        memset(out, 0, sizeof *out);
+        return false;
+    }
+    return true;
 }
 
 bool ame_dlg_load_yaml(const char *path, ame_dialogue_scene *out,
                        char *err, int err_len) {
+    if (out)
+        memset(out, 0, sizeof *out);
     if (err && err_len > 0)
         err[0] = '\0';
     if (!path || !out)
         return false;
-    struct fy_document *doc = fy_document_build_from_file(NULL, path);
+    char resolved[1024];
+    const char *p = ame_fs_read_path(path, resolved, sizeof resolved);
+    if (!p) {
+        set_err(err, err_len, "libfyaml: cannot parse %s", path);
+        return false;
+    }
+    struct fy_document *doc = fy_document_build_from_file(NULL, p);
     if (!doc) {
         set_err(err, err_len, "libfyaml: cannot parse %s", path);
         return false;
@@ -283,6 +300,8 @@ bool ame_dlg_load_yaml(const char *path, ame_dialogue_scene *out,
 bool ame_dlg_load_yaml_string(const char *yaml_text, int len,
                               ame_dialogue_scene *out, char *err,
                               int err_len) {
+    if (out)
+        memset(out, 0, sizeof *out);
     if (err && err_len > 0)
         err[0] = '\0';
     if (!yaml_text || !out)

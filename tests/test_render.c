@@ -334,7 +334,7 @@ ame_rp_desc d = {
     UT_ASSERTF(g_lit >= 0, "lit pass creation failed");
 
     UT_CASE("single pass: 3D quad + world text draws");
-    ame_text_layout hello;
+    ame_text_layout hello = { 0 };
     UT_ASSERT(text_init(true) >= 0);
     int ng = text_layout("Hello ame-next", 0, AME_TEXT_ALIGN_C, 1.0f, AME_FONT_PIXEL , &hello);
     UT_ASSERT(ng > 0);
@@ -568,7 +568,7 @@ ame_rp_desc d = {
     UT_CASE("hires smooth text: mass, AA band, determinism, face switch");
     {
         UT_ASSERT(text_init_hires() >= 0);
-        ame_text_layout lg;
+        ame_text_layout lg = { 0 };
         text_layout("Ag", 0, 0, 2.0f, AME_FONT_PIXEL , &lg); /* active-face metrics */
         const float white[4] = { 1, 1, 1, 1 };
         /* lay the string on the table plane like the card faces do */
@@ -768,7 +768,7 @@ ame_rp_desc d = {
          * PIXELS. This is the ratchet that catches any constant-offset
          * regression the algebraic two-ways test is blind to. */
         {
-            ame_text_layout lpc;
+            ame_text_layout lpc = { 0 };
             text_layout("Aj", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL , &lpc);
             const float OX = 40, OY = 40;
             for (int k = 0; k <= lpc.count; k++) {
@@ -1112,6 +1112,78 @@ ame_rp_desc d_restore = {
                baked_cube_vert_count, tris, mh);
     }
 
+    UT_CASE("Stage 2 mesh: preserves atlas UVs and refuses DEPTH_ONLY targets (#85)");
+    {
+        /* 4x4 RGBA: left half RED, bottom-right 2x2 GREEN, top-right 2x2 BLUE */
+        uint8_t atlas[4 * 4 * 4];
+        for (int y = 0; y < 4; y++) {
+            for (int x = 0; x < 4; x++) {
+                uint8_t *p = &atlas[(y * 4 + x) * 4];
+                if (x < 2) {
+                    p[0] = 255; p[1] = 0; p[2] = 0; p[3] = 255;
+                } else if (y < 2) {
+                    p[0] = 0; p[1] = 255; p[2] = 0; p[3] = 255;
+                } else {
+                    p[0] = 0; p[1] = 0; p[2] = 255; p[3] = 255;
+                }
+            }
+        }
+        int atex = rp_load_texture(atlas, 4, 4, 4, true);
+        UT_ASSERT(atex > 0);
+
+        ame_camera oc = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0.0f }, .zn = -1000.0f, .zf = 1000.0f,
+            .zoom = 1, .snap = 0 });
+        rp_set_camera(&oc);
+
+        /* Two triangles covering a 100x100 quad in [0.55, 0.95] x [0.05, 0.45] (pure GREEN) */
+        const ame_mesh_vert quad_verts[4] = {
+            { .pos = {  60.0f,  40.0f, 0.0f }, .nrm = { 0, 0, 1 }, .uv = { 0.55f, 0.05f } },
+            { .pos = { 160.0f,  40.0f, 0.0f }, .nrm = { 0, 0, 1 }, .uv = { 0.95f, 0.05f } },
+            { .pos = { 160.0f, 140.0f, 0.0f }, .nrm = { 0, 0, 1 }, .uv = { 0.95f, 0.45f } },
+            { .pos = {  60.0f, 140.0f, 0.0f }, .nrm = { 0, 0, 1 }, .uv = { 0.55f, 0.45f } },
+        };
+        const unsigned int quad_idx[6] = { 0, 1, 2, 0, 2, 3 };
+        ame_rp_mesh qm = {
+            .tex = atex, .verts = quad_verts, .vert_count = 4,
+            .idx = quad_idx, .idx_count = 6, .xform = NULL,
+            .tint = { 1, 1, 1, 1 }, .layer = 1,
+        };
+        rp_begin_frame();
+        UT_ASSERT(rp_push_mesh(&qm) == 2);
+        rp_end_frame();
+        rp_read_pixels(px, W, H);
+        int green = 0, red_or_blue = 0;
+        for (long i = 0; i < W * H; i++) {
+            uint8_t r = px[i * 4], g = px[i * 4 + 1], b = px[i * 4 + 2];
+            if (g > 200 && r < 20 && b < 20)
+                green++;
+            else if (r > 100 || b > 100)
+                red_or_blue++;
+        }
+        UT_ASSERTF(green >= 8000 && red_or_blue == 0,
+                   "mesh UVs remapped away from green atlas cell: green=%d bad=%d",
+                   green, red_or_blue);
+
+        int dz = rp_render_target(&(ame_rp_target_desc){
+            .width = 16, .height = 16, .kind = AME_RP_TARGET_DEPTH_ONLY });
+        UT_ASSERT(dz > 0);
+        qm.tex = dz;
+        rp_begin_frame();
+        ame_clear_error();
+        UT_ASSERT(rp_push_mesh(&qm) == 0);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_TEXTURE_FORMAT,
+                   "expected AME_ERR_TEXTURE_FORMAT, got %s",
+                   ame_error_name(ame_last_error_code()));
+        rp_end_frame();
+        UT_ASSERT(rp_quads_last_frame() == 0);
+
+        rp_free_render_target(dz);
+        rp_free_texture(atex);
+        rp_set_camera(&cam3);
+    }
+
     UT_CASE("Stage 2 particles: the RESERVED layout draws the same pixels");
     {
         /* pt_draw is the only consumer that reads BOTH the float fields and
@@ -1223,7 +1295,7 @@ ame_rp_desc d_restore = {
             .zn = -1000.0f, .zf = 1000.0f, .zoom = 1, .snap = 1,
         });
         rp_set_camera(&cam2);
-        ame_text_layout f;
+        ame_text_layout f = { 0 };
         text_layout("F", 0, AME_TEXT_ALIGN_L, 4.0f, AME_FONT_PIXEL , &f);
         rp_begin_frame();
         ame_text_draw(&(ame_text_draw_arg){
@@ -1249,7 +1321,7 @@ ame_rp_desc d_restore = {
             .zn = -1000.0f, .zf = 1000.0f, .zoom = 1, .snap = 1,
         });
         rp_set_camera(&cam2);
-        ame_text_layout f;
+        ame_text_layout f = { 0 };
         text_layout("F", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL , &f);
         /* raw glyph px x4 via the pose; the ortho camera centers world 0,0, so
          * anchor at the view's TOP-left (rp_screen_origin_y_up, world_y_up) and
@@ -1302,7 +1374,7 @@ ame_rp_desc d_restore = {
             0, 0, 0, 0,
             t.x, t.y, t.z, 1,
         };
-        ame_text_layout f;
+        ame_text_layout f = { 0 };
         text_layout("F", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL , &f);
         rp_begin_frame();
         ame_text_draw(&(ame_text_draw_arg){
@@ -3280,6 +3352,98 @@ ame_rp_desc d_restore = {
                    back[bqi + 2]);
     }
 
+    UT_CASE("present target: empty frame blits, mismatched restore goes to window, bad .target fails (#77)");
+    {
+        rp_shutdown();
+        ame_camera c_fix = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
+            .zoom = 1, .snap = 0 });
+        UT_ASSERT(rp_init(&(ame_rp_desc){
+            .width = W, .height = H, .max_quads = 128, .depth_test = false,
+            .blend = false, .clear = { 0, 0, 0, 1 }, .cam = c_fix,
+            .max_passes = 8, .max_textures = 8 }) == AME_ERR_OK);
+
+        PFNGLGETINTEGERVPROC get_int =
+            (PFNGLGETINTEGERVPROC)(void *)eglGetProcAddress("glGetIntegerv");
+        GLint win_fbo = 0;
+        get_int(GL_FRAMEBUFFER_BINDING, &win_fbo);
+
+        /* 1. 0-quad frame with active rp_present_target still blits and restores FBO */
+        int pres = rp_render_target(&(ame_rp_target_desc){
+            .width = W, .height = H, .nearest = true });
+        UT_ASSERT(pres > 0);
+        rp_present_target(pres, AME_RP_PRESENT_EVERY_FRAME);
+        rp_frame_clear((const float[4]){ 0.0f, 1.0f, 0.0f, 1.0f });
+        rp_begin_frame();
+        rp_end_frame();
+        GLint fbo_after = -1;
+        get_int(GL_FRAMEBUFFER_BINDING, &fbo_after);
+        UT_ASSERTF(fbo_after == win_fbo,
+                   "0-quad present frame left FBO %d bound instead of %d",
+                   (int)fbo_after, (int)win_fbo);
+        UT_ASSERTF(rp_presented_frames() == 1,
+                   "0-quad present frame did not blit (presented=%d)",
+                   rp_presented_frames());
+        static uint8_t ep[W * H * 4];
+        rp_read_pixels(ep, W, H);
+        int eqi = ((H / 2) * W + (W / 2)) * 4;
+        UT_ASSERTF(ep[eqi] < 20 && ep[eqi + 1] > 200 && ep[eqi + 2] < 20,
+                   "0-quad present frame did not blit green clear: (%d,%d,%d)",
+                   ep[eqi], ep[eqi + 1], ep[eqi + 2]);
+
+        /* 2. Size-mismatched present_target after rp_viewport: offscreen pass -> window pass
+         *    must restore to the window FBO, not the inactive present target. */
+        int half_rt = rp_render_target(&(ame_rp_target_desc){
+            .width = W / 2, .height = H / 2, .nearest = true });
+        UT_ASSERT(half_rt > 0);
+        rp_viewport(W / 2, H / 2);
+        rp_present_target(half_rt, AME_RP_PRESENT_EVERY_FRAME);
+        rp_viewport(W, H); /* now half_rt mismatches (W, H) -> present_active == false */
+
+        int off_rt = rp_render_target(&(ame_rp_target_desc){
+            .width = 32, .height = 32, .nearest = true });
+        UT_ASSERT(off_rt > 0);
+        int p_off = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 0, .target = off_rt,
+            .clear = AME_RP_CLEAR_COLOR, .clear_color = { 1, 0, 0, 1 } });
+        int p_win = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 1, .target = 0 });
+        UT_ASSERT(p_off > 0 && p_win > 0);
+
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ p_off });
+        rp_push_quad(&(ame_rp_quad){ .tex = 0,
+            .p0 = { 0, 0, 0 }, .p1 = { 16, 0, 0 },
+            .p2 = { 16, 16, 0 }, .p3 = { 0, 16, 0 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 0, 0, 1 }, .layer = 0 });
+        rp_pass_begin(&(ame_rp_pass_frame){ p_win });
+        rp_push_quad(&(ame_rp_quad){ .tex = 0,
+            .p0 = { 0, 0, 0 }, .p1 = { W, 0, 0 },
+            .p2 = { W, H, 0 }, .p3 = { 0, H, 0 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 0, 0, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        UT_ASSERT(rp_presented_frames() == 0);
+        rp_read_pixels(ep, W, H);
+        UT_ASSERTF(ep[eqi] < 20 && ep[eqi + 1] < 20 && ep[eqi + 2] > 200,
+                   "window pass landed in mismatched present_target instead of window: (%d,%d,%d)",
+                   ep[eqi], ep[eqi + 1], ep[eqi + 2]);
+
+        /* 3. rp_pass_create() validates .target (invalid / freed handles refused) */
+        ame_clear_error();
+        UT_ASSERT(rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 2, .target = 999,
+            .clear = AME_RP_CLEAR_COLOR }) == -1);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        rp_free_render_target(off_rt);
+        ame_clear_error();
+        UT_ASSERT(rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 2, .target = off_rt }) == -1);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+    }
+
     UT_CASE("the frame's own clear/depth are settable per frame (audit #9)");
     {
         /* A frame used to have exactly one clear colour, one depth mode and
@@ -4439,6 +4603,336 @@ ame_rp_desc d_restore = {
                    "an explicit 0.0 through rp_pass_clear must still clear to "
                    "0.0 and draw nothing (fragment depth 0.75), got %d px - the "
                    "escape hatch would be broken", zero_lit);
+    }
+
+
+    UT_CASE("the texture registry reclaims a freed slot");
+    {
+        /* S.tex_count used to be a cursor that only grew, and neither
+         * rp_free_texture nor rp_free_render_target reclaimed, so the ceiling
+         * counted CUMULATIVE creates rather than live ones. Measured at
+         * c8f0d53 with .max_textures = 8: 12 x (load + free) gave 7 successes
+         * and then AME_ERR_TEXTURE_LIMIT with nothing live, and 12 loads that
+         * were never freed gave the same 7 - identical, which is the proof that
+         * freeing returned the GL object but not the slot. */
+        static uint8_t tp[4 * 4 * 4];
+        for (int i = 0; i < (int)sizeof tp; i++)
+            tp[i] = (uint8_t)(i * 11 + 5);
+        rp_shutdown();
+        ame_camera oc = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
+            .zoom = 1, .snap = 0 });
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                .max_quads = 1024, .depth_test = false, .blend = false,
+                .clear = { 0, 0, 0, 1 }, .cam = oc,
+                .max_passes = 8, .max_textures = 8 }) == AME_ERR_OK,
+                   "rp_init failed: %s", ame_last_error());
+        /* slot 0 is the engine's white texture, so 7 slots are the app's */
+        int ok = 0, first_fail = -1, first_err = 0;
+        for (int i = 0; i < 12; i++) {
+            ame_clear_error();
+            int id = rp_load_texture(tp, 4, 4, 4, false);
+            if (id > 0) { ok++; rp_free_texture(id); }
+            else if (first_fail < 0) {
+                first_fail = i;
+                first_err = ame_last_error_code();
+            }
+        }
+        UT_ASSERTF(ok == 12,
+                   "create+free cycles are still bounded by CUMULATIVE creates: "
+                   "%d of 12 succeeded, first failure at i=%d err=%d (%s)",
+                   ok, first_fail, first_err, ame_error_name(first_err));
+
+        /* CONTROL: the ceiling is unchanged. Keeping them alive must still
+         * exhaust at 7, or the case above would pass by raising capacity. */
+        int kept[8];
+        int ok2 = 0, err2 = 0;
+        for (int i = 0; i < 8; i++) {
+            ame_clear_error();
+            kept[i] = rp_load_texture(tp, 4, 4, 4, false);
+            if (kept[i] > 0) ok2++;
+            else { err2 = ame_last_error_code(); break; }
+        }
+        UT_ASSERTF(ok2 == 7 && err2 == AME_ERR_TEXTURE_LIMIT,
+                   "the registry ceiling moved: %d of 8 kept loads succeeded and "
+                   "the refusal was %d (%s), expected 7 and AME_ERR_TEXTURE_LIMIT "
+                   "- reclaiming must not mean a bigger registry",
+                   ok2, err2, ame_error_name(err2));
+        /* and freeing one returns exactly one slot */
+        rp_free_texture(kept[3]);
+        ame_clear_error();
+        int again = rp_load_texture(tp, 4, 4, 4, false);
+        UT_ASSERTF(again > 0,
+                   "freeing one of 7 live textures did not return a slot: %s",
+                   ame_last_error());
+        for (int i = 0; i < 8; i++)
+            if (kept[i] > 0)
+                rp_free_texture(kept[i]);
+        rp_free_texture(again);
+    }
+
+    UT_CASE("a freed id is the lowest free slot, and a stale id can alias");
+    {
+        static uint8_t tp[4 * 4 * 4];
+        for (int i = 0; i < (int)sizeof tp; i++)
+            tp[i] = (uint8_t)(i * 13 + 7);
+        rp_shutdown();
+        ame_camera oc = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
+            .zoom = 1, .snap = 0 });
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                .max_quads = 1024, .depth_test = false, .blend = false,
+                .clear = { 0, 0, 0, 1 }, .cam = oc,
+                .max_passes = 8, .max_textures = 8 }) == AME_ERR_OK,
+                   "rp_init failed");
+        int a = rp_load_texture(tp, 4, 4, 4, false);
+        int b = rp_load_texture(tp, 4, 4, 4, false);
+        UT_ASSERTF(a > 0 && b > 0 && a != b, "two loads gave a=%d b=%d", a, b);
+        UT_ASSERTF(a != rp_white_texture(),
+                   "slot 0 is the engine's white texture and must never be "
+                   "handed to an app texture (got id %d)", a);
+        rp_free_texture(a);
+        int w1 = 0, h1 = 0;
+        UT_ASSERTF(!rp_texture_size(a, &w1, &h1),
+                   "a freed id must not report a size while it is free");
+        int c = rp_load_texture(tp, 4, 4, 4, false);
+        UT_ASSERTF(c == a,
+                   "the lowest free slot was not reused: A was %d, the next load "
+                   "got %d (B is %d and must be untouched)", a, c, b);
+        UT_ASSERTF(rp_texture_size(b, &w1, &h1) && w1 == 4 && h1 == 4,
+                   "reusing A's slot disturbed live B (%d): %dx%d", b, w1, h1);
+
+        /* THE TRADE-OFF, pinned on purpose. Reuse means an id an app kept across
+         * a free now names a LATER resource instead of being refused. That is
+         * the documented cost of reclaiming, and it is asserted here so it
+         * cannot change silently in either direction. */
+        UT_ASSERTF(rp_texture_size(a, &w1, &h1),
+                   "expected the stale id %d to alias the new texture %d - if "
+                   "this now fails, ids stopped being reused and the reclaim "
+                   "case above is passing for a different reason", a, c);
+        UT_ASSERTF(rp_update_texture(c, tp, 4, 4, 4),
+                   "a reused slot must be a fully working texture");
+
+        /* interior slots are reclaimed too, not just the tail */
+        rp_free_texture(b);
+        int d = rp_load_texture(tp, 4, 4, 4, false);
+        UT_ASSERTF(d == b, "an interior freed slot (%d) was not reused, got %d",
+                   b, d);
+        /* double free is a no-op and must not corrupt the registry */
+        rp_free_texture(d);
+        rp_free_texture(d);
+        int e = rp_load_texture(tp, 4, 4, 4, false);
+        UT_ASSERTF(e == d, "after a double free the slot was not reusable: %d", e);
+        rp_free_texture(e);
+        rp_free_texture(c);
+    }
+
+    UT_CASE("render targets reclaim registry slots too");
+    {
+        /* Targets share the registry and the cursor: rp_render_target ended with
+         * an unconditional S.tex_count = id + 1, which with reuse would SHRINK
+         * the high-water mark and strand every live slot above it, because
+         * `id >= S.tex_count` is the validity test in six places. */
+        rp_shutdown();
+        ame_camera oc = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
+            .zoom = 1, .snap = 0 });
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                .max_quads = 1024, .depth_test = false, .blend = false,
+                .clear = { 0, 0, 0, 1 }, .cam = oc,
+                .max_passes = 8, .max_textures = 8 }) == AME_ERR_OK,
+                   "rp_init failed");
+        int ok = 0, err = 0;
+        for (int i = 0; i < 12; i++) {
+            ame_clear_error();
+            int t = rp_render_target(&(ame_rp_target_desc){ .width = 16,
+                                                            .height = 16 });
+            if (t > 0) { ok++; rp_free_render_target(t); }
+            else { err = ame_last_error_code(); break; }
+        }
+        UT_ASSERTF(ok == 12,
+                   "create+free of render targets is still bounded by cumulative "
+                   "creates: %d of 12 succeeded, refusal %d (%s)", ok, err,
+                   ame_error_name(err));
+
+        /* the high-water mark must not shrink: allocate a HIGH target, keep it,
+         * free a LOW one, and check the kept one is still valid */
+        int t1 = rp_render_target(&(ame_rp_target_desc){ .width = 16, .height = 16 });
+        int t2 = rp_render_target(&(ame_rp_target_desc){ .width = 16, .height = 16 });
+        int t3 = rp_render_target(&(ame_rp_target_desc){ .width = 16, .height = 16 });
+        UT_ASSERTF(t1 > 0 && t2 > 0 && t3 > 0 && t1 < t2 && t2 < t3,
+                   "expected ascending ids, got %d %d %d", t1, t2, t3);
+        rp_free_render_target(t1);
+        int w2 = 0, h2 = 0;
+        UT_ASSERTF(rp_render_target_size(t3, &w2, &h2) && w2 == 16 && h2 == 16,
+                   "freeing a LOWER id (%d) stranded the live higher one (%d): "
+                   "size reports %dx%d - S.tex_count shrank", t1, t3, w2, h2);
+        UT_ASSERTF(rp_render_target_size(t2, &w2, &h2),
+                   "the middle target (%d) was stranded too", t2);
+        int t4 = rp_render_target(&(ame_rp_target_desc){ .width = 16, .height = 16 });
+        UT_ASSERTF(t4 == t1, "the freed target slot %d was not reused, got %d",
+                   t1, t4);
+        /* Reusing a LOW slot must not shrink the high-water mark. Note what
+         * does and does not see a shrink: rp_render_target_size/_kind bound on
+         * target_cap and still report a stranded target as alive, while
+         * rp_push_sprite, rp_free_render_target, rp_update_texture and
+         * rp_end_frame all bound on `id >= S.tex_count` - so a shrunken mark
+         * silently refuses pushes, makes frees no-ops (a real leak) and drops
+         * the target from the live count. Assert all three views. */
+        UT_ASSERTF(rp_render_target_size(t3, &w2, &h2) && w2 == 16 && h2 == 16,
+                   "target %d stopped reporting its size after slot %d was "
+                   "reused", t3, t4);
+        UT_ASSERTF(rp_render_target_size(t2, &w2, &h2) && w2 == 16,
+                   "target %d stopped reporting its size too", t2);
+        UT_ASSERTF(rp_caps()->live_textures == 4,
+                   "a live target above the high-water mark went uncounted: "
+                   "live_textures = %d, expected 4 (white + t2 %d + t3 %d + t4 "
+                   "%d). registry_live_count() iterates to S.tex_count, so this "
+                   "is what a shrunken mark looks like", rp_caps()->live_textures,
+                   t2, t3, t4);
+        /* a texture load must not steal a live TARGET's slot */
+        static uint8_t tp[4 * 4 * 4];
+        for (int i = 0; i < (int)sizeof tp; i++)
+            tp[i] = (uint8_t)(i + 1);
+        int tx = rp_load_texture(tp, 4, 4, 4, false);
+        UT_ASSERTF(tx > 0 && tx != t2 && tx != t3 && tx != t4,
+                   "a texture load took a live target's slot: tx=%d targets=%d/%d/%d",
+                   tx, t2, t3, t4);
+        rp_free_texture(tx);
+        rp_free_render_target(t2);
+        rp_free_render_target(t3);
+        rp_free_render_target(t4);
+    }
+
+    UT_CASE("rp_caps reports the LIVE registry count, not just the ceiling");
+    {
+        /* Before this, an app could not tell "the registry is full" from "the
+         * registry is full of slots I already freed" - which is exactly what
+         * made the exhaustion silent. T v5 of the measurement printed
+         * rp_caps()->textures = 8 with nothing live and no way to see it. */
+        rp_shutdown();
+        ame_camera oc = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
+            .zoom = 1, .snap = 0 });
+        const ame_rp_caps *before = rp_caps();
+        UT_ASSERTF(before && before->live_textures == 0,
+                   "rp_caps() before rp_init must report 0 live slots (the "
+                   "arrays are not allocated yet), got %d",
+                   before ? before->live_textures : -1);
+        UT_ASSERTF(rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                .max_quads = 1024, .depth_test = false, .blend = false,
+                .clear = { 0, 0, 0, 1 }, .cam = oc,
+                .max_passes = 8, .max_textures = 8 }) == AME_ERR_OK,
+                   "rp_init failed");
+        const ame_rp_caps *caps = rp_caps();
+        UT_ASSERTF(caps && caps->textures == 8,
+                   "the ceiling is not what was asked for: %d",
+                   caps ? caps->textures : -1);
+        UT_ASSERTF(caps->live_textures == 1,
+                   "after rp_init only the engine's white texture is live, so "
+                   "live_textures must be 1, got %d", caps->live_textures);
+        static uint8_t tp[4 * 4 * 4];
+        for (int i = 0; i < (int)sizeof tp; i++)
+            tp[i] = (uint8_t)(i + 3);
+        int x = rp_load_texture(tp, 4, 4, 4, false);
+        int y = rp_load_texture(tp, 4, 4, 4, false);
+        UT_ASSERTF(x > 0 && y > 0, "loads failed");
+        UT_ASSERTF(rp_caps()->live_textures == 3,
+                   "two app textures plus the white one must be 3 live, got %d",
+                   rp_caps()->live_textures);
+        int t = rp_render_target(&(ame_rp_target_desc){ .width = 16, .height = 16,
+            .depth = true, .kind = AME_RP_TARGET_COLOR_DEPTH });
+        UT_ASSERTF(t > 0, "target creation failed: %s", ame_last_error());
+        UT_ASSERTF(rp_caps()->live_textures == 4,
+                   "a render target occupies a registry slot too: expected 4, "
+                   "got %d", rp_caps()->live_textures);
+        rp_free_texture(x);
+        rp_free_texture(y);
+        rp_free_render_target(t);
+        UT_ASSERTF(rp_caps()->live_textures == 1,
+                   "freeing all three must return the count to 1 (the white "
+                   "texture), got %d", rp_caps()->live_textures);
+        UT_ASSERTF(rp_caps()->live_textures <= rp_caps()->textures,
+                   "live (%d) exceeded the ceiling (%d)",
+                   rp_caps()->live_textures, rp_caps()->textures);
+        /* a DEPTH_ONLY target has no colour attachment but must still count */
+        int dz = rp_render_target(&(ame_rp_target_desc){ .width = 16, .height = 16,
+            .kind = AME_RP_TARGET_DEPTH_ONLY });
+        UT_ASSERTF(dz > 0, "depth-only target failed: %s", ame_last_error());
+        UT_ASSERTF(rp_caps()->live_textures == 2,
+                   "a DEPTH_ONLY target must count as live (it has a texture and "
+                   "a renderbuffer), got %d", rp_caps()->live_textures);
+        rp_free_render_target(dz);
+        UT_ASSERTF(rp_caps()->live_textures == 1, "freeing it must drop to 1");
+        rp_shutdown();
+        UT_ASSERTF(rp_caps()->live_textures == 0,
+                   "after rp_shutdown nothing is live, got %d",
+                   rp_caps()->live_textures);
+    }
+
+    /* THE BATCH UPLOADS ONLY WHAT CHANGED, AND ORDER LIVES IN THE IBO.
+     *
+     * The draw path used to gather the whole batch into a CPU staging array and
+     * re-upload the entire VBO every frame, applying the sort order to the
+     * VERTICES. That made a compute-produced vertex impossible to keep (the
+     * re-upload overwrote it before it was drawn) and it was pure per-frame
+     * waste. VBO slot N now belongs to quad N for its whole life and the draw
+     * order is an index-buffer write.
+     *
+     * These two cases pin the property that matters: the same pushes produce the
+     * same ORDER every frame, and reordering (a different layer) changes the
+     * order rather than the vertices. */
+    UT_CASE("batch order is stable across frames (incremental upload)");
+    {
+        /* The camera is a named local, NOT a nested compound literal: the tier
+         * gate walks brace depth to collect the fields of an ame_rp_desc
+         * literal, and a camera literal inside one makes its members look like
+         * descriptor fields (it reported nine unclassified members). Every other
+         * site in this file already builds the camera first. */
+        ame_camera bcam = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = 64, .vh = 64,
+            .pos = { 0, 0, 0 }, .look = { 0, 0, -1 }, .up = { 0, 1, 0 },
+            .zn = 0.1f, .zf = 100.0f, .zoom = 1 });
+        UT_ASSERT(rp_init(&(ame_rp_desc){
+            .width = 64, .height = 64, .max_quads = 64, .cam = bcam,
+            .depth_test = false, .blend = false,
+            .clear = { 0, 0, 0, 1 } }) == AME_ERR_OK);
+        int counts[3] = { 0 }, draws[3] = { 0 };
+        for (int f = 0; f < 3; f++) {
+            rp_begin_frame();
+            for (int i = 0; i < 20; i++) {
+                float x = (float)i;
+                rp_push_quad(&(ame_rp_quad){
+                    .tex = 0,
+                    .p0 = { x, 0, 0 }, .p1 = { x + 8, 0, 0 },
+                    .p2 = { x + 8, 8, 0 }, .p3 = { x, 8, 0 },
+                    .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                    .tint = { 1, 1, 1, 1 }, .layer = (float)(i % 4) });
+            }
+            rp_end_frame();
+            counts[f] = rp_quads_last_frame();
+            draws[f] = rp_draw_calls_last_frame();
+        }
+        for (int f = 1; f < 3; f++) {
+            UT_ASSERTF(counts[f] == counts[0] && draws[f] == draws[0],
+                       "frame %d drew %d/%d, frame 0 drew %d/%d: the incremental "
+                       "upload changed what gets drawn", f, counts[f], draws[f],
+                       counts[0], draws[0]);
+        }
+        UT_ASSERTF(counts[0] == 20, "expected 20 quads, got %d", counts[0]);
+
+        /* an EMPTY frame after a full one must draw nothing: the dirty set and
+         * the index buffer are per-frame state, not inherited */
+        rp_begin_frame();
+        rp_end_frame();
+        UT_ASSERTF(rp_quads_last_frame() == 0,
+                   "an empty frame drew %d quads - old order leaked through",
+                   rp_quads_last_frame());
+        rp_shutdown();
     }
 
     rp_shutdown();

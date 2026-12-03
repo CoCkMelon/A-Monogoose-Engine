@@ -61,8 +61,10 @@ CAMERA SETUP (camera.h)
 
   Validation is all-or-nothing and runs BEFORE any arithmetic: kind must
   be ORTHO2D or PERSP3D, vw/vh > 0, zoom >= 1 for BOTH kinds (the four
-  kind-blind converters divide by zoom), zf > zn, and for PERSP3D
-  fov_deg in (0,180) with look != pos. A rejected descriptor returns a
+  kind-blind converters divide by zoom), zf > zn; for ORTHO2D, zoom
+  must not exceed either viewport dimension, so integer vw/zoom and
+  vh/zoom remain nonzero; for PERSP3D, fov_deg is in (0,180) with
+  look != pos. A rejected descriptor returns a
   ZEROED camera with kind == AME_CAM_INVALID and sets
   AME_ERR_INVALID_ARGUMENT, so every query refuses it and rp_init
   reports it rather than installing a camera that cannot work.
@@ -74,8 +76,14 @@ CAMERA SETUP (camera.h)
   .fov_deg is DEGREES; ame_camera.fov_y is RADIANS and camera_make is
   the only place the conversion happens.
 
-  .up is NOT validated: ame_m4_look_at substitutes a fallback axis for a
-  zero or forward-parallel up, and camera_screen_ray mirrors that rule,
+  Used floating-point fields must be finite: pos.x/y and zn/zf for both
+  kinds, plus pos.z and all look/up components for PERSP3D. Unused 2D
+  pos.z/look/up/fov_deg remain unchecked. Perspective fov_deg must be in
+  (0,180), which also rejects NaN and infinity. This check does not guarantee
+  that every arithmetic operation on arbitrarily large finite values succeeds.
+
+  Finite zero or forward-parallel .up is accepted: ame_m4_look_at
+  substitutes a fallback axis, and camera_screen_ray mirrors that rule,
   so a straight-down camera and an omitted .up both render AND pick.
   test_camera.c asserts all four configurations.
 

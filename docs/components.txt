@@ -235,25 +235,49 @@ state (the error slot, an audio ring) and whichever copy the linker picked
 first winning. This is the one trap in the Allegro model and it is worth a
 build-system guard if it ever bites.
 
-WHAT EXISTS TODAY (slices 1-4: audio, geometry, camera+render, text)
-  ame::core_2d / ame::core_3d    error + fs. The substrate EVERY component
-                                 sits on; always linked, never optional.
-  ame::audio_2d / ame::audio_3d  device, command ring, synth, decode.
-                                 Needs: core.
-  ame::geometry_2d/_3d           shapes, broadphase, queries. Needs: core,
-                                 and NOTHING else - it does not touch fs,
-                                 render, input or SDL. A geometry-only binary
-                                 links ZERO SDL symbols and does not need the
-                                 platform layer at all.
-  ame::audio_ray_2d/_3d          occlusion. Needs: core + geometry. (It used
-                                 to link the whole umbrella back; now it names
-                                 the geometry component, so the dependency is
-                                 real and a new one would fail the link.)
-  ame::camera_2d/_3d             validation + the kind-blind queries. Needs core.
-  ame::render_2d/_3d             the 3338-line renderer. Needs core + camera
-                                 (+ ame_font for the atlas it installs).
-  ame::text_2d/_3d               layout + glyph atlas. Needs core + render.
-  ame::2d / ame::3d              the umbrella: everything above, linked.
+WHAT EXISTS TODAY (COMPLETE: every src/*.c is a component or core)
+  ame::core_2d / _3d       error + fs. The substrate. Always linked.
+  ame::audio_2d / _3d      device, ring, synth, decode.   -> core
+  ame::geometry_2d / _3d   shapes, broadphase, queries.   -> core
+  ame::camera_2d / _3d     validation + queries.          -> core
+  ame::render_2d / _3d     the renderer.                  -> core, camera
+  ame::text_2d / _3d       layout + glyph atlas.          -> core, render
+  ame::audio_ray_2d / _3d  occlusion.                     -> core, geometry
+  ame::time_2d / _3d       fixed-step clock.              -> core
+  ame::events_2d / _3d     the queue.                     -> core
+  ame::prefab_2d / _3d     entity assembly.               -> core
+  ame::input_2d / _3d      device model, bindings.        -> core
+  ame::input_asyncinput_2d -> core, input
+  ame::mesh_2d / _3d       vertex buffers, CPU only.      -> core
+  ame::obj_2d / _3d        OBJ loader.                    -> core (fs)
+  ame::particles_2d / _3d  simulation.                    -> core, render
+  ame::tilemap_2d / _3d    layers + chunking.             -> core, render
+  ame::debug_watch_2d/_3d  on-screen overlay.             -> core, render, text
+  ame::dialogue_2d / _3d   YAML scripts.                  -> core (+libfyaml
+                                                             PRIVATE)
+  ame::2d / ame::3d        THE UMBRELLA. Now an INTERFACE library: it
+                           compiles nothing and exists only as a lazy
+                           aggregate meaning "everything".
+
+THE UMBRELLA IS NOW EMPTY, AND THAT IS THE FINISHED STATE OF THE LINK SPLIT
+Once every source belongs to a component, AME_UMBRELLA_SRC is empty and a
+STATIC library with no sources is a CMake error. So ame_2d/ame_3d became
+INTERFACE targets. Three consequences:
+
+ 1. The umbrella can no longer carry build machinery of its own. Anything a
+    source needs must live on the component that compiles it. That is the D12
+    lesson from #69 turned into structure instead of memory - the class of bug
+    where a per-target include path goes stale when the source moves is now
+    impossible to reintroduce.
+ 2. THE DUPLICATE-ARCHIVE TRAP IS GONE. In slice 1, naming ame::2d AND
+    ame::audio_2d in one target linked libame_2d.a plus libame_comp_audio_2d.a
+    and silently kept the first definition. Now the umbrella IS the components,
+    so naming both is harmless: verified in an out-of-tree project, one
+    definition of ame_time_init, not two.
+ 3. Component DEPENDENCIES are real edges. audio_ray -> geometry,
+    debug_watch -> text -> render -> camera. None of them route through the
+    umbrella any more, so a new dependency fails the link instead of resolving
+    out of the archive.
 
 THE ORDER WAS NOT THE PLANNED ORDER, AND THE INCLUDE GRAPH DECIDED IT.
 The plan said text before render. It is the other way round: text.c calls
@@ -293,7 +317,147 @@ TWO THINGS THE SLICE ALREADY TAUGHT:
     must name it - which is exactly the point of the split, and why the
     umbrella cannot stay the thing that silently supplies everything.
 
-NEXT SLICES (in dependency order, each one a separate change):
-  geometry (needs nothing; 966 lines; 6997 checks already prove its
-  contract) -> text (+ ame_font) -> render (the big one, 3338 lines, and
-  the only real consumer of camera) -> input/events/particles/tilemap/mesh.
+THE SPLIT IS COMPLETE. Every src/*.c is a component (time, events, prefab,
+input, input_asyncinput, mesh, obj, particles, tilemap, debug_watch, dialogue
+joined the six above). AME_UMBRELLA_SRC is empty and ame_2d/ame_3d are
+INTERFACE libraries that compile nothing and mean "everything".
+
+=====================================================================
+IS COMPILE-OUT (AME_WITH_*=OFF) WORTH DOING? MEASURED, NOT ARGUED.
+=====================================================================
+Measured on linux x86-64 Debug, r23, after the split completed:
+
+  memory_game (links everything, 19 modules)      10072568 B
+  render-only probe (ame::render_2d)                438984 B
+  component_audio (audio + core)                     86096 B
+  component_geometry (geometry + core)               82184 B
+
+THE LINK SPLIT ALREADY DELIVERS THE COST MODEL. A render-only binary is
+439 KB - 4.4% of the everything binary - and contains ZERO atlas symbols.
+Nobody who declines text pays the 9.3 MB glyph atlas; they only pay it if
+they reference glyph data. `nm` confirms it: 0 atlas symbols in the probe,
+2 in memory_game.
+
+  The 9.3 MB is the font atlas (font_atlas 1.0 MB + _dsdf 3.8 MB +
+  _hires 4.0 MB). It is DATA, not code, so it was always per-object
+  collectable - the split did not have to earn that part.
+
+SO WHAT WOULD AME_WITH_*=OFF ACTUALLY BUY?
+  - DEAD CODE ZEROING, BUT ALREADY BOUGHT. Static archives do not link
+    unreferenced members. A module you never call costs nothing.
+  - PER-OBJECT COLLECTABILITY. Every component is currently ONE source =
+    ONE object (ar t shows members=1 for each). So referencing any symbol
+    in a module pulls the WHOLE module. In a 511 KB object like render.c.o
+    that is coarse: a game using 3 render calls carries the other 3300
+    lines. Compile-out cuts at module granularity, which is NOT finer than
+    what you already have - it is the SAME granularity. The real lever for
+    this is -ffunction-sections + --gc-sections, which needs no #ifdef.
+  - COMPILE TIME. Real but modest, and measurable before committing.
+  - PLATFORM ABSENCE, NOT SIZE. This is the honest case for compile-out:
+    a platform that CANNOT provide a module (no GL, no audio device, no
+    libfyaml) should not be forced to compile a stub of it. That is a
+    correctness argument, not a bytes argument, and only ~3 modules have
+    such a story today (render/GL, audio device, dialogue/libfyaml).
+
+RECOMMENDATION: do not write AME_WITH_*_OFF guards for size. Try
+-ffunction-sections/-ffdata-sections + --gc-sections first (a build flag,
+zero source churn, and it composes with the split instead of duplicating
+it). Reserve AME_WITH_* for the three modules with a genuine
+"this platform has no such facility" story, where the alternative is a
+lying stub. Numbers above are the baseline to beat.
+
+---------------------------------------------------------------------
+THE FLAG WAS THEN MEASURED. RESULT: IT IS NOT WORTH ADOPTING.
+---------------------------------------------------------------------
+linux x86-64, Release (-O3), same probe source, same link line apart from the
+flags. The probe calls THREE render functions (rp_init, rp_caps, rp_shutdown)
+and no text.
+
+  partial-use probe     baseline   -ffunction-sections --gc-sections
+                        --------   -------------------------------
+  render + core only    241792 B   15968 B      15.1x SMALLER
+
+  memory_game (links all 19 components, uses all of them)
+                        13033160 B 13037256 B   0.03% LARGER
+
+So the flag does exactly what it promises - and it only pays where a program
+uses a FRACTION of a component. A game that uses its components pays nothing,
+and pays a little extra for the section table.
+
+That is not a contradiction of the link split, it is the same fact measured
+twice: static archives already do not link unreferenced MEMBERS, and a
+component is one source file, so a game that calls into render already pulls
+the whole render object either way. --gc-sections buys sub-object granularity,
+which only a rare partial user can spend.
+
+DECISION: do not add --gc-sections to the default build. It is a documented
+per-target option for the unusual consumer (a tool that wants one function out
+of a big module), not a default. Do not add AME_WITH_*_OFF for size either -
+the case for those remains PLATFORM ABSENCE (no GL, no audio device, no
+libfyaml), never bytes.
+
+Reproduce with: -ffunction-sections -fdata-sections on BOTH the library
+objects and the consumer, plus -Wl,--gc-sections at link. Flagging only the
+consumer measures nothing (it is what a first attempt got wrong).
+
+=====================================================================
+AME_WITH_*: DECLARING A FACILITY ABSENT
+=====================================================================
+    -DAME_WITH_RENDER=OFF   -DAME_WITH_AUDIO=OFF   -DAME_WITH_DIALOGUE=OFF   ...
+
+This is for PLATFORM ABSENCE, not for saving bytes. The bytes question is
+answered by the link split and by --gc-sections, both measured above.
+
+THE RULE: an absent module is ABSENT, not a compiled stub. There is no #ifdef
+in the .c files and none at call sites (principles.txt rules both out). The
+source is filtered out of the build, no target is created, and a program that
+calls the API still COMPILES - the public headers are plain declarations - and
+then fails at LINK with the name of the function it actually called. That
+failure names the truth. A stub returning 0 would not.
+
+MEASURED, Release, linux x86-64:
+
+    default build                          31 tests, all pass
+    -DAME_WITH_RENDER=OFF -DAME_WITH_TEXT=OFF
+                                           20 tests, all pass
+                                           renderer, text, particles,
+                                           tilemap, debug_watch all absent
+
+WHAT OFF PROPAGATES TO. A module that DRAWS THROUGH render cannot survive
+without it, so absence is computed as a CLOSURE at the top of CMakeLists.txt,
+before any target exists:
+
+    particles   -> render
+    tilemap     -> render
+    debug_watch -> render, text
+    text        -> render
+
+Asking for text without render is not a smaller build, it is a broken one, and
+configure says so:
+
+    ame: AME_WITH_TEXT is ON but render is ABSENT (AME_WITH_RENDER=OFF).
+    text is a LAYER on the renderer, not an alternative to it; add
+    -DAME_WITH_TEXT=OFF as well.
+
+Four things this cost, each of them a real trap:
+
+ 1. `target_link_libraries(t PUBLIC ame_comp_missing_2d)` IS NOT AN ERROR.
+    CMake treats the unknown name as a plain library and emits
+    "-lame_comp_missing_2d", so the module "builds" and fails much later, in
+    every app that pulls it in, with a message about a missing FILE rather than
+    a switched-off module. Measured: 28 broken link lines all reading
+    "cannot find -lame_comp_render_2d". ALWAYS guard a component dependency
+    with a target-existence check or the closure above.
+ 2. An app whose target is SKIPPED must stop: a CMake function returns only to
+    its caller, so the rest of that example's CMakeLists (its
+    target_link_libraries, compile options, install rules) kept running against
+    a target that did not exist. ame_add_app now sets AME_ADD_APP_SKIPPED and
+    callers `if(AME_ADD_APP_SKIPPED) return() endif()`.
+ 3. A test whose module is absent must be neither built NOR registered. A
+    registered test that cannot link fails as somebody else's problem.
+    Tests also silently disappear when a dependency is off, so CHECK THE COUNT:
+    dropping mem_net took the suite from 31 to 30 and the run was still "100%
+    passed".
+ 4. Flags that must be on BOTH the library and the consumer (measured earlier
+    with --gc-sections) are the same class of mistake as a per-target
+    workaround: half of them is zero effect.

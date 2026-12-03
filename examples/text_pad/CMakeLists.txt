@@ -1,6 +1,12 @@
 # text_pad - multi-line text editor: undo, in-app clipboard, save/load, scrolling.
 # Built only on the public ame-next API (baked FreeType font atlas, no SDL_ttf).
+# the umbrella is "everything present"; name what the SOURCE actually uses
+# so the app is skipped with a reason when a component is AME_WITH_*=OFF
+set(AME_APP_NEEDS_COMPONENTS render text)
 ame_add_app(text_pad pad_app.c ${AME_BOOTSTRAP_SRC})
+if(AME_ADD_APP_SKIPPED)
+    return()
+endif()
 target_link_libraries(text_pad PRIVATE ame::2d ame_font)
 target_compile_definitions(text_pad PRIVATE AME_INPUT_SDL=1 AME_2D=1)
 target_compile_options(text_pad PRIVATE -Wall -Wextra -Werror -ffp-contract=off)

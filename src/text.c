@@ -365,12 +365,17 @@ static int parse_tag(const char *s, uint32_t *out_color, float *out_sec,
         return 3; /* close tag: restore default colour */
     }
     if (s[1] == 'c' || s[1] == 'C') {
-        if (s[2] == '}' || s[2] == '}') { *out_len = 3; return 3; }
-        if ((s[2] == '=' || s[2] == '=') && s[3] != 0) {
+        if (s[2] == '}') { *out_len = 3; return 3; }
+        if (s[2] == '=' && s[3] != 0) {
             bool ok = true;
             uint32_t col = 0;
-            for (int i = 0; i < 6; i++)
+            for (int i = 0; i < 6; i++) {
+                if (s[3 + i] == '\0') {
+                    ok = false;
+                    break;
+                }
                 col = (col << 4) | (uint32_t)parse_hex_nibble(s[3 + i], &ok);
+            }
             if (ok && s[9] == '}') {
                 *out_color = col;
                 *out_len = 10;
@@ -442,9 +447,22 @@ static float tab_advance(float scale, int face) {
 static ame_txt_el *el_of(ame_text_layout *l) {
     return text_el(l);
 }
+/* HOW MANY ELEMENTS FIT. One decision, taken from the TAG alone.
+ *
+ * This used to also compare `text_el_c(l) == l->el_heap`, which reads the
+ * pointer on the inline path - and on that path `el_heap` is UNINITIALISED,
+ * because the documented calling convention is a bare `ame_text_layout l;` on
+ * the stack (text.h says so at the tag, and every caller in the tree does it).
+ * Testing an indeterminate pointer value is UB even though the tag already
+ * decides the answer, and it is the kind of UB that changes with
+ * optimisation: valgrind measured 165 conditional jumps on uninitialised
+ * values from this one expression.
+ *
+ * The tag is written ONLY by text_layout_reserve, so `tag == TAG` is exactly
+ * "reserve succeeded and the heap is live" - it implies el_heap != NULL and
+ * el_cap > 0, with no need to touch either. */
 static int cap_of(const ame_text_layout *l) {
-    return text_el_c(l) == l->el_heap && l->el_tag == AME_TXT_EL_TAG
-               ? l->el_cap : AME_TXT_MAX_GLYPHS;
+    return l->el_tag == AME_TXT_EL_TAG ? l->el_cap : AME_TXT_MAX_GLYPHS;
 }
 
 bool text_layout_reserve(ame_text_layout *layout, int capacity) {
@@ -508,6 +526,11 @@ static int text_layout_core(const char *utf8, float box_w, int align,
                             bool tags) {
     face = face_resolve(face); /* ONE decision, used by metrics AND ink box */
     if (out) {
+        /* NOT zeroing el_tag here: reserve() sets it, and layout() must
+         * respect a layout that already owns a heap. Clearing it made
+         * reserve(2000) fall back to the inline 512 - caught by
+         * test_text's own cap test. The tag is the caller's to initialise
+         * (`ame_text_layout l = { 0 };`); see text.h. */
         out->count = 0;
         out->npause = 0;
         out->w = 0;
@@ -711,7 +734,10 @@ void text_measure(const char *utf8, float box_w, int align, float scale,
      * the whole string out just to read two floats. Measured: no caller in the
      * tree uses it, so it was NOT a hot stack frame - but 10 KB per call is a
      * landmine for the first caller that does, so it says so. */
-    ame_text_layout *tmp = malloc(sizeof *tmp);
+    /* calloc, not malloc: text_layout reads el_tag to decide inline-vs-heap,
+     * and malloc's bytes are indeterminate. Same UB as the stack case, just
+     * from the heap - valgrind flagged it from here. */
+    ame_text_layout *tmp = calloc(1, sizeof *tmp);
     if (!tmp) {
         ame_set_error(AME_ERR_OUT_OF_MEMORY,
                       "text_measure: no memory for a layout");

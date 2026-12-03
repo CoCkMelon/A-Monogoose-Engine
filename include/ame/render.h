@@ -654,7 +654,13 @@ void rp_push_quad(const ame_rp_quad *q);
  * Meaningful only in a DSDF pass (pushes target the current pass). */
 void rp_push_text_quad(const ame_rp_quad *q);
 
-/* textures: small integer ids into a static registry, loaded once.
+/* textures: small integer ids into a static registry. Ids are allocated from
+ * the LOWEST FREE SLOT, so a freed id is handed out again by a later
+ * rp_load_texture or rp_render_target: what bounds an app is how many textures
+ * it holds at once, not how many it has ever loaded. The corollary is that an
+ * id kept across a free can name a LATER resource instead of being refused -
+ * re-read ids after freeing. Slot 0 is the engine's white texture and is never
+ * an app id. rp_caps()->live_textures reports how many slots are in use.
  * comps == 1 uploads as COVERAGE (white RGB + coverage alpha,
  * CPU-expanded; WebGL2 has no swizzle) - the hires text path;
  * comps 3/4 are plain RGB/RGBA. */
@@ -664,6 +670,10 @@ int  rp_load_texture(const uint8_t *pixels, int w, int h, int comps,
  * force RGBA8, upload, and free the CPU pixels. Returns a texture id or -1;
  * the shipping bake-to-C path still uses rp_load_texture directly. */
 int  rp_load_texture_file(const char *path, bool nearest_sampling);
+/* Delete the texture and RETURN ITS REGISTRY SLOT: the id can be handed out
+ * again by the next load. id 0 (the engine's white texture) and any id that is
+ * not live are ignored. A render target may be freed here too - it delegates to
+ * rp_free_render_target, which also resets any pass still naming it. */
 void rp_free_texture(int id);
 bool rp_texture_size(int id, int *w, int *h);
 /* DSDF (densely sampled distance field) text atlas parameters - call
@@ -772,12 +782,20 @@ bool rp_read_pixels(uint8_t *rgba_out, int w, int h);
 
 /* diagnostics */
 /* The caps this session actually runs with - resolved once by rp_init, never
- * changing afterwards. Zero fields before the first rp_init. Useful for an app
- * that lets the user pick quality at startup and wants to report what it got. */
+ * changing afterwards, EXCEPT live_textures, which is live state and changes
+ * with every load and free. Zero fields before the first rp_init. Useful for an
+ * app that lets the user pick quality at startup and wants to report what it
+ * got, and for telling "the registry is full" apart from "the registry is full
+ * of slots I already freed". */
 typedef struct {
     int passes;     /* usable pass slots (desc.max_passes, or 8) */
     int textures;   /* texture registry size (desc.max_textures, or 32) */
     int layers;     /* distinct sort layers (desc.max_layers, or 256) */
+    int live_textures; /* registry slots holding a live texture or render target
+                        * RIGHT NOW, including slot 0 (the engine's white
+                        * texture). rp_load_texture and rp_render_target refuse
+                        * with AME_ERR_TEXTURE_LIMIT once this reaches
+                        * .textures, and freeing brings it back down. */
 } ame_rp_caps;
 const ame_rp_caps *rp_caps(void);
 

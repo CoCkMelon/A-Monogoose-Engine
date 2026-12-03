@@ -198,11 +198,45 @@ inside the descriptor, which is why a mechanical migration that copied
 only the explicit overrides silently turned depth testing off AND
 cleared to transparent black instead of the dark blue-grey every
 example had shown until then. Neither CI nor review catches that
-class: ci.yml uploads build/render_golden.png, game_shot.png and
-biscuit_shot.ppm as ARTIFACTS and never compares them to a reference
-(no golden images are committed), and ctest has no pixel assertions.
-The only detector is re-capturing the 9 reference app screenshots
-headlessly and diffing them byte-for-byte against the previous tree.
+class cheaply: ci.yml uploads build/render_golden.png, game_shot.png and
+biscuit_shot.ppm as ARTIFACTS, and ctest has no pixel assertions.
+
+THAT GAP IS NOW CLOSED FOR ONE CAPTURE (tools/golden_gate.sh, issue
+#6). biscuit_shot.ppm is compared to a pinned md5 in CI and a mismatch
+fails the build. The gate was only possible because the runner was
+MEASURED stable first: the same md5 across eight independent linux
+runner invocations spanning 11 hours and two merged PRs, under the
+pinned recipe (AME_FIXED_FRAME_DT + AME_SEED + AME_SHOT_NOFLIP). Before
+that measurement, a red gate could not be told apart from mesa/llvmpipe
+noise, and a gate nobody can interpret gets re-run instead of read.
+
+game_shot.png and render_golden.png are gated too, on the same
+standard: CI now prints both hashes every run, and three independent
+invocations across two commits agreed byte-for-byte and reproduced in a
+clean local build before either reference was written down. All three
+captures were verified to FAIL on a one-bit pixel change - a gate is
+only worth having if it has been seen to catch the smallest regression
+it could ever face. Note also that the "committed reference set (9 x 1555215 B)" an
+earlier comment cited never existed in this repo - `git log --all --
+*.ppm` is empty - so the gate's reference lives in the script together
+with its evidence, not in an image nobody can trace.
+
+The capture set then stopped being only memory_game and biscuit. Two more
+apps - line_draw and text_pad - are now captured at 320x180 by ci.yml and
+pinned like the rest: three local runs and a runner invocation agreed on
+the same md5 for each, and each was shown to fail on a single flipped bit.
+They cost one app start plus eight frames apiece.
+
+raymarch_arcade is captured and its hash PRINTED, but deliberately not
+pinned, because it is not a stable image: three consecutive local runs
+produced three different md5s (and the runner a fourth). That is the app's
+own non-determinism, not driver noise, so pinning it would produce a gate
+that goes red on a timer - the failure mode that trains people to ignore
+red. It stays in the output as a visible number so the non-determinism is
+something we can watch rather than something we pretend is not there.
+render_targets and tilemap_render are not captured at all: they run past
+the timeout without writing a frame, and a suite that cannot produce its
+own artifact is noise.
 
 rp_init returns ame_error_code and validates the whole descriptor
 BEFORE load_gl() and before pass 0 is created, so a malformed
@@ -280,8 +314,10 @@ a target drawn by a later pass (it would wipe an earlier pass's pixels) and
 clearing on the bind makes "clear then draw" one instruction with no ordering
 rule to remember. Only app targets are cleared this way: the frame's own
 target was already cleared at begin_frame and clearing it mid-frame would
-erase passes that have already drawn. A pass with no quads is SKIPPED, so it
-does not clear either - the clear belongs to a pass that draws.
+erase passes that have already drawn. A lone empty pass that asks to clear
+an app target still clears it (even with 0 quads), unless an earlier pass in
+the same frame already drew into or cleared that target; an empty pass with
+no clear is skipped.
 
 TWO GL DETAILS THAT BIT DURING DEVELOPMENT, both handled in the code:
 glClear RESPECTS the depth mask, and a per-pass DEPTH_READ may have left it
@@ -341,7 +377,9 @@ The rules, all of them deliberate:
     would be a second, redundant mechanism with its own sign error.
   - rp_free_render_target (NOT rp_free_texture) frees it, and resets any
     pass still naming it back to the window - the alternative is drawing
-    into a deleted framebuffer, which no driver reports.
+    into a deleted framebuffer, which no driver reports. Either entry point
+    returns the registry slot, so the handle can be reused by a later
+    create; rp_free_texture on a target delegates here.
 
 A TARGET CAN BE DEPTH-ONLY, AND THAT IS WHAT MADE MULTI-LIGHT EXPRESSIBLE
 ame_rp_target_desc.kind picks what the target contains:
@@ -545,7 +583,19 @@ The per-frame vertex buffer is hot state: one owned buffer, updated in
 place, not wrapped in per-draw objects.
 
 TEXTURES
-Small integer ids into a static texture registry loaded once.
+Small integer ids into a static texture registry. Ids come from the LOWEST
+FREE SLOT, so freeing a texture or a render target returns its slot and a later
+load can be handed the same id: what bounds an app is how many it holds at once,
+not how many it has ever loaded. Before this, S.tex_count only ever grew and
+neither free path reclaimed, so the ceiling counted cumulative creates -
+measured with .max_textures = 8, seven create+free cycles exhausted the registry
+with AME_ERR_TEXTURE_LIMIT while not one texture was live, and twelve creates
+that were never freed hit the same wall at the same count. rp_caps() gained
+live_textures, the number of slots in use right now, which is the only way an
+app can tell those two apart. The cost of reuse, stated plainly because it is a
+behaviour change: an id an app kept across a free can now name a LATER resource
+rather than being refused (before, rp_texture_size() returned false for it and
+the push path refused it). Cache ids only while the resource is live.
 No creating textures per frame, no leaks. comps == 1 uploads as
 COVERAGE (white RGB + coverage alpha, CPU-expanded); comps 3/4 are
 RGB/RGBA.

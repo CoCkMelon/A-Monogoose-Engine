@@ -56,8 +56,11 @@ typedef struct {
  *
  * Validation is all-or-nothing and happens before any arithmetic: kind must
  * be ORTHO2D or PERSP3D, vw/vh > 0, zoom >= 1, zf > zn, and for PERSP3D
- * fov_deg in (0, 180) with look != pos. A zero .up is NOT rejected (see
- * above); up parallel to the view direction is likewise accepted. A rejected descriptor returns a
+ * fov_deg in (0, 180) with look != pos. Used floating-point fields must be
+ * finite: pos.x/y and zn/zf for both kinds; additionally pos.z and all look/up
+ * components for PERSP3D. Unused 2D pos.z/look/up/fov_deg are not checked.
+ * A finite zero or view-parallel .up remains accepted (see above).
+ * A rejected descriptor returns a
  * zeroed camera with kind = AME_CAM_INVALID and sets AME_ERR_INVALID_ARGUMENT
  * (rp_init then reports it: a camera that cannot work is never silently
  * installed). "impossible descriptor" is a caller bug, not a camera mode.

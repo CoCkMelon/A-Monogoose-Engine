@@ -754,7 +754,7 @@ int main(void) {
 
     /* layout_fitted guarantees status text never overflows into buttons */
     {
-        ame_text_layout fit;
+        ame_text_layout fit = { 0 };
         layout_fitted("very_long_directory_name/another_long_segment/example_file.txt *   Ln 12/40, Col 5",
                       240.0f, AME_FONT_PIXEL, &fit);
         CHECK(fit.w <= 240.0f && fit.w > 0.0f);
