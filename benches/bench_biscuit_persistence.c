@@ -3,6 +3,7 @@
 #include "save_game.h"
 #include "sim.h"
 #include "watch_settings.h"
+#include "../src/internal/toml_private.h"
 #include <SDL3/SDL.h>
 #include <ame/error.h>
 #include <ame/fs.h>
@@ -101,11 +102,26 @@ int main(int argc, char **argv) {
   long progress_bytes = file_size(PROGRESS), watch_bytes = file_size(WATCH);
   if (progress_bytes <= 0 || watch_bytes <= 0 || pickups == 0 || G.n_spawn == 0)
     return fail("fixture size or marker count");
+  /* Reuse the exact emitted save as an in-memory parser-only reference. */
+  char fixture[8192], final_fixture[8192];
+  if ((size_t)progress_bytes >= sizeof fixture)
+    return fail("fixture too large for parser reference");
+  f = fopen(PROGRESS, "rb");
+  if (!f)
+    return fail("open parser fixture");
+  size_t fixture_len = fread(fixture, 1, sizeof fixture, f);
+  int file_ok = !ferror(f) && feof(f);
+  if (fclose(f) != 0)
+    file_ok = 0;
+  if (!file_ok || fixture_len != (size_t)progress_bytes)
+    return fail("read parser fixture");
   printf("Biscuit native adapter; warmup=%d samples=%d; save=%ld B (%d "
          "pickups, %d spawns), watch=%ld B (one bool)\n",
          WARMUP, SAMPLES, progress_bytes, pickups, G.n_spawn, watch_bytes);
   double save[SAMPLES], reset[SAMPLES], restore[SAMPLES], together[SAMPLES];
-  double watch_save[SAMPLES], watch_init[SAMPLES];
+  double progress_cycle[SAMPLES], progress_io[SAMPLES];
+  double watch_save[SAMPLES], watch_init[SAMPLES], watch_cycle[SAMPLES];
+  double parse_only[SAMPLES];
   for (int i = -WARMUP; i < SAMPLES; ++i) {
     Uint64 t0 = SDL_GetPerformanceCounter();
     if (bf_save_progress(PROGRESS) != 0)
@@ -126,22 +142,51 @@ int main(int argc, char **argv) {
       return fail("watch load verification");
     bf_watch_settings_shutdown(&loaded);
     Uint64 t5 = SDL_GetPerformanceCounter();
+    toml_result_t parsed = toml_parse(fixture, (int)fixture_len);
+    bool parsed_ok = parsed.ok && toml_get(parsed.toptab, "save").type == TOML_TABLE &&
+                     toml_get(parsed.toptab, "game").type == TOML_TABLE &&
+                     toml_get(parsed.toptab, "pickups").type == TOML_TABLE;
+    toml_free(parsed);
+    if (!parsed_ok)
+      return fail("parser fixture verification");
+    Uint64 t6 = SDL_GetPerformanceCounter();
     if (i >= 0) {
       save[i] = micros(t0, t1, freq);
       reset[i] = micros(t1, t2, freq);
       restore[i] = micros(t2, t3, freq);
       together[i] = micros(t1, t3, freq);
+      progress_cycle[i] = micros(t0, t3, freq);
+      /* Sum the two persistence spans from this iteration, excluding reset.
+       * The timer checks and restore postcondition are still included. */
+      progress_io[i] = save[i] + restore[i];
       watch_save[i] = micros(t3, t4, freq);
       watch_init[i] = micros(t4, t5, freq);
+      watch_cycle[i] = micros(t3, t5, freq);
+      parse_only[i] = micros(t5, t6, freq);
     }
   }
+  /* A parser comparison is only meaningful if the final emitted fixture is
+   * the same byte sequence we loaded for the in-memory parser measurement. */
+  f = fopen(PROGRESS, "rb");
+  if (!f)
+    return fail("open final parser fixture");
+  size_t final_len = fread(final_fixture, 1, sizeof final_fixture, f);
+  file_ok = !ferror(f) && feof(f);
+  if (fclose(f) != 0)
+    file_ok = 0;
+  if (!file_ok || final_len != fixture_len || memcmp(final_fixture, fixture, fixture_len))
+    return fail("parser fixture changed during benchmark");
   bf_watch_settings_shutdown(&watch);
   report("progress save", save);
   report("course reset", reset);
   report("progress restore", restore);
   report("reset + restore", together);
+  report("save + reset + restore", progress_cycle);
+  report("save + restore no reset", progress_io);
   report("watch save", watch_save);
   report("watch init + load", watch_init);
+  report("watch save + init/load", watch_cycle);
+  report("same save parse + free", parse_only);
   puts("Wall time; warm filesystem cache; no fsync, browser sync, render, UI "
        "or simulation scheduling.");
   return 0;
