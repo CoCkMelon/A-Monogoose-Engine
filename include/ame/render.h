@@ -925,6 +925,10 @@ void rp_compute_buffer_free(int buf);
  * stays the answer), AME_ERR_INVALID_ARGUMENT on a bad descriptor, or the
  * shader compile/link error. The program is compiled once per distinct
  * source pointer and cached. */
+/* `buf` is the state buffer bound at SSBO 0. It may be 0 WHEN .out_tex names a
+ * live texture: a kernel that only produces pixels has no state to hold, and
+ * requiring a dummy buffer would make every texture generator allocate, bind
+ * and free one that is never read. With no image output `buf` is mandatory. */
 ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
                               const char *program, int buf);
 

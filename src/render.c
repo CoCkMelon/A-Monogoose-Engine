@@ -3910,6 +3910,22 @@ static GLuint compute_program(const char *src) {
     snprintf(head, sizeof head, "#version %d%d0 core\n",
              g_compute_major, g_compute_minor);
     GLuint sh = glCreateShader(0x91B9 /* GL_COMPUTE_SHADER */);
+    if (!sh) {
+        /* glCreateShader returning 0 with no GL error is what a call from a
+         * thread WITHOUT THE CONTEXT CURRENT looks like - it is not a driver
+         * quirk and not a compile failure, and the info log is empty because no
+         * shader object exists to log into. Name that possibility, because
+         * "compute kernel failed to compile: <empty>" sent a whole example down
+         * a shader-debugging path when the real answer was that it was being
+         * dispatched from the step thread. */
+        ame_set_error(AME_ERR_PLATFORM,
+                      "rp_compute_run: glCreateShader returned 0 - the GL "
+                      "context is not current on this thread. Compute must be "
+                      "dispatched from app_render (the GL thread), not from "
+                      "app_fixed, which runs on the step thread.");
+        ame_log(AME_LOG_ERROR, "ame rp: %s", ame_last_error());
+        return 0;
+    }
     const char *parts[2] = { head, src };
     glShaderSource(sh, 2, parts, NULL);
     glCompileShader(sh);
@@ -4229,10 +4245,22 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
                       "rp_compute_run: NULL descriptor or program");
         return AME_ERR_INVALID_ARGUMENT;
     }
+    /* THE STATE BUFFER IS OPTIONAL WHEN THE KERNEL WRITES AN IMAGE.
+     *
+     * A kernel whose entire output is pixels - "generate this texture" - has no
+     * state to keep in a buffer, and requiring a dummy one would make the caller
+     * allocate, bind and free a buffer that is never read. That is exactly the
+     * shape a texture-generating example has, so `buf = 0` is legal when
+     * desc->out_tex names a live texture; binding SSBO 0 then simply does not
+     * happen, and a kernel that declared one gets a GL error instead of silence.
+     *
+     * With no image output, `buf` is still required: a dispatch with no inputs
+     * and no outputs can only be a mistake. */
     int bi = cbuf_index(buf);
-    if (bi < 0) {
+    if (bi < 0 && !(buf == 0 && desc->out_tex > 0)) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT,
-                      "rp_compute_run: buffer handle is not live");
+                      "rp_compute_run: buffer handle is not live (a dispatch "
+                      "needs a state buffer, or an image output to write)");
         return AME_ERR_INVALID_ARGUMENT;
     }
     if (desc->count < 0) {
@@ -4311,7 +4339,8 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
         if (loc >= 0)
             glUniform1i(loc, desc->uniforms[u]);
     }
-    glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, C.buf[bi].id);
+    if (bi >= 0)
+        glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, C.buf[bi].id);
     if (use_image) {
         glBindImageTexture_(1u, S.tex[desc->out_tex], 0, GL_FALSE, 0,
                             GL_READ_WRITE, (unsigned)desc->image_format);
@@ -4334,7 +4363,8 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
             return AME_ERR_INVALID_ARGUMENT;
         }
     }
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, C.buf[bi].id);
+    if (bi >= 0)
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, C.buf[bi].id);
     glDispatchCompute_(groups, 1, 1);
     /* Every consumer of the buffer after this point - readback, a later
      * dispatch, or the draw path - needs the writes visible, so the barrier
