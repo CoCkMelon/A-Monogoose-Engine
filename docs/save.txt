@@ -124,6 +124,11 @@ CURRENT SAVE API (separate from gameplay wiring)
   Borrowed readers, sections and strings live only during the read callback.
   The app must load into temporary state and commit/rebuild only on success;
   callback failures cannot roll back arbitrary changes the app already made.
+  Read callbacks can enumerate immediate root keys and direct section keys,
+  including the reserved [save] header, to implement a reject-unknown policy.
+  Key order is unspecified, keys are borrowed, and a key containing embedded
+  NUL returns NULL rather than a truncated alias; fail closed on NULL. Enumeration
+  does not automatically validate nested tables or preserve unknown fields.
   Unknown fields are not preserved automatically on later saves. The parser
   and float formatter require synchronization against concurrent setlocale.
 

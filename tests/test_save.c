@@ -112,6 +112,43 @@ static int vectors_read(const ame_save_reader *r, int version, void *user) {
     CHECK(ame_save_sec_get_f(&s, "nan", 4.0) == 4.0);
     return 0;
 }
+static int enumerate_read(const ame_save_reader *r, int version, void *user) {
+    (void)version;
+    (void)user;
+    CHECK(ame_save_root_key_count(NULL) == -1 && ame_save_root_key_at(NULL, 0) == NULL);
+    CHECK(ame_save_sec_key_count(NULL) == -1 && ame_save_sec_key_at(NULL, 0) == NULL);
+    int roots = ame_save_root_key_count(r);
+    CHECK(roots == 3 && ame_save_root_key_at(r, -1) == NULL &&
+          ame_save_root_key_at(r, roots) == NULL);
+    int header = 0, player = 0, extra = 0;
+    for (int i = 0; i < roots; ++i) {
+        const char *k = ame_save_root_key_at(r, i);
+        CHECK(k != NULL);
+        if (k) {
+            header += !strcmp(k, "save");
+            player += !strcmp(k, "player");
+            extra += !strcmp(k, "extra");
+        }
+    }
+    CHECK(header == 1 && player == 1 && extra == 1);
+    ame_save_section h, sec;
+    CHECK(ame_save_get_section(r, "save", &h));
+    CHECK(ame_save_sec_key_count(&h) == 1 && !strcmp(ame_save_sec_key_at(&h, 0), "version"));
+    CHECK(ame_save_get_section(r, "player", &sec));
+    int n = ame_save_sec_key_count(&sec), empty = 0, nul = 0, dot = 0;
+    CHECK(n == 4 && ame_save_sec_key_at(&sec, -1) == NULL && ame_save_sec_key_at(&sec, n) == NULL);
+    for (int i = 0; i < n; ++i) {
+        const char *k = ame_save_sec_key_at(&sec, i);
+        if (!k) {
+            ++nul;
+            continue;
+        }
+        empty += !strcmp(k, "");
+        dot += !strcmp(k, "dotted.key");
+    }
+    CHECK(empty == 1 && nul == 1 && dot == 1);
+    return 0;
+}
 static int failed_writer(ame_save_writer *w, void *u) {
     (void)u;
     (void)ame_save_begin_section(w, "player");
@@ -167,6 +204,10 @@ int main(void) {
     diag_count = 0;
     CHECK(ame_save_read_file(DECOY, &desc, &restored, diagnostic, NULL) == 0);
     CHECK(diag_count == 3);
+    desc.read = enumerate_read;
+    CHECK(write_text(DECOY, "[save]\nversion=2\n[player]\n''=1\n'dotted.key'=true\n"
+                            "\"a\\u0000b\"=1\nnested={x=1}\n[extra]\n"));
+    CHECK(ame_save_read_file(DECOY, &desc, &restored, diagnostic, NULL) == 0);
     desc.read = read_game;
     CHECK(write_text(DECOY, "[save]\nversion=0\n"));
     before = restored.reads;

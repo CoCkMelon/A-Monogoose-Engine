@@ -61,7 +61,19 @@ bool ame_save_put_b(ame_save_writer *writer, const char *key, bool value);
 bool ame_save_put_str(ame_save_writer *writer, const char *key, const char *value);
 bool ame_save_put_vec(ame_save_writer *writer, const char *key, const float *values, size_t count);
 
-/* Missing/invalid sections return false and report a diagnostic. Getters
+/* Enumerate immediate top-level keys or direct section keys without changing
+ * them. Count returns -1 for an invalid argument. Key returns NULL for an
+ * invalid/out-of-range index or a TOML key containing embedded NUL; callers
+ * that protect against unknown data must treat NULL as a failure, not skip it.
+ * Empty keys are returned as "". Order is unspecified. Names are borrowed and
+ * only valid in the read callback. This is detection, not preservation. */
+int ame_save_root_key_count(const ame_save_reader *reader);
+const char *ame_save_root_key_at(const ame_save_reader *reader, int index);
+int ame_save_sec_key_count(const ame_save_section *section);
+const char *ame_save_sec_key_at(const ame_save_section *section, int index);
+
+/* Missing/invalid sections return false and report a diagnostic. The reserved
+ * [save] header can be read/enumerated but never written by app callbacks. Getters
  * return the provided default on missing/wrong-type/non-finite data and
  * report per-field diagnostics. Returned strings are borrowed from reader. */
 bool ame_save_get_section(const ame_save_reader *reader, const char *name, ame_save_section *out);

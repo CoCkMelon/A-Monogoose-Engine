@@ -230,7 +230,7 @@ static void report(const ame_save_reader *r, const char *section, const char *ke
         r->diagnostic(section, key, reason, r->user);
 }
 bool ame_save_get_section(const ame_save_reader *r, const char *name, ame_save_section *out) {
-    if (!r || !out || !valid_name(name) || !strcmp(name, "save"))
+    if (!r || !out || !valid_name(name))
         return false;
     const toml_datum_t *d = lookup(&r->root, name);
     if (!d || d->type != TOML_TABLE) {
@@ -241,6 +241,31 @@ bool ame_save_get_section(const ame_save_reader *r, const char *name, ame_save_s
     out->_reader = r;
     out->_name = name;
     return true;
+}
+static int table_count(const toml_datum_t *t) {
+    return t && t->type == TOML_TABLE ? t->u.tab.size : -1;
+}
+static const char *table_key_at(const toml_datum_t *t, int index) {
+    int count = table_count(t);
+    if (index < 0 || index >= count)
+        return NULL;
+    const char *key = t->u.tab.key[index];
+    int len = t->u.tab.len[index];
+    if (!key || len < 0 || strlen(key) != (size_t)len)
+        return NULL; /* embedded NUL cannot be represented by this API */
+    return key;
+}
+int ame_save_root_key_count(const ame_save_reader *r) {
+    return r ? table_count(&r->root) : -1;
+}
+const char *ame_save_root_key_at(const ame_save_reader *r, int index) {
+    return r ? table_key_at(&r->root, index) : NULL;
+}
+int ame_save_sec_key_count(const ame_save_section *s) {
+    return s && s->_reader ? table_count(s->_table) : -1;
+}
+const char *ame_save_sec_key_at(const ame_save_section *s, int index) {
+    return s && s->_reader ? table_key_at(s->_table, index) : NULL;
 }
 static const toml_datum_t *field(const ame_save_section *s, const char *key, toml_type_t type) {
     if (!s || !s->_reader || !valid_name(key))
