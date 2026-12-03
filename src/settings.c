@@ -1,13 +1,22 @@
 /* Typed settings data; parsing, state and binding only, not persistence/UI. */
 #include "ame/settings.h"
 #include "ame/error.h"
+#include "ame/fs.h"
 #include "internal/toml_private.h"
+#include <errno.h>
+#include <float.h>
 #include <limits.h>
+#include <locale.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#endif
 
 typedef struct entry {
     const char *id, *category, *label, *help, *unit;
@@ -74,7 +83,8 @@ static bool equal_value(const ame_setting_value *a, const ame_setting_value *b) 
     case AME_SETTING_INT:
         return a->as.i == b->as.i;
     case AME_SETTING_FLOAT:
-        return a->as.f == b->as.f;
+        /* Preserve signed zero through edit/apply/persistence. */
+        return a->as.f == b->as.f && (a->as.f != 0.0 || !!signbit(a->as.f) == !!signbit(b->as.f));
     case AME_SETTING_STRING:
     case AME_SETTING_ENUM:
         return strcmp(a->as.s, b->as.s) == 0;
@@ -517,5 +527,290 @@ bool ame_settings_revert(ame_settings *s) {
         s->entries[i].pending = next[i];
     }
     free(next);
+    return true;
+}
+
+/* Read an already opened file completely, up to the caller's bound. */
+static int read_span(FILE *f, const char *path, size_t limit, char **text, size_t *len) {
+    if (!limit)
+        limit = AME_SETTINGS_DEFAULT_FILE_LIMIT;
+    if (limit > INT_MAX) {
+        fclose(f);
+        fail(path, "file limit exceeds parser capacity");
+        return -1;
+    }
+    char *buf = malloc(limit + 1);
+    if (!buf) {
+        fclose(f);
+        oom();
+        return -1;
+    }
+    size_t n = fread(buf, 1, limit + 1, f);
+    bool bad = ferror(f) != 0, too_large = n > limit;
+    if (fclose(f) != 0)
+        bad = true;
+    if (bad || too_large) {
+        free(buf);
+        ame_set_errorf(AME_ERR_FILE_READ, "settings %s: %s", path,
+                       bad ? "read failed" : "file exceeds size limit");
+        return -1;
+    }
+    buf[n] = '\0';
+    *text = buf;
+    *len = n;
+    return 0;
+}
+
+ame_settings *ame_settings_create_file(const char *path, size_t max_bytes) {
+    if (!path || !*path) {
+        fail(NULL, "empty definition path");
+        return NULL;
+    }
+    FILE *f = ame_fs_fopen(path, "rb");
+    if (!f) {
+        ame_set_errorf(AME_ERR_FILE_OPEN, "settings definitions: %s", path);
+        return NULL;
+    }
+    char *text = NULL;
+    size_t len = 0;
+    if (read_span(f, path, max_bytes, &text, &len) != 0)
+        return NULL;
+    ame_settings *s = ame_settings_create(text, len);
+    free(text);
+    return s;
+}
+
+typedef struct staged_value {
+    bool present;
+    ame_setting_value value;
+} staged_value;
+static void free_staged(staged_value *stage, size_t n) {
+    if (!stage)
+        return;
+    for (size_t i = 0; i < n; ++i)
+        if (stage[i].present)
+            release_value(&stage[i].value);
+    free(stage);
+}
+static void load_diagnostic(ame_settings *s, ame_settings_diagnostic fn, void *user, const char *id,
+                            const char *reason) {
+    ame_set_errorf(AME_ERR_INVALID_ARGUMENT, "settings %s: %s", id, reason);
+    if (fn) {
+        s->applying = true;
+        fn(id, reason, user);
+        s->applying = false;
+    }
+}
+static entry *lookup_entry(ame_settings *s, const char *id, size_t *index) {
+    for (size_t i = 0; i < s->count; ++i)
+        if (!strcmp(s->entries[i].id, id)) {
+            if (index)
+                *index = i;
+            return &s->entries[i];
+        }
+    return NULL;
+}
+int ame_settings_load_file(ame_settings *s, const char *path, size_t max_bytes,
+                           ame_settings_diagnostic diag, void *user) {
+    if (!s || s->applying || !path || !*path) {
+        fail(NULL, "invalid object, path or reentrant load");
+        return -1;
+    }
+    char resolved[1024];
+    if (!ame_fs_write_path(path, resolved, sizeof resolved)) {
+        fail(path, "unresolvable user path");
+        return -1;
+    }
+    errno = 0;
+    FILE *f = fopen(resolved, "rb");
+    if (!f) {
+        int missing = errno == ENOENT;
+        ame_set_errorf(AME_ERR_FILE_OPEN, "settings values: %s", resolved);
+        return missing ? -2 : -1;
+    }
+    char *text = NULL;
+    size_t len = 0;
+    if (read_span(f, resolved, max_bytes, &text, &len) != 0)
+        return -1;
+    toml_result_t parsed = toml_parse(text, (int)len);
+    free(text);
+    if (!parsed.ok) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT, "settings values TOML: %s", parsed.errmsg);
+        toml_free(parsed);
+        return -1;
+    }
+    toml_datum_t table = toml_get(parsed.toptab, "settings");
+    if (table.type != TOML_TABLE) {
+        fail(NULL, "values file must contain [settings]");
+        toml_free(parsed);
+        return -1;
+    }
+    staged_value *stage = NULL;
+    if (s->count && !(stage = calloc(s->count, sizeof *stage))) {
+        oom();
+        toml_free(parsed);
+        return -1;
+    }
+    int skipped = 0;
+    for (int i = 0; i < parsed.toptab.u.tab.size; ++i) {
+        const char *key = parsed.toptab.u.tab.key[i];
+        if ((size_t)parsed.toptab.u.tab.len[i] != strlen(key)) {
+            load_diagnostic(s, diag, user, "<invalid key>", "NUL in root key");
+            ++skipped;
+            continue;
+        }
+        if (strcmp(key, "settings")) {
+            load_diagnostic(s, diag, user, key, "unknown top-level key");
+            ++skipped;
+        }
+    }
+    for (int i = 0; i < table.u.tab.size; ++i) {
+        const char *key = table.u.tab.key[i];
+        if ((size_t)table.u.tab.len[i] != strlen(key)) {
+            load_diagnostic(s, diag, user, "<invalid key>", "NUL in setting id");
+            ++skipped;
+            continue;
+        }
+        size_t index = 0;
+        entry *e = lookup_entry(s, key, &index);
+        if (!e) {
+            load_diagnostic(s, diag, user, key, "unknown id");
+            ++skipped;
+            continue;
+        }
+        if (support(e) != AME_SETTING_IMPLEMENTED) {
+            load_diagnostic(s, diag, user, key, "setting is unavailable or not bound");
+            ++skipped;
+            continue;
+        }
+        ame_setting_value value = {0};
+        if (!datum_value(table.u.tab.value[i], e->type, &value) || !valid_value(e, &value)) {
+            load_diagnostic(s, diag, user, key, "invalid type or value");
+            ++skipped;
+            continue;
+        }
+        if (!copy_value(&stage[index].value, &value)) {
+            free_staged(stage, s->count);
+            toml_free(parsed);
+            return -1;
+        }
+        stage[index].present = true;
+    }
+    for (size_t i = 0; i < s->count; ++i)
+        if (stage[i].present) {
+            release_value(&s->entries[i].pending);
+            s->entries[i].pending = stage[i].value;
+            stage[i].present = false;
+        }
+    free_staged(stage, s->count);
+    toml_free(parsed);
+    return skipped;
+}
+
+/* TOML 1.0-compatible basic strings: escape ASCII controls and quotes. */
+static void write_quoted(FILE *f, const char *s) {
+    fputc('"', f);
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        if (*p == '"' || *p == '\\') {
+            fputc('\\', f);
+            fputc(*p, f);
+        } else if (*p < 0x20 || *p == 0x7f)
+            fprintf(f, "\\u%04x", (unsigned)*p);
+        else
+            fputc(*p, f);
+    }
+    fputc('"', f);
+}
+static bool write_float(FILE *f, double value) {
+    char raw[128], fixed[128];
+    int n = snprintf(raw, sizeof raw, "%.*g", DBL_DECIMAL_DIG, value);
+    if (n < 0 || (size_t)n >= sizeof raw)
+        return false;
+    const char *point = localeconv()->decimal_point;
+    char *found = point && *point ? strstr(raw, point) : NULL;
+    if (found && strcmp(point, ".")) {
+        size_t before = (size_t)(found - raw), plen = strlen(point), after = strlen(found + plen);
+        if (before + 1 + after >= sizeof fixed)
+            return false;
+        memcpy(fixed, raw, before);
+        fixed[before] = '.';
+        memcpy(fixed + before + 1, found + plen, after + 1);
+    } else
+        memcpy(fixed, raw, (size_t)n + 1);
+    if (fputs(fixed, f) < 0)
+        return false;
+    if (!strchr(fixed, '.') && !strchr(fixed, 'e') && !strchr(fixed, 'E'))
+        return fputs(".0", f) >= 0;
+    return true;
+}
+static bool write_value(FILE *f, const ame_setting_value *v) {
+    switch (v->type) {
+    case AME_SETTING_BOOL:
+        return fputs(v->as.b ? "true" : "false", f) >= 0;
+    case AME_SETTING_INT:
+        return fprintf(f, "%lld", (long long)v->as.i) >= 0;
+    case AME_SETTING_FLOAT:
+        return write_float(f, v->as.f);
+    case AME_SETTING_STRING:
+    case AME_SETTING_ENUM:
+        write_quoted(f, v->as.s);
+        return !ferror(f);
+    }
+    return false;
+}
+/* Create, never truncate, the temp path. Windows' older msvcrt may ignore
+ * fopen's x flag; use O_EXCL there. A pre-existing temp is caller-owned. */
+static FILE *open_exclusive_temp(const char *path) {
+#ifdef _WIN32
+    int fd = _open(path, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+    if (fd < 0)
+        return NULL;
+    FILE *f = _fdopen(fd, "wb");
+    if (!f) {
+        int saved = errno;
+        _close(fd);
+        remove(path);
+        errno = saved;
+    }
+    return f;
+#else
+    return fopen(path, "wbx");
+#endif
+}
+bool ame_settings_save_file(const ame_settings *s, const char *path) {
+    if (!s || s->applying || !path || !*path)
+        return fail(NULL, "invalid object, path or reentrant save");
+    char raw_tmp[1024], tmp[1024], dst[1024];
+    int n = snprintf(raw_tmp, sizeof raw_tmp, "%s.tmp", path);
+    if (n < 0 || (size_t)n >= sizeof raw_tmp || !ame_fs_write_path(path, dst, sizeof dst) ||
+        !ame_fs_write_path(raw_tmp, tmp, sizeof tmp))
+        return fail(path, "unresolvable or overlong output path");
+    FILE *f = open_exclusive_temp(tmp);
+    if (!f) {
+        ame_set_errorf(AME_ERR_FILE_OPEN, "settings temp file: %s", tmp);
+        return false;
+    }
+    bool ok = fputs("[settings]\n", f) >= 0;
+    for (size_t i = 0; i < s->count && ok; ++i) {
+        const entry *e = &s->entries[i];
+        if (support(e) != AME_SETTING_IMPLEMENTED)
+            continue;
+        write_quoted(f, e->id);
+        ok = fputs(" = ", f) >= 0 && write_value(f, &e->applied) && fputc('\n', f) != EOF;
+    }
+    if (ferror(f) || fflush(f) != 0)
+        ok = false;
+    if (fclose(f) != 0)
+        ok = false;
+    if (!ok) {
+        remove(tmp);
+        ame_set_errorf(AME_ERR_PLATFORM, "settings temp write failed: %s", tmp);
+        return false;
+    }
+    if (ame_fs_replace_file(raw_tmp, path) != 0) {
+        remove(tmp);
+        ame_set_errorf(AME_ERR_PLATFORM, "settings replacement failed: %s", dst);
+        return false;
+    }
     return true;
 }

@@ -25,3 +25,16 @@ success; the following separate check runs without a browser:
     tests/web/test_fs_no_idbfs.c -sENVIRONMENT=node -sSINGLE_FILE=1 \
     -o /tmp/ame-fs-web-test/no-idbfs.js
   node /tmp/ame-fs-web-test/no-idbfs.js
+
+Settings persistence browser probe (requires the settings + fs increments):
+
+  emcc -std=c23 -Wall -Wextra -Werror -Iinclude src/fs.c src/error.c \
+    src/settings.c src/internal/toml_private.c tests/web/test_settings_idbfs.c \
+    -lidbfs.js --pre-js tests/web/test_fs_idbfs_pre.js -sASSERTIONS=1 \
+    -o /tmp/ame-fs-web-test/index.html
+
+Serve as above with a fresh profile. The required title is PASS settings IDBFS
+reload. It mounts/populates, writes the applied settings through pref-path,
+checks injected sync failure, performs a real successful sync, reloads,
+populates, constructs a fresh settings object, loads and applies the values.
+A successful virtual write before the real sync is not persistence proof.

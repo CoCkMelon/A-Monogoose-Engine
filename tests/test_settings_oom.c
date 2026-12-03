@@ -1,6 +1,8 @@
 /* Inject failures into settings-owned allocations only. The parser's own OOM
  * paths are covered separately in test_toml. This is not an allocator API. */
+#include <errno.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 static int allocation, fail_at;
 static void *test_malloc(size_t n) {
@@ -13,11 +15,21 @@ static void *test_calloc(size_t n, size_t size) {
         return NULL;
     return calloc(n, size);
 }
+static int fail_flush;
+static int test_fflush(FILE *f) {
+    if (fail_flush) {
+        errno = EIO;
+        return EOF;
+    }
+    return fflush(f);
+}
 #define malloc test_malloc
 #define calloc test_calloc
+#define fflush test_fflush
 #include "../src/settings.c"
 #undef malloc
 #undef calloc
+#undef fflush
 
 #include <stdio.h>
 static int failures;
@@ -82,6 +94,48 @@ int main(void) {
     inject(0);
     CHECK(ame_settings_apply(s) == 0);
     CHECK(ame_settings_applied(s, "a", &out) && !strcmp(out.as.s, "new-a"));
+    /* Fail each settings-owned load allocation (read, staging, two strings).
+     * Neither first nor second pending value may change on a fatal failure. */
+    ame_fs_ops fsops = {0};
+    ame_fs_set_ops(&fsops);
+    char path[1024];
+    CHECK(ame_fs_write_path("settings_oom_values.toml", path, sizeof path) != NULL);
+    FILE *file = fopen(path, "wb");
+    CHECK(file != NULL);
+    if (file) {
+        fputs("[settings]\na='loaded-a'\nb='loaded-b'\n", file);
+        fclose(file);
+    }
+    for (int n = 1; n <= 4; ++n) {
+        inject(n);
+        CHECK(ame_settings_load_file(s, "settings_oom_values.toml", 0, NULL, NULL) == -1);
+        CHECK(ame_settings_pending(s, "a", &out) && !strcmp(out.as.s, "new-a"));
+        CHECK(ame_settings_pending(s, "b", &out) && !strcmp(out.as.s, "new-b"));
+    }
+    inject(0);
+    CHECK(ame_settings_load_file(s, "settings_oom_values.toml", 0, NULL, NULL) == 0);
+    CHECK(ame_settings_pending(s, "a", &out) && !strcmp(out.as.s, "loaded-a"));
+    CHECK(ame_settings_pending(s, "b", &out) && !strcmp(out.as.s, "loaded-b"));
+    /* Failed flush never replaces the previous destination. */
+    fail_flush = 1;
+    CHECK(!ame_settings_save_file(s, "settings_oom_values.toml"));
+    fail_flush = 0;
+    FILE *old = fopen(path, "rb");
+    CHECK(old != NULL);
+    if (old) {
+        char buffer[128] = {0};
+        size_t len = fread(buffer, 1, sizeof buffer - 1, old);
+        CHECK(len > 0 && !strcmp(buffer, "[settings]\na='loaded-a'\nb='loaded-b'\n"));
+        fclose(old);
+    }
+    char temp[1024];
+    CHECK(ame_fs_write_path("settings_oom_values.toml.tmp", temp, sizeof temp) != NULL);
+    FILE *stale = fopen(temp, "rb");
+    CHECK(stale == NULL);
+    if (stale)
+        fclose(stale);
+    remove(path);
+    ame_fs_set_ops(NULL);
     ame_settings_destroy(s);
     printf("settings allocation failure: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

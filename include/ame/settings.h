@@ -1,5 +1,5 @@
 /* Settings data layer: TOML definitions, typed values and apply/revert.
- * Persistence, device controls and settings UI are separate future work.
+ * Device controls and settings UI are separate future work.
  * Objects are app-owned; access one object from one thread or synchronize it.
  */
 #ifndef AME_SETTINGS_H
@@ -81,6 +81,35 @@ bool ame_settings_set(ame_settings *settings, const char *id, const ame_setting_
  * settings. Either may allocate when copying strings. */
 int ame_settings_apply(ame_settings *settings);
 bool ame_settings_revert(ame_settings *settings);
+
+/* Explicit file operations: apply/revert never perform I/O. A zero max_bytes
+ * selects the 1 MiB default; otherwise it must fit in an int. Definition files
+ * use normal ame_fs read resolution (cwd, pref, packaged asset). */
+#define AME_SETTINGS_DEFAULT_FILE_LIMIT ((size_t)1048576)
+ame_settings *ame_settings_create_file(const char *path, size_t max_bytes);
+
+/* User values use the WRITE/pref path even on reads, never a cwd asset with
+ * the same relative name. Load stages validated values into pending; it does
+ * not call appliers or advance applied. Bind supported rows first, load, then
+ * apply explicitly. The app must separately establish initial defaults.
+ * Unknown, unsupported/unbound and invalid fields are skipped, counted and
+ * reported per ID; diagnostic is optional, id/reason are borrowed for that
+ * callback only. Whole-file parse/read/limit/allocation failures leave all
+ * pending values unchanged. Returns skipped count, -1 on failure, or -2 if
+ * the file is missing. Callbacks must not mutate/destroy/reenter the object. */
+typedef void (*ame_settings_diagnostic)(const char *id, const char *reason, void *user);
+int ame_settings_load_file(ame_settings *settings, const char *path, size_t max_bytes,
+                           ame_settings_diagnostic diagnostic, void *user);
+
+/* Write only applied values of bound/implemented rows to <path>.tmp, close,
+ * then replace path. The temp is created exclusively: an existing temp is
+ * never truncated and must be cleaned up by its owner. Failed writes/replaces
+ * do not deliberately alter the old destination. Callers must serialize
+ * competing writes and syncs to the same path. Unknown and unavailable values are lost on rewrite;
+ * downgrade is lossy. This function does NOT sync IDBFS or fsync: after success the app must call
+ * ame_fs_sync() and await its callback for browser persistence. Native fs_sync is a no-op and this
+ * is not power-loss durability. */
+bool ame_settings_save_file(const ame_settings *settings, const char *path);
 #ifdef __cplusplus
 }
 #endif
