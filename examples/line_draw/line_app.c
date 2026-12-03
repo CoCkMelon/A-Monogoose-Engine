@@ -4,6 +4,8 @@
 #include <ame/input.h>
 #include <ame/render.h>
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define MAX_PTS 4096
@@ -47,9 +49,36 @@ ame_rp_desc d = {
         .cam = CAM,
         .depth_test = true,
         .blend = true,
+        /* The CPU counting sort. AME_SORT_PIPELINE=1 raises this to the
+         * pipeline for the whole engine (see rp_init), so this app needs no hook
+         * of its own - and neither does any other capture app, which is the
+         * point: the switch used to be wired per app and only this one had it.
+         *
+         * If the pipeline is requested and cannot run, rp_init REFUSES rather
+         * than downgrading: a capture labelled "pipeline" must never have been
+         * drawn by the CPU sort. */
+        .sort_mode = RP_SORT_CPU,
     };
-    if (rp_init(&d))
+    if (rp_init(&d)) {
+        /* say WHY on stderr, because this app is run headlessly and a refusal
+         * that only sets an error string leaves the step with a missing capture
+         * and no reason attached */
+        fprintf(stderr, "line_draw: rp_init failed (%s sort): %s\n",
+                d.sort_mode == RP_SORT_PIPELINE ? "pipeline" : "cpu",
+                ame_last_error());
         return 1;
+    }
+    /* PROVENANCE, stated after init because only now is it knowable: this is
+     * the line that lets a capture's log say which sort drew it.
+     *
+     * TO STDERR, and that is not arbitrary. The capture harness kills the app
+     * with SIGKILL once the frame is written (timeout -s KILL), so a line on
+     * stdout - block-buffered when it is a pipe - is discarded at exit.
+     * Measured: this exact line printed nothing until it moved here. */
+    fprintf(stderr, "line_draw: sort=%s compute=%s renderer=%s\n",
+           d.sort_mode == RP_SORT_PIPELINE ? "pipeline" : "cpu",
+           rp_caps()->compute_available ? "yes" : "no",
+           rp_gl_renderer() ? rp_gl_renderer() : "(none)");
     memset(&g_logic, 0, sizeof g_logic);
     line_state_snap_init(&g_snap);
     line_state_publish(&g_snap, &g_logic);

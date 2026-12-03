@@ -59,6 +59,15 @@ TIER = {
     # inconsistent-omission rule) is noise, and tier 1 would forbid the default
     # they exist to keep.
     'max_passes': -1, 'max_textures': -1, 'max_layers': -1,
+    # sort_mode: tier -1 for the same measured reason as the caps. Zero is
+    # RP_SORT_CPU, the counting sort every golden in this tree was captured
+    # with, so omitting it cannot change a frame - all nine goldens are
+    # byte-identical with it omitted. Tier 1 would be wrong (it would forbid
+    # the historical default at ~20 sites) and tier 0 would demand a comment
+    # at every one of them. The field is NOT harmless in general - asking for
+    # RP_SORT_PIPELINE and not getting it is REFUSED at rp_init, never
+    # downgraded - but a zero cannot request anything.
+    'sort_mode': -1,
 }
 # TIER is a hand-written judgement, but the FIELD LIST is not: it is derived
 # from ame_rp_desc in include/ame/render.h and every member must be classified
