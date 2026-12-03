@@ -61,8 +61,10 @@ CAMERA SETUP (camera.h)
 
   Validation is all-or-nothing and runs BEFORE any arithmetic: kind must
   be ORTHO2D or PERSP3D, vw/vh > 0, zoom >= 1 for BOTH kinds (the four
-  kind-blind converters divide by zoom), zf > zn, and for PERSP3D
-  fov_deg in (0,180) with look != pos. A rejected descriptor returns a
+  kind-blind converters divide by zoom), zf > zn; for ORTHO2D, zoom
+  must not exceed either viewport dimension, so integer vw/zoom and
+  vh/zoom remain nonzero; for PERSP3D, fov_deg is in (0,180) with
+  look != pos. A rejected descriptor returns a
   ZEROED camera with kind == AME_CAM_INVALID and sets
   AME_ERR_INVALID_ARGUMENT, so every query refuses it and rp_init
   reports it rather than installing a camera that cannot work.

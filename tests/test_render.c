@@ -1112,6 +1112,78 @@ ame_rp_desc d_restore = {
                baked_cube_vert_count, tris, mh);
     }
 
+    UT_CASE("Stage 2 mesh: preserves atlas UVs and refuses DEPTH_ONLY targets (#85)");
+    {
+        /* 4x4 RGBA: left half RED, bottom-right 2x2 GREEN, top-right 2x2 BLUE */
+        uint8_t atlas[4 * 4 * 4];
+        for (int y = 0; y < 4; y++) {
+            for (int x = 0; x < 4; x++) {
+                uint8_t *p = &atlas[(y * 4 + x) * 4];
+                if (x < 2) {
+                    p[0] = 255; p[1] = 0; p[2] = 0; p[3] = 255;
+                } else if (y < 2) {
+                    p[0] = 0; p[1] = 255; p[2] = 0; p[3] = 255;
+                } else {
+                    p[0] = 0; p[1] = 0; p[2] = 255; p[3] = 255;
+                }
+            }
+        }
+        int atex = rp_load_texture(atlas, 4, 4, 4, true);
+        UT_ASSERT(atex > 0);
+
+        ame_camera oc = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0.0f }, .zn = -1000.0f, .zf = 1000.0f,
+            .zoom = 1, .snap = 0 });
+        rp_set_camera(&oc);
+
+        /* Two triangles covering a 100x100 quad in [0.55, 0.95] x [0.05, 0.45] (pure GREEN) */
+        const ame_mesh_vert quad_verts[4] = {
+            { .pos = {  60.0f,  40.0f, 0.0f }, .nrm = { 0, 0, 1 }, .uv = { 0.55f, 0.05f } },
+            { .pos = { 160.0f,  40.0f, 0.0f }, .nrm = { 0, 0, 1 }, .uv = { 0.95f, 0.05f } },
+            { .pos = { 160.0f, 140.0f, 0.0f }, .nrm = { 0, 0, 1 }, .uv = { 0.95f, 0.45f } },
+            { .pos = {  60.0f, 140.0f, 0.0f }, .nrm = { 0, 0, 1 }, .uv = { 0.55f, 0.45f } },
+        };
+        const unsigned int quad_idx[6] = { 0, 1, 2, 0, 2, 3 };
+        ame_rp_mesh qm = {
+            .tex = atex, .verts = quad_verts, .vert_count = 4,
+            .idx = quad_idx, .idx_count = 6, .xform = NULL,
+            .tint = { 1, 1, 1, 1 }, .layer = 1,
+        };
+        rp_begin_frame();
+        UT_ASSERT(rp_push_mesh(&qm) == 2);
+        rp_end_frame();
+        rp_read_pixels(px, W, H);
+        int green = 0, red_or_blue = 0;
+        for (long i = 0; i < W * H; i++) {
+            uint8_t r = px[i * 4], g = px[i * 4 + 1], b = px[i * 4 + 2];
+            if (g > 200 && r < 20 && b < 20)
+                green++;
+            else if (r > 100 || b > 100)
+                red_or_blue++;
+        }
+        UT_ASSERTF(green >= 8000 && red_or_blue == 0,
+                   "mesh UVs remapped away from green atlas cell: green=%d bad=%d",
+                   green, red_or_blue);
+
+        int dz = rp_render_target(&(ame_rp_target_desc){
+            .width = 16, .height = 16, .kind = AME_RP_TARGET_DEPTH_ONLY });
+        UT_ASSERT(dz > 0);
+        qm.tex = dz;
+        rp_begin_frame();
+        ame_clear_error();
+        UT_ASSERT(rp_push_mesh(&qm) == 0);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_TEXTURE_FORMAT,
+                   "expected AME_ERR_TEXTURE_FORMAT, got %s",
+                   ame_error_name(ame_last_error_code()));
+        rp_end_frame();
+        UT_ASSERT(rp_quads_last_frame() == 0);
+
+        rp_free_render_target(dz);
+        rp_free_texture(atex);
+        rp_set_camera(&cam3);
+    }
+
     UT_CASE("Stage 2 particles: the RESERVED layout draws the same pixels");
     {
         /* pt_draw is the only consumer that reads BOTH the float fields and
@@ -3280,6 +3352,98 @@ ame_rp_desc d_restore = {
                    back[bqi + 2]);
     }
 
+    UT_CASE("present target: empty frame blits, mismatched restore goes to window, bad .target fails (#77)");
+    {
+        rp_shutdown();
+        ame_camera c_fix = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { W / 2.0f, H / 2.0f, 0 }, .zn = -1000, .zf = 1000,
+            .zoom = 1, .snap = 0 });
+        UT_ASSERT(rp_init(&(ame_rp_desc){
+            .width = W, .height = H, .max_quads = 128, .depth_test = false,
+            .blend = false, .clear = { 0, 0, 0, 1 }, .cam = c_fix,
+            .max_passes = 8, .max_textures = 8 }) == AME_ERR_OK);
+
+        PFNGLGETINTEGERVPROC get_int =
+            (PFNGLGETINTEGERVPROC)(void *)eglGetProcAddress("glGetIntegerv");
+        GLint win_fbo = 0;
+        get_int(GL_FRAMEBUFFER_BINDING, &win_fbo);
+
+        /* 1. 0-quad frame with active rp_present_target still blits and restores FBO */
+        int pres = rp_render_target(&(ame_rp_target_desc){
+            .width = W, .height = H, .nearest = true });
+        UT_ASSERT(pres > 0);
+        rp_present_target(pres, AME_RP_PRESENT_EVERY_FRAME);
+        rp_frame_clear((const float[4]){ 0.0f, 1.0f, 0.0f, 1.0f });
+        rp_begin_frame();
+        rp_end_frame();
+        GLint fbo_after = -1;
+        get_int(GL_FRAMEBUFFER_BINDING, &fbo_after);
+        UT_ASSERTF(fbo_after == win_fbo,
+                   "0-quad present frame left FBO %d bound instead of %d",
+                   (int)fbo_after, (int)win_fbo);
+        UT_ASSERTF(rp_presented_frames() == 1,
+                   "0-quad present frame did not blit (presented=%d)",
+                   rp_presented_frames());
+        static uint8_t ep[W * H * 4];
+        rp_read_pixels(ep, W, H);
+        int eqi = ((H / 2) * W + (W / 2)) * 4;
+        UT_ASSERTF(ep[eqi] < 20 && ep[eqi + 1] > 200 && ep[eqi + 2] < 20,
+                   "0-quad present frame did not blit green clear: (%d,%d,%d)",
+                   ep[eqi], ep[eqi + 1], ep[eqi + 2]);
+
+        /* 2. Size-mismatched present_target after rp_viewport: offscreen pass -> window pass
+         *    must restore to the window FBO, not the inactive present target. */
+        int half_rt = rp_render_target(&(ame_rp_target_desc){
+            .width = W / 2, .height = H / 2, .nearest = true });
+        UT_ASSERT(half_rt > 0);
+        rp_viewport(W / 2, H / 2);
+        rp_present_target(half_rt, AME_RP_PRESENT_EVERY_FRAME);
+        rp_viewport(W, H); /* now half_rt mismatches (W, H) -> present_active == false */
+
+        int off_rt = rp_render_target(&(ame_rp_target_desc){
+            .width = 32, .height = 32, .nearest = true });
+        UT_ASSERT(off_rt > 0);
+        int p_off = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 0, .target = off_rt,
+            .clear = AME_RP_CLEAR_COLOR, .clear_color = { 1, 0, 0, 1 } });
+        int p_win = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 1, .target = 0 });
+        UT_ASSERT(p_off > 0 && p_win > 0);
+
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ p_off });
+        rp_push_quad(&(ame_rp_quad){ .tex = 0,
+            .p0 = { 0, 0, 0 }, .p1 = { 16, 0, 0 },
+            .p2 = { 16, 16, 0 }, .p3 = { 0, 16, 0 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 0, 0, 1 }, .layer = 0 });
+        rp_pass_begin(&(ame_rp_pass_frame){ p_win });
+        rp_push_quad(&(ame_rp_quad){ .tex = 0,
+            .p0 = { 0, 0, 0 }, .p1 = { W, 0, 0 },
+            .p2 = { W, H, 0 }, .p3 = { 0, H, 0 },
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 0, 0, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        UT_ASSERT(rp_presented_frames() == 0);
+        rp_read_pixels(ep, W, H);
+        UT_ASSERTF(ep[eqi] < 20 && ep[eqi + 1] < 20 && ep[eqi + 2] > 200,
+                   "window pass landed in mismatched present_target instead of window: (%d,%d,%d)",
+                   ep[eqi], ep[eqi + 1], ep[eqi + 2]);
+
+        /* 3. rp_pass_create() validates .target (invalid / freed handles refused) */
+        ame_clear_error();
+        UT_ASSERT(rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 2, .target = 999,
+            .clear = AME_RP_CLEAR_COLOR }) == -1);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        rp_free_render_target(off_rt);
+        ame_clear_error();
+        UT_ASSERT(rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 2, .target = off_rt }) == -1);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+    }
+
     UT_CASE("the frame's own clear/depth are settable per frame (audit #9)");
     {
         /* A frame used to have exactly one clear colour, one depth mode and
@@ -4708,6 +4872,67 @@ ame_rp_desc d_restore = {
         UT_ASSERTF(rp_caps()->live_textures == 0,
                    "after rp_shutdown nothing is live, got %d",
                    rp_caps()->live_textures);
+    }
+
+    /* THE BATCH UPLOADS ONLY WHAT CHANGED, AND ORDER LIVES IN THE IBO.
+     *
+     * The draw path used to gather the whole batch into a CPU staging array and
+     * re-upload the entire VBO every frame, applying the sort order to the
+     * VERTICES. That made a compute-produced vertex impossible to keep (the
+     * re-upload overwrote it before it was drawn) and it was pure per-frame
+     * waste. VBO slot N now belongs to quad N for its whole life and the draw
+     * order is an index-buffer write.
+     *
+     * These two cases pin the property that matters: the same pushes produce the
+     * same ORDER every frame, and reordering (a different layer) changes the
+     * order rather than the vertices. */
+    UT_CASE("batch order is stable across frames (incremental upload)");
+    {
+        /* The camera is a named local, NOT a nested compound literal: the tier
+         * gate walks brace depth to collect the fields of an ame_rp_desc
+         * literal, and a camera literal inside one makes its members look like
+         * descriptor fields (it reported nine unclassified members). Every other
+         * site in this file already builds the camera first. */
+        ame_camera bcam = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = 64, .vh = 64,
+            .pos = { 0, 0, 0 }, .look = { 0, 0, -1 }, .up = { 0, 1, 0 },
+            .zn = 0.1f, .zf = 100.0f, .zoom = 1 });
+        UT_ASSERT(rp_init(&(ame_rp_desc){
+            .width = 64, .height = 64, .max_quads = 64, .cam = bcam,
+            .depth_test = false, .blend = false,
+            .clear = { 0, 0, 0, 1 } }) == AME_ERR_OK);
+        int counts[3] = { 0 }, draws[3] = { 0 };
+        for (int f = 0; f < 3; f++) {
+            rp_begin_frame();
+            for (int i = 0; i < 20; i++) {
+                float x = (float)i;
+                rp_push_quad(&(ame_rp_quad){
+                    .tex = 0,
+                    .p0 = { x, 0, 0 }, .p1 = { x + 8, 0, 0 },
+                    .p2 = { x + 8, 8, 0 }, .p3 = { x, 8, 0 },
+                    .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                    .tint = { 1, 1, 1, 1 }, .layer = (float)(i % 4) });
+            }
+            rp_end_frame();
+            counts[f] = rp_quads_last_frame();
+            draws[f] = rp_draw_calls_last_frame();
+        }
+        for (int f = 1; f < 3; f++) {
+            UT_ASSERTF(counts[f] == counts[0] && draws[f] == draws[0],
+                       "frame %d drew %d/%d, frame 0 drew %d/%d: the incremental "
+                       "upload changed what gets drawn", f, counts[f], draws[f],
+                       counts[0], draws[0]);
+        }
+        UT_ASSERTF(counts[0] == 20, "expected 20 quads, got %d", counts[0]);
+
+        /* an EMPTY frame after a full one must draw nothing: the dirty set and
+         * the index buffer are per-frame state, not inherited */
+        rp_begin_frame();
+        rp_end_frame();
+        UT_ASSERTF(rp_quads_last_frame() == 0,
+                   "an empty frame drew %d quads - old order leaked through",
+                   rp_quads_last_frame());
+        rp_shutdown();
     }
 
     rp_shutdown();

@@ -670,9 +670,8 @@ int ame_geo_add_mesh_proxies(const float *verts, int vert_count,
     static float cell_mx[16 * 16 * 16][AME_DIM];
     static bool cell_used[16 * 16 * 16];
     int total = 1;
-    int dims[3] = { cells_per_axis, 1, 1 };
+    int dims[3] = { cells_per_axis, cells_per_axis, 1 };
 #if AME_DIM == 3
-    dims[1] = cells_per_axis;
     dims[2] = cells_per_axis;
     total = cells_per_axis * cells_per_axis * cells_per_axis;
 #else

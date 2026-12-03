@@ -182,6 +182,90 @@ int main(void) {
     UT_ASSERT(audio_voice_active(h));
     UT_ASSERT(audio_beat_amplitude(h) > 0.9f);
     audio_stop(h);
+    audio_render(out, 1);
+    UT_ASSERT(!audio_voice_active(h));
+    UT_ASSERT_NEAR(audio_beat_amplitude(h), 0.0f, 1e-6f);
+
+    UT_CASE("decoded PCM: stop clears activity and play replays from frame 0 (#86)");
+    {
+        audio_init(RATE, 2);
+        const float pcm[8] = {
+            0.25f, -0.25f,
+            0.50f, -0.50f,
+            0.75f, -0.75f,
+            0.125f, -0.125f,
+        };
+        int dv = audio_new_decoded(pcm, 4, false);
+        UT_ASSERT(dv >= 0);
+
+        float b1[16], b2[16];
+        memset(b1, 0, sizeof b1);
+        memset(b2, 0, sizeof b2);
+        audio_play(dv);
+        audio_render(b1, 8); /* 4 frames PCM + 4 frames past end */
+        UT_ASSERT(fabsf(b1[0] - 0.25f) < 1e-4f);
+        UT_ASSERT(fabsf(b1[1] + 0.25f) < 1e-4f);
+        UT_ASSERT(fabsf(b1[8]) < 1e-6f);
+        UT_ASSERT(!audio_voice_active(dv));
+        UT_ASSERT_NEAR(audio_beat_amplitude(dv), 0.0f, 1e-6f);
+
+        /* Replay finished one-shot PCM voice from frame 0 */
+        audio_play(dv);
+        audio_render(b2, 8);
+        UT_ASSERT(memcmp(b1, b2, sizeof b1) == 0);
+
+        /* Stop looping PCM voice mid-playback and verify activity clears */
+        int lv = audio_new_decoded(pcm, 4, true);
+        UT_ASSERT(lv >= 0);
+        audio_play(lv);
+        audio_render(b1, 2);
+        UT_ASSERT(audio_voice_active(lv));
+        UT_ASSERT(audio_beat_amplitude(lv) > 0.9f);
+        audio_stop(lv);
+        audio_render(b1, 2);
+        UT_ASSERT(!audio_voice_active(lv));
+        UT_ASSERT_NEAR(audio_beat_amplitude(lv), 0.0f, 1e-6f);
+    }
+
+    UT_CASE("decoded PCM: 1-slot-left ring is atomic and NULL PCM never crashes (#86)");
+    {
+        audio_init(RATE, 2);
+        const int cap = audio_cmd_capacity();
+        const float pcm[4] = { 0.4f, -0.4f, 0.2f, -0.2f };
+
+        /* Fill cap - 1 slots so exactly 1 slot remains */
+        for (int i = 0; i < cap - 1; i++)
+            audio_master(1.0f);
+        UT_ASSERT(audio_dropped_cmds() == 0u);
+
+        int dv = audio_new_decoded(pcm, 2, true);
+        UT_ASSERTF(dv >= 0, "1-slot-left audio_new_decoded() failed");
+        UT_ASSERTF(audio_dropped_cmds() == 0u,
+                   "audio_new_decoded() dropped %u cmds on 1-slot-left ring",
+                   audio_dropped_cmds());
+
+        float b[8];
+        memset(b, 0, sizeof b);
+        audio_render(b, 2);
+        audio_play(dv);
+        audio_render(b, 4);
+        UT_ASSERT(fabsf(b[0] - 0.4f) < 1e-4f);
+        UT_ASSERT(fabsf(b[4] - 0.4f) < 1e-4f); /* looped cleanly */
+
+        /* 0 slots left fails cleanly without creating a broken voice */
+        for (int i = 0; i < cap; i++)
+            audio_master(1.0f);
+        UT_ASSERT(audio_new_decoded(pcm, 2, true) == -1);
+        audio_render(b, 2);
+
+        /* Manual AME_WAVE_PCM with NULL buffer must stop safely */
+        ame_synth_cfg null_pcm = { .wave = AME_WAVE_PCM, .gain = 1.0f, .loop = true };
+        int nv = audio_new_synth(&null_pcm);
+        UT_ASSERT(nv >= 0);
+        audio_play(nv);
+        audio_render(b, 4);
+        UT_ASSERT(!audio_voice_active(nv));
+    }
 
     UT_CASE("audio_load_wav rejects sub-frame data chunks");
     {

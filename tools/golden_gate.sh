@@ -61,6 +61,19 @@ REF_BISCUIT_SIZE=1555215
 REF_GAME=ee291510d3294bccd2f426233cf2a58d
 REF_GAME_SIZE=158842
 REF_RENDER=3b3a6c3c2981b22f8b3fedb6f517067b
+# App captures (ci.yml, 320x180). line_draw and text_pad are pinned; the
+# evidence is 3 local runs AND a CI run agreeing byte-for-byte:
+#   app_line_draw.ppm  76cfd78a64c90a93fa2bef85ac7f05b8
+#   app_text_pad.ppm   0c10f8bf70faedec6255869f311b7189
+#
+# raymarch_arcade IS NOT PINNED AND MUST NOT BE: it produced a DIFFERENT hash
+# on every one of 3 consecutive local runs (361bf1eb..., c6bff9c5..., and the
+# runner's 09de22cb...). Whatever drives its frame is time- or iteration-
+# dependent, so a reference for it would go red on schedule and teach people to
+# ignore this gate. It is captured and its hash printed; gating it needs the
+# non-determinism fixed first, which is a separate job.
+REF_LINE_DRAW=76cfd78a64c90a93fa2bef85ac7f05b8
+REF_TEXT_PAD=0c10f8bf70faedec6255869f311b7189
 
 fails=0
 
@@ -149,6 +162,35 @@ else
     else
         say "  ok   render_golden.png  $sum (size $(wc -c < "$R" | tr -d ' '))"
     fi
+fi
+
+# --- app captures: two pinned, one deliberately not -----------------------
+for pair in "app_line_draw.ppm:$REF_LINE_DRAW" "app_text_pad.ppm:$REF_TEXT_PAD"; do
+    f=${pair%%:*}
+    ref=${pair#*:}
+    P="$BUILD/$f"
+    if ! have "$P"; then
+        say "  FAIL $f is MISSING from $BUILD"
+        say "       CI runs this app headlessly; no file means it did not reach"
+        say "       its capture frame."
+        fails=$((fails + 1))
+    else
+        sum=$(md5_of "$P")
+        if [ "${GOLDEN_RECORD:-0}" = "1" ]; then
+            say "  record $f  md5=$sum"
+        elif [ "$sum" != "$ref" ]; then
+            say "  FAIL $f md5 is $sum"
+            say "       reference            $ref"
+            fails=$((fails + 1))
+        else
+            say "  ok   $f  $sum"
+        fi
+    fi
+done
+# raymarch_arcade: captured and printed, never judged. Stated as a fact about
+# the code, not an oversight - see the REF_ comment at the top.
+if have "$BUILD/app_raymarch_arcade.ppm"; then
+    say "  --   app_raymarch_arcade.ppm  md5=$(md5_of "$BUILD/app_raymarch_arcade.ppm")  (UNPINNABLE: non-deterministic, see header)"
 fi
 
 say ""

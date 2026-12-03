@@ -143,7 +143,7 @@ void ame_set_error(ame_error_code code, const char *detail) {
     else
         g_last.detail[0] = '\0';
     g_last.rendered[0] = '\0';
-    ring_push(code, NULL); /* publish: another thread may be the reporter */
+    ring_push(code, g_last.detail); /* publish: another thread may be the reporter */
 }
 
 void ame_set_errorf(ame_error_code code, const char *fmt, ...) {

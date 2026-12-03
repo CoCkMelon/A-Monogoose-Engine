@@ -13,7 +13,12 @@
 #include <string.h>
 
 #include "ame/dialogue.h"
+#include "ame/fs.h"
 #include "utest.h"
+
+static const char *dlg_test_pref(void) {
+    return "ame_dlg_pref_test/";
+}
 
 /* baked by tools/dlg2c.c from tests/assets/meet.yaml */
 #include "assets/baked_meet.h"
@@ -82,7 +87,7 @@ int main(void) {
 
             UT_CASE("string parse matches file parse");
             {
-                static ame_dialogue_scene s2;
+                static ame_dialogue_scene s2, zeros;
                 char err2[128];
                 UT_ASSERT(ame_dlg_load_yaml_string(
                     "scene: x\nlines:\n  - \"one\"\n  - \"two\"\n", -1,
@@ -91,6 +96,53 @@ int main(void) {
                 UT_ASSERT(!strcmp(s2.line[1].text, "two"));
                 UT_ASSERT(!ame_dlg_load_yaml_string(
                     "scene: x\nlines: 5\n", -1, &s2, err2, sizeof err2));
+                UT_ASSERT(memcmp(&s2, &zeros, sizeof s2) == 0);
+                UT_ASSERT(err2[0] != '\0');
+
+                /* Mid-document failure (scene + speakers + 1 valid line + bad line) */
+                UT_ASSERT(!ame_dlg_load_yaml_string(
+                    "scene: bad\nspeakers:\n  G: Glitcher\nlines:\n"
+                    "  - G: \"ok\"\n  - [1, 2]\n", -1, &s2, err2, sizeof err2));
+                UT_ASSERT(memcmp(&s2, &zeros, sizeof s2) == 0);
+                UT_ASSERT(err2[0] != '\0');
+
+                /* Empty lines sequence */
+                UT_ASSERT(!ame_dlg_load_yaml_string(
+                    "scene: empty\nlines: []\n", -1, &s2, err2, sizeof err2));
+                UT_ASSERT(memcmp(&s2, &zeros, sizeof s2) == 0);
+                UT_ASSERT(err2[0] != '\0');
+
+                /* File open failure clears pre-populated scene */
+                UT_ASSERT(ame_dlg_load_yaml_string(
+                    "scene: x\nlines:\n  - \"one\"\n", -1,
+                    &s2, err2, sizeof err2));
+                UT_ASSERT(!ame_dlg_load_yaml(
+                    "/nonexistent_dlg_path.yaml", &s2, err2, sizeof err2));
+                UT_ASSERT(memcmp(&s2, &zeros, sizeof s2) == 0);
+                UT_ASSERT(err2[0] != '\0');
+            }
+
+            UT_CASE("ame_dlg_load_yaml resolves relative paths through ame_fs (issue #79)");
+            {
+                const ame_fs_ops ops = { dlg_test_pref, NULL };
+                ame_fs_set_ops(&ops);
+                FILE *wf = ame_fs_fopen("sub_dlg/pref.yaml", "wb");
+                UT_ASSERT(wf != NULL);
+                if (wf) {
+                    fputs("scene: pref\nlines:\n  - \"via ame_fs\"\n", wf);
+                    fclose(wf);
+                }
+                static ame_dialogue_scene s3;
+                char err3[128];
+                UT_ASSERTF(ame_dlg_load_yaml("sub_dlg/pref.yaml", &s3, err3,
+                                             sizeof err3),
+                           "pref yaml load failed: %s", err3);
+                UT_ASSERT(s3.count == 1);
+                UT_ASSERT(!strcmp(s3.line[0].text, "via ame_fs"));
+                char rbuf[512];
+                if (ame_fs_read_path("sub_dlg/pref.yaml", rbuf, sizeof rbuf))
+                    remove(rbuf);
+                ame_fs_set_ops(NULL);
             }
         }
     }

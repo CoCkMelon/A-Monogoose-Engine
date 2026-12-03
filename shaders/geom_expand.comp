@@ -1,0 +1,174 @@
+/* ame-next compute module: QUAD -> 4 VERTICES (docs/compute_geometry.txt).
+ *
+ * One invocation expands one axis-aligned, optionally rotated quad into the
+ * four vertices the engine's own layout holds: pos, nrm, uv, col, layer, lit.
+ * Corner order matches the CPU expansion exactly (p0..p3 CCW: bottom-left,
+ * bottom-right, top-right, top-left) because a mismatch there is invisible
+ * until a texture is mirrored, which is the kind of defect that survives a
+ * whole stage.
+ *
+ * INTEGER, NOT FLOAT. Positions arrive as int32 in 1/256 px units and are
+ * converted once, at the end. Rotated corners go through a 16.16 fixed-point
+ * sin/cos table lookup rather than calling the driver's sinf: a float sin
+ * computed by a driver is allowed to differ in the last bits between vendors,
+ * and the whole point of this pass is a result that can be compared to a C
+ * implementation byte for byte.
+ *
+ * The sin/cos table is generated in the shader from a 64-entry constant, so the
+ * CPU and GPU read the SAME numbers rather than two approximations of pi.
+ */
+
+layout(local_size_x = 64) in;
+
+/* FLAT INPUT, 15 ints per quad, indices fixed by this comment and by
+ * ame_rp_compute_quad in render.h:
+ *
+ *   0,1  pos.xy      1/256 px
+ *   2,3  hext.xy     1/256 px
+ *   4    ang         0..63
+ *   5    layer
+ *   6    lit
+ *   7..10 col.rgba   0..255
+ *   11..14 uv0,uv1   FLOATS BIT-CAST to int (intBitsToFloat reads them back
+ *                    exactly; a float value would be exact too, but keeping
+ *                    ALL of the payload integer means the buffer has no mixed
+ *                    alignment rules to get wrong)
+ *
+ * A struct here would be padded by std430 to its largest member's alignment
+ * (ivec4 forces 16 B), which made the GPU's 64-byte stride disagree with the
+ * CPU's 60-byte one and shifted every field after `lit`. Measured: uv.y read
+ * back as 1.0 where the reference had 0.0. The layout is spelled out because
+ * "the compiler will lay it out the same on both sides" is exactly the
+ * assumption that failed.
+ */
+#define QSTRIDE 15
+layout(std430, binding = 0) buffer Quads { int q[]; };
+
+/* How many quads are real. A UNIFORM, not a compile-time constant: the first
+ * version injected it as a #define and cached one program per count, which meant
+ * an app with a varying batch size got eight frames and then a permanent
+ * AME_ERR_UNSUPPORTED. One program plus one uniform has no such ceiling. */
+uniform int COUNT;
+
+/* Output stride, 14 floats per vertex: pos.xyz, nrm.xyz, uv.xy, col.rgba,
+ * layer, lit. DEFINED HERE, not injected by the host. The first version relied
+ * on the host's #define, which made the module non-self-contained: it compiled
+ * only because the host happened to pass it, and any other consumer (a debugger,
+ * a dump, a future second bake target) got 'VSTRIDE undeclared'. */
+#define VSTRIDE 14
+layout(std430, binding = 1) buffer Verts { float v[]; };
+
+/* PACKED MODE writes the batch's OWN vertex layout instead of the debug one:
+ * 11 floats per vertex (pos.xyz, nrm.xyz, uv.xy, layer, lit) in 44 bytes,
+ * because the draw path's colour is 4 packed bytes and rp_push_gpu_geometry
+ * glCopyBufferSubData's the result straight into the batch VBO. Without this
+ * the pass produced bytes with a 56-byte stride that NO consumer could take -
+ * a buffer on the GPU rather than geometry on the GPU.
+ *
+ * The colour is per-quad in the descriptor and packed to 4 bytes in slot 8, so
+ * the stride is exactly 11 slots and there is no padding to skip. */
+#define VSTRIDE_PACKED 11
+uniform int PACKED;
+
+/* cos/sin for 64 steps of a full turn, 16.16 fixed point. Because the step is
+ * a power of two the rotation composes exactly, and the same table is mirrored
+ * in the C reference so both sides multiply identical integers. */
+const int CS[64] = int[64](
+    65536, 65531, 65516, 65491, 65456, 65412, 65358, 65295,
+    65222, 65140, 65049, 64948, 64839, 64721, 64594, 64459,
+    64315, 64163, 64003, 63835, 63659, 63475, 63283, 63084,
+    62877, 62662, 62440, 62211, 61975, 61731, 61481, 61224,
+    60961, 60691, 60415, 60132, 59844, 59549, 59248, 58942,
+    58630, 58312, 57989, 57661, 57328, 56990, 56647, 56299,
+    55947, 55590, 55229, 54864, 54495, 54122, 53745, 53364,
+    52980, 52592, 52201, 51806, 51409, 51008, 50604, 50197);
+
+/* sin for the same index: CS is cos, and sin(i) = cos(i - 16) because a
+ * quarter turn is 16 of 64 steps. Exact by construction. */
+int sin6(int i) { return CS[(i + 48) & 63]; }   /* i - 16 mod 64 */
+int cos6(int i) { return CS[i & 63]; }
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    /* A uniform, so the bound is known only at dispatch time - the test is the
+     * one thing that must never be optimised away, and a negative or zero COUNT
+     * means "expand nothing" rather than a huge unsigned wrap. */
+    if (COUNT <= 0 || i >= uint(COUNT)) return;
+
+    int b0 = int(i) * QSTRIDE;
+    ivec2 qpos  = ivec2(q[b0 + 0], q[b0 + 1]);
+    ivec2 qhext = ivec2(q[b0 + 2], q[b0 + 3]);
+    int qang    = q[b0 + 4];
+    int qlayer  = q[b0 + 5];
+    int qlit    = q[b0 + 6];
+    ivec4 qcol  = ivec4(q[b0 + 7], q[b0 + 8], q[b0 + 9], q[b0 + 10]);
+    vec4 quv    = vec4(intBitsToFloat(q[b0 + 11]), intBitsToFloat(q[b0 + 12]),
+                       intBitsToFloat(q[b0 + 13]), intBitsToFloat(q[b0 + 14]));
+
+    int c = cos6(qang);
+    int s = sin6(qang);
+
+    /* the four corners in the quad's own space, CCW from bottom-left */
+    ivec2 corner[4] = ivec2[4](
+        ivec2(-qhext.x, -qhext.y),
+        ivec2( qhext.x, -qhext.y),
+        ivec2( qhext.x,  qhext.y),
+        ivec2(-qhext.x,  qhext.y));
+
+    vec2 uv[4] = vec2[4](
+        vec2(quv.x, quv.y),
+        vec2(quv.z, quv.y),
+        vec2(quv.z, quv.w),
+        vec2(quv.x, quv.w));
+
+    uint base = i * 4u;
+    for (int k = 0; k < 4; k++) {
+        ivec2 p = corner[k];
+        /* 16.16 rotate, then undo the scale: (c*p.x - s*p.y) / 65536 */
+        ivec2 r = ivec2((c * p.x - s * p.y) >> 16,
+                        (s * p.x + c * p.y) >> 16);
+        ivec2 world = qpos + r;             /* still 1/256 px */
+        if (PACKED != 0) {
+            /* batch layout: 11 four-byte slots per vertex, colour packed */
+            uint bp = (base + uint(k)) * uint(VSTRIDE_PACKED);
+            v[bp + 0u]  = float(world.x) / 256.0;
+            v[bp + 1u]  = float(world.y) / 256.0;
+            v[bp + 2u]  = 0.0;
+            v[bp + 3u]  = 0.0;
+            v[bp + 4u]  = 0.0;
+            v[bp + 5u]  = 1.0;
+            v[bp + 6u]  = uv[k].x;
+            v[bp + 7u]  = uv[k].y;
+            /* SLOT 8 IS NOT A FLOAT. The batch vertex is
+             *   pos(0..2) nrm(3..5) uv(6..7) col(32..35 as 4 BYTES)
+             *   layer(36..39) lit(40..43)
+             * so the 9th 4-byte slot holds the colour, packed
+             * r|g<<8|b<<16|a<<24 and bit-cast back to a float slot. Writing
+             * layer there would put the layer's float bit pattern into the
+             * colour bytes - a green layer 1.0f would be 0x3F800000, i.e.
+             * r=0 g=0 b=0x80 a=0x3F. The colour is clamped to 0..255 first
+             * because the descriptor allows any int. */
+            uvec4 cc = uvec4(clamp(qcol, ivec4(0), ivec4(255)));
+            uint packed_col = cc.x | (cc.y << 8) | (cc.z << 16) | (cc.w << 24);
+            v[bp + 8u]  = uintBitsToFloat(packed_col);
+            v[bp + 9u]  = float(qlayer);
+            v[bp + 10u] = float(qlit);
+            continue;
+        }
+        uint b = (base + uint(k)) * uint(VSTRIDE);
+        v[b + 0u]  = float(world.x) / 256.0;   /* pos.x */
+        v[b + 1u]  = float(world.y) / 256.0;   /* pos.y */
+        v[b + 2u]  = 0.0;                      /* pos.z */
+        v[b + 3u]  = 0.0;                      /* nrm.x */
+        v[b + 4u]  = 0.0;                      /* nrm.y */
+        v[b + 5u]  = 1.0;                      /* nrm.z */
+        v[b + 6u]  = uv[k].x;
+        v[b + 7u]  = uv[k].y;
+        v[b + 8u]  = float(qcol.x);
+        v[b + 9u]  = float(qcol.y);
+        v[b + 10u] = float(qcol.z);
+        v[b + 11u] = float(qcol.w);
+        v[b + 12u] = float(qlayer);
+        v[b + 13u] = float(qlit);
+    }
+}

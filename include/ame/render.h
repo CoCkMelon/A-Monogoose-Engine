@@ -796,11 +796,184 @@ typedef struct {
                         * texture). rp_load_texture and rp_render_target refuse
                         * with AME_ERR_TEXTURE_LIMIT once this reaches
                         * .textures, and freeing brings it back down. */
+    /* --- compute (docs/compute.txt) ------------------------------------
+     * DESKTOP-ONLY. true only when the live context both exports the compute
+     * entry points and reports a usable SSBO/work-group ceiling; never
+     * assumed from a version string, because drivers cannot lie about a
+     * symbol they fail to export. false on WebGL2 (capped at GLES 3.0 by
+     * spec), on macOS (Apple caps at GL 4.1) and on GLES 3.0 devices.
+     *
+     * An app that wants compute on every platform keeps its CPU path and
+     * branches on this flag - which is the intended shape, because the CPU
+     * implementation already exists and is the reference the GPU one must
+     * agree with. Nothing is emulated. */
+    bool compute_available;
+    int  compute_gl_major;      /* what the driver actually gave, not what
+                                 * rp_init asked for (a 3.3 request commonly
+                                 * resolves to 4.5) */
+    int  compute_gl_minor;
+    int  compute_ssbo_bindings; /* usable SSBO binding points; 0 when absent */
+    int  compute_max_work_groups; /* smallest of the three work-group-count
+                                   * limits; 0 when absent */
 } ame_rp_caps;
 const ame_rp_caps *rp_caps(void);
 
 int  rp_draw_calls_last_frame(void);
 int  rp_quads_last_frame(void);
+
+/* --- compute passes (docs/compute.txt) -----------------------------------
+ * DESKTOP-ONLY, and gated on rp_caps()->compute_available. Nothing here is
+ * emulated: on a platform without compute every call below refuses with
+ * AME_ERR_UNSUPPORTED and the app keeps its CPU path. The intended shape is
+ * DUAL IMPLEMENTATION - the CPU version already exists and is the reference,
+ * so the GPU one is only trusted where the two agree (see the golden gate).
+ *
+ * WHAT A COMPUTE PASS IS FOR HERE: object transform and other per-object
+ * state mutation that would otherwise be a CPU loop. It reads and writes
+ * STORAGE BUFFERS, not the quad batch - the batch is the draw path and is
+ * unchanged by any of this.
+ *
+ * INTEGER STATE IS THE RECOMMENDED REPRESENTATION for anything that has to
+ * stay reproducible. Integer arithmetic in a shader is exact: the same
+ * integers in give the same integers out on every driver, which floating
+ * point does not guarantee (a driver may fuse, reorder or use different
+ * intermediate precision). The engine's determinism contract therefore holds
+ * for GPU logic that is written in fixed point; it does not hold for raw
+ * shader floats, and no amount of testing will make it.
+ *
+ * TRACKING GPU STATE: rp_compute_read_back() is the observation point.
+ * Between dispatches the CPU can read the whole buffer - the state is not
+ * trapped on the GPU. Dumping it next to a CPU reference run is what makes a
+ * GPU logic divergence a diff instead of a mystery. */
+
+typedef struct {
+    int    count;        /* elements to process; must be <= the buffer's */
+    /* The transform is applied per element by the app's own shader. The
+     * engine does not interpret it - it only owns the buffer and the
+     * dispatch - so a compute pass can carry any per-object state, not just
+     * a matrix. */
+    unsigned block_x;    /* workgroup size; 0 => 64 (a sane default that is
+                          * a divisor of the common maxima) */
+    unsigned group_count;/* dispatch exactly this many groups; 0 => derive from
+                          * count and block_x. Stating it is how an app keeps
+                          * the dispatch INDEPENDENT of any timing decision,
+                          * which is what makes the result reproducible. */
+} ame_rp_compute_desc;
+
+/* Create a storage buffer holding `bytes`. Returns a handle > 0 or -1.
+ * The handle is independent of the texture registry: a storage buffer is not
+ * a texture and must never be sampled. */
+int  rp_compute_buffer(size_t bytes);
+/* Upload/replace CPU data. Fails loudly on a size mismatch. */
+bool rp_compute_write(int buf, const void *data, size_t bytes);
+/* Read the buffer back to the CPU. THIS is the tracking hook: it is a full
+ * pipeline sync, so it is for debugging, golden comparison and one-off
+ * initialisation - not for per-frame feedback, which would cost more than
+ * the CPU loop being replaced. */
+bool rp_compute_read_back(int buf, void *out, size_t bytes);
+bool rp_compute_buffer_size(int buf, size_t *bytes);
+void rp_compute_buffer_free(int buf);
+
+/* Run `program` over the buffer. `program` is GLSL compute source; the
+ * engine prepends the version line the live context needs and binds `buf` at
+ * binding point 0 as a std430 SSBO, so a kernel starts
+ *
+ *     layout(local_size_x = 64) in;
+ *     layout(std430, binding = 0) buffer State { int v[]; };
+ *     void main() { ... }
+ *
+ * Returns AME_ERR_UNSUPPORTED when compute is not available (the CPU path
+ * stays the answer), AME_ERR_INVALID_ARGUMENT on a bad descriptor, or the
+ * shader compile/link error. The program is compiled once per distinct
+ * source pointer and cached. */
+ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
+                              const char *program, int buf);
+
+/* --- compute-side geometry (docs/compute_geometry.txt) -------------------
+ * Expand quads into vertices ON THE GPU. This is the smallest useful version
+ * of "geometry from a compute pass": the app owns the output buffer and the
+ * draw path is untouched, so nothing about frame ordering changes.
+ *
+ * DESKTOP-ONLY, same capability as rp_compute_run: refuses with
+ * AME_ERR_UNSUPPORTED where compute does not exist, and the C expansion stays
+ * the answer there. The engine's own quad expansion is the reference this must
+ * agree with, which is how the test is written.
+ *
+ * INTEGER POSITIONS. .pos and .half are in 1/256 px and .ang indexes a 64-step
+ * 16.16 sin/cos table, because a driver's sinf/cosf is allowed to differ in the
+ * last bits between vendors. Fixed point is what makes "the GPU result equals
+ * the C result" an exact comparison instead of a tolerance, which is the whole
+ * reason this is testable at all.
+ *
+ * The kernel is baked with the engine (shaders/geom_expand.comp), so the
+ * four-corner rule and the vertex layout exist once, not once per app. */
+typedef struct {
+    int32_t pos[2];   /* centre, 1/256 px units */
+    int32_t half[2];  /* half extents, 1/256 px units, non-negative */
+    int32_t ang;      /* rotation index, 0..63 (1/64 turn steps) */
+    int32_t layer;    /* sort layer */
+    int32_t lit;      /* 0 unlit, 1 lit */
+    int32_t col[4];   /* 0..255 per channel */
+    float   uv[4];    /* u0, v0, u1, v1 */
+} ame_rp_compute_quad;
+
+/* Expand `count` quads into `out_buf`. The buffer must hold count*4 vertices
+ * at the kernel's stride of 7 floats (pos.xyz, uv.xy, layer, lit) - checked
+ * here, so an undersized buffer is refused rather than silently overflowed.
+ * `block_x` must be 0 or 64 and 0 means 64: the kernel is compiled with
+ * local_size_x = 64, so any other value is REFUSED rather than approximated.
+ * (The first version divided the dispatch by block_x anyway, which silently
+ * under-dispatched - a 200-quad batch with block_x = 128 expanded 128 quads and
+ * returned AME_ERR_OK.) Returns AME_ERR_OK, AME_ERR_UNSUPPORTED when compute is
+ * absent, or AME_ERR_INVALID_ARGUMENT for a bad descriptor/handle/size. */
+ame_error_code rp_compute_geometry_quad(const ame_rp_compute_quad *quads,
+                                        int count, int out_buf,
+                                        unsigned block_x);
+
+/* The same expansion, written in the BATCH'S OWN vertex layout: 11 four-byte
+ * slots per vertex, 44 bytes, exactly sizeof(rp_vertex) minus nothing - the
+ * colour is packed r|g<<8|b<<16|a<<24 into slot 8, layer and lit are slots 9
+ * and 10. Use this when the result is going to be DRAWN.
+ *
+ * TWO OUTPUT LAYOUTS, ON PURPOSE. The 14-float form above exists so a test can
+ * compare the kernel to a C reference field by field and read it back for
+ * debugging. It is NOT drawable: 56 bytes per vertex is not the batch stride,
+ * and no push path accepts it. Before this packed form existed the pass ended
+ * at the buffer - geometry ON the GPU in the sense of bytes sitting there, with
+ * nothing able to draw them - which is the gap this function closes.
+ *
+ * out_buf must hold count * 4 * 44 bytes. Feed the result to
+ * rp_push_gpu_geometry(), which copies it into the batch on the device. */
+ame_error_code rp_compute_geometry_quad_packed(const ame_rp_compute_quad *quads,
+                                               int count, int out_buf);
+
+/* Push `quad_count` quads' worth of ALREADY-EXPANDED, ALREADY-PACKED geometry
+ * from a compute buffer into the batch, on the GPU.
+ *
+ * This is the consumer the geometry pass was missing: the buffer it fills is the
+ * first kernel output the engine can DRAW. The expansion AND the packing happen
+ * on the GPU; the finished vertices then enter the batch.
+ *
+ * IT IS NOT A ZERO-COPY PATH, and the reason is recorded here rather than
+ * discovered later: rp_end_frame gathers the whole batch into a CPU staging
+ * array and re-uploads the VBO every frame, because the sorted draw order is
+ * decided on the CPU. A device-side copy into the VBO would be overwritten
+ * before it was drawn - measured, the first version of this function did exactly
+ * that and drew nothing. Making the path zero-copy means teaching the sort about
+ * GPU-resident slots first (docs/compute_geometry.txt, item 2). Until then this
+ * entry point costs one transfer and saves the expansion and packing, which is
+ * the part that is genuinely on the GPU.
+ *
+ * The buffer must be one filled by rp_compute_geometry_quad_packed - a 14-float
+ * buffer is refused by size, because reading it as batch vertices would shear
+ * every vertex after the first.
+ *
+ * The sort keys are per quad and come from here, not from the kernel: `tex` and
+ * `layer` are draw decisions, and a compute pass has no business deciding render
+ * order. Returns quads queued, or 0 with the error set (no room in the batch is
+ * AME_ERR_BATCH_FULL and queues NOTHING, so a truncated mesh cannot be drawn
+ * under a success return). */
+int rp_push_gpu_geometry(int quad_buf, int quad_count, int tex, float layer);
 
 #ifdef __cplusplus
 }

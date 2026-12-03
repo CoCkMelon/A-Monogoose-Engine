@@ -46,7 +46,11 @@ typedef enum {
     X(AME_ERR_INPUT,              AME_LOG_ERROR,    "input operation failed") \
     /* Append new codes; existing numeric values remain stable. */ \
     X(AME_ERR_BATCH_FULL,         AME_LOG_ERROR,    "render batch is full") \
-    X(AME_ERR_MESH_FORMAT,        AME_LOG_ERROR,    "mesh data is malformed or empty")
+    X(AME_ERR_MESH_FORMAT,        AME_LOG_ERROR,    "mesh data is malformed or empty") \
+    /* Optional capability absent - NOT a defect. An app that branches on
+     * rp_caps()->compute_available should never see this; one that assumed
+     * compute exists does, and loudly, instead of silently doing nothing. */ \
+    X(AME_ERR_UNSUPPORTED,        AME_LOG_WARN,     "not supported on this platform")
 
 typedef enum {
 #define AME_ERROR_ENUM(code, level, text) code,

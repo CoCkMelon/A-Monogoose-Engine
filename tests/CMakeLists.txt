@@ -59,6 +59,9 @@ target_link_libraries(test_pool PRIVATE ame)
 add_executable(test_audio_ray test_audio_ray.c)
 target_link_libraries(test_audio_ray PRIVATE ame::2d)
 target_compile_definitions(test_audio_ray PRIVATE AME_2D=1)
+add_executable(test_audio_ray_3d test_audio_ray.c)
+target_link_libraries(test_audio_ray_3d PRIVATE ame::3d)
+target_compile_definitions(test_audio_ray_3d PRIVATE AME_3D=1)
 ame_test_needs(_ok_particles particles)
 if(_ok_particles)
     add_executable(test_particles test_particles.c)
@@ -85,6 +88,7 @@ if(_ok_particles)
     add_test(NAME particles COMMAND test_particles)
 endif()
 add_test(NAME audio_ray COMMAND test_audio_ray)
+add_test(NAME audio_ray_3d COMMAND test_audio_ray_3d)
 add_test(NAME geo2d  COMMAND test_geometry_2d)
 add_test(NAME geo3d  COMMAND test_geometry_3d)
 
@@ -260,6 +264,44 @@ if(UNIX AND NOT APPLE)
         target_compile_definitions(test_render_2d PRIVATE AME_2D=1 SDL_MAIN_HANDLED=1)
         target_compile_options(test_render_2d PRIVATE -Wno-error=implicit-function-declaration)
         add_test(NAME render_2d COMMAND test_render_2d)
+
+        # docs/compute.txt: the capability half of compute, on every
+        # platform. Asserted both ways - a machine with compute proves the
+        # fields are self-consistent and the ordinary render path is
+        # unchanged; a machine without it proves rp_init still succeeds and
+        # reports the absence instead of failing or pretending.
+        add_executable(test_compute_caps test_compute_caps.c)
+        target_link_libraries(test_compute_caps PRIVATE ame::2d ${AME_EGL_LIBRARY})
+        target_include_directories(test_compute_caps PRIVATE ${AME_EGL_INCLUDE_DIR})
+        target_compile_definitions(test_compute_caps PRIVATE AME_2D=1 SDL_MAIN_HANDLED=1)
+        target_compile_options(test_compute_caps PRIVATE -Wno-error=implicit-function-declaration)
+        add_test(NAME compute_caps COMMAND test_compute_caps)
+
+        # docs/compute.txt, the working half: a compute pass mutates object
+        # state in INTEGER fixed point, and the result is compared against a C
+        # reference byte for byte. Integers because shader floats are not
+        # reproducible in general (a driver may fuse or reorder legally).
+        add_executable(test_compute_transform test_compute_transform.c)
+        target_link_libraries(test_compute_transform PRIVATE ame::2d ${AME_EGL_LIBRARY})
+        target_include_directories(test_compute_transform PRIVATE ${AME_EGL_INCLUDE_DIR})
+        target_compile_definitions(test_compute_transform PRIVATE AME_2D=1 SDL_MAIN_HANDLED=1)
+        target_compile_options(test_compute_transform PRIVATE -Wno-error=implicit-function-declaration)
+        add_test(NAME compute_transform COMMAND test_compute_transform)
+
+        # docs/compute_geometry.txt: a compute pass expands quads into
+        # vertices, compared against the C expansion byte for byte.
+        add_executable(test_compute_geometry test_compute_geometry.c)
+        target_link_libraries(test_compute_geometry PRIVATE ame::2d ${AME_EGL_LIBRARY})
+        target_include_directories(test_compute_geometry PRIVATE ${AME_EGL_INCLUDE_DIR})
+        target_compile_definitions(test_compute_geometry PRIVATE AME_2D=1 SDL_MAIN_HANDLED=1)
+        target_compile_options(test_compute_geometry PRIVATE -Wno-error=implicit-function-declaration)
+        add_test(NAME compute_geometry COMMAND test_compute_geometry)
+
+
+
+
+
+
 
         add_test(NAME render COMMAND test_render)
         # WORKING_DIRECTORY is load-bearing, not tidiness: test_render.c writes

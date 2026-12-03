@@ -49,6 +49,9 @@ ame_camera camera_make(const ame_cam_desc *d) {
         return cam_reject(c, "camera viewport needs vw/vh > 0");
     if (d->zoom < 1)
         return cam_reject(c, "camera zoom must be >= 1 (the mappings divide by it)");
+    if (d->kind == AME_CAM_ORTHO2D && (d->zoom > d->vw || d->zoom > d->vh))
+        return cam_reject(c, "orthographic zoom must not exceed viewport width or height "
+                             "(integer world-view dimensions would be zero)");
     if (!cam_fields_finite(d->kind, d->pos, d->look, d->up, d->zn, d->zf))
         return cam_reject(c, "camera: used position, depth and perspective vectors must be finite");
     if (!(d->zf > d->zn))
@@ -166,6 +169,11 @@ static bool cam_usable(const ame_camera *c) {
         || c->vw <= 0 || c->vh <= 0 || c->zoom < 1) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT,
                       "camera: needs a real kind, vw/vh > 0 and zoom >= 1 to divide by");
+        return false;
+    }
+    if (c->kind == AME_CAM_ORTHO2D && (c->zoom > c->vw || c->zoom > c->vh)) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "camera: orthographic zoom exceeds viewport width or height");
         return false;
     }
     if (!cam_fields_finite(c->kind, c->pos, c->look, c->up, c->zn, c->zf)) {
@@ -314,11 +322,7 @@ void camera_screen_ray(const ame_camera *c, float sx, float sy,
     /* ortho2d: ray goes straight into the screen (-z) from the world_y_up
      * point under the px_y_down screen pixel (same mapping as
      * camera_screen_y_down_to_world_y_up: screen y grows DOWN, world y UP) */
-    float w = (float)(c->vw / c->zoom), h = (float)(c->vh / c->zoom);
-    float cx = c->snap ? floorf(c->pos.x) : c->pos.x;
-    float cy = c->snap ? floorf(c->pos.y) : c->pos.y;
-    out_origin[0] = cx - w * 0.5f + sx / (float)c->zoom;
-    out_origin[1] = cy + h * 0.5f - sy / (float)c->zoom;
+    camera_screen_y_down_to_world_y_up(c, sx, sy, out_origin);
     out_origin[2] = c->zn;
     out_dir[0] = 0; out_dir[1] = 0; out_dir[2] = -1;
 }

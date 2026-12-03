@@ -5,10 +5,16 @@
  * math_cglm is gated on cglm: the test-only oracle pattern. */
 #include "utest.h"
 #include <ame/audio.h>
+#include <ame/fs.h>
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "baked_sine_opus.h" /* generated into tests/assets/ by the build */
+
+static const char *opus_test_pref(void) {
+    return "ame_opus_pref_test/";
+}
 
 #define RATE 48000
 #define TONES_FRAMES (100 * 960) /* 2 s of sine (see mkopus_sine.c) */
@@ -164,6 +170,30 @@ int main(void) {
         UT_ASSERT(p8 == NULL);
         UT_ASSERT(f == 0);
         free(p8);
+        /* Restore the mixer rate for the following file-resolution test. */
+        audio_init(RATE, 2);
+    }
+
+    UT_CASE("audio_load_opus resolves relative paths through ame_fs (issue #79)");
+    {
+        const ame_fs_ops ops = { opus_test_pref, NULL };
+        ame_fs_set_ops(&ops);
+        FILE *wf = ame_fs_fopen("sub_opus/sine.opus", "wb");
+        UT_ASSERT(wf != NULL);
+        if (wf) {
+            UT_ASSERT(fwrite(baked_sine_opus, 1, baked_sine_opus_len, wf)
+                      == baked_sine_opus_len);
+            fclose(wf);
+        }
+        int pf = 0;
+        float *ppcm = audio_load_opus("sub_opus/sine.opus", &pf);
+        UT_ASSERT(ppcm != NULL);
+        UT_ASSERT(pf == frames);
+        free(ppcm);
+        char rbuf[512];
+        if (ame_fs_read_path("sub_opus/sine.opus", rbuf, sizeof rbuf))
+            remove(rbuf);
+        ame_fs_set_ops(NULL);
     }
 
     UT_OK();

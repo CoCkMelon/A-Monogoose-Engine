@@ -6,13 +6,24 @@
  * emscripten). GLSL lives in shaders/ (baked to generated/shaders_gen),
  * composed with #include at init. */
 #include <ame/render.h>
+#include <ame/fs.h>
 
 /* AME_GL_DIRECT: targets where the GLES3 entry points LINK directly and
  * no runtime loader table exists - web (WebGL2) and Android (bionic
  * libGLESv3; the NDK sysroot ships no desktop glcorearb.h). */
-#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
-#define AME_GL_DIRECT 1
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__) \
+    || defined(AME_GL_TARGET_CHECK)
+/* AME_GL_TARGET_CHECK is tools/gl_targets_check.sh exercising this branch on a
+ * host with no GLES headers. It still needs SOME header of the right shape:
+ * <GLES3/gl3.h> may be absent on a plain desktop, so the guarded one is used -
+ * it has the same core typedefs and deliberately does NOT define the 4.3
+ * enums, which is the property the check depends on. */
+#if defined(AME_GL_TARGET_CHECK)
+#include "gl_target_check_stub.h"
+#else
 #include <GLES3/gl3.h> /* GLES3 entry points LINK directly; no loader */
+#endif
+#define AME_GL_DIRECT 1
 #elif defined(__APPLE__)
 /* Apple ships no GL/glcorearb.h: the 3.2 core profile lives in
  * <OpenGL/gl3.h>, and its entry points LINK directly against
@@ -140,6 +151,11 @@ AME_GL_FUNCS(AME_GL_DECL)
 #undef AME_GL_DECL
 static ame_gl_getproc_fn g_getproc;
 
+/* defined below, next to the capability block; load_gl() calls it, so the
+ * prototype has to precede BOTH - a forward declaration placed inside the
+ * desktop-only branch is invisible to the shared call site. */
+static void load_compute_gl(void);
+
 /* glClearDepth (the double-precision spelling) is OPTIONAL: GLES3 and WebGL2
  * do not have it at all, so it is not in AME_GL_FUNCS and a target without it
  * still initialises. It is preferred on desktop for a measured reason - see
@@ -147,6 +163,40 @@ static ame_gl_getproc_fn g_getproc;
 #ifndef AME_GL_DIRECT
 static PFNGLCLEARDEPTHPROC glClearDepthD;
 #endif
+
+/* COMPUTE ENTRY POINTS, COMMON SCOPE, on every target.
+ *
+ * Typed by hand rather than with PFNGL*PROC, because those typedefs do not
+ * exist on the GLES3/Apple headers this file also builds against. They are
+ * declared OUTSIDE the AME_GL_DIRECT split on purpose: on those targets they
+ * stay NULL forever, every call site is behind compute_ready(), and the
+ * storage-buffer code still has to COMPILE - which it did not, at first,
+ * because these declarations were one `#ifndef` too deep. CI found that on
+ * the emscripten and android jobs while the desktop build was clean. */
+typedef void (*rp_get_buffer_sub_data_fn)(unsigned, long long, long long, void *);
+typedef void (*rp_dispatch_compute_fn)(unsigned, unsigned, unsigned);
+typedef void (*rp_memory_barrier_fn)(unsigned);
+typedef void (*rp_bind_buffer_base_fn)(unsigned, unsigned, unsigned);
+/* GL 1.5, but resolved through the injected loader like everything else: the
+ * direct-bind (GLES3/WebGL2/Apple) build has no declaration for it, so a direct
+ * call would not compile there and a NULL pointer is the honest runtime test. */
+typedef void (*rp_copy_buffer_sub_data_fn)(unsigned, unsigned, long long,
+                                           long long, long long);
+
+/* "possibly unused" is the correct state on the targets where compute cannot
+ * exist (they are referenced only from the desktop loader and the call sites
+ * behind compute_ready()). Silencing that here is narrower than dropping
+ * -Wunused-variable for the file. */
+#define RP_MAYBE_UNUSED __attribute__((unused))
+static RP_MAYBE_UNUSED rp_get_buffer_sub_data_fn glGetBufferSubData_;
+static RP_MAYBE_UNUSED rp_dispatch_compute_fn   glDispatchCompute_;
+static RP_MAYBE_UNUSED rp_memory_barrier_fn     glMemoryBarrier_;
+static RP_MAYBE_UNUSED rp_bind_buffer_base_fn   glBindBufferBase_;
+static RP_MAYBE_UNUSED rp_copy_buffer_sub_data_fn glCopyBufferSubData_;
+
+static RP_MAYBE_UNUSED void (*glShaderStorageBlockBinding_)(unsigned, unsigned, unsigned);
+static RP_MAYBE_UNUSED void (*glDispatchComputeIndirect_)(long long);
+static RP_MAYBE_UNUSED void (*glGetIntegeri_v_)(unsigned, unsigned, int *);
 
 /* Set the depth clear value.
  *
@@ -211,6 +261,16 @@ static bool load_gl(void) {
 #undef AME_GL_LOAD
     /* best effort: absent on GLES3-style contexts, which is not an error */
     glClearDepthD = (PFNGLCLEARDEPTHPROC)g_getproc("glClearDepth");
+    glGetBufferSubData_ = (rp_get_buffer_sub_data_fn)
+        g_getproc("glGetBufferSubData");
+    /* compute: ALL-OR-NOTHING and never fatal. A context without compute
+     * (GLES 3.0, WebGL2, macOS at its 4.1 ceiling) must still initialise and
+     * still draw; the only consequence is that rp_compute_caps() reports
+     * compute_available = false and every rp_compute_* call refuses. Loading
+     * these like the mandatory table would turn "this driver has no compute"
+     * into "the engine will not start", which is the failure mode the whole
+     * capabilities system exists to avoid. */
+    load_compute_gl();
     return true;
 #endif
 }
@@ -344,6 +404,18 @@ typedef struct {
     uint32_t *starts;
     uint32_t *touched;
     int bucket_count;
+    /* WHICH QUAD SLOTS HOLD GPU-PRODUCED VERTICES. A slot flagged here was
+     * written by a compute kernel, so its data is already in the VBO and must
+     * not be re-uploaded from S.batch.verts - which holds nothing for it. */
+    uint8_t *q_gpu;
+    /* DIRTY TRACKING. The VBO and the IBO are uploaded for the RANGE of slots
+     * that changed since the last upload, plus whatever the draw order added.
+     * "Rewrite everything every frame" was the reason a compute-produced vertex
+     * could never survive into a frame: the re-upload overwrote it. */
+    uint32_t *dirty;       /* sorted, unique slot numbers pending upload */
+    int dirty_count;
+    int dirty_cap;
+    int draw_order_dirty;  /* the index buffer still equals the current order */
 } rp_batch;
 
 /* one render pass: a program over the shared batch (SHADOW/POST own no
@@ -662,6 +734,8 @@ static void rp_free_batch(void) {
     free(S.batch.counts);
     free(S.batch.starts);
     free(S.batch.touched);
+    free(S.batch.q_gpu);
+    free(S.batch.dirty);
     memset(&S.batch, 0, sizeof S.batch);
 }
 
@@ -1357,6 +1431,12 @@ int rp_pass_create(const ame_rp_pass_desc *desc) {
                       "rp_pass_create: blend 0..4, depth 0..3, cull 0..2, clear 0..4, depthfunc 0..4");
         return -1;
     }
+    if (desc->target > 0
+        && (desc->target >= S.target_cap || !S.target_fbo[desc->target])) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_pass_create: that handle is not a live render target");
+        return -1;
+    }
     /* A pass clear is applied on the BIND, and the bind only clears an app
      * render target: rp_begin_frame already cleared the frame's own target, and
      * clearing it again mid-frame would wipe every earlier pass. So on a pass
@@ -1604,8 +1684,128 @@ static bool cam_is_installed(const ame_camera *c) {
 }
 
 static void rp_shutdown_resources(void);
+static void batch_reset_dirty(void);   /* dirty upload tracking, defined below */
+static void batch_mark_dirty(int q);
+static void geom_release(void);   /* compute geometry teardown, defined below */
 static int load_texture_inner(const uint8_t *pixels, int w, int h, int comps,
                               bool nearest_sampling);
+
+/* ------------------------------------------------------------------ */
+/* compute capability (docs/compute.txt)                               */
+/* ------------------------------------------------------------------ */
+/* The decisions this encodes, all of them the app's or the driver's:
+ *
+ *   - Compute is DESKTOP-ONLY for now. The engine's own 3.3 core request is
+ *     a MINIMUM - measured, a Mesa driver answers it with a 4.5 context - so
+ *     on Linux and Windows the capability is often already present with no
+ *     configuration at all. On the platforms whose ceiling is below what
+ *     compute needs (WebGL2 is capped at GLES 3.0 by spec; Apple caps at GL
+ *     4.1) the capability is simply false. Nothing is emulated.
+ *   - It is DETECTED, never assumed, and goes through the same injected
+ *     loader as every other entry point. A NULL function pointer is the test,
+ *     not a version string: drivers lie about versions, but they cannot lie
+ *     about a symbol they do not export.
+ *   - A failed load is NOT an error. load_gl() below stays all-or-nothing on
+ *     the mandatory table; compute is the one group allowed to be absent, so
+ *     that "this driver has no compute" never becomes "the engine will not
+ *     start".
+ *
+ * Entry points are kept OUT of AME_GL_FUNCS on purpose: that table is
+ * mandatory-by-construction (AME_GL_LOAD fails the whole init on a NULL), and
+ * putting an optional feature in it would make every GLES 3.0 phone and every
+ * WebGL2 browser fail to start. */
+#ifdef AME_GL_DIRECT
+/* GLES3/WebGL2/Apple: compute entry points do not exist in the headers these
+ * targets build against, so they cannot be resolved by name here. The
+ * capability is reported false unconditionally - which is the truth for the
+ * targets in this branch, not a limitation of the design. */
+static bool g_compute_ok;
+static int  g_compute_major, g_compute_minor;
+#define C_SSBO_CAP  0
+#define C_MAX_DISPATCH 0
+RP_MAYBE_UNUSED static void load_compute_gl(void) {
+    /* Nothing to resolve on these targets: the pointers above stay NULL and
+     * every call site is behind compute_ready(), which is false here. */
+    g_compute_ok = false;
+}
+RP_MAYBE_UNUSED static void *compute_proc(const char *name) { (void)name; return NULL; }
+#else
+/* Desktop: resolve by name through the same getter the mandatory table uses.
+ * Declared by hand rather than through the table because they are optional. */
+/* the pointers themselves are declared in the common scope above */
+static bool g_compute_ok;
+static int  g_compute_major, g_compute_minor;
+static int  C_SSBO_CAP, C_MAX_DISPATCH;
+
+static void *compute_proc(const char *name) {
+    return g_getproc ? (void *)g_getproc(name) : NULL;
+}
+
+/* Ask the DRIVER what it can do, not the version string. Two independent
+ * facts have to hold: the entry points are actually exported, and the caps
+ * say the workgroup limits are usable. GL_MAX_COMPUTE_WORK_GROUP_COUNT and
+ * GL_MAX_COMPUTE_WORK_GROUP_SIZE are GL 4.3 enums (0x91BE, 0x91BF); a driver
+ * that rejects them as invalid enums does not have compute, whatever it
+ * claims its version is. */
+static void load_compute_gl(void) {
+    g_compute_ok = false;
+    g_compute_major = g_compute_minor = 0;
+    C_SSBO_CAP = C_MAX_DISPATCH = 0;
+    glDispatchCompute_ = (rp_dispatch_compute_fn)compute_proc("glDispatchCompute");
+    glMemoryBarrier_ = (rp_memory_barrier_fn)compute_proc("glMemoryBarrier");
+    glBindBufferBase_ = (rp_bind_buffer_base_fn)compute_proc("glBindBufferBase");
+    glCopyBufferSubData_ = (rp_copy_buffer_sub_data_fn)
+        compute_proc("glCopyBufferSubData");
+
+    glShaderStorageBlockBinding_ = (void (*)(unsigned, unsigned, unsigned))
+        compute_proc("glShaderStorageBlockBinding");
+    glDispatchComputeIndirect_ = (void (*)(long long))
+        compute_proc("glDispatchComputeIndirect");
+    glGetIntegeri_v_ = (void (*)(unsigned, unsigned, int *))
+        compute_proc("glGetIntegeri_v");
+    if (!glDispatchCompute_ || !glMemoryBarrier_ || !glBindBufferBase_
+        || !glGetBufferSubData_)
+        return;   /* no readback == no tracking == do not advertise compute */
+
+    /* GL 4.3 is the first version where compute exists at all; the engine's
+     * request is 3.3, and a driver may hand back anything >= that. Read the
+     * real numbers rather than the request. */
+    GLint major = 0, minor = 0;
+    glGetIntegerv(GL_MAJOR_VERSION, &major);
+    glGetIntegerv(GL_MINOR_VERSION, &minor);
+    g_compute_major = major;
+    g_compute_minor = minor;
+    if (major < 4 || (major == 4 && minor < 3)) {
+        /* Entry points present but version too low: do not trust the
+         * pointers alone. This is the GLES/compat-profile case where the
+         * symbols exist but dispatch is not legal. */
+        return;
+    }
+    /* GL_SHADER_STORAGE_BUFFER_BINDING per binding point tells us how many
+     * SSBOs the context will actually hold - 0 means none, so compute with
+     * SSBOs (the only shape this engine needs) is not usable. */
+    {
+        GLint ssbo = 0;
+        /* GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS == 0x90DD is a PLAIN integer
+         * query, not an INDEXED one. Asking it through glGetIntegeri_v
+         * returns 0 on a driver that has plenty of compute, which marks the
+         * capability unavailable on exactly the machines that have it -
+         * measured here before the fix: GL 4.5, 65535 work groups, and
+         * "compute_available = 0". test_compute_caps is what caught it. */
+        glGetIntegerv(0x90DD, &ssbo);
+        C_SSBO_CAP = ssbo;
+        GLint disp[3] = {0, 0, 0};
+        /* GL_MAX_COMPUTE_WORK_GROUP_COUNT == 0x91BE */
+        for (int i = 0; i < 3; i++)
+            glGetIntegeri_v_(0x91BE, i, &disp[i]);
+        C_MAX_DISPATCH = disp[0] < disp[1] ? (disp[0] < disp[2] ? disp[0] : disp[2])
+                                           : (disp[1] < disp[2] ? disp[1] : disp[2]);
+    }
+    if (C_SSBO_CAP <= 0)
+        return;
+    g_compute_ok = true;
+}
+#endif
 
 ame_error_code rp_init(const ame_rp_desc *desc) {
     ame_clear_error();
@@ -1803,9 +2003,13 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     S.batch.counts = malloc(sizeof(uint32_t) * (size_t)S.batch.bucket_count);
     S.batch.starts = malloc(sizeof(uint32_t) * (size_t)S.batch.bucket_count);
     S.batch.touched = malloc(sizeof(uint32_t) * (size_t)S.batch.bucket_count);
+    S.batch.q_gpu = calloc((size_t)S.batch.quad_cap, sizeof(uint8_t));
+    S.batch.dirty_cap = S.batch.quad_cap;
+    S.batch.dirty = malloc(sizeof(uint32_t) * (size_t)S.batch.dirty_cap);
     if (!S.batch.verts || !S.batch.idx || !S.batch.q_pass || !S.batch.q_tex
         || !S.batch.q_layer || !S.batch.q_key || !S.batch.q_order
-        || !S.batch.counts || !S.batch.starts || !S.batch.touched) {
+        || !S.batch.counts || !S.batch.starts || !S.batch.touched
+        || !S.batch.q_gpu || !S.batch.dirty) {
         rp_shutdown_resources();
         ame_set_error(AME_ERR_OUT_OF_MEMORY, "render batch allocation failed");
         return AME_ERR_OUT_OF_MEMORY;
@@ -1919,6 +2123,7 @@ static void rp_shutdown_resources(void) {
     if (S.post_vbo) glDeleteBuffers(1, &S.post_vbo);
     if (S.post_vao) glDeleteVertexArrays(1, &S.post_vao);
     rp_free_batch();
+    geom_release();   /* compute geometry: kernel programs, input buffer */
     /* the app-sized tables (rp_init allocates, rp_shutdown releases; a
      * rp_shutdown without a matching init frees NULL, which is fine) */
     free(S.passes);       S.passes = NULL;
@@ -2095,8 +2300,14 @@ int rp_load_texture_file(const char *path, bool nearest_sampling) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT, "texture path is empty");
         return -1;
     }
+    FILE *f = ame_fs_fopen(path, "rb");
+    if (!f) {
+        ame_set_errorf(AME_ERR_TEXTURE_DECODE, "%s: cannot open", path);
+        return -1;
+    }
     int w = 0, h = 0;
-    stbi_uc *pixels = stbi_load(path, &w, &h, NULL, 4);
+    stbi_uc *pixels = stbi_load_from_file(f, &w, &h, NULL, 4);
+    fclose(f);
     if (!pixels) {
         const char *why = stbi_failure_reason();
         ame_set_errorf(AME_ERR_TEXTURE_DECODE, "%s: %s", path,
@@ -2255,6 +2466,8 @@ static bool push_quad_common(int tex,
     if (tex < 0 || tex >= S.tex_count)
         tex = 0;
     int q = S.batch.quad_count++;
+    S.batch.q_gpu[q] = 0;          /* CPU-written: this slot must be uploaded */
+    batch_mark_dirty(q);
     rp_vertex *v = &S.batch.verts[q * 4];
     const float *ps[4] = { p0, p1, p2, p3 };
     float uvs[8] = { u0, v0, u1, v0, u1, v1, u0, v1 };
@@ -2547,6 +2760,7 @@ void rp_begin_frame(void) {
     S.stamp_nrm[2] = 1.0f;
 
     S.batch.quad_count = 0;
+    batch_reset_dirty();
     S.draws = 0;
     S.quads = 0;
     S.frame_fbo_pass = -1;
@@ -2634,11 +2848,51 @@ void rp_begin_frame(void) {
  * surfaces, which no error reports). */
 #define FRAME_TARGET_FBO()                                                    \
     (S.post_pass >= 0 ? S.scene_fbo                                           \
-                      : (S.present_target > 0 && S.target_fbo[S.present_target] \
+                      : (S.present_active                                     \
                              ? S.target_fbo[S.present_target]                 \
                              : (GLuint)S.present_fbo))
 
 /* draw one sorted-batch span, ranges grouped by texture */
+/* Mark quad slot `q` as needing a VBO upload. Deduplicated by scan: the list is
+ * at most one frame's quads long and a slot is usually marked once, so a set
+ * would cost more than it saves here. */
+static void batch_mark_dirty(int q) {
+    if (q < 0)
+        return;
+    for (int i = 0; i < S.batch.dirty_count; i++)
+        if (S.batch.dirty[i] == (uint32_t)q)
+            return;
+    if (S.batch.dirty_count >= S.batch.dirty_cap)
+        return;   /* cannot happen: one entry per slot at most */
+    S.batch.dirty[S.batch.dirty_count++] = (uint32_t)q;
+}
+
+/* Reset the per-frame upload bookkeeping. Called from rp_begin_frame: the batch
+ * is rebuilt per frame, so the dirty set starts empty and the index buffer's
+ * contents are whatever the LAST frame uploaded. */
+static void batch_reset_dirty(void) {
+    S.batch.dirty_count = 0;
+    S.batch.draw_order_dirty = 0;
+}
+
+/* Sort a uint32 array (insertion sort: the list is one frame's touched slots,
+ * and real frames touch few). */
+static void sort_u32(uint32_t *a, int n) {
+    for (int i = 1; i < n; i++) {
+        uint32_t v = a[i];
+        int j = i;
+        while (j > 0 && a[j - 1] > v) { a[j] = a[j - 1]; j--; }
+        a[j] = v;
+    }
+}
+
+/* Draw `count` draw-order entries starting at `first`.
+ *
+ * The indices come from the IBO, which now HOLDS the draw order (slot q's two
+ * triangles at 6*q). So the byte offset into the IBO is the DRAW ORDER position,
+ * not a quad slot - which is why reordering is an index-buffer write and not a
+ * vertex-buffer rewrite. `order[]` is still needed for the texture run (the
+ * texture is per-quad state, the index is just geometry). */
 static void draw_span(int first, int count) {
     uint32_t *order = S.batch.q_order;
     int i = first, end = first + count;
@@ -2946,11 +3200,12 @@ void rp_end_frame(void) {
             break;
         }
     }
-    if (n == 0 && S.post_pass < 0 && !has_empty_clear)
-        return; /* nothing to do; BUT with a post pass or target clear we must
-                 * still run (an empty pass that clears an app target still
-                 * clears, and the scene target must NEVER stay bound past this
-                 * call) */
+    if (n == 0 && S.post_pass < 0 && !has_empty_clear && !S.present_active)
+        return; /* nothing to do; BUT with a post pass, target clear, or
+                 * active present target we must still run (an empty pass that
+                 * clears an app target still clears, a present target must
+                 * still blit/restore, and the scene target must NEVER stay
+                 * bound past this call) */
 
     for (int h = 0; h < S.pass_count; h++)
         S.passes[h].span_first = S.passes[h].span_count = 0;
@@ -3007,27 +3262,92 @@ void rp_end_frame(void) {
     for (int i = 0; i < ntouched; i++)
         counts[touched[i]] = 0; /* O(used) clear; invariant: all zero */
 
-    /* upload verts (per-quad gather into draw order in place of idx rebuild) */
+    /* UPLOAD ONLY WHAT CHANGED.
+     *
+     * This used to gather the whole batch into a staging array and
+     * glBufferSubData the entire VBO EVERY frame. That was not just wasted work:
+     * it is what made compute-produced geometry impossible, because a vertex
+     * written by a kernel into the VBO was overwritten by the CPU copy before it
+     * was ever drawn (measured - the device-side copy drew nothing). The
+     * reorder was applied to the VERTICES because the draw used a fixed identity
+     * index buffer.
+     *
+     * Now the reorder lives in the INDEX BUFFER, where it belongs: VBO slot N
+     * holds quad N for as long as that slot exists, and draw order is a sequence
+     * of indices. Consequences, all of them the point of the change:
+     *
+     *   - CPU pushes upload only the slots they wrote (tracked in `dirty`).
+     *   - GPU-produced slots are never uploaded at all; the kernel already wrote
+     *     them, and `q_gpu` records that so the uploader skips them.
+     *   - The index buffer is uploaded only when the order actually differs from
+     *     what the GPU holds, and then only the changed first index.
+     */
     glBindVertexArray(S.vao);
     glBindBuffer(GL_ARRAY_BUFFER, S.vbo);
-    /* gather into a compact ordered array: reuse idx as scratch? verts must
-     * be reordered; do it in the same buffer via a staging copy */
-    static rp_vertex *stage; /* allocated once, rewritten per frame */
-    static int stage_cap;
-    if (stage_cap < S.batch.quad_cap) {
-        free(stage);
-        stage = malloc(sizeof(rp_vertex) * (size_t)S.batch.quad_cap * 4);
-        stage_cap = S.batch.quad_cap;
+
+    /* 1. vertices: contiguous runs of dirty, non-GPU slots */
+    if (S.batch.dirty_count > 0) {
+        sort_u32(S.batch.dirty, S.batch.dirty_count);
+        int i = 0;
+        while (i < S.batch.dirty_count) {
+            uint32_t slot = S.batch.dirty[i];
+            if (S.batch.q_gpu[slot]) { i++; continue; }
+            int j = i + 1;
+            /* a contiguous run of dirty slots uploads in one call */
+            while (j < S.batch.dirty_count
+                   && S.batch.dirty[j] == S.batch.dirty[j - 1] + 1
+                   && !S.batch.q_gpu[S.batch.dirty[j]])
+                j++;
+            size_t first_byte = (size_t)slot * 4u * sizeof(rp_vertex);
+            size_t nbytes = (size_t)(S.batch.dirty[j - 1] - slot + 1) * 4u
+                            * sizeof(rp_vertex);
+            glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)first_byte,
+                            (GLsizeiptr)nbytes, &S.batch.verts[(size_t)slot * 4u]);
+            i = j;
+        }
     }
-    for (int i = 0; i < n; i++) {
-        uint32_t src = order[i];
-        memcpy(&stage[i * 4], &S.batch.verts[src * 4], sizeof(rp_vertex) * 4);
+
+    /* 2. index buffer: the draw order, uploaded only where it changed */
+    {
+        /* build the order's index list, then diff it against what the GPU has.
+         * S.batch.idx is the CPU mirror of the bound buffer. */
+        static uint32_t *want;
+        static int want_cap;
+        int need = n * 6;
+        if (want_cap < need) {
+            free(want);
+            want = malloc(sizeof(uint32_t) * (size_t)need);
+            want_cap = want ? need : 0;
+        }
+        if (!want) {
+            ame_set_error(AME_ERR_OUT_OF_MEMORY, "render: index order buffer");
+        } else {
+            for (int k = 0; k < n; k++) {
+                uint32_t q = order[k];
+                uint32_t *d = &want[k * 6];
+                d[0] = q * 4 + 0; d[1] = q * 4 + 1; d[2] = q * 4 + 2;
+                d[3] = q * 4 + 0; d[4] = q * 4 + 2; d[5] = q * 4 + 3;
+            }
+            /* first place the two sequences differ */
+            int first_diff = -1;
+            for (int k = 0; k < need; k++) {
+                if (S.batch.idx[k] != want[k]) { first_diff = k; break; }
+            }
+            if (first_diff >= 0) {
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, S.ibo);
+                glBufferSubData(GL_ELEMENT_ARRAY_BUFFER,
+                                (GLintptr)(sizeof(uint32_t) * (size_t)first_diff),
+                                (GLsizeiptr)(sizeof(uint32_t)
+                                             * (size_t)(need - first_diff)),
+                                &want[first_diff]);
+                memcpy(&S.batch.idx[first_diff], &want[first_diff],
+                       sizeof(uint32_t) * (size_t)(need - first_diff));
+            }
+        }
     }
-    glBufferSubData(GL_ARRAY_BUFFER, 0,
-                    sizeof(rp_vertex) * (size_t)n * 4, stage);
 
     /* per-pass spans: order[] is pass-major, so each pass owns one
-     * contiguous span of the uploaded batch */
+     * contiguous span of the draw order */
     {
         int i = 0;
         while (i < n) {
@@ -3189,6 +3509,13 @@ int rp_push_mesh(const ame_rp_mesh *m) {
     if (!cam_ok_for_draw("render"))
         return 0;
     int tex = m->tex;
+    if (tex > 0 && tex < S.target_cap && S.target_fbo[tex]
+        && S.target_kind[tex] == AME_RP_TARGET_DEPTH_ONLY) {
+        ame_set_error(AME_ERR_TEXTURE_FORMAT,
+                      "a DEPTH_ONLY render target cannot be sampled as a "
+                      "mesh texture (bind it as a sampler in a CUSTOM pass)");
+        return 0;
+    }
     if (tex < 0 || tex >= S.tex_count)
         tex = 0;
     const float *M = m->xform;
@@ -3216,6 +3543,8 @@ int rp_push_mesh(const ame_rp_mesh *m) {
             continue;
         }
         int q = S.batch.quad_count++;
+        S.batch.q_gpu[q] = 0;
+        batch_mark_dirty(q);
         rp_vertex *v = &S.batch.verts[q * 4];
         for (int k = 0; k < 4; k++) {
             /* k=3 repeats v0: the 4th index triangle is degenerate */
@@ -3243,20 +3572,6 @@ int rp_push_mesh(const ame_rp_mesh *m) {
             v[k].col[3] = mca;
             v[k].layer = m->layer;
             v[k].lit = S.stamp_lit; /* lit only under rp_set_lit(1) */
-        }
-        float u0 = v[0].uv[0], u1 = u0, vv0 = v[0].uv[1], vv1 = vv0;
-        for (int k = 1; k < 3; k++) {
-            if (v[k].uv[0] < u0) u0 = v[k].uv[0];
-            if (v[k].uv[0] > u1) u1 = v[k].uv[0];
-            if (v[k].uv[1] < vv0) vv0 = v[k].uv[1];
-            if (v[k].uv[1] > vv1) vv1 = v[k].uv[1];
-        }
-        /* remap per-tri UV bounds into the tile rect (white texture:
-         * any uv works; atlases use full-tile coverage) */
-        for (int k = 0; k < 4; k++) {
-            v[k].uv[0] = (v[k].uv[0] - u0) / (u1 - u0 > 1e-9f ? u1 - u0 : 1);
-            v[k].uv[1] = (v[k].uv[1] - vv0)
-                       / (vv1 - vv0 > 1e-9f ? vv1 - vv0 : 1);
         }
         S.batch.q_pass[q] = (uint8_t)pass;
         S.batch.q_tex[q] = (uint16_t)tex;
@@ -3344,6 +3659,571 @@ bool rp_read_pixels(uint8_t *rgba_out, int w, int h) {
 /* the caps this session actually runs with (resolved once, in rp_init).
  * Read-only: an app that wants different numbers passes them in the
  * descriptor and inits again. */
+/* ------------------------------------------------------------------ */
+/* compute passes: storage buffers + dispatch (docs/compute.txt)       */
+/* ------------------------------------------------------------------ */
+/* Design rules this follows, each with a reason:
+ *
+ *  - STORAGE BUFFERS LIVE IN THEIR OWN REGISTRY, not the texture one. A
+ *    texture id in the draw path means "sample this"; a storage buffer must
+ *    never be sampled, and letting the two share a namespace is how an app
+ *    ends up pushing a sprite whose texture is a SSBO.
+ *  - EVERY ENTRY POINT REFUSES when compute is absent, with
+ *    AME_ERR_UNSUPPORTED. Silently doing nothing would leave an app that
+ *    forgot to check rp_caps() running on stale CPU state with no symptom.
+ *  - THE DISPATCH IS ALWAYS THE SAME FOR THE SAME count/block. No map-and-
+ *    round-up on the device, no "as many groups as fit": reproducibility
+ *    depends on the dispatch being a function of the data shape alone.
+ *  - READBACK IS A SYNC AND IS DOCUMENTED AS ONE. It exists so GPU state can
+ *    be OBSERVED (tracking, golden comparison, debugging) - the user's point
+ *    that GPU logic is trackable only holds if there is a way to look at it.
+ *    Per-frame readback would cost more than the CPU loop it replaces, and
+ *    the header says so.
+ */
+/* GL 4.3 enums used by the compute path. The GLES3/WebGL2/Apple headers this
+ * file builds against predate compute entirely, and on those targets the
+ * capability is false anyway - but the symbols still have to COMPILE, because
+ * the storage-buffer functions are ordinary code that simply refuses at
+ * runtime. Hardcoding the spec values is what lets one implementation serve
+ * every target instead of growing an #ifdef per function. */
+#ifndef GL_SHADER_STORAGE_BUFFER
+#define GL_SHADER_STORAGE_BUFFER 0x90D2
+#endif
+/* GLES3 headers name neither; both are core in every desktop GL this targets. */
+#ifndef GL_COPY_READ_BUFFER
+#define GL_COPY_READ_BUFFER  0x8F36
+#endif
+#ifndef GL_COPY_WRITE_BUFFER
+#define GL_COPY_WRITE_BUFFER 0x8F37
+#endif
+#ifndef GL_COMPUTE_SHADER
+#define GL_COMPUTE_SHADER 0x91B9
+#endif
+#ifndef GL_ALL_BARRIER_BITS
+#define GL_ALL_BARRIER_BITS 0xFFFFFFFFu
+#endif
+
+#define RP_COMPUTE_BUFFERS 32
+
+typedef struct {
+    GLuint id;
+    size_t bytes;
+} rp_storage_buf;
+
+static struct {
+    rp_storage_buf buf[RP_COMPUTE_BUFFERS];
+    GLuint prog_cache[8];
+    const char *prog_src[8];   /* identity for the cache */
+    int prog_count;
+} C;
+
+static bool compute_ready(void) {
+    return S.inited && g_compute_ok;
+}
+
+/* Find or create the buffer entry; -1 if the handle is not live. */
+static int cbuf_index(int handle) {
+    if (handle <= 0 || handle > RP_COMPUTE_BUFFERS)
+        return -1;
+    if (!C.buf[handle - 1].id)
+        return -1;
+    return handle - 1;
+}
+
+int rp_compute_buffer(size_t bytes) {
+    if (!compute_ready()) {
+        /* Covers the AME_GL_DIRECT targets too: g_compute_ok is false there by
+         * construction, so no storage-buffer call is ever reached. The GL
+         * calls below are compiled everywhere and executed nowhere. */
+        ame_set_error(AME_ERR_UNSUPPORTED,
+                      "rp_compute_buffer: compute is not available on this "
+                      "context (check rp_caps()->compute_available)");
+        return -1;
+    }
+    if (bytes == 0) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_compute_buffer: zero bytes");
+        return -1;
+    }
+    for (int i = 0; i < RP_COMPUTE_BUFFERS; i++) {
+        if (C.buf[i].id)
+            continue;
+        GLuint id = 0;
+        glGenBuffers(1, &id);
+        if (!id) {
+            ame_set_error(AME_ERR_OUT_OF_MEMORY,
+                          "rp_compute_buffer: glGenBuffers returned 0");
+            return -1;
+        }
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, id);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)bytes, NULL,
+                     GL_DYNAMIC_DRAW);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+        C.buf[i].id = id;
+        C.buf[i].bytes = bytes;
+        return i + 1;
+    }
+    ame_set_errorf(AME_ERR_UNSUPPORTED,
+                   "rp_compute_buffer: all %d storage buffers are live",
+                   RP_COMPUTE_BUFFERS);
+    return -1;
+}
+
+void rp_compute_buffer_free(int handle) {
+    int i = cbuf_index(handle);
+    if (i < 0)
+        return;
+    GLuint id = C.buf[i].id;
+    glDeleteBuffers(1, &id);
+    C.buf[i].id = 0;
+    C.buf[i].bytes = 0;
+}
+
+bool rp_compute_buffer_size(int handle, size_t *bytes) {
+    int i = cbuf_index(handle);
+    if (i < 0)
+        return false;
+    if (bytes)
+        *bytes = C.buf[i].bytes;
+    return true;
+}
+
+bool rp_compute_write(int handle, const void *data, size_t bytes) {
+    int i = cbuf_index(handle);
+    if (i < 0) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_compute_write: handle is not a live storage buffer");
+        return false;
+    }
+    if (!data || bytes != C.buf[i].bytes) {
+        /* A short write would leave the tail of the buffer holding whatever
+         * the previous dispatch put there, and the kernel would read it as
+         * valid state. Refusing is the only honest answer. */
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rp_compute_write: %zu bytes given, buffer is %zu",
+                       bytes, C.buf[i].bytes);
+        return false;
+    }
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, C.buf[i].id);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)bytes, data);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    return true;
+}
+
+bool rp_compute_read_back(int handle, void *out, size_t bytes) {
+    int i = cbuf_index(handle);
+    if (i < 0) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_compute_read_back: handle is not a live buffer");
+        return false;
+    }
+    if (!out || bytes != C.buf[i].bytes) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rp_compute_read_back: %zu bytes asked, buffer is %zu",
+                       bytes, C.buf[i].bytes);
+        return false;
+    }
+    /* glGetBufferSubData is a full pipeline sync. Documented, not hidden:
+     * this is the debugging/golden path, and the caller pays for it. */
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, C.buf[i].id);
+    glGetBufferSubData_(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)bytes, out);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    return true;
+}
+
+/* Compile (or fetch) the kernel for `src`. Cached by pointer identity: an app
+ * passes a string literal or a table entry, and recompiling per frame would
+ * dwarf the work being done. Pointer identity is enough because the source is
+ * expected to be static; a caller that builds sources dynamically must keep
+ * them alive, which the header states. */
+static GLuint compute_program(const char *src) {
+    for (int i = 0; i < C.prog_count; i++)
+        if (C.prog_src[i] == src)
+            return C.prog_cache[i];
+    if (C.prog_count >= (int)(sizeof C.prog_cache / sizeof C.prog_cache[0])) {
+        ame_set_error(AME_ERR_UNSUPPORTED,
+                      "compute program cache is full (8 distinct sources)");
+        return 0;
+    }
+    /* The live context's version line is prepended here, exactly as the draw
+     * path does for its shaders - a kernel written once must run on whatever
+     * the driver actually gave us (measured: a 3.3 request often yields 4.5). */
+    char head[64];
+    snprintf(head, sizeof head, "#version %d%d0 core\n",
+             g_compute_major, g_compute_minor);
+    GLuint sh = glCreateShader(0x91B9 /* GL_COMPUTE_SHADER */);
+    const char *parts[2] = { head, src };
+    glShaderSource(sh, 2, parts, NULL);
+    glCompileShader(sh);
+    GLint ok = 0;
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[1024];
+        log[0] = 0;
+        glGetShaderInfoLog(sh, sizeof log, NULL, log);
+        ame_set_errorf(AME_ERR_SHADER_COMPILE, "compute kernel: %s", log);
+        ame_log(AME_LOG_ERROR, "ame rp: compute kernel failed to compile: %s",
+                log);
+        glDeleteShader(sh);
+        return 0;
+    }
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, sh);
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[1024];
+        log[0] = 0;
+        glGetProgramInfoLog(prog, sizeof log, NULL, log);
+        ame_set_errorf(AME_ERR_SHADER_LINK, "compute kernel: %s", log);
+        glDeleteShader(sh);
+        glDeleteProgram(prog);
+        return 0;
+    }
+    glDeleteShader(sh);
+    C.prog_src[C.prog_count] = src;
+    C.prog_cache[C.prog_count] = prog;
+    C.prog_count++;
+    return prog;
+}
+
+/* --- compute-side geometry (docs/compute_geometry.txt) --------------------
+ *
+ * A QUAD descriptor becomes four vertices in ONE dispatch. This is the first
+ * thing that produces GEOMETRY on the GPU rather than generic state, and it is
+ * deliberately the smallest version of that idea: the app owns the output
+ * buffer, the draw path is untouched, and the result is compared against a C
+ * expansion byte for byte.
+ *
+ * WHY THE KERNEL IS BAKED. The four-corner rule and the vertex layout are
+ * engine knowledge. An app writing its own expansion would duplicate both, and
+ * the duplicate would drift the first time the layout changed. Baking it means
+ * there is one copy, it ships on native and web with no runtime file IO, and
+ * it cannot disagree with the C reference without failing a test.
+ *
+ * THE DESCRIPTOR IS THE KERNEL'S, NOT THE ENGINE'S. ame_rp_compute_quad mirrors
+ * shaders/geom_expand.comp's QDesc field for field. If that struct changes, the
+ * kernel and this struct change together - which is why they are next to each
+ * other in this comment and in the test. */
+/* Kernel state, file scope so rp_shutdown_resources can release it: a program
+ * and a buffer that outlive the context they were made in are a leak the next
+ * rp_init inherits. */
+static GLuint geom_prog;
+static GLint  geom_prog_count_loc = -1;
+static GLint  geom_prog_packed_loc = -1;
+static GLuint geom_qbuf;
+static size_t geom_qbuf_cap;
+static int32_t *geom_packed;
+static size_t geom_packed_cap;
+
+/* ANY GL ERROR REPORTED BY THIS FILE MUST BE ONE THIS FILE CAUSED.
+ *
+ * Every "check glGetError() after the operation" in the compute paths reports the
+ * FIRST error the context holds, which may have been left by an unrelated call
+ * earlier in the frame. Measured: rp_compute_geometry_quad returned
+ * AME_ERR_PLATFORM ?GL error on dispatch? on a frame where the dispatch was
+ * perfectly fine, because the app had touched an incomplete framebuffer first.
+ * A check that cannot name its own error is worse than no check: it sends the
+ * reader to the wrong line, and it makes a working path look broken.
+ *
+ * Draining before the operation is the contract: whatever was already there is
+ * reported as a warning against its own (unknown) cause, and what remains
+ * afterwards belongs to the operation that just ran. */
+static void gl_drain_errors(const char *who) {
+    GLenum e = glGetError();
+    while (e != GL_NO_ERROR) {
+        ame_log(AME_LOG_WARN,
+                "ame rp: %s: a GL error 0x%04x was already pending before this "
+                "call; not attributing it to the operation", who, (unsigned)e);
+        e = glGetError();
+    }
+}
+
+static void geom_release(void) {
+    if (geom_prog)
+        glDeleteProgram(geom_prog);
+    geom_prog = 0;
+    geom_prog_count_loc = -1;
+    geom_prog_packed_loc = -1;
+    if (geom_qbuf) {
+        glDeleteBuffers(1, &geom_qbuf);
+        geom_qbuf = 0;
+    }
+    geom_qbuf_cap = 0;
+    free(geom_packed);
+    geom_packed = NULL;
+    geom_packed_cap = 0;
+}
+
+/* One program, compiled once, with COUNT as a UNIFORM.
+ *
+ * The first version injected the count as a #define and cached one program per
+ * count, in 8 slots. Measured: an app whose batch size varies per frame (100,
+ * 101, 102, ...) got eight successes and then AME_ERR_UNSUPPORTED on EVERY
+ * later frame - a permanent failure, since the cache never evicts and the
+ * counts keep changing. That is a defect an app would meet on its first minute
+ * of normal use, and it existed only because the compile-time constant was
+ * chosen for a bounds test that a uniform does exactly as well.
+ *
+ * The cost of the uniform is one glGetUniformLocation and one glUniform1i per
+ * call. The benefit is that the number of programs is ONE regardless of how the
+ * app batches, so there is no cache to fill, no eviction policy to justify and
+ * no count-dependent refusal path. */
+static GLuint compute_geometry_program(void) {
+    if (geom_prog)
+        return geom_prog;
+    const char *src = shader_find("geom_expand.comp");
+    if (!src) {
+        ame_set_error(AME_ERR_SHADER_SOURCE, "geom_expand.comp is not baked");
+        return 0;
+    }
+    char head[64];
+    snprintf(head, sizeof head, "#version %d%d0 core\n",
+             g_compute_major, g_compute_minor);
+    GLuint sh = glCreateShader(GL_COMPUTE_SHADER);
+    const char *parts[2] = { head, src };
+    glShaderSource(sh, 2, parts, NULL);
+    glCompileShader(sh);
+    GLint ok = 0;
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[1024];
+        log[0] = 0;
+        glGetShaderInfoLog(sh, sizeof log, NULL, log);
+        ame_set_errorf(AME_ERR_SHADER_COMPILE, "geom_expand.comp: %s", log);
+        ame_log(AME_LOG_ERROR, "ame rp: geometry kernel: %s", log);
+        glDeleteShader(sh);
+        return 0;
+    }
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, sh);
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    glDeleteShader(sh);
+    if (!ok) {
+        char log[1024];
+        log[0] = 0;
+        glGetProgramInfoLog(prog, sizeof log, NULL, log);
+        ame_set_errorf(AME_ERR_SHADER_LINK, "geom_expand.comp: %s", log);
+        glDeleteProgram(prog);
+        return 0;
+    }
+    geom_prog = prog;
+    geom_prog_count_loc = glGetUniformLocation(prog, "COUNT");
+    geom_prog_packed_loc = glGetUniformLocation(prog, "PACKED");
+    /* A -1 here is NOT fatal: it means the driver optimised the uniform away,
+     * which it may legitimately do when the bound test is provably redundant.
+     * Log it, because silently dispatching a kernel that cannot see the count
+     * is the kind of thing that only shows up as missing geometry later. */
+    if (geom_prog_count_loc < 0)
+        ame_log(AME_LOG_WARN,
+                "ame rp: geometry kernel: COUNT uniform not found; the driver "
+                "removed the bounds test, so dispatch sizes must stay exact");
+    return geom_prog;
+}
+
+/* THE CONSUMER. rp_compute_geometry_quad produces kernel output; this turns it
+ * into drawable triangles without ever bringing the bytes back to the CPU.
+ *
+ * WHY THIS EXISTS. The first version of the geometry pass ended at the buffer:
+ * the kernel wrote 14 floats per vertex and NOTHING could draw them. The only
+ * interleaved type the draw path accepts is ame_mesh_vert (32 bytes, pos/nrm/uv,
+ * no colour - per-vertex colour does not exist in it at all), so handing it a
+ * VOut array would have read col/layer/lit as the next vertex's position. A
+ * pass whose output nothing consumes is not geometry on the GPU, it is a buffer
+ * on the GPU, so the conversion lives here and is the reason GL_QUADS is enough
+ * of an index buffer for the whole batch.
+ *
+ * The kernel emits corners in BL, BR, TR, TL order - the same order the CPU
+ * expansion uses - so the static index buffer is exactly the one the quad path
+ * already builds: (q0,q1,q2) and (q0,q2,q3). No second convention is invented.
+ *
+ * BUDGETED LIKE EVERY OTHER PUSH. The batch has a fixed quad capacity and a
+ * dispatch that overflows it is refused BEFORE anything is queued, because a
+ * partial push would draw a truncated mesh and report success. */
+int rp_push_gpu_geometry(int quad_buf, int quad_count, int tex, float layer) {
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before pushing geometry");
+        return 0;
+    }
+    if (quad_count <= 0) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_push_gpu_geometry: quad_count must be > 0");
+        return 0;
+    }
+    int bi = cbuf_index(quad_buf);
+    if (bi < 0) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_push_gpu_geometry: buffer handle is not live");
+        return 0;
+    }
+    /* The buffer must hold the PACKED 44-byte vertex, not the 56-byte VOut:
+     * this consumer reads bytes that are already in the batch's own layout, so
+     * the copy below is a copy and not a reinterpretation. */
+    const size_t need = (size_t)quad_count * 4u * sizeof(rp_vertex);
+    if (C.buf[bi].bytes < need) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rp_push_gpu_geometry: buffer holds %zu of the %zu bytes "
+                       "%d packed quads need (build it with "
+                       "rp_compute_geometry_quad_packed)",
+                       C.buf[bi].bytes, need, quad_count);
+        return 0;
+    }
+    if (!cam_ok_for_draw("render"))
+        return 0;
+    if (tex > 0 && tex < S.target_cap && S.target_fbo[tex]
+        && S.target_kind[tex] == AME_RP_TARGET_DEPTH_ONLY) {
+        ame_set_error(AME_ERR_TEXTURE_FORMAT,
+                      "a DEPTH_ONLY render target cannot be sampled as a texture");
+        return 0;
+    }
+    if (tex < 0 || tex >= S.tex_count)
+        tex = 0;
+    int room = S.batch.quad_cap - S.batch.quad_count;
+    if (quad_count > room) {
+        ame_set_errorf(AME_ERR_BATCH_FULL,
+                       "rp_push_gpu_geometry: %d quads do not fit, %d left in the "
+                       "batch (max_quads is the app's)", quad_count, room);
+        return 0;
+    }
+
+    int base = S.batch.quad_count;
+    /* TRUE DEVICE-SIDE COPY, which this could not be before.
+     *
+     * The first version of this function glCopyBufferSubData'd straight into
+     * S.vbo and drew NOTHING: rp_end_frame gathered the whole batch into a CPU
+     * staging array and re-uploaded the entire VBO every frame, so the copy was
+     * overwritten before it was drawn. That forced rewrite was an engine bug in
+     * its own right; with it gone (see rp_end_frame - VBO slot N now belongs to
+     * quad N for its whole life, and reordering is an index-buffer write) a
+     * device-side copy lands somewhere that survives.
+     *
+     * The slots are also flagged q_gpu so the uploader skips them: it has no CPU
+     * data for them and must not "restore" anything over the kernel's output. */
+    if (!glCopyBufferSubData_) {
+        ame_set_error(AME_ERR_UNSUPPORTED,
+                      "rp_push_gpu_geometry: glCopyBufferSubData is unavailable "
+                      "on this context, so the device-side copy cannot happen");
+        return 0;
+    }
+    glBindBuffer(GL_COPY_READ_BUFFER, C.buf[bi].id);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, S.vbo);
+    /* The BINDS are not what we want to police: measured on Mesa/llvmpipe
+     * surfaceless, binding an SSBO as a copy source raises
+     * GL_INVALID_FRAMEBUFFER_OPERATION (0x0506) while the binding itself is set
+     * correctly (glGetIntegerv confirms) and the copy that follows succeeds. Any
+     * error already pending at this point cannot be the copy's, so drain here
+     * and attribute whatever follows to the copy alone. */
+    gl_drain_errors("rp_push_gpu_geometry (pre-copy)");
+    glCopyBufferSubData_(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
+                         (GLintptr)0,
+                         (GLintptr)((size_t)base * 4u * sizeof(rp_vertex)),
+                         (GLsizeiptr)((size_t)quad_count * 4u
+                                      * sizeof(rp_vertex)));
+    glBindBuffer(GL_COPY_READ_BUFFER, 0);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+
+    int pass = S.cur_pass;
+    uint8_t mla = layer_clamp(layer);
+    for (int q = 0; q < quad_count; q++) {
+        int slot = base + q;
+        S.batch.q_pass[slot] = (uint8_t)pass;
+        S.batch.q_tex[slot] = (uint16_t)tex;
+        S.batch.q_layer[slot] = mla;
+        S.batch.q_key[slot] = (uint32_t)pass * (S.pages * S.layer_cap)
+                            + (uint32_t)tex * S.layer_cap + mla;
+    }
+    /* GPU-produced slots: the kernel already wrote the VBO for these, so they
+     * must be EXCLUDED from the uploader. Before the dirty-tracking change the
+     * uploader would have overwritten them from S.batch.verts, which holds
+     * nothing for a GPU slot - the overwrite was why the device-side copy drew
+     * nothing. */
+    for (int q = 0; q < quad_count; q++)
+        S.batch.q_gpu[base + q] = 1;
+    S.batch.quad_count += quad_count;
+    {
+        GLenum ge = glGetError();
+        if (ge != GL_NO_ERROR) {
+            /* the quads are already counted, so undo the count rather than leave
+             * a truncated mesh queued under a success return */
+            S.batch.quad_count = base;
+            ame_set_errorf(AME_ERR_PLATFORM,
+                           "rp_push_gpu_geometry: GL error 0x%04x on the "
+                           "device-side copy", (unsigned)ge);
+            return 0;
+        }
+    }
+    return quad_count;
+}
+
+
+ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
+                              const char *program, int buf) {
+    if (!compute_ready()) {
+        ame_set_error(AME_ERR_UNSUPPORTED,
+                      "rp_compute_run: compute is not available on this "
+                      "context - keep the CPU path");
+        return AME_ERR_UNSUPPORTED;
+    }
+    if (!desc || !program) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_compute_run: NULL descriptor or program");
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+    int bi = cbuf_index(buf);
+    if (bi < 0) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_compute_run: buffer handle is not live");
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+    if (desc->count < 0) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_compute_run: negative count");
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+    unsigned bx = desc->block_x ? desc->block_x : 64u;
+    unsigned groups;
+    if (desc->group_count) {
+        groups = desc->group_count;
+    } else {
+        /* Derived ONLY from the data shape - see the design note above. */
+        groups = desc->count ? ((unsigned)desc->count + bx - 1u) / bx : 0u;
+    }
+    if (groups == 0) {
+        /* A zero-count dispatch is legal and a no-op; say so rather than
+         * dispatching nothing and letting the caller wonder. */
+        return AME_ERR_OK;
+    }
+    if (C_MAX_DISPATCH > 0 && (int)groups > C_MAX_DISPATCH) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rp_compute_run: %u groups exceeds the device limit %d",
+                       groups, C_MAX_DISPATCH);
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+    GLuint prog = compute_program(program);
+    if (!prog)
+        return ame_last_error_code();
+
+    gl_drain_errors("rp_compute_run");
+    glUseProgram(prog);
+    glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, C.buf[bi].id);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, C.buf[bi].id);
+    glDispatchCompute_(groups, 1, 1);
+    /* Every consumer of the buffer after this point - readback, a later
+     * dispatch, or the draw path - needs the writes visible, so the barrier
+     * is part of the operation and not the caller's job to remember. */
+    glMemoryBarrier_(GL_ALL_BARRIER_BITS);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, 0);
+    glUseProgram(0);
+    if (glGetError() != GL_NO_ERROR) {
+        ame_set_error(AME_ERR_PLATFORM, "rp_compute_run: GL error on dispatch");
+        return AME_ERR_PLATFORM;
+    }
+    return AME_ERR_OK;
+}
+
 const ame_rp_caps *rp_caps(void) {
     static ame_rp_caps c;
     c.passes = S.pass_cap;
@@ -3354,6 +4234,11 @@ const ame_rp_caps *rp_caps(void) {
      * slots I already freed" - which is what made the exhaustion above silent.
      * registry_live_count() is guarded, so this is 0 before rp_init. */
     c.live_textures = registry_live_count();
+    c.compute_available = g_compute_ok;
+    c.compute_gl_major = g_compute_major;
+    c.compute_gl_minor = g_compute_minor;
+    c.compute_ssbo_bindings = C_SSBO_CAP;
+    c.compute_max_work_groups = C_MAX_DISPATCH;
     return &c;
 }
 
@@ -3418,4 +4303,148 @@ void rp_lighting_off(void) {
     memset(S.p_pos, 0, sizeof S.p_pos);
     memset(S.p_col, 0, sizeof S.p_col);
     S.p_range = 0;
+}
+static ame_error_code geom_expand(const ame_rp_compute_quad *quads, int count,
+                                  int out_buf, unsigned block_x, bool packed);
+
+ame_error_code rp_compute_geometry_quad(const ame_rp_compute_quad *quads,
+                                        int count, int out_buf,
+                                        unsigned block_x) {
+    return geom_expand(quads, count, out_buf, block_x, false);
+}
+
+ame_error_code rp_compute_geometry_quad_packed(const ame_rp_compute_quad *quads,
+                                               int count, int out_buf) {
+    /* packed: the batch's own 44-byte vertex, 11 four-byte slots, so the
+     * result can go straight into the batch VBO with a device-side copy */
+    return geom_expand(quads, count, out_buf, 0u, true);
+}
+
+static ame_error_code geom_expand(const ame_rp_compute_quad *quads, int count,
+                                  int out_buf, unsigned block_x, bool packed) {
+    if (!compute_ready()) {
+        ame_set_error(AME_ERR_UNSUPPORTED,
+                      "rp_compute_geometry_quad: compute is not available on "
+                      "this context - keep the CPU expansion");
+        return AME_ERR_UNSUPPORTED;
+    }
+    if (!quads || count <= 0) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_compute_geometry_quad: no quads");
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+    int oi = cbuf_index(out_buf);
+    if (oi < 0) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rp_compute_geometry_quad: output handle is not live");
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+    /* The output must hold 4 vertices per quad at the kernel's vertex stride.
+     * Checking it here turns "the kernel silently wrote past the end of the
+     * buffer" into a refused call. */
+    const size_t need = (size_t)count * 4u * (packed ? 11u : 14u) * sizeof(float);
+    if (C.buf[oi].bytes < need) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rp_compute_geometry_quad: output buffer is %zu bytes, "
+                       "needs %zu for %d %s quads", C.buf[oi].bytes, need, count,
+                       packed ? "packed" : "debug");
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+    GLuint prog = compute_geometry_program();
+    if (!prog)
+        return ame_last_error_code();
+
+    /* block_x says how many INVOCATIONS one work group runs, so the dispatch
+     * has to be divided by the local size, not by the caller's number. The
+     * first version divided by block_x and silently under-dispatched: measured,
+     * a 200-quad batch with block_x=128 expanded 128 quads and returned
+     * AME_ERR_OK, and with block_x=256 it expanded 64. Over-dispatching was
+     * harmless (the kernel's bounds test caught the extras), which is exactly
+     * why the loss was invisible - only the lossy direction fails, and it fails
+     * with a success code.
+     *
+     * local_size_x is fixed at 64 in the kernel, so block_x cannot change it;
+     * asking for anything else is a request this kernel cannot honour. Saying
+     * so is better than quietly doing something the app did not ask for. */
+    if (block_x != 0 && block_x != 64) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rp_compute_geometry_quad: block_x must be 0 or 64 (the "
+                       "kernel's local_size_x); got %u. A different value would "
+                       "change how many invocations run per group, and the "
+                       "kernel is compiled with 64.", block_x);
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+    const unsigned bx = 64u;
+    unsigned groups = ((unsigned)count + bx - 1u) / bx;
+
+    /* Upload the descriptors into a buffer the app never sees: they are inputs
+     * for one dispatch, and lending the app a handle it did not ask for would
+     * put an engine-owned buffer in its registry. */
+    /* PACK TO THE KERNEL'S FLAT LAYOUT - 15 ints per quad, indices as
+     * documented in shaders/geom_expand.comp. Uploading the C struct directly
+     * is what broke the first version: std430 pads a struct to its largest
+     * member's alignment, so the GPU read a 64-byte stride against the C
+     * 60-byte one and every field after `lit` shifted. The two layouts are
+     * now written out on both sides and a test compares them. */
+    size_t need_ints = (size_t)count * 15u;
+    if (geom_packed_cap < need_ints) {
+        free(geom_packed);
+        geom_packed = malloc(sizeof(int32_t) * need_ints);
+        geom_packed_cap = geom_packed ? need_ints : 0;
+    }
+    int32_t *qrec = geom_packed;
+    if (!qrec) {
+        ame_set_error(AME_ERR_OUT_OF_MEMORY,
+                      "rp_compute_geometry_quad: packing buffer");
+        return AME_ERR_OUT_OF_MEMORY;
+    }
+    for (int i = 0; i < count; i++) {
+        int32_t *o = &qrec[(size_t)i * 15u];
+        o[0] = quads[i].pos[0];  o[1] = quads[i].pos[1];
+        o[2] = quads[i].half[0]; o[3] = quads[i].half[1];
+        o[4] = quads[i].ang;
+        o[5] = quads[i].layer;
+        o[6] = quads[i].lit;
+        o[7] = quads[i].col[0];  o[8] = quads[i].col[1];
+        o[9] = quads[i].col[2];  o[10] = quads[i].col[3];
+        /* uv travels bit-cast: same bits, no float/int conversion anywhere */
+        memcpy(&o[11], &quads[i].uv[0], sizeof(float));
+        memcpy(&o[12], &quads[i].uv[1], sizeof(float));
+        memcpy(&o[13], &quads[i].uv[2], sizeof(float));
+        memcpy(&o[14], &quads[i].uv[3], sizeof(float));
+    }
+
+    if (!geom_qbuf) {
+        glGenBuffers(1, &geom_qbuf);
+        geom_qbuf_cap = 0;
+    }
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, geom_qbuf);
+    size_t qbytes = sizeof(int32_t) * need_ints;
+    if (geom_qbuf_cap < qbytes) {
+        geom_qbuf_cap = qbytes;
+        glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)geom_qbuf_cap, NULL,
+                     GL_DYNAMIC_DRAW);
+    }
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)qbytes, qrec);
+
+    gl_drain_errors("rp_compute_geometry_quad");
+    glUseProgram(prog);
+    if (geom_prog_count_loc >= 0)
+        glUniform1i(geom_prog_count_loc, count);
+    if (geom_prog_packed_loc >= 0)
+        glUniform1i(geom_prog_packed_loc, packed ? 1 : 0);
+    glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, geom_qbuf);
+    glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 1, C.buf[oi].id);
+    glDispatchCompute_(groups, 1, 1);
+    glMemoryBarrier_(GL_ALL_BARRIER_BITS);
+    glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 1, 0);
+    glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, 0);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    glUseProgram(0);
+    if (glGetError() != GL_NO_ERROR) {
+        ame_set_error(AME_ERR_PLATFORM,
+                      "rp_compute_geometry_quad: GL error on dispatch");
+        return AME_ERR_PLATFORM;
+    }
+    return AME_ERR_OK;
 }
