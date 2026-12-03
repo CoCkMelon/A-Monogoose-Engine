@@ -52,3 +52,8 @@ CENSUS (S1, tests-only surface)
   tests/: S15 skeleton/animation (ame_quat_*, ame_m3_*, ame_m4_*),
   S15B GPU skinning (ame_v4_*), S17 character controller (ame_v2_*,
   ame_v3_*), S18 camera & culling (ame_frustum_*, ame_m4_*).
+
+AME_RAND_RANGE (include/ame/ame.h)
+  ame_rand_range(state, lo, hi) samples uniformly over [lo, hi]
+  inclusive using unsigned span arithmetic (handling the full 32-bit
+  range without signed overflow), and returns lo when hi <= lo.

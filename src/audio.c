@@ -283,6 +283,10 @@ int audio_new_synth(const ame_synth_cfg *cfg) {
 }
 
 void audio_set(int id, const ame_synth_cfg *cfg) {
+    if (!cfg) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT, "audio_set: NULL cfg");
+        return;
+    }
     if (id < 0 || id >= AME_AUDIO_VOICES)
         return;
     /* the FULL patch travels as one command (wave/attack/hold/release/

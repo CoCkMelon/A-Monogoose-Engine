@@ -265,6 +265,11 @@ int main(void) {
         audio_play(nv);
         audio_render(b, 4);
         UT_ASSERT(!audio_voice_active(nv));
+
+        /* NULL cfg to audio_set must set an error instead of dereferencing */
+        ame_clear_error();
+        audio_set(nv, NULL);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
     }
 
     UT_OK();
