@@ -152,13 +152,28 @@ static void load_compute_gl(void);
  * clear_depth_value() below. */
 #ifndef AME_GL_DIRECT
 static PFNGLCLEARDEPTHPROC glClearDepthD;
-/* Optional as well - it is the compute readback, and readback is how GPU
- * state becomes observable at all. Absent is not fatal: the capability block
- * requires it before reporting compute_available, so a context that cannot
- * read a buffer back never advertises compute. */
-typedef void (*rp_get_buffer_sub_data_fn)(unsigned, long long, long long, void *);
-static rp_get_buffer_sub_data_fn glGetBufferSubData_;
 #endif
+
+/* COMPUTE ENTRY POINTS, COMMON SCOPE, on every target.
+ *
+ * Typed by hand rather than with PFNGL*PROC, because those typedefs do not
+ * exist on the GLES3/Apple headers this file also builds against. They are
+ * declared OUTSIDE the AME_GL_DIRECT split on purpose: on those targets they
+ * stay NULL forever, every call site is behind compute_ready(), and the
+ * storage-buffer code still has to COMPILE - which it did not, at first,
+ * because these declarations were one `#ifndef` too deep. CI found that on
+ * the emscripten and android jobs while the desktop build was clean. */
+typedef void (*rp_get_buffer_sub_data_fn)(unsigned, long long, long long, void *);
+typedef void (*rp_dispatch_compute_fn)(unsigned, unsigned, unsigned);
+typedef void (*rp_memory_barrier_fn)(unsigned);
+typedef void (*rp_bind_buffer_base_fn)(unsigned, unsigned, unsigned);
+static rp_get_buffer_sub_data_fn glGetBufferSubData_;
+static rp_dispatch_compute_fn   glDispatchCompute_;
+static rp_memory_barrier_fn     glMemoryBarrier_;
+static rp_bind_buffer_base_fn   glBindBufferBase_;
+static void (*glShaderStorageBlockBinding_)(unsigned, unsigned, unsigned);
+static void (*glDispatchComputeIndirect_)(long long);
+static void (*glGetIntegeri_v_)(unsigned, unsigned, int *);
 
 /* Set the depth clear value.
  *
@@ -1668,17 +1683,16 @@ static bool g_compute_ok;
 static int  g_compute_major, g_compute_minor;
 #define C_SSBO_CAP  0
 #define C_MAX_DISPATCH 0
-static void load_compute_gl(void) { g_compute_ok = false; }
+static void load_compute_gl(void) {
+    /* Nothing to resolve on these targets: the pointers above stay NULL and
+     * every call site is behind compute_ready(), which is false here. */
+    g_compute_ok = false;
+}
 static void *compute_proc(const char *name) { (void)name; return NULL; }
 #else
 /* Desktop: resolve by name through the same getter the mandatory table uses.
  * Declared by hand rather than through the table because they are optional. */
-static PFNGLDISPATCHCOMPUTEPROC        glDispatchCompute_;
-static PFNGLMEMORYBARRIERPROC          glMemoryBarrier_;
-static PFNGLBINDBUFFERBASEPROC         glBindBufferBase_;
-static PFNGLSHADERSTORAGEBLOCKBINDINGPROC glShaderStorageBlockBinding_;
-static PFNGLDISPATCHCOMPUTEINDIRECTPROC glDispatchComputeIndirect_;
-static PFNGLGETINTEGERI_VPROC          glGetIntegeri_v_;
+/* the pointers themselves are declared in the common scope above */
 static bool g_compute_ok;
 static int  g_compute_major, g_compute_minor;
 static int  C_SSBO_CAP, C_MAX_DISPATCH;
@@ -1697,14 +1711,15 @@ static void load_compute_gl(void) {
     g_compute_ok = false;
     g_compute_major = g_compute_minor = 0;
     C_SSBO_CAP = C_MAX_DISPATCH = 0;
-    glDispatchCompute_ = (PFNGLDISPATCHCOMPUTEPROC)compute_proc("glDispatchCompute");
-    glMemoryBarrier_ = (PFNGLMEMORYBARRIERPROC)compute_proc("glMemoryBarrier");
-    glBindBufferBase_ = (PFNGLBINDBUFFERBASEPROC)compute_proc("glBindBufferBase");
-    glShaderStorageBlockBinding_ = (PFNGLSHADERSTORAGEBLOCKBINDINGPROC)
+    glDispatchCompute_ = (rp_dispatch_compute_fn)compute_proc("glDispatchCompute");
+    glMemoryBarrier_ = (rp_memory_barrier_fn)compute_proc("glMemoryBarrier");
+    glBindBufferBase_ = (rp_bind_buffer_base_fn)compute_proc("glBindBufferBase");
+    glShaderStorageBlockBinding_ = (void (*)(unsigned, unsigned, unsigned))
         compute_proc("glShaderStorageBlockBinding");
-    glDispatchComputeIndirect_ = (PFNGLDISPATCHCOMPUTEINDIRECTPROC)
+    glDispatchComputeIndirect_ = (void (*)(long long))
         compute_proc("glDispatchComputeIndirect");
-    glGetIntegeri_v_ = (PFNGLGETINTEGERI_VPROC)compute_proc("glGetIntegeri_v");
+    glGetIntegeri_v_ = (void (*)(unsigned, unsigned, int *))
+        compute_proc("glGetIntegeri_v");
     if (!glDispatchCompute_ || !glMemoryBarrier_ || !glBindBufferBase_
         || !glGetBufferSubData_)
         return;   /* no readback == no tracking == do not advertise compute */
