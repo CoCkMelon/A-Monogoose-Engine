@@ -573,7 +573,6 @@ jobs:
       # test binary, so nothing in PATH is ever consulted.
       - name: valgrind every suite, fail on uninitialised values
         run: |
-          ctest --test-dir build --show-only=json-v1 > /tmp/tests.json
           export LIBGL_ALWAYS_SOFTWARE=1 SDL_VIDEODRIVER=offscreen \
                  SDL_AUDIO_DRIVER=dummy
           # --num-callers=40: valgrind's default 12-frame stack capture is
@@ -594,6 +593,23 @@ jobs:
               --errors-for-leak-kinds=none --leak-check=no \
               --suppressions=$GITHUB_WORKSPACE/tools/valgrind_suppressions.txt"
           total=0; bad=0
+          # `set -e` is inherited from the runner's `bash -e {0}`. Inside this
+          # loop that is a verdict-honesty bug, not a safety net:
+          # `out=$(eval "$VG $cmd" 2>&1)` carries eval's exit status, so a
+          # suite that fails UNDER VALGRIND aborts the whole step right there -
+          # before the `::error::` line that names the suite, before
+          # `valgrind swept ...`, and with no output at all for the suite.
+          # Measured on 3b3eb04: the step died 42 s into a sweep that takes
+          # ~17 min, and printed nothing - not even the suites that passed
+          # before it. 0d3538a fixed the DRIVER errors that trip the suites;
+          # this fixes the reporting, so a recurrence says WHICH suite instead
+          # of going red in silence.
+          # That is the same class as #115: a red job that cannot say what is
+          # wrong. The sweep must collect every failure and report it - so
+          # `set +e` covers the LOOP ONLY; the setup above and the verdict
+          # below still abort the step if they fail.
+          ctest --test-dir build --show-only=json-v1 > /tmp/tests.json \
+            || { echo "::error::ctest --show-only failed"; exit 1; }
           python3 - > /tmp/cmds.txt <<'PYEOF'
           import json
           d = json.load(open('/tmp/tests.json'))
@@ -603,6 +619,8 @@ jobs:
               cmd = ' '.join(t['command']).replace('"', '\\"')
               print('%s\t%s' % (t['name'], cmd))
           PYEOF
+          [ -s /tmp/cmds.txt ] || { echo "::error::no test commands extracted"; exit 1; }
+          set +e
           while IFS=$(printf '\t') read -r name cmd; do
             [ -z "$name" ] && continue
             total=$((total + 1))
@@ -618,6 +636,7 @@ jobs:
               echo "$out" | tail -20
             fi
           done < /tmp/cmds.txt
+          set -e
           echo "valgrind swept $total suites, $bad with problems"
           # A suite that silently disappeared must not read as a pass.
           [ "$total" -ge 20 ] || { echo "::error::only $total suites swept"; exit 1; }
