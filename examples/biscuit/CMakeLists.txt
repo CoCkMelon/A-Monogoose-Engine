@@ -7,7 +7,10 @@
 find_package(Threads REQUIRED)
 # the umbrella is "everything present"; name what the SOURCE actually uses
 # so the app is skipped with a reason when a component is AME_WITH_*=OFF
-set(AME_APP_NEEDS_COMPONENTS render text)
+# bf_audio.c calls audio_new_synth: the audio component is a real dependency,
+# and leaving it off this line made -DAME_WITH_AUDIO=OFF fail at LINK with
+# "undefined reference to audio_new_synth" instead of skipping the app.
+set(AME_APP_NEEDS_COMPONENTS render text audio)
 ame_add_app(biscuit
     abilities.c
     app.c

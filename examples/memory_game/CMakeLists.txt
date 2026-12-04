@@ -6,7 +6,7 @@
 # default build: SDL input backend (works everywhere, incl. CI)
 # the umbrella is "everything present"; name what the SOURCE actually uses
 # so the app is skipped with a reason when a component is AME_WITH_*=OFF
-set(AME_APP_NEEDS_COMPONENTS render text)
+set(AME_APP_NEEDS_COMPONENTS render text audio)
 ame_add_app(memory_game
     mem_sim.c
     mem_net.c
@@ -43,8 +43,13 @@ endif()
 # tools/pack.sh bundles the needed libs into lib/ BESIDE this binary;
 # the $ORIGIN rpath makes the loader find them there (never the old
 # "copied beside but not found" trap).
-if(CMAKE_BUILD_TYPE STREQUAL "Release")
-    target_link_options(memory_game PRIVATE "-Wl,-rpath,$ORIGIN/lib")
+# NOTE the escaping: a plain "$ORIGIN/lib" is a CMake VARIABLE reference
+# ($ORIGIN is empty), so the rpath silently became /lib and the bundled
+# fallback could never work. \$ORIGIN survives to the linker as $ORIGIN.
+# An app that was SKIPPED has no target, and target_link_options on a missing
+# target is a hard error - so this rule has to be guarded like the rest.
+if(CMAKE_BUILD_TYPE STREQUAL "Release" AND NOT AME_ADD_APP_SKIPPED)
+    target_link_options(memory_game PRIVATE "-Wl,-rpath,\$ORIGIN/lib")
 endif()
 
 # variant: raw asyncinput backend (needs /dev/input read access at runtime)

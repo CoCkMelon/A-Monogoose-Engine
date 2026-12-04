@@ -154,7 +154,11 @@ ame_audio_backend *ame_audio_backend_miniaudio_create(int sample_rate,
         /* CI has no audio hardware: fall back to miniaudio's null device so
          * the ring path still RUNS (and gets ASan coverage), then to a silent
          * handle if even that is unavailable */
-        if (ma_device_init_ex(&ma_backend_null, 1, NULL, &cfg, &be->device)
+        /* ma_device_init_ex wants an ARRAY of backends; &ma_backend_null is the
+         * address of an enum constant, which C refuses (and rightly: it is not
+         * an object). One-element array, as the API documents. */
+        static const ma_backend null_only[1] = { ma_backend_null };
+        if (ma_device_init_ex(null_only, 1, NULL, &cfg, &be->device)
             != MA_SUCCESS)
             return &be->base; /* keep running silent (CI dummy audio) */
     }

@@ -191,6 +191,14 @@ foreach(_c ${AME_WITH_COMPONENTS})
                        "(no target; linking it fails loudly)")
         # a component that is gone cannot be an example's dependency either
         list(APPEND AME_ABSENT_COMPONENTS "${_c}")
+        # #134's audio backend TUs are NOT src/audio.c, so the filter above left
+        # them in the glob: AME_WITH_AUDIO=OFF still tried to compile
+        # audio_backend_miniaudio.c, against a vendor include path that only
+        # exists when the miniaudio backend is selected. A module that is off
+        # must be ABSENT - all of it, not its main file.
+        if(_c STREQUAL "audio")
+            list(FILTER AME_ENGINE_SRC EXCLUDE REGEX ".*/audio_backend(_sdl3|_dummy|_miniaudio)?\\.c$")
+        endif()
     endif()
 endforeach()
 
@@ -277,8 +285,14 @@ message(STATUS "ame: audio backend '${AME_AUDIO_BACKEND_CHOICE}' "
 # so the per-dimension component rule costs nothing here).
 if(AME_AUDIO_BACKEND_MINIAUDIO)
     add_library(ame_miniaudio STATIC external/miniaudio/miniaudio.c)
+    # the miniaudio header is a BUILD detail: the engine's own TUs include it,
+    # no consumer ever does (include/ame/audio_backend.h is the public surface).
+    # PUBLIC here also put a SOURCE-TREE path into the install interface, which
+    # install(EXPORT) rejects. BUILD_INTERFACE gives consumers the path when
+    # building here and omits it from the installed target: PRIVATE would be
+    # wrong too, since audio_backend_miniaudio.c needs it through the link.
     target_include_directories(ame_miniaudio PUBLIC
-        ${CMAKE_CURRENT_SOURCE_DIR}/external/miniaudio)
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/external/miniaudio>)
     if(APPLE)
         target_link_libraries(ame_miniaudio PUBLIC
             "-framework CoreAudio" "-framework AudioToolbox")
@@ -654,6 +668,28 @@ function(ame_dim_lib dim)
         list(REMOVE_ITEM AME_UMBRELLA_SRC
              "${CMAKE_CURRENT_SOURCE_DIR}/src/${c}.c")
     endforeach()
+    # The audio backend TUs (#134) are neither a component .c nor core: they are
+    # attached to the audio COMPONENT by target_sources, so the loop above cannot
+    # know about them and they stayed in the umbrella glob - compiled TWICE, and
+    # in the umbrella WITHOUT ame_miniaudio's include path (the build failed with
+    # "miniaudio.h: No such file"). Remove them here so the "umbrella has nothing
+    # of its own" invariant holds.
+    #
+    # The test is the same one ame_component() uses to decide the component
+    # exists (is audio.c in AME_ENGINE_SRC), and it has to be that test: this
+    # function runs BEFORE ame_components_for() creates any component target, so
+    # a TARGET guard here is always false. Removing them unconditionally would be
+    # wrong too - with AME_WITH_AUDIO=OFF the component is never created, and
+    # then these TUs have nobody else to compile them.
+    list(FIND AME_ENGINE_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/audio.c" _ame_audio_ix)
+    if(NOT _ame_audio_ix LESS 0)
+        list(REMOVE_ITEM AME_UMBRELLA_SRC
+             "${CMAKE_CURRENT_SOURCE_DIR}/src/audio_backend.c"
+             "${CMAKE_CURRENT_SOURCE_DIR}/src/audio_backend_dummy.c"
+             "${CMAKE_CURRENT_SOURCE_DIR}/src/audio_backend_sdl3.c"
+             "${CMAKE_CURRENT_SOURCE_DIR}/src/audio_backend_miniaudio.c")
+    endif()
+    unset(_ame_audio_ix)
 
     # AME_UMBRELLA_SRC is EMPTY at this point, and that is the goal state of
     # the link split, not a mistake: every src/*.c is either a component or
@@ -952,6 +988,15 @@ foreach(dim 2 3)
         list(APPEND AME_COMPONENT_TARGETS ame_core_${dim}d)
     endif()
 endforeach()
+
+# ame_miniaudio is linked PRIVATE into the audio components, but a static
+# dependency still has to be in the same export set as the target that names it
+# or `install(EXPORT)` refuses to generate - which it did, taking the whole
+# configure step (and every job that configures) down with it. It is an INTERFACE
+# -free implementation detail: installed so the export is legal, not advertised.
+if(TARGET ame_miniaudio)
+    list(APPEND AME_COMPONENT_TARGETS ame_miniaudio)
+endif()
 
 install(TARGETS ame_2d ame_3d ame_font
         ame_bootstrap_sdl_2d ame_bootstrap_sdl_3d
