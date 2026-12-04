@@ -120,10 +120,15 @@ ame_audio_backend *ame_audio_backend_miniaudio_create(int sample_rate,
     be->base.name = "miniaudio";
     be->channels = channels;
 
-    /* ring: >= 4 periods of slack so a jittery producer pump cannot starve
-     * the device, floored at 4096 frames (~85 ms at 48 kHz) */
-    uint32_t period = buffer_frames > 0 ? (uint32_t)buffer_frames : 1024u;
-    uint32_t cap_frames = ma_pow2_at_least(period * 4u);
+    /* Ring depth is decoupled from the device period (#134 research: a
+     * 65536-frame request used to mean a 65536-frame PERIOD - 1.36 s of
+     * latency - and destroy() waited that join out). buffer_frames now
+     * sizes the BUFFERING: ring >= 4x the request, floor 4096 frames; the
+     * period is clamped to 4096 frames. Deep buffering must not mean huge
+     * periods or slow teardown. */
+    uint32_t request = buffer_frames > 0 ? (uint32_t)buffer_frames : 1024u;
+    uint32_t period = request > 4096u ? 4096u : request;
+    uint32_t cap_frames = ma_pow2_at_least(request * 4u);
     if (cap_frames < 4096u)
         cap_frames = 4096u;
     be->cap_samples = cap_frames * (uint32_t)channels;
@@ -144,7 +149,7 @@ ame_audio_backend *ame_audio_backend_miniaudio_create(int sample_rate,
      * rate negotiation" - the ring carries mixer-rate PCM regardless) */
     cfg.sampleRate = (ma_uint32)sample_rate;
     if (buffer_frames > 0)
-        cfg.periodSizeInFrames = (ma_uint32)buffer_frames; /* a hint */
+        cfg.periodSizeInFrames = period; /* a hint; clamped, see above */
     cfg.dataCallback = miniaudio_data_callback;
     cfg.pUserData = be;
 

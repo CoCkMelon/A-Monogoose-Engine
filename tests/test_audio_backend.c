@@ -207,6 +207,35 @@ int main(void) {
         }
     }
 
+    UT_CASE("miniaudio: buffer_frames sizes the RING, not the period");
+    {
+        ame_audio_backend *be = ame_audio_backend_create(
+            AME_AUDIO_BACKEND_MINIAUDIO, RATE, CH, 65536);
+        if (!be) {
+            fprintf(stderr, "  miniaudio not compiled in - skipped\n");
+        } else {
+            /* the decoupling (#134 research): a 65536-frame request gives
+             * DEEP BUFFERING (ring ~262144 frames) while the device period
+             * stays clamped. The deep-accept count is deterministic; the
+             * teardown time is PRINTED, not asserted - timing bounds cannot
+             * span native and valgrind CI - but before the fix this destroy
+             * waited a 1.36 s device period out. */
+            static float buf[1024 * CH];
+            fill_pattern(buf, 1024, 9);
+            int accepted = 0;
+            for (int i = 0; i < 200; i++) /* 204800 frames: only a ring
+                                              sized from the request fits */
+                accepted += ame_audio_backend_submit(be, buf, 1024) ? 1 : 0;
+            UT_ASSERTF(accepted == 200,
+                       "deep request accepted only %d/200 chunks", accepted);
+            Uint64 t0 = SDL_GetPerformanceCounter();
+            ame_audio_backend_destroy(be);
+            fprintf(stderr, "  deep teardown: %.1f ms (period clamped)\n",
+                    (double)(SDL_GetPerformanceCounter() - t0)
+                        / (double)SDL_GetPerformanceFrequency() * 1e3);
+        }
+    }
+
     UT_OK();
     return ut_done("test_audio_backend");
 }

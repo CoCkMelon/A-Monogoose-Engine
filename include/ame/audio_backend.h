@@ -29,7 +29,10 @@ typedef struct ame_audio_backend ame_audio_backend;
 
 /* Backend lifecycle. sample_rate/channels describe the PCM submit() will
  * deliver (they must match what audio_render() was init'd with);
- * buffer_frames is the device period hint (0 = backend default). Returns
+ * buffer_frames is the buffering request: miniaudio sizes its ring from it
+ * and clamps the device period to 4096 frames (deep buffering must not
+ * mean huge latency or slow teardown, #134 research); SDL3 negotiates its
+ * own period; dummy ignores it. 0 = backend default. Returns
  * NULL on failure (error set): a missing audio device is NOT an error for
  * the dummy kind, and an SDL3/miniaudio open failure keeps the app running
  * silent (CI has no device) with submit() accepting and discarding PCM. */
