@@ -354,7 +354,7 @@ ame_require_dep("${FYAML_FOUND}" "libfyaml"
 # / ame_fs_fopen in a game that linked audio alone).
 set(AME_CORE_SRC error fs)
 set(AME_COMPONENT_SRC audio audio_ray geometry camera render text
-                       time events prefab input input_asyncinput mesh
+                       time events prefab input input_asyncinput app_ime mesh
                        particles tilemap debug_watch dialogue obj settings save)
 
 function(ame_component name dim)
@@ -586,12 +586,32 @@ function(ame_components_for dim)
     if(TARGET ame_comp_prefab_${dim}d)
         target_link_libraries(ame_comp_prefab_${dim}d PUBLIC ame_core_${dim}d)
     endif()
-    # input: the device model, bindings, edges and axes. Self-contained - the
-    # in_on_* entry points live here, which is what lets the SDL bootstrap call
-    # input without input calling SDL.
+    # app_ime: the IME / text-input adapter (#3). A LEAF: it needs core only
+    # (it converts producer units and publishes through one atomic word, and
+    # it touches no renderer, no audio and no filesystem). It is a separate
+    # component from input because input.c is the DEVICE model - keys,
+    # buttons, axes, taps - and the IME is a different surface with a
+    # different producer table; keeping them apart also lets a headless
+    # tool link the IME without dragging the device registry in.
+    ame_component(app_ime ${dim})
+    if(TARGET ame_comp_app_ime_${dim}d)
+        target_link_libraries(ame_comp_app_ime_${dim}d PUBLIC ame_core_${dim}d)
+    endif()
+    # input: the device model, bindings, edges and axes. The in_on_* entry
+    # points live here, which is what lets the SDL bootstrap call input
+    # without input calling SDL. It also links app_ime: in_reset() resets
+    # the IME too, because a context loss drops the composition and any
+    # pending committed text with it.
     ame_component(input ${dim})
     if(TARGET ame_comp_input_${dim}d)
         target_link_libraries(ame_comp_input_${dim}d PUBLIC ame_core_${dim}d)
+        # input -> app_ime: in_reset() resets the IME too. The edge is
+        # guarded because an unknown name in a link line is NOT an error in
+        # CMake - it silently becomes "-l<name>" - so an absent component
+        # would fail later with a confusing message instead of here.
+        if(TARGET ame_comp_app_ime_${dim}d)
+            target_link_libraries(ame_comp_input_${dim}d PUBLIC ame_comp_app_ime_${dim}d)
+        endif()
     endif()
     # input_asyncinput: the optional Linux evdev backend. Needs input
     # (in_on_key / in_on_mouse_*), which is a REAL edge now that input is a
@@ -686,6 +706,9 @@ function(ame_dim_lib dim)
     # copy and break the EMPTY-umbrella goal state below.
     list(FILTER AME_UMBRELLA_SRC EXCLUDE REGEX
          ".*/audio_backend(_[a-z0-9]+)?\\.c$")
+    # app_ime.c is a COMPONENT TU, not an umbrella source, for the same
+    # reason: the umbrella's goal state is EMPTY.
+    list(FILTER AME_UMBRELLA_SRC EXCLUDE REGEX ".*/app_ime\\.c$")
 
     # AME_UMBRELLA_SRC is EMPTY at this point, and that is the goal state of
     # the link split, not a mistake: every src/*.c is either a component or

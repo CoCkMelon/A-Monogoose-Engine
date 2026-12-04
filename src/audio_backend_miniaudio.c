@@ -11,6 +11,13 @@
  * stall). Overflow: drop-NEWEST, whole chunk, submit() returns false (the
  * audio.txt overflow policy). Only create/destroy allocate.
  */
+/* setenv() is POSIX, and this file is compiled with strict C23 where the
+ * declaration is hidden unless the feature macro is set. Must precede all
+ * includes. */
+#if defined(__linux__)
+#define _DEFAULT_SOURCE 1
+#endif
+
 #include <ame/audio.h>
 #include <ame/error.h>
 
@@ -32,6 +39,36 @@ static void au_alsa_quiet(const char *file, int line, const char *function,
 }
 
 static void au_jack_quiet(const char *msg) { (void)msg; }
+
+/* miniaudio's OWN log (0.12: ma_context_get_log + ma_log_register_callback).
+ * The first-class way to silence the vendor, and the only one that covers
+ * backends that do not expose a process-global error hook.
+ *
+ * WHY THIS EXISTS: the file already silenced libasound and libjack, but the
+ * 0.12 vendor swap exists to add native PIPEWIRE - and PipeWire reports
+ * through miniaudio's log, not through those libraries. Measured on a
+ * device-less host after the swap: 114 PipeWire lines per test run
+ * ("can't load config client.conf"), i.e. exactly the class of noise the
+ * probe-chatter commit set out to remove, reintroduced by the backend the
+ * commit was for. Engine errors go through ame_set_error*; vendor chatter is
+ * noise. */
+/* PipeWire's OWN logger, not miniaudio's.
+ *
+ * Measured on a device-less host: the 0.12 vendor swap exists to add native
+ * PipeWire, and PipeWire then writes its config diagnostics straight to
+ * stderr - 114 lines per test run ("can't load config client.conf").
+ * miniaudio's documented log API does NOT help: it carries miniaudio's
+ * messages, not libpipewire's, and registering a quiet callback left all 114
+ * lines in place. The library's own switch does work - PIPEWIRE_DEBUG=0
+ * drops them to zero - and this is the same "silence the vendor's probe
+ * chatter" job the libasound/libjack handlers below do for their libraries.
+ *
+ * setenv+setdefault, not overwrite: an operator debugging PipeWire sets
+ * PIPEWIRE_DEBUG themselves and must keep it. Only the default is ours. */
+static void au_silence_pipewire_chatter(void) {
+    if (!getenv("PIPEWIRE_DEBUG"))
+        setenv("PIPEWIRE_DEBUG", "0", 0);
+}
 
 static void au_silence_probe_chatter(void) {
     /* Vendor probe chatter, measured on a device-less host: 2201 stderr
@@ -215,6 +252,7 @@ ame_audio_backend *ame_audio_backend_miniaudio_create(int sample_rate,
         { ma_device_backend_null, NULL },
     };
 #if defined(__linux__)
+    au_silence_pipewire_chatter();
     au_silence_probe_chatter();
 #endif
     const char *force_null = getenv("AME_AUDIO_MINIAUDIO_NULL");

@@ -2,6 +2,7 @@
  * Backends write ATOMICS; the logic thread computes action edges per step. */
 #include <ame/input.h>
 
+#include <math.h>
 #include <string.h>
 
 #define IN_CLICK_CAP 32u
@@ -46,6 +47,34 @@ static inline uint8_t in_consume_atomic(_Atomic uint8_t *slot) {
                 memory_order_acq_rel, memory_order_acquire))
             return cur;
     }
+}
+
+/* Quantise a backend float to the fixed-point form the engine stores.
+ *
+ * C23 6.3.1.4p1 leaves the result undefined when the value cannot be
+ * represented in the destination type, so NaN, an infinity, or an
+ * out-of-range coordinate would publish a garbage value (INT32_MIN on
+ * the common path) instead of a coordinate. These entry points are
+ * public API (include/ame/input.h), so any embedder or future backend
+ * may hand us such a value.
+ *
+ * Same guard style as the #203 NaN/Inf sweep (render.c, text.c): drop
+ * a non-finite input, and clamp what is merely out of range so the
+ * published fixed-point value stays meaningful. The multiply stays in
+ * float so the quantisation of ordinary values is bit-for-bit what it
+ * was before the guard. */
+static inline int32_t in_f32_i32(float v, float scale) {
+    /* isnan() is checked before the multiply: NaN * scale is NaN, so the
+     * range tests below would never reject it. The early return is a
+     * clarity guard, not a numerical necessity. */
+    if (isnan(v))
+        return 0;                     /* NaN: no value, and no sign */
+    float s = v * scale;
+    if (s >= 2147483648.0f)           /* also catches +inf */
+        return INT32_MAX;
+    if (s <= -2147483648.0f)          /* also catches -inf */
+        return INT32_MIN;
+    return (int32_t)s;
 }
 
 /* One device-registry row, published through the project's existing seqlock
@@ -149,6 +178,11 @@ static input_state S;
 
 void in_reset(void) {
     memset(&S, 0, sizeof S);
+    /* The IME is part of the input state: a context loss drops the
+     * composition and any pending committed text with it. It is a
+     * SEPARATE module (src/app_ime.c) with its own state, so it needs its
+     * own reset - the memset above cannot reach it. */
+    in_ime_reset();
     /* The memset above already zeroes each seqlock gate (version 0 = "not
      * mid-publish"), but initializing through the macro is what both other
      * AME_SNAP_DEFINE users do (tests/test_snap.c, tests/test_math.c), and it
@@ -303,8 +337,8 @@ void in_on_key(int key, bool down) {
 }
 
 void in_on_mouse_move(float x, float y) {
-    atomic_store_explicit(&S.mouse_x, (int32_t)(x * 16.0f), memory_order_release);
-    atomic_store_explicit(&S.mouse_y, (int32_t)(y * 16.0f), memory_order_release);
+    atomic_store_explicit(&S.mouse_x, in_f32_i32(x, 16.0f), memory_order_release);
+    atomic_store_explicit(&S.mouse_y, in_f32_i32(y, 16.0f), memory_order_release);
 }
 
 static void queue_click(float x, float y) {
@@ -318,9 +352,9 @@ static void queue_click(float x, float y) {
         return;
     }
     uint32_t slot = head & IN_CLICK_MASK;
-    atomic_store_explicit(&S.click_x[slot], (int32_t)(x * 16.0f),
+    atomic_store_explicit(&S.click_x[slot], in_f32_i32(x, 16.0f),
                           memory_order_relaxed);
-    atomic_store_explicit(&S.click_y[slot], (int32_t)(y * 16.0f),
+    atomic_store_explicit(&S.click_y[slot], in_f32_i32(y, 16.0f),
                           memory_order_relaxed);
     atomic_store_explicit(&S.click_head, head + 1u, memory_order_release);
 }
@@ -344,7 +378,7 @@ void in_on_mouse_button(int button, bool down) {
 }
 
 void in_on_wheel(float dy) {
-    atomic_fetch_add_explicit(&S.wheel_accum, (int32_t)(dy * 16.0f),
+    atomic_fetch_add_explicit(&S.wheel_accum, in_f32_i32(dy, 16.0f),
                               memory_order_release);
 }
 
@@ -645,9 +679,9 @@ static void queue_tap(float x, float y) {
         return;
     }
     uint32_t slot = head & IN_CLICK_MASK;
-    atomic_store_explicit(&S.tap_x[slot], (int32_t)(x * 4096.0f),
+    atomic_store_explicit(&S.tap_x[slot], in_f32_i32(x, 4096.0f),
                           memory_order_relaxed);
-    atomic_store_explicit(&S.tap_y[slot], (int32_t)(y * 4096.0f),
+    atomic_store_explicit(&S.tap_y[slot], in_f32_i32(y, 4096.0f),
                           memory_order_relaxed);
     atomic_store_explicit(&S.tap_head, head + 1u, memory_order_release);
 }
@@ -671,9 +705,9 @@ void in_on_touch(long id, float x, float y, bool down) {
             return;
         atomic_store_explicit(&S.t_id[slot], (int32_t)id, memory_order_relaxed);
     }
-    atomic_store_explicit(&S.t_x[slot], (int32_t)(x * 4096.0f),
+    atomic_store_explicit(&S.t_x[slot], in_f32_i32(x, 4096.0f),
                           memory_order_relaxed);
-    atomic_store_explicit(&S.t_y[slot], (int32_t)(y * 4096.0f),
+    atomic_store_explicit(&S.t_y[slot], in_f32_i32(y, 4096.0f),
                           memory_order_relaxed);
     bool was = atomic_load_explicit(&S.t_down[slot], memory_order_relaxed) != 0;
     atomic_store_explicit(&S.t_down[slot], down ? 1 : 0, memory_order_release);
@@ -743,7 +777,7 @@ void in_on_gamepad_axis(int slot, int axis, float value) {
     if (slot < 0 || slot >= AME_GAMEPAD_MAX || axis < 0
         || axis >= AME_GP_AXIS_COUNT)
         return;
-    atomic_store_explicit(&S.gp_axis[slot][axis], (int32_t)(value * 1024.0f),
+    atomic_store_explicit(&S.gp_axis[slot][axis], in_f32_i32(value, 1024.0f),
                           memory_order_release);
 }
 
@@ -813,10 +847,16 @@ bool in_bind_gamepad_axis(int action, int slot, int axis, float threshold) {
                        slot, axis);
         return false;
     }
+    if (!isfinite(threshold)) {
+        ame_set_errorf(AME_ERR_INPUT,
+                       "gamepad %d axis %d threshold is not finite",
+                       slot, axis);
+        return false;
+    }
     int i = S.ga_bind_count[action]++;
     S.ga_binds[action][i].slot = slot;
     S.ga_binds[action][i].axis = axis;
-    S.ga_binds[action][i].thr = (int32_t)(threshold * 1024.0f);
+    S.ga_binds[action][i].thr = in_f32_i32(threshold, 1024.0f);
     S.bind_total[action]++;
     float live = (float)atomic_load_explicit(&S.gp_axis[slot][axis],
                                              memory_order_acquire) / 1024.0f;
@@ -895,7 +935,7 @@ void in_on_sensor(int sensor, const float v[3], unsigned long long ts_us) {
     if (sensor < 0 || sensor >= AME_SENSOR_COUNT || !v)
         return;
     for (int i = 0; i < 3; i++)
-        atomic_store_explicit(&S.sens_v[sensor][i], (int32_t)(v[i] * 1024.0f),
+        atomic_store_explicit(&S.sens_v[sensor][i], in_f32_i32(v[i], 1024.0f),
                               memory_order_relaxed);
     atomic_store_explicit(&S.sens_ts[sensor], ts_us, memory_order_release);
 }

@@ -181,6 +181,39 @@ add_test(NAME geo3d  COMMAND test_geometry_3d)
 
 add_executable(test_input test_input.c)
 target_link_libraries(test_input PRIVATE ame::3d)
+
+# The asyncinput backend's relative-motion accumulator. It compiles
+# src/input_asyncinput.c DIRECTLY rather than linking the component, so the
+# test can drive the accumulator through its named hook points - those are
+# compiled in only under AME_ASYNCINPUT_TEST, a define the shipping
+# component must not carry. Same pattern as test_ime.
+#
+# Linux-only: the backend is the evdev path, and it is the only backend
+# that publishes a mouse position on those builds (the SDL input path is
+# compiled out there), so this is where the accumulator is exercised.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET asyncinput_static)
+    add_executable(test_input_asyncinput test_input_asyncinput.c
+                   ${CMAKE_SOURCE_DIR}/src/input_asyncinput.c)
+    target_link_libraries(test_input_asyncinput PRIVATE
+                          ame_comp_input_3d asyncinput_static)
+    target_compile_definitions(test_input_asyncinput PRIVATE
+                               AME_3D=1 AME_INPUT_ASYNCINPUT=1 AME_ASYNCINPUT_TEST=1)
+    target_include_directories(test_input_asyncinput PRIVATE
+        $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/external/asyncinput/include>)
+    target_compile_options(test_input_asyncinput PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME input_asyncinput COMMAND test_input_asyncinput)
+endif()
+# The IME suite is HEADLESS by construction: the module under test touches
+# no SDL, no window and no IME, so every producer's unit convention is
+# checked on one machine. It compiles src/app_ime.c DIRECTLY rather than
+# linking the component, because the deterministic interleaving tests need
+# the module's named hook points, and those are compiled in only under
+# AME_IME_TEST - a define the shipping component must not carry.
+add_executable(test_ime test_ime.c ${CMAKE_SOURCE_DIR}/src/app_ime.c)
+target_link_libraries(test_ime PRIVATE ame::core_3d)
+target_compile_definitions(test_ime PRIVATE AME_3D=1 AME_IME_TEST=1)
+target_compile_options(test_ime PRIVATE -Wall -Wextra -Werror)
+add_test(NAME ime COMMAND test_ime)
 add_executable(test_error test_error.c)
 target_link_libraries(test_error PRIVATE ame::3d)
 ame_test_needs(_ok_audio audio)

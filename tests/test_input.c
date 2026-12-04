@@ -5,6 +5,7 @@
 #include <ame/ame.h>
 #include <ame/input.h>
 
+#include <math.h>
 #include <string.h>
 
 #define IN_TAP_FLOOD 40u /* > queue cap (32) + touch slots, forces drops */
@@ -581,6 +582,67 @@ static int utest_devices_tail(void) {
         UT_ASSERT(!in_pressed(8));
         UT_ASSERT(!in_released(8));
     }
+
+    UT_CASE("non-finite backend input is rejected, not quantised to garbage");
+    in_reset();
+    float ax = 0.0f, ay = 0.0f;
+    /* C23 6.3.1.4p1: float->int conversion is undefined when the value
+     * cannot be represented. Before the guard these published INT32_MIN,
+     * which reads back as a huge negative coordinate. */
+    in_on_mouse_move(NAN, NAN);
+    in_mouse_pos(&ax, &ay);
+    UT_ASSERT(!(ax != ax));            /* NaN must not survive */
+    UT_ASSERT(!(ay != ay));
+    UT_ASSERT_NEAR(ax, 0.0f, 0.001f);
+    UT_ASSERT_NEAR(ay, 0.0f, 0.001f);
+
+    in_on_mouse_move(INFINITY, -INFINITY);
+    in_mouse_pos(&ax, &ay);
+    UT_ASSERT_NEAR(ax, (float)INT32_MAX / 16.0f, 1.0f);
+    UT_ASSERT_NEAR(ay, (float)INT32_MIN / 16.0f, 1.0f);
+
+    /* out of int32 range after scaling: saturate, never wrap */
+    in_on_mouse_move(1.0e30f, -1.0e30f);
+    in_mouse_pos(&ax, &ay);
+    UT_ASSERT_NEAR(ax, (float)INT32_MAX / 16.0f, 1.0f);
+    UT_ASSERT_NEAR(ay, (float)INT32_MIN / 16.0f, 1.0f);
+
+    /* wheel, click, tap, gamepad axis, sensor take the same path */
+    in_on_wheel(NAN);
+    in_begin_step();
+    UT_ASSERT_NEAR(in_axis(AME_AXIS_WHEEL), 0.0f, 0.001f);
+
+    in_on_mouse_button_at(0, true, NAN, NAN);
+    UT_ASSERT(in_click_consumed(&ax, &ay));
+    UT_ASSERT_NEAR(ax, 0.0f, 0.001f);
+    UT_ASSERT_NEAR(ay, 0.0f, 0.001f);
+
+    in_on_touch(3, NAN, NAN, true);
+    in_on_touch(3, NAN, NAN, false);
+    UT_ASSERT(in_tap_consumed(&ax, &ay));
+    UT_ASSERT_NEAR(ax, 0.0f, 0.001f);
+    UT_ASSERT_NEAR(ay, 0.0f, 0.001f);
+
+    in_on_gamepad_axis(0, AME_GP_AXIS_LX, NAN);
+    in_begin_step();
+    UT_ASSERT_NEAR(in_gamepad_axis(0, AME_GP_AXIS_LX), 0.0f, 0.001f);
+
+    float sv[3] = { NAN, INFINITY, -INFINITY };
+    in_set_backend(&g_fake_backend);
+    UT_ASSERT(in_sensor_enable(AME_SENSOR_ACCEL));
+    in_on_sensor(AME_SENSOR_ACCEL, sv, 12345);
+    float rv[3]; unsigned long long rts;
+    UT_ASSERT(in_sensor_get(AME_SENSOR_ACCEL, rv, &rts));
+    UT_ASSERT(!(rv[0] != rv[0]));
+    UT_ASSERT_NEAR(rv[1], (float)INT32_MAX / 1024.0f, 1.0f);
+    UT_ASSERT_NEAR(rv[2], (float)INT32_MIN / 1024.0f, 1.0f);
+
+    in_set_backend(NULL);
+
+    UT_CASE("a non-finite gamepad-axis threshold is refused");
+    in_reset();
+    UT_ASSERT(!in_bind_gamepad_axis(0, 0, AME_GP_AXIS_LX, NAN));
+    UT_ASSERT(!in_bind_gamepad_axis(0, 0, AME_GP_AXIS_LX, INFINITY));
 
     in_set_backend(NULL);
     return 0;

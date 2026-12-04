@@ -275,6 +275,9 @@ static void on_event(SDL_Event *e) {
         /* Tab switch / blur / minimize drops key-up / pointer-up events in the
          * browser; clear down state to prevent stuck keys (#29). */
         in_clear_down();
+        /* Focus loss also ends the IME composition (#3): the OS drops the
+         * composing text, so the preedit must go with it. */
+        in_on_ime_focus_lost();
         return;
     default:
         break;
@@ -344,6 +347,25 @@ static void on_event(SDL_Event *e) {
     }
     case SDL_EVENT_MOUSE_WHEEL:
         in_on_wheel(e->wheel.y);
+        break;
+    case SDL_EVENT_TEXT_INPUT:
+        /* Committed (final) text. Committed text has NO CURSOR, so it needs
+         * no unit conversion - which is why the web path can deliver text
+         * without naming a producer at all.
+         *
+         * NB: SDL_EVENT_TEXT_EDITING is deliberately NOT dispatched here.
+         * SDL's Emscripten backend never produces it: the only text call in
+         * src/video/emscripten/SDL_emscriptenevents.c is
+         * SDL_SendKeyboardText at :471, and there is no SDL_SendEditingText
+         * call anywhere in that backend. The browser composes the IME
+         * internally and hands SDL the FINAL text, so on web there is no
+         * preedit and therefore no cursor whose units would need
+         * converting. If SDL ever grows a web editing event, it will come
+         * from the browser's selectionStart/selectionEnd, which are UTF-16
+         * code units, and this branch must then name that producer
+         * explicitly - guessing it would be exactly the bug the adapter
+         * exists to prevent. */
+        in_on_ime_commit(e->text.text ? e->text.text : "");
         break;
     default:
         break;

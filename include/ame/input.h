@@ -190,6 +190,107 @@ bool in_sensor_enabled(int sensor);
 bool in_sensor_get(int sensor, float out[3], unsigned long long *ts_us);
 void in_on_sensor(int sensor, const float v[3], unsigned long long ts_us);
 
+/* --- text input / IME (docs/ime.txt) ---------------------------------------
+ * The platform layer receives OS IME events whose cursor is expressed in the
+ * PRODUCER's units. SDL 3.4.16's six producers do not agree: Wayland, X11/XIM,
+ * macOS, IBus and Fcitx report a CODEPOINT index, Windows reports a UTF-16
+ * CODE UNIT index. src/app_ime.c is the single place that converts them, and
+ * the CANONICAL unit it publishes is a UTF-8 BYTE OFFSET - the same
+ * identifier ame_txt_el.src_byte already uses, so the caret maps onto text
+ * layout without a second bridge.
+ *
+ * Offsets in and out are BYTE offsets. -1 means "not set": a -1 cursor is
+ * "no cursor", a -1 selection length is "cursor, no selection". */
+/* The six SDL 3.4.16 producers of SDL_EVENT_TEXT_EDITING. They do NOT agree
+ * on the units of `start` and `length`, so the platform layer declares which
+ * one produced the event and this module converts.
+ *
+ * Verified against libsdl-org/SDL release-3.4.16, the revision this repo
+ * pins in .github/workflows/ci.yml:
+ *
+ *   WAYLAND  src/video/wayland/SDL_waylandevents.c:3069-3093
+ *            The protocol's own units are BYTES; SDL converts with
+ *            SDL_utf8strnlen, which counts CODEPOINTS. -> CODEPOINT index.
+ *   X11_XIM  src/video/x11/SDL_x11keyboard.c:557-585
+ *            XIM's caret is in characters; SDL_utf8strlen for the length.
+ *            -> CODEPOINT index.
+ *   COCOA    src/video/cocoa/SDL_cocoakeyboard.m:139-144
+ *            NSRange is UTF-16; SDL converts to a UTF-32 code-unit count.
+ *            -> CODEPOINT index.
+ *   IBUS     src/core/linux/SDL_ibus.c:255-260
+ *            -> CODEPOINT count. Also the source of the (text, -1, -1)
+ *            sentinel, which is why -1 must not reach the offset maths.
+ *   FCITX    src/core/linux/SDL_fcitx.c:149-195
+ *            -> CODEPOINT count (byte cursor converted with SDL_utf8strnlen).
+ *   WINDOWS  src/video/windows/SDL_windowskeyboard.c:811, :900-935
+ *            GCS_CURSORPOS is in WCHARs and indexes the WIDE composition
+ *            buffer, while the delivered text is UTF-8. -> UTF-16 CODE UNIT
+ *            index. One codepoint is one unit below U+10000 and TWO above
+ *            it, so a codepoint-indexed translation is WRONG here for any
+ *            non-BMP text.
+ *
+ * The three Linux producers (WAYLAND, IBUS, FCITX) can all be active on one
+ * platform - SDL falls back from the Wayland text-input protocol to IBus or
+ * Fcitx - but they share one unit convention, so the choice between them
+ * never changes the conversion.
+ *
+ * There is deliberately NO SDLop member: SDLop is a third-party project that
+ * this repository does not use, so a branch for it would be dead code. */
+typedef enum {
+    AME_IME_BACKEND_WAYLAND = 0, /* codepoint index */
+    AME_IME_BACKEND_X11_XIM = 1, /* codepoint index */
+    AME_IME_BACKEND_COCOA   = 2, /* codepoint index */
+    AME_IME_BACKEND_IBUS    = 3, /* codepoint count */
+    AME_IME_BACKEND_FCITX   = 4, /* codepoint count */
+    AME_IME_BACKEND_WINDOWS = 5, /* UTF-16 code-unit index */
+    AME_IME_BACKEND_COUNT   = 6,
+} ame_ime_backend;
+
+/* The PLATFORM layer calls these, from inside the event callback:
+ *   in_on_ime_preedit   an editing/composition update
+ *   in_on_ime_commit    the IME finished and produced final text
+ *   in_on_ime_focus_lost the composition is cancelled
+ * The preedit/commit pointers are SDL's and are only valid during the
+ * callback, so the module COPIES them before returning. */
+void in_on_ime_preedit(const char *text, int start, int length,
+                        ame_ime_backend backend);
+void in_on_ime_commit(const char *text);
+void in_on_ime_focus_lost(void);
+
+/* The logic thread asks for text input; the platform thread polls it and
+ * starts/stops the OS IME. Focus loss cancels the composition and clears the
+ * pending text queues. */
+void in_text_input_enable(bool enable);
+bool in_text_input_enabled(void);
+
+/* Drain committed (final) text. Copies whole UTF-8 codepoints into `out`
+ * (NUL-terminated, one byte reserved) and returns the byte count written,
+ * not counting the NUL. 0 means nothing was pending.
+ *
+ * A NEGATIVE return means the buffer was too small for the next codepoint;
+ * the magnitude is the CAPACITY the caller needs, the NUL included. The
+ * text is not consumed, so polling again with a buffer that big makes
+ * progress. (Returning 0 there would be indistinguishable from "nothing
+ * pending", and the text would sit in the queue forever.) */
+int  in_text_poll(char *out, size_t cap);
+
+/* The current preedit (composition). `cursor` and `sel_len` receive UTF-8
+ * byte offsets into `out`; -1 means "not set". Returns true when the preedit
+ * CHANGED since the previous call - the lease is kept between polls, so a
+ * poll with no new composition returns the same preedit and false. */
+bool in_ime_composition(char *out, size_t cap, int *cursor, int *sel_len);
+
+/* The monotonic publication counter, for telling "same preedit" from "same
+ * bytes, new composition" without comparing the text. */
+uint64_t in_ime_seq(void);
+
+/* Diagnostics. */
+unsigned in_ime_rejected(void);     /* events dropped as malformed UTF-8 */
+unsigned in_ime_text_dropped(void); /* committed bytes lost to a full queue */
+
+/* Drop the composition and the pending text. */
+void in_ime_reset(void);
+
 /* --- asyncinput backend (only in AME_INPUT_ASYNCINPUT builds) -------------- */
 #if defined(AME_INPUT_ASYNCINPUT)
 bool in_asyncinput_init(void);
