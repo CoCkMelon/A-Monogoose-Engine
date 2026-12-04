@@ -57,7 +57,16 @@ LOW-LEVEL NATIVE BACKEND: libasyncinput (asyncinput)
            is device permission or an AME_INPUT_SDL build. The game
            keeps running, just with no raw keyboard/mouse.
       Optional raw relative mouse motion is enabled at init where the
-      game wants low-latency mouse (picking/UI/aim).
+      game wants low-latency mouse (picking/UI/aim).  Relative events
+      carry NO absolute position, so the position the asyncinput backend
+      publishes is VIRTUAL: it starts at the origin and accumulates the
+      motion seen since the process started.  It is BOUNDED (the
+      accumulator stops at +/-65536 px and recovers as the motion
+      reverses), because an unbounded accumulator grows for the life of
+      the process and eventually leaves the range the fixed-point mouse
+      coordinate can represent.  On an asyncinput build this virtual
+      position is the engine's mouse position: the SDL input path is
+      compiled out there, so there is no second source to reconcile with.
     - The callback runs on asyncinput's OWN reader thread (it is
       async). It must NOT touch game logic, pools, or the sim. It
       only maps raw events to shared down-state:

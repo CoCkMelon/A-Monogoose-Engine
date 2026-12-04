@@ -74,6 +74,70 @@ static int ni_to_ame_key(int code) {
     }
 }
 
+/* The virtual pointer position built from relative motion.
+ *
+ * Relative events carry no absolute position, so this is a VIRTUAL
+ * coordinate: it starts at the origin and tracks the accumulated motion
+ * from there. It is what an asyncinput build publishes as the mouse
+ * position (the SDL input path is compiled out there - see app_sdl.c),
+ * so it is used for picking.
+ *
+ * Only the asyncinput reader thread touches it. It is not an _Atomic
+ * because _Atomic float fetch_add does not exist in GCC 14's C23
+ * stdatomic generics; the engine-side publication is the atomic part
+ * (in_on_mouse_move). */
+static float g_rel_x, g_rel_y;
+
+/* A window-space position is bounded; an accumulator of relative motion
+ * is not, because nothing ever resets it. Without a bound the virtual
+ * position grows without limit for the life of the process - a long
+ * running session eventually drives it past the range the engine's
+ * fixed-point mouse coordinate can represent, and the published position
+ * stops meaning anything.
+ *
+ * The bound is far larger than any real display (64K px against a
+ * 16K-px-wide window), and keeps the published coordinate well inside
+ * the int32 range at the engine's x16 fixed-point scale. */
+#define IN_ASYNC_MOUSE_LIMIT 65536.0f
+
+/* Accumulate one relative-motion event and publish the virtual position.
+ * Past the bound the position stops at the edge, the way a pointer stops
+ * at the edge of a window, and recovers as the motion reverses. */
+static void accum_rel(int code, int value) {
+    if (code == NI_REL_X)
+        g_rel_x += (float)value;
+    else if (code == NI_REL_Y)
+        g_rel_y += (float)value;
+    if (g_rel_x > IN_ASYNC_MOUSE_LIMIT)
+        g_rel_x = IN_ASYNC_MOUSE_LIMIT;
+    else if (g_rel_x < -IN_ASYNC_MOUSE_LIMIT)
+        g_rel_x = -IN_ASYNC_MOUSE_LIMIT;
+    if (g_rel_y > IN_ASYNC_MOUSE_LIMIT)
+        g_rel_y = IN_ASYNC_MOUSE_LIMIT;
+    else if (g_rel_y < -IN_ASYNC_MOUSE_LIMIT)
+        g_rel_y = -IN_ASYNC_MOUSE_LIMIT;
+    in_on_mouse_move(g_rel_x, g_rel_y);
+}
+
+#if defined(AME_ASYNCINPUT_TEST)
+/* Test-only hooks: drive the accumulator and read the virtual position,
+ * so the suite can exercise it deterministically without a device node.
+ * Compiled out unless AME_ASYNCINPUT_TEST is defined, so the shipping
+ * component does not carry them. */
+void ame_asyncinput_test_rel(int code, int value, float *x, float *y) {
+    accum_rel(code, value);
+    if (x)
+        *x = g_rel_x;
+    if (y)
+        *y = g_rel_y;
+}
+
+void ame_asyncinput_test_reset(void) {
+    g_rel_x = 0.0f;
+    g_rel_y = 0.0f;
+}
+#endif
+
 /* runs on asyncinput's reader thread: atomics ONLY (input.txt pattern) */
 static void on_raw_input(const struct ni_event *ev, void *ud) {
     (void)ud;
@@ -94,20 +158,8 @@ static void on_raw_input(const struct ni_event *ev, void *ud) {
             in_on_key(sc, ev->value != 0);
         return;
     }
-    if (ni_is_rel_event(ev)) {
-        /* accumulate raw relative motion into a window-space position for
-         * picking; games wanting raw deltas read axis deltas instead.
-         * Plain statics: ONLY this callback (one asyncinput reader
-         * thread) touches them - in_on_mouse_move does the engine-side
-         * atomic publication. (_Atomic float fetch_add does not exist
-         * in GCC 14's C23 stdatomic generics either.) */
-        static float rx, ry;
-        if (ev->code == NI_REL_X)
-            rx += (float)ev->value;
-        else if (ev->code == NI_REL_Y)
-            ry += (float)ev->value;
-        in_on_mouse_move(rx, ry);
-    }
+    if (ni_is_rel_event(ev))
+        accum_rel(ev->code, ev->value);
 }
 
 bool in_asyncinput_init(void) {
