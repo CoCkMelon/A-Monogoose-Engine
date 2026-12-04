@@ -1,23 +1,15 @@
 /* ame-next — miniaudio audio backend (#134 Phase 1).
  *
  * Threading (principles THREADING, same shape as the audio command ring):
- *   - producer: the thread calling ame_audio_backend_submit() (app pump /
- *     tests). Writes samples, then release-stores tail.
- *   - consumer: miniaudio's device data callback thread. Acquire-loads tail,
- *     reads samples, release-stores head. NO MUTEX, NO ALLOCATION, NO CALLS
- *     into the engine - criterion 7, and the reason the ring exists at all
- *     instead of the callback mixing directly (audio.txt: the callback only
- *     pulls samples).
+ * producer = whoever calls submit() (release-stores tail); consumer =
+ * miniaudio's device data callback (acquire-loads tail, release-stores
+ * head). NO MUTEX, NO ALLOCATION, NO CALLS into the engine - criterion 7,
+ * and the reason the ring exists instead of the callback mixing directly.
  *
- * The ring is SPSC and its length is FIXED for its lifetime (the audio.h
- * command-ring ruling applies verbatim: the two ends index with `counter &
- * (cap-1)`, so a length that changed under them would send them to different
- * slots). Capacity is chosen in create(); only create/destroy allocate.
- *
- * Underrun (callback finds the ring empty): the missing tail of the period is
- * zeroed - silence, never a stall. Overflow (submit finds the ring full):
- * drop-NEWEST, the whole chunk, counted by returning false (audio.txt overflow
- * policy: a late command is worth nothing, so dropping it is the honest answer).
+ * The ring's length is FIXED for its lifetime (the audio.h ruling verbatim).
+ * Underrun: the missing tail of the period is zeroed (silence, never a
+ * stall). Overflow: drop-NEWEST, whole chunk, submit() returns false (the
+ * audio.txt overflow policy). Only create/destroy allocate.
  */
 #include <ame/audio.h>
 #include <ame/error.h>
@@ -44,10 +36,9 @@ typedef struct {
 } miniaudio_backend;
 
 static uint32_t ma_pow2_at_least(uint32_t v) {
-    /* saturate at 2^31: shifting past it yields 0 and the loop below would
-     * spin forever (#134 audit). The create() bound on buffer_frames makes
-     * saturation unreachable in practice - this is the second lock on the
-     * same door, because a helper that can hang is a landmine. */
+    /* saturate at 2^31: past it p <<= 1 wraps to 0 and this loop hangs
+     * (#134 audit). create()'s bound makes it unreachable; a helper that
+     * can hang is a landmine for the next caller. */
     uint32_t p = 1;
     while (p < v && p < 0x80000000u)
         p <<= 1;
@@ -166,11 +157,9 @@ ame_audio_backend *ame_audio_backend_miniaudio_create(int sample_rate,
     } else if (ma_device_init(NULL, &cfg, &be->device) != MA_SUCCESS) {
         /* CI has no audio hardware: fall back to miniaudio's null device so
          * the ring path still RUNS (and gets ASan coverage), then to a silent
-         * handle if even that is unavailable.
-         * NOTE the fallback inits into the SAME be->device storage the failed
-         * call left behind: that is only safe because miniaudio's init cleans
-         * up after itself on failure - the vendor's failure cleanup is part
-         * of its API for our purposes. Re-verify on a version bump. */
+         * handle if even that is unavailable. The fallback reuses be->device
+         * after the failed init - safe only because miniaudio's init cleans
+         * up on failure; re-verify on a version bump. */
         if (ma_device_init_ex(null_only, 1, NULL, &cfg, &be->device)
             != MA_SUCCESS)
             return &be->base; /* keep running silent (CI dummy audio) */

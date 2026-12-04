@@ -15,7 +15,9 @@ CONTRACT (include/ame/audio_backend.h)
    owns rate/channels), destroy before the mixer's rings go away: a live
    device callback may be inside au_pop() holding the command ring.
 3. Kinds: sdl3 (callback-pull, the legacy path moved verbatim - chunking
-   and command timing are pinned by test_audio's golden hash), miniaudio
+   and command timing are part of the BYTES, attested by test_audio's
+   two-render equality check (h1 == h2 per binary; not a pinned hex)),
+   miniaudio
    (push-fed, vendored external/miniaudio, see AME-VENDOR.txt), dummy
    (accept and discard; compiled into every build as the CI fallback).
 4. Absence, not stubs: a kind whose TU is not compiled reports

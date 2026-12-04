@@ -18,10 +18,9 @@ ame_audio_backend *ame_audio_backend_create(ame_audio_backend_kind kind,
                        "device request", sample_rate, channels);
         return NULL;
     }
-    /* 65536 frames is ~1.4 s at 48 kHz - past that the request is a bug,
-     * and the miniaudio ring sized from it would be absurd (#134 audit:
-     * an unbounded buffer_frames also wrapped ma_pow2_at_least into an
-     * infinite loop). Refused like audio_init_cap refuses absurd rings. */
+    /* 65536 frames ~1.4 s at 48 kHz: past it the request is a bug and the
+     * ring sized from it absurd (#134 audit). Refused like audio_init_cap
+     * refuses absurd rings. */
     if (buffer_frames < 0 || buffer_frames > 65536) {
         ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
                        "ame_audio_backend_create: %d buffer frames is not in "
@@ -59,9 +58,7 @@ bool ame_audio_backend_submit(ame_audio_backend *backend, const float *pcm,
                                int frames) {
     /* frames is bounded at 2^28: past it, frames * channels overflows the
      * 32-bit sample counts the backends multiply in (#134 research - a
-     * wrapped count would pass the ring's free-space check and be treated
-     * as a small chunk). No device ring is that deep (create() caps the
-     * request at 65536 frames), so a larger chunk is a caller bug. */
+     * wrapped count would pass the ring's check as a small chunk). */
     if (!backend || !pcm || frames < 0 || frames > (1 << 28))
         return false;
     return backend->ops->submit(backend, pcm, frames);
