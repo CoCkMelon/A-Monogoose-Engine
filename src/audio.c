@@ -204,7 +204,14 @@ static bool au_sdl_attach(int sample_rate, int channels,
         g_sdl_channels = 0;
         return false; /* keep running silent (CI dummy audio) */
     }
-    SDL_ResumeAudioStreamDevice(g_sdl_stream);
+    if (!SDL_ResumeAudioStreamDevice(g_sdl_stream)) {
+        SDL_DestroyAudioStream(g_sdl_stream);
+        g_sdl_stream = NULL;
+        g_sdl_pull = NULL;
+        g_sdl_user = NULL;
+        g_sdl_channels = 0;
+        return false;
+    }
     return true;
 }
 
@@ -241,6 +248,7 @@ static const ame_audio_backend g_default_backend = {
 #endif
 
 static ame_audio_backend g_custom_backend;
+static char g_custom_name[32];
 static bool g_has_custom_backend;
 
 static const ame_audio_backend *au_active_backend(void) {
@@ -266,8 +274,9 @@ bool audio_set_backend(const ame_audio_backend *backend) {
         return false;
     }
     g_custom_backend = *backend;
-    if (!g_custom_backend.name)
-        g_custom_backend.name = "custom";
+    const char *src_name = (backend->name && backend->name[0]) ? backend->name : "custom";
+    snprintf(g_custom_name, sizeof g_custom_name, "%s", src_name);
+    g_custom_backend.name = g_custom_name;
     g_has_custom_backend = true;
     return true;
 }

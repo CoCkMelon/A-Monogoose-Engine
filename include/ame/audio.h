@@ -108,9 +108,17 @@ int audio_cmd_capacity(void);
 void audio_shutdown(void);
 
 /* Output backend vtable (Phase 1 platform decoupling: SDL3, miniaudio,
- * WebAudio shim, or dummy). `attach` starts pulling mixed stereo/mono float
- * samples via `pull(out, frames, user)` and returns true when a live output
- * device opened, or false on silent/headless fallback (not a fatal error). */
+ * WebAudio shim, or dummy).
+ *
+ * Lifecycle contract:
+ *  - `attach` starts pulling mixed stereo/mono float samples via
+ *    `pull(out, frames, user)` and returns true when a live output device
+ *    opened, or false on silent/headless fallback (not a fatal error).
+ *  - An `attach` returning false MUST leave no callbacks active and no device
+ *    resources open; `detach` will NOT be called after a failed `attach`.
+ *  - `detach` MUST stop and synchronously join/quiesce every outstanding
+ *    `pull` invocation before returning (`audio_init_cap` and `audio_shutdown`
+ *    free or replace the command ring immediately after `detach` returns). */
 typedef struct {
     const char *name;
     bool (*attach)(int sample_rate, int channels,
@@ -122,7 +130,8 @@ typedef struct {
 /* Install an output backend (or NULL to restore the built-in default).
  * Refused with AME_ERR_INVALID_ARGUMENT while an audio device is attached
  * (keeps the active backend). A non-NULL backend must provide both attach and
- * detach callbacks. */
+ * detach callbacks. `backend->name` is copied into engine storage (up to 31
+ * chars; NULL or empty defaults to "custom"). */
 bool audio_set_backend(const ame_audio_backend *backend);
 const char *audio_backend_name(void);
 

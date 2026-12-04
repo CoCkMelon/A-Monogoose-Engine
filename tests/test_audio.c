@@ -5,7 +5,11 @@
 #include <ame/ame.h>
 #include <ame/audio.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <string.h>
+#if !defined(AME_AUDIO_NO_SDL) && !defined(__EMSCRIPTEN__)
+#include <SDL3/SDL.h>
+#endif
 
 #define RATE 48000
 #define FRAMES 24000 /* 0.5 s */
@@ -62,7 +66,65 @@ static bool mock_audio_attach(int rate, int ch,
 static void mock_audio_detach(void) {
     g_mock_detach_calls++;
     g_mock_pull = NULL;
+    g_mock_user = NULL;
 }
+
+static int g_fail_attach_calls, g_fail_detach_calls;
+static bool fail_audio_attach(int rate, int ch,
+                              void (*pull)(float *out, int frames, void *user),
+                              void *user) {
+    (void)rate; (void)ch; (void)pull; (void)user;
+    g_fail_attach_calls++;
+    return false;
+}
+static void fail_audio_detach(void) {
+    g_fail_detach_calls++;
+}
+
+#if !defined(AME_AUDIO_NO_SDL) && !defined(__EMSCRIPTEN__)
+static SDL_Thread *g_async_thread;
+static atomic_bool g_async_stop;
+static atomic_int g_async_pulls;
+static void (*g_async_pull)(float *out, int frames, void *user);
+static void *g_async_user;
+
+static int async_pull_worker(void *arg) {
+    (void)arg;
+    float buf[64 * 2];
+    while (!atomic_load_explicit(&g_async_stop, memory_order_acquire)) {
+        g_async_pull(buf, 64, g_async_user);
+        atomic_fetch_add_explicit(&g_async_pulls, 1, memory_order_relaxed);
+        SDL_Delay(1);
+    }
+    return 0;
+}
+
+static bool async_audio_attach(int rate, int ch,
+                               void (*pull)(float *out, int frames, void *user),
+                               void *user) {
+    (void)rate; (void)ch;
+    g_async_pull = pull;
+    g_async_user = user;
+    atomic_store_explicit(&g_async_stop, false, memory_order_release);
+    g_async_thread = SDL_CreateThread(async_pull_worker, "au-mock", NULL);
+    if (!g_async_thread) {
+        g_async_pull = NULL;
+        g_async_user = NULL;
+        return false;
+    }
+    return true;
+}
+
+static void async_audio_detach(void) {
+    if (g_async_thread) {
+        atomic_store_explicit(&g_async_stop, true, memory_order_release);
+        SDL_WaitThread(g_async_thread, NULL);
+        g_async_thread = NULL;
+    }
+    g_async_pull = NULL;
+    g_async_user = NULL;
+}
+#endif
 
 int main(void) {
     printf("=== test_audio ===\n");
@@ -348,9 +410,55 @@ int main(void) {
         UT_ASSERT(g_mock_detach_calls == 1);
         UT_ASSERT(g_mock_attach_calls == 2);
 
-        /* Shutdown detaches cleanly; restoring NULL restores built-in backend */
+        /* Shutdown detaches cleanly */
         audio_shutdown();
         UT_ASSERT(g_mock_detach_calls == 2);
+
+        /* Non-static backend->name is copied by value */
+        char dyn_name[16] = "ephemeral";
+        ame_audio_backend dyn = {
+            .name = dyn_name,
+            .attach = fail_audio_attach,
+            .detach = fail_audio_detach,
+        };
+        g_fail_attach_calls = g_fail_detach_calls = 0;
+        UT_ASSERT(audio_set_backend(&dyn));
+        memset(dyn_name, 'X', sizeof dyn_name - 1);
+        UT_ASSERT(strcmp(audio_backend_name(), "ephemeral") == 0);
+
+        /* Failed attach() keeps S.attached false and never invokes detach() */
+        audio_init(RATE, 2);
+        UT_ASSERT(!audio_attach());
+        UT_ASSERT(g_fail_attach_calls == 1);
+        audio_detach();
+        audio_shutdown();
+        UT_ASSERT(g_fail_detach_calls == 0);
+
+#if !defined(AME_AUDIO_NO_SDL) && !defined(__EMSCRIPTEN__)
+        /* Real worker thread: detach() must quiesce pull() before reinit/shutdown */
+        ame_audio_backend threaded = {
+            .name = "async-mock",
+            .attach = async_audio_attach,
+            .detach = async_audio_detach,
+        };
+        atomic_store(&g_async_pulls, 0);
+        UT_ASSERT(audio_set_backend(&threaded));
+        audio_init_cap(RATE, 2, 256);
+        UT_ASSERT(audio_attach());
+        int sv2 = audio_new_synth(&(ame_synth_cfg){
+            .wave = AME_WAVE_SINE, .freq = 330.0f, .gain = 0.25f,
+            .pan = 0.0f, .attack = 0.0f, .hold = 0.2f, .release = 0.1f
+        });
+        UT_ASSERT(sv2 >= 0);
+        audio_play(sv2);
+        for (int wait_ms = 0; wait_ms < 2000 && atomic_load(&g_async_pulls) < 2; wait_ms++)
+            SDL_Delay(1);
+        UT_ASSERT(atomic_load(&g_async_pulls) >= 1);
+        UT_ASSERT(audio_init_cap(RATE, 2, 512)); /* detaches+joins, swaps ring, reattaches */
+        audio_shutdown();                        /* detaches+joins before freeing ring_heap */
+#endif
+
+        /* Restoring NULL restores built-in backend */
         UT_ASSERT(audio_set_backend(NULL));
         UT_ASSERT(strcmp(audio_backend_name(), def_name) == 0);
     }

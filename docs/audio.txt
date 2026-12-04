@@ -17,10 +17,14 @@ usable and deterministic.
 
 OUTPUT BACKEND (ame_audio_backend)
 The mixer core is isolated from SDL3 behind ame_audio_backend (name, attach,
-detach). audio_set_backend() registers a custom backend (e.g. miniaudio,
-WebAudio ring-buffer shim, or test probe) or resets to the built-in default
-when passed NULL; swapping while attached is refused with
+detach). audio_set_backend() copies name and registers a custom backend
+(e.g. miniaudio, WebAudio ring-buffer shim, or test probe) or resets to the
+built-in default when passed NULL; swapping while attached is refused with
 AME_ERR_INVALID_ARGUMENT so a live callback cannot outlive its vtable.
+Contract: attach() returning false must leave no active callbacks or leaked
+resources (detach() is not called on failed attach), and detach() must
+synchronously stop and join/quiesce all pull() callbacks before returning so
+audio_init_cap() and audio_shutdown() can safely free or resize the ring.
 Compiled with SDL3 by default ("sdl3"), or without SDL headers via
 AME_AUDIO_NO_SDL ("dummy" built-in fallback) during the transition.
 
