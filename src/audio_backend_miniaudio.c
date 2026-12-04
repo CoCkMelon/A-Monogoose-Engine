@@ -44,8 +44,12 @@ typedef struct {
 } miniaudio_backend;
 
 static uint32_t ma_pow2_at_least(uint32_t v) {
+    /* saturate at 2^31: shifting past it yields 0 and the loop below would
+     * spin forever (#134 audit). The create() bound on buffer_frames makes
+     * saturation unreachable in practice - this is the second lock on the
+     * same door, because a helper that can hang is a landmine. */
     uint32_t p = 1;
-    while (p < v)
+    while (p < v && p < 0x80000000u)
         p <<= 1;
     return p;
 }

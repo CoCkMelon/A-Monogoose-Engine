@@ -105,6 +105,10 @@ void audio_init(int sample_rate, int channels);
 bool audio_init_cap(int sample_rate, int channels, int n);
 /* the command ring length in force */
 int audio_cmd_capacity(void);
+/* the mixer's configured format (0/0 before audio_init): the device side
+ * opens against these, never against literals */
+int audio_sample_rate(void);
+int audio_channel_count(void);
 void audio_shutdown(void);
 
 /* Attach to a real SDL audio device (engine app calls this on desktop).

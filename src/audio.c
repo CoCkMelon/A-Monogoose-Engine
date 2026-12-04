@@ -98,6 +98,12 @@ static inline uint32_t au_noise(uint32_t *st) {
 
 int audio_cmd_capacity(void) { return (int)au_cap(); }
 
+/* the mixer's configured format (0/0 before audio_init): the device side
+ * opens against these, never against literals (#134 review - an app that
+ * re-inits the mixer at 44100 must not get a 48000 device) */
+int audio_sample_rate(void) { return S.rate; }
+int audio_channel_count(void) { return S.channels; }
+
 void audio_init(int sample_rate, int channels) {
     (void)audio_init_cap(sample_rate, channels, 0);
 }
