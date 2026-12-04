@@ -9,7 +9,7 @@ name: Rebuild WASM site for GitHub Pages
 
 on:
   push:
-    branches: [agent/ame-next-20260905-4ad0fd06]
+    branches: [ame-next-trunk]
     paths:
       - "src/**"
       - "include/**"
