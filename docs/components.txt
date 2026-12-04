@@ -246,8 +246,9 @@ WHAT EXISTS TODAY (COMPLETE: every src/*.c is a component or core)
   ame::time_2d / _3d       fixed-step clock.              -> core
   ame::events_2d / _3d     the queue.                     -> core
   ame::prefab_2d / _3d     entity assembly.               -> core
-  ame::input_2d / _3d      device model, bindings.        -> core
+  ame::input_2d / _3d      device model, bindings.        -> core, app_ime
   ame::input_asyncinput_2d -> core, input
+  ame::app_ime_2d / _3d    IME / text-input adapter.      -> core
   ame::mesh_2d / _3d       vertex buffers, CPU only.      -> core
   ame::obj_2d / _3d        OBJ loader.                    -> core (fs)
   ame::particles_2d / _3d  simulation.                    -> core, render
@@ -318,9 +319,18 @@ TWO THINGS THE SLICE ALREADY TAUGHT:
     umbrella cannot stay the thing that silently supplies everything.
 
 THE SPLIT IS COMPLETE. Every src/*.c is a component (time, events, prefab,
-input, input_asyncinput, mesh, obj, particles, tilemap, debug_watch, dialogue
-joined the six above). AME_UMBRELLA_SRC is empty and ame_2d/ame_3d are
-INTERFACE libraries that compile nothing and mean "everything".
+input, input_asyncinput, app_ime, mesh, obj, particles, tilemap,
+debug_watch, dialogue joined the six above). AME_UMBRELLA_SRC is empty and
+ame_2d/ame_3d are INTERFACE libraries that compile nothing and mean
+"everything".
+
+app_ime is the IME / text-input adapter (#3): it converts the six SDL
+producers' OWN cursor units into the engine's canonical UTF-8 byte offset
+and hands the composition to the logic thread through one atomic word. It
+is a LEAF (-> core): no renderer, no audio, no filesystem. input depends
+on it because in_reset() resets the IME too - a context loss drops the
+composition and any pending committed text with it. The module itself is
+specified in docs/ime.txt.
 
 =====================================================================
 IS COMPILE-OUT (AME_WITH_*=OFF) WORTH DOING? MEASURED, NOT ARGUED.
