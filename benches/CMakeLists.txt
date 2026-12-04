@@ -31,6 +31,19 @@ endif()
 add_executable(bench_render_sort bench_render_sort.c)
 target_compile_options(bench_render_sort PRIVATE -O3 -ffp-contract=off -Wall -Wextra -Werror)
 
+# #134: the audio-backend pipeline (submit paths, SPSC ring, mixer grains).
+# Skips backends this build does not compile - same absence rule as
+# test_audio_backend. Fast by design; see the source header.
+if(NOT "audio" IN_LIST AME_ABSENT_COMPONENTS)
+    add_executable(bench_audio_backend bench_audio_backend.c)
+    target_link_libraries(bench_audio_backend PRIVATE ame::3d)
+    target_compile_definitions(bench_audio_backend PRIVATE AME_3D=1)
+    target_compile_options(bench_audio_backend PRIVATE
+        -O3 -ffp-contract=off -Wall -Wextra -Werror)
+    add_test(NAME bench_audio_backend COMMAND bench_audio_backend)
+    set_tests_properties(bench_audio_backend PROPERTIES LABELS "bench")
+endif()
+
 # `ctest -R bench` runs them (they always "pass"; output is the table).
 if(NOT "text" IN_LIST AME_ABSENT_COMPONENTS AND NOT "audio" IN_LIST AME_ABSENT_COMPONENTS)
     add_test(NAME bench_core COMMAND bench_core)
