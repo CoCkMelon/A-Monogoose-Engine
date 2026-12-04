@@ -320,7 +320,7 @@ jobs:
           if-no-files-found: warn
 
   audio-backends:
-    name: linux (audio backends ${{ matrix.backend }}, #134 criteria 4-7)
+    name: "linux (audio backends ${{ matrix.backend }}, #134 criteria 4-7)"
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -359,10 +359,10 @@ jobs:
             -DAME_REQUIRE_OPTIONAL_DEPS=ON
           cmake --build build
 
-      - name: ctest (criterion 4: the suite passes with this backend)
+      - name: "ctest (criterion 4 - the suite passes with this backend)"
         run: ctest --test-dir build --output-on-failure
 
-      - name: no SDL3 header reaches the audio component (criterion 6)
+      - name: "no SDL3 header reaches the audio component (criterion 6)"
         run: |
           # the compiler dep-files record what was ACTUALLY included; the
           # miniaudio/dummy builds must show zero SDL3 references for the
