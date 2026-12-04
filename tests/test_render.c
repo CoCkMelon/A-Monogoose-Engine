@@ -5169,7 +5169,11 @@ ame_rp_desc d_restore = {
         ame_camera oc203 = camera_make(&(ame_cam_desc){
             .kind = AME_CAM_ORTHO2D, .vw = 64.0f, .vh = 64.0f,
             .zn = -10.0f, .zf = 10.0f, .zoom = 1 });
-        ame_rp_desc d203 = { .width = 64, .height = 64, .max_quads = 16, .cam = oc203 };
+        ame_rp_desc d203 = {
+            .width = 64, .height = 64, .max_quads = 16,
+            .depth_test = false, .blend = false, .clear = { 0, 0, 0, 1 },
+            .cam = oc203
+        };
         UT_ASSERT(rp_init(&d203) == AME_ERR_OK);
         rp_begin_frame();
         float nan_tint[4] = { NAN, -1.0f, 2.0f, NAN };
