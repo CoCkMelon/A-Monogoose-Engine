@@ -289,6 +289,38 @@ int main(void) {
         }
     }
 
+    UT_CASE("audio_init_cap refuses to swap the ring under a live puller");
+    {
+        /* the #134 edge, now enforced: an APP-created sdl3 backend's
+         * callback pulls audio_render (it may hold the command ring), so
+         * audio_init_cap must refuse while one is live - and work again
+         * after it is destroyed. SDL_AUDIO_DRIVER=dummy makes the open
+         * succeed on runners; without a device the refusal path cannot be
+         * exercised and the case degrades to a note. */
+        SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
+        audio_init(RATE, 2);
+        ame_audio_backend *be =
+            ame_audio_backend_create(AME_AUDIO_BACKEND_SDL3, RATE, CH, 0);
+        if (!be) {
+            fprintf(stderr, "  sdl3 not compiled in - skipped\n");
+        } else if (!ame_audio_backend_live(be)) {
+            fprintf(stderr, "  sdl3 device unavailable - refusal path "
+                            "not exercised\n");
+            ame_audio_backend_destroy(be);
+        } else {
+            UT_ASSERTF(!audio_init_cap(RATE, 2, 256),
+                       "init_cap swapped the ring under a live puller");
+            UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+            UT_ASSERTF(audio_cmd_capacity() == AME_AUDIO_CMD_CAP,
+                       "a refused init_cap must leave the ring as it was");
+            ame_audio_backend_destroy(be);
+            UT_ASSERTF(audio_init_cap(RATE, 2, 256),
+                       "init_cap must work once the puller is gone: %s",
+                       ame_last_error());
+            UT_ASSERT(audio_cmd_capacity() == 256);
+        }
+    }
+
     UT_OK();
     return ut_done("test_audio_backend");
 }
