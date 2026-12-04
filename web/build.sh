@@ -38,7 +38,12 @@ fi
 #   dialogue.c         needs libfyaml, unavailable under emcc - the same rule
 #                      as a desktop build without the dev package
 # Generated font atlases are committed, so no host bake step is needed.
-WEB_EXCLUDE="app_sdl.c app_web.c input_asyncinput.c dialogue.c"
+# audio_backend_miniaudio.c needs the miniaudio vendor lib and a device
+# thread: it is a desktop-only TU. The sdl3 backend stays compiled so
+# audio_attach_sdl() keeps attaching the SDL3 device through the #134
+# dispatcher (without AME_AUDIO_HAVE_SDL3 the dispatcher returns
+# AME_ERR_UNSUPPORTED and web audio would die silently).
+WEB_EXCLUDE="app_sdl.c app_web.c input_asyncinput.c dialogue.c audio_backend_miniaudio.c"
 ENGINE=""
 for _f in src/*.c; do
     _b=${_f#src/}
@@ -76,7 +81,7 @@ build_game() { # name dim title w h factory -- sources...
     echo "web: $name ($dim, ${w}x${h})"
     # shellcheck disable=SC2086
     emcc $CFLAGS $INCLUDES \
-        -DAME_"$dim"=1 -DAME_INPUT_SDL=1 \
+        -DAME_"$dim"=1 -DAME_INPUT_SDL=1 -DAME_AUDIO_HAVE_SDL3=1 \
         "-DAME_WEB_TITLE=\"$title\"" -DAME_WEB_W="$w" -DAME_WEB_H="$h" \
         $EMFLAGS "-sEXPORT_NAME=$factory" \
         "$@" -o "$OUT/$name.js"

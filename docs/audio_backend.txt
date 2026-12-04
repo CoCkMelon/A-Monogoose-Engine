@@ -1,0 +1,45 @@
+ame-next ENGINE SPEC
+File: audio_backend.txt
+
+GOAL
+One device-side interface for audio output, so the mixer (audio.c) never
+knows which API feeds the speakers. The abstraction owns only the device:
+open, accept PCM, close. Mixing, voices, commands and determinism stay in
+audio.txt / audio.h.
+
+CONTRACT (include/ame/audio_backend.h)
+1. PCM: interleaved float32, `frames * channels` samples per submit(), at
+   the sample_rate/channels the backend was created with. A backend never
+   resamples and never holds the buffer past submit() returning.
+2. Exactly one backend per process. Create after audio_init() (the mixer
+   owns rate/channels), destroy before the mixer's rings go away: a live
+   device callback may be inside au_pop() holding the command ring.
+3. Kinds: sdl3 (callback-pull, the legacy path moved verbatim - chunking
+   and command timing are pinned by test_audio's golden hash), miniaudio
+   (push-fed, vendored external/miniaudio, see AME-VENDOR.txt), dummy
+   (accept and discard; compiled into every build as the CI fallback).
+4. Absence, not stubs: a kind whose TU is not compiled reports
+   AME_ERR_UNSUPPORTED from create() and names AME_WITH_AUDIO_BACKEND.
+   A missing DEVICE (CI, headless) is not an error: create() succeeds and
+   submit() accepts and discards, so apps run silent instead of failing.
+5. submit() is SPSC (one producer; the device thread consumes), never
+   allocates, drops NEWEST as a whole chunk and returns false when the
+   bounded ring is full; underruns zero-fill, never stall.
+
+BUILD / RUN SELECTION
+   AME_WITH_AUDIO_BACKEND=sdl3|miniaudio|dummy selects the TUs compiled
+   (CMake; sdl3 default also compiles miniaudio so tests can drive every
+   backend). Web bundles compile sdl3+dummy only (no miniaudio device in
+   a browser) with AME_AUDIO_HAVE_SDL3=1. AME_AUDIO_BACKEND (env.txt)
+   picks among the compiled kinds at startup in app_sdl.c.
+
+RULES
+6. The device thread never calls back into the engine beyond consuming
+   what submit() delivered (no allocation, no locking, no audio.h calls).
+   Audio commands travel the audio.h ring only (data.txt, threading).
+7. One pump, one pull: an app feeds a backend from the frame pump OR the
+   backend pulls from audio_render() - never both.
+
+SEE ALSO
+   audio.txt (mixer, determinism), env.txt (AME_AUDIO_BACKEND),
+   external/miniaudio/AME-VENDOR.txt (vendored copy provenance).
