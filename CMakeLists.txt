@@ -604,7 +604,14 @@ function(ame_components_for dim)
     # pending committed text with it.
     ame_component(input ${dim})
     if(TARGET ame_comp_input_${dim}d)
-        target_link_libraries(ame_comp_input_${dim}d PUBLIC ame_core_${dim}d ame_comp_app_ime_${dim}d)
+        target_link_libraries(ame_comp_input_${dim}d PUBLIC ame_core_${dim}d)
+        # input -> app_ime: in_reset() resets the IME too. The edge is
+        # guarded because an unknown name in a link line is NOT an error in
+        # CMake - it silently becomes "-l<name>" - so an absent component
+        # would fail later with a confusing message instead of here.
+        if(TARGET ame_comp_app_ime_${dim}d)
+            target_link_libraries(ame_comp_input_${dim}d PUBLIC ame_comp_app_ime_${dim}d)
+        endif()
     endif()
     # input_asyncinput: the optional Linux evdev backend. Needs input
     # (in_on_key / in_on_mouse_*), which is a REAL edge now that input is a

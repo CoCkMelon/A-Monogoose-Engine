@@ -250,6 +250,34 @@ RESET
   state lives in its own module, so it needs its own reset - the input
   module's memset cannot reach it.
 
+THE TWO PLATFORM BOOTSTRAPS
+  src/app_sdl.c  the desktop bootstrap. It names the producer (from the
+  OS family) and forwards SDL_EVENT_TEXT_EDITING and SDL_EVENT_TEXT_INPUT.
+  It is the only platform where a preedit exists.
+
+  src/app_web.c  the browser bootstrap. It forwards SDL_EVENT_TEXT_INPUT
+  and NOTHING else - and that is not an oversight:
+
+    SDL's Emscripten backend never produces SDL_EVENT_TEXT_EDITING. The
+    only text call in src/video/emscripten/SDL_emscriptenevents.c is
+    SDL_SendKeyboardText at :471 (and there is no SDL_SendEditingText
+    call anywhere in that backend). The browser composes the IME
+    internally and hands SDL the FINAL text, so on web there is no
+    preedit, and therefore no cursor whose units would need converting.
+
+    Committed text carries NO cursor, so the web path needs no producer
+    and no unit conversion at all. That is why it can deliver text
+    without naming a producer.
+
+    If SDL ever grows a web editing event, it will come from the
+    browser's selectionStart / selectionEnd, which are UTF-16 code
+    units, and the web branch will then have to name that producer
+    EXPLICITLY. Guessing it would be exactly the bug this adapter
+    exists to prevent, so the branch is absent rather than guessed.
+
+    Both bootstraps call in_on_ime_focus_lost() on focus loss, because
+    focus loss ends the composition everywhere.
+
 THE TEST SUITE (tests/test_ime.c)
   Headless by construction. It covers:
 
@@ -280,5 +308,6 @@ THE TEST SUITE (tests/test_ime.c)
 
 CENSUS
   Intended consumers: src/app_sdl.c (the SDL bootstrap, which names the
-  producer and forwards the three events), src/input.c (in_reset), and
-  tests/test_ime.c.
+  producer and forwards the three events), src/app_web.c (the browser
+  bootstrap, which forwards committed text only), src/input.c (in_reset),
+  and tests/test_ime.c.

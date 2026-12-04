@@ -776,7 +776,11 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event) {
          * SDL2 compatibility, so a paste arrives in several events - which
          * is exactly why the adapter queues committed text instead of
          * replacing it. */
-        in_on_ime_commit(event->edit.text ? event->edit.text : "");
+        /* NB: the committed text lives in event->text.text (SDL_TextInputEvent),
+         * NOT event->edit.text (SDL_TextEditingEvent) - the two events have
+         * different payload structs and only the editing one has the
+         * start/length cursor fields. */
+        in_on_ime_commit(event->text.text ? event->text.text : "");
         break;
     case SDL_EVENT_FINGER_DOWN:
     case SDL_EVENT_FINGER_UP:
