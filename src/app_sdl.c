@@ -527,7 +527,7 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     }
     g_audio_pull =
         ame_audio_backend_active(g_audio_be) == AME_AUDIO_BACKEND_SDL3;
-    ame_log(AME_LOG_INFO, "audio backend: %s",
+    ame_log(AME_LOG_INFO, "AME_AUDIO_BACKEND: device path %s",
             ame_audio_backend_name(g_audio_be));
 
     if (app_init() != 0) {
