@@ -483,7 +483,7 @@ static inline ame_quat ame_quat_from_m4(ame_m4 m) {
     } else if (m.m[0] > m.m[5] && m.m[0] > m.m[10]) {
         float s = sqrtf(1.0f + m.m[0] - m.m[5] - m.m[10]) * 2.0f;
         q = ame_quat_(0.25f * s, (m.m[4] + m.m[1]) / s,
-                      (m.m[9] + m.m[2]) / s, (m.m[6] - m.m[9]) / s);
+                      (m.m[8] + m.m[2]) / s, (m.m[6] - m.m[9]) / s);
     } else if (m.m[5] > m.m[10]) {
         float s = sqrtf(1.0f + m.m[5] - m.m[0] - m.m[10]) * 2.0f;
         q = ame_quat_((m.m[4] + m.m[1]) / s, 0.25f * s,

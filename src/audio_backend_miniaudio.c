@@ -154,7 +154,8 @@ ame_audio_backend *ame_audio_backend_miniaudio_create(int sample_rate,
         /* CI has no audio hardware: fall back to miniaudio's null device so
          * the ring path still RUNS (and gets ASan coverage), then to a silent
          * handle if even that is unavailable */
-        if (ma_device_init_ex(&ma_backend_null, 1, NULL, &cfg, &be->device)
+        const ma_backend null_only[] = { ma_backend_null };
+        if (ma_device_init_ex(null_only, 1, NULL, &cfg, &be->device)
             != MA_SUCCESS)
             return &be->base; /* keep running silent (CI dummy audio) */
     }
