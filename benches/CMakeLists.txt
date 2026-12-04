@@ -15,8 +15,9 @@
 # bench_core times the text layout too, so it needs text (and therefore
 # render). Same ABSENCE rule as the tests: skip, do not build something that
 # cannot link.
-if("text" IN_LIST AME_ABSENT_COMPONENTS)
-    message(STATUS "benches: skipping 'bench_core' - AME_WITH_TEXT=OFF")
+if("text" IN_LIST AME_ABSENT_COMPONENTS OR "audio" IN_LIST AME_ABSENT_COMPONENTS)
+    message(STATUS "benches: skipping 'bench_core' - it benches the audio "
+                   "synth path and text, and AME_WITH_TEXT/AUDIO is OFF")
 else()
 add_executable(bench_core bench_core.c
     ${CMAKE_SOURCE_DIR}/examples/memory_game/mem_sim.c)
@@ -31,12 +32,12 @@ add_executable(bench_render_sort bench_render_sort.c)
 target_compile_options(bench_render_sort PRIVATE -O3 -ffp-contract=off -Wall -Wextra -Werror)
 
 # `ctest -R bench` runs them (they always "pass"; output is the table).
-if(NOT "text" IN_LIST AME_ABSENT_COMPONENTS)
+if(NOT "text" IN_LIST AME_ABSENT_COMPONENTS AND NOT "audio" IN_LIST AME_ABSENT_COMPONENTS)
     add_test(NAME bench_core COMMAND bench_core)
 endif()
 add_test(NAME bench_render_sort COMMAND bench_render_sort)
 set(_bench_tests bench_render_sort)
-if(NOT "text" IN_LIST AME_ABSENT_COMPONENTS)
+if(NOT "text" IN_LIST AME_ABSENT_COMPONENTS AND NOT "audio" IN_LIST AME_ABSENT_COMPONENTS)
     list(APPEND _bench_tests bench_core)
 endif()
 set_tests_properties(${_bench_tests} PROPERTIES LABELS "bench")
