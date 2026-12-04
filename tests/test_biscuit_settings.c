@@ -163,17 +163,28 @@ int main(void) {
     bf_watch_settings_shutdown(&f);
     remove(file);
     remove("./biscuit_watch_test/watch.toml");
-    /* catalog drift: the embedded boot fallback must match the source file */
+    /* catalog drift: the embedded boot fallback must match the source file.
+     * Line endings are normalized on both sides first: git may check the
+     * file out CRLF on Windows (no .gitattributes pins it), and checkout
+     * normalization is not catalog drift - content divergence is. */
     {
         size_t len = 0;
         const char *embed = bf_watch_settings_embedded_defs(&len);
         FILE *cf = fopen(BF_CATALOG_PATH, "rb");
         CHECK(cf != NULL);
         if (cf) {
-            static char catbuf[8192];
+            static char catbuf[8192], norm[8192], enorm[8192];
             size_t n = fread(catbuf, 1, sizeof catbuf, cf);
             fclose(cf);
-            CHECK(n == len && embed && !memcmp(catbuf, embed, len));
+            size_t k = 0;
+            for (size_t i = 0; i < n; ++i)
+                if (catbuf[i] != '\r')
+                    norm[k++] = catbuf[i];
+            size_t ek = 0;
+            for (size_t i = 0; embed && i < len; ++i)
+                if (embed[i] != '\r')
+                    enorm[ek++] = embed[i];
+            CHECK(embed && k == ek && !memcmp(norm, enorm, k));
         }
     }
     /* bind hook: app appliers bind before load and run on apply only */
