@@ -493,10 +493,18 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
                 "no raw keyboard/mouse; SDL does windowing only");
 #endif
     audio_init(48000, 2);
-    /* #134: AME_AUDIO_BACKEND=sdl3|miniaudio|dummy picks the device path.
-     * Unset: the first compiled kind, sdl3 first - the CMake default. An
-     * EXPLICIT choice this build does not compile fails loudly (the
-     * dispatcher's AME_ERR_UNSUPPORTED names AME_WITH_AUDIO_BACKEND). */
+
+    if (app_init() != 0) {
+        if (ame_last_error_code() == AME_ERR_OK)
+            ame_set_error(AME_ERR_PLATFORM, "app_init returned failure");
+        ame_log_last_error();
+        return SDL_APP_FAILURE;
+    }
+
+    /* #134: create the device backend AFTER app_init() so apps that call
+     * audio_init[_cap]() in app_init() do not reset the mixer concurrently
+     * with a live sdl3 pull callback. AME_AUDIO_BACKEND=sdl3|miniaudio|dummy
+     * picks the device path (unset = first compiled kind, sdl3 first). */
     {
         const char *ab = SDL_getenv("AME_AUDIO_BACKEND");
         const ame_audio_backend_kind chain[3] = {
@@ -532,13 +540,6 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
         ame_audio_backend_active(g_audio_be) == AME_AUDIO_BACKEND_SDL3;
     ame_log(AME_LOG_INFO, "AME_AUDIO_BACKEND: device path %s",
             ame_audio_backend_name(g_audio_be));
-
-    if (app_init() != 0) {
-        if (ame_last_error_code() == AME_ERR_OK)
-            ame_set_error(AME_ERR_PLATFORM, "app_init returned failure");
-        ame_log_last_error();
-        return SDL_APP_FAILURE;
-    }
 
 #if !defined(__ELF__) && !defined(__EMSCRIPTEN__)
     if (rp_has_camera()) {
