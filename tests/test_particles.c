@@ -1,4 +1,5 @@
 /* particles: pool semantics WITHOUT any GL (pure module) */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -446,6 +447,20 @@ int main(void) {
         UT_ASSERT(p.count == 0);
     }
 
+
+    UT_CASE("NaN/Inf ttl or dt rejected without corrupting pool (#203)");
+    {
+        ame_particles q;
+        pt_init(&q);
+        uint8_t c0[4] = { 10, 20, 30, 255 }, c1[4] = { 0, 0, 0, 0 };
+        UT_ASSERT(!pt_spawn(&q, 0, 0, 0, 0, 0, 0, NAN, 1.0f, 1.0f, c0, c1));
+        UT_ASSERT(!pt_spawn(&q, 0, 0, 0, 0, 0, 0, INFINITY, 1.0f, 1.0f, c0, c1));
+        UT_ASSERT(q.count == 0);
+        UT_ASSERT(pt_spawn(&q, 1.0f, 2.0f, 3.0f, 0, 0, 0, 1.0f, 1.0f, 1.0f, c0, c1));
+        pt_step(&q, NAN, 0, -10.0f, 0, 0.5f);
+        pt_step(&q, INFINITY, 0, -10.0f, 0, 0.5f);
+        UT_ASSERT(q.count == 1 && q.px[0] == 1.0f && q.py[0] == 2.0f && q.life[0] == 1.0f);
+    }
 
     UT_OK();
     return ut_done("test_particles");

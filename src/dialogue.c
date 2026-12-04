@@ -367,7 +367,7 @@ const ame_dlg_line *ame_dlg_select(ame_dialogue_rt *rt, int choice) {
 
 int ame_dlg_take_events(ame_dialogue_rt *rt, char out[][AME_DLG_NAME],
                         int cap) {
-    if (!rt || rt->finished || !out || cap <= 0)
+    if (!rt || !rt->scene || rt->finished || !out || cap <= 0)
         return 0;
     if (rt->cur < 0 || rt->cur >= rt->scene->count)
         return 0;

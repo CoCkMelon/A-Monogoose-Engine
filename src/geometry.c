@@ -4,6 +4,7 @@
 #include <ame/math.h>
 
 #include <float.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -654,15 +655,20 @@ int ame_geo_add_mesh_proxies(const float *verts, int vert_count,
         const float *p = (const float *)((const uint8_t *)verts
                                          + (size_t)v * (size_t)vstride_bytes);
         for (int i = 0; i < AME_DIM; i++) {
+            if (!isfinite(p[i])) {
+                ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                              "ame_geo_add_mesh_proxies: non-finite vertex coordinate");
+                return 0;
+            }
             if (p[i] < mn[i])
                 mn[i] = p[i];
             if (p[i] > mx[i])
                 mx[i] = p[i];
         }
     }
-    float ext[AME_DIM];
+    double ext[AME_DIM];
     for (int i = 0; i < AME_DIM; i++)
-        ext[i] = mx[i] - mn[i] + 1e-4f;
+        ext[i] = (double)mx[i] - (double)mn[i] + 1e-4;
     /* per-cell min/max scratch (fixed budget, no malloc) */
     if (cells_per_axis > 16)
         cells_per_axis = 16;
@@ -683,7 +689,7 @@ int ame_geo_add_mesh_proxies(const float *verts, int vert_count,
                                          + (size_t)v * (size_t)vstride_bytes);
         int cell = 0, stride = 1;
         for (int i = AME_DIM - 1; i >= 0; i--) {
-            int gi = (int)((p[i] - mn[i]) / ext[i] * dims[i]);
+            int gi = (int)(((double)p[i] - (double)mn[i]) / ext[i] * dims[i]);
             gi = gi < 0 ? 0 : (gi > dims[i] - 1 ? dims[i] - 1 : gi);
             cell += gi * stride;
             stride *= dims[i];

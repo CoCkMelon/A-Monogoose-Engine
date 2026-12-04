@@ -19,6 +19,8 @@
 
 #include <EGL/egl.h>
 #include <GL/glcorearb.h>
+#include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -5180,6 +5182,40 @@ ame_rp_desc d_restore = {
         rp_shutdown();
     }
 
+    UT_CASE("NaN tint/layer, empty custom shader, and compute buffer size guard (#203)");
+    {
+        ame_camera oc203 = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = 64.0f, .vh = 64.0f,
+            .zn = -10.0f, .zf = 10.0f, .zoom = 1 });
+        ame_rp_desc d203 = {
+            .width = 64, .height = 64, .max_quads = 16,
+            .depth_test = false, .blend = false, .clear = { 0, 0, 0, 1 },
+            .cam = oc203
+        };
+        UT_ASSERT(rp_init(&d203) == AME_ERR_OK);
+        rp_begin_frame();
+        float nan_tint[4] = { NAN, -1.0f, 2.0f, NAN };
+        rp_push_sprite(&(ame_rp_sprite){
+            .x = 0, .y = 0, .w = 8, .h = 8,
+            .tint = { nan_tint[0], nan_tint[1], nan_tint[2], nan_tint[3] },
+            .layer = NAN
+        });
+        rp_end_frame();
+        UT_ASSERT(rp_quads_last_frame() == 1);
+
+        ame_clear_error();
+        UT_ASSERT(rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_CUSTOM, .order = 1, .vs_src = "", .fs_src = ""
+        }) < 0);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_SHADER_SOURCE);
+
+        if (rp_caps()->compute_available) {
+            ame_clear_error();
+            UT_ASSERT(rp_compute_buffer((size_t)PTRDIFF_MAX + 1u) < 0);
+            UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        }
+        rp_shutdown();
+    }
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroyContext(dpy, ctx);
     eglTerminate(dpy);
