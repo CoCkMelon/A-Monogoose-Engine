@@ -174,6 +174,35 @@ int main(void) {
         }
     }
 
+    UT_CASE("miniaudio: destroy() during active drain (quiescence stress)");
+    {
+        /* Contract item 2, black-box form (#134 discussion): fill the ring
+         * while the device callback drains it, then destroy() IMMEDIATELY.
+         * If ma_device_uninit() ever stops waiting for the in-flight
+         * callback (ma_thread_wait today), the callback's memcpy into the
+         * freed ring trips ASan/TSan in the CI sanitizer jobs. This proves
+         * nothing about absence of the race on its own - it turns the
+         * vendor's quiescence contract into a regression trap without
+         * shipping test hooks inside the data callback. */
+        SDL_setenv("AME_AUDIO_MINIAUDIO_NULL", "1", 1); /* pin the null
+            device so the drain path runs on every machine, not only
+            where real audio hardware is missing (env.txt) */
+        for (int round = 0; round < 50; round++) {
+            ame_audio_backend *be = ame_audio_backend_create(
+                AME_AUDIO_BACKEND_MINIAUDIO, RATE, CH, 256); /* short
+                    period: the callback wakes often around the destroy */
+            if (!be) {
+                fprintf(stderr, "  miniaudio not compiled in - skipped\n");
+                break;
+            }
+            static float buf[512 * CH];
+            fill_pattern(buf, 512, round);
+            for (int i = 0; i < 64; i++)
+                (void)ame_audio_backend_submit(be, buf, 512);
+            ame_audio_backend_destroy(be);
+        }
+    }
+
     UT_OK();
     return ut_done("test_audio_backend");
 }

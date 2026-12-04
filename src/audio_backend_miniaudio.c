@@ -159,7 +159,11 @@ ame_audio_backend *ame_audio_backend_miniaudio_create(int sample_rate,
     } else if (ma_device_init(NULL, &cfg, &be->device) != MA_SUCCESS) {
         /* CI has no audio hardware: fall back to miniaudio's null device so
          * the ring path still RUNS (and gets ASan coverage), then to a silent
-         * handle if even that is unavailable */
+         * handle if even that is unavailable.
+         * NOTE the fallback inits into the SAME be->device storage the failed
+         * call left behind: that is only safe because miniaudio's init cleans
+         * up after itself on failure - the vendor's failure cleanup is part
+         * of its API for our purposes. Re-verify on a version bump. */
         if (ma_device_init_ex(null_only, 1, NULL, &cfg, &be->device)
             != MA_SUCCESS)
             return &be->base; /* keep running silent (CI dummy audio) */
