@@ -20,6 +20,11 @@ bool bf_watch_visible(const BfWatchSettings *watch);
 bool bf_watch_toggle(BfWatchSettings *watch);
 /* Reset and apply the live default in memory; saving remains explicit. */
 bool bf_watch_reset(BfWatchSettings *watch);
+/* Import validates the complete profile before applying the live value;
+ * skipped fields reject the whole import. Neither operation writes a file. */
+int bf_watch_import_profile(BfWatchSettings *watch, const char *toml, size_t len);
+bool bf_watch_export_profile(const BfWatchSettings *watch, char *buffer, size_t capacity,
+                             size_t *length);
 bool bf_watch_save(BfWatchSettings *watch, const char *path);
 void bf_watch_settings_shutdown(BfWatchSettings *watch);
 #endif

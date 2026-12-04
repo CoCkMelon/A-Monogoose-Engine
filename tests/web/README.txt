@@ -115,7 +115,10 @@ reload, injected sync failure and retry, beforeunload dirty warning,
 serialization, Web Locks, failed population and unknown-file protection.
 The reset probe checks that an unsaved reset does not persist, explicit save
 does persist, and an unknown field disables saving without altering the file.
-Both probes run in the web CI job. The runner also has a negative-control
+The profile probe uses the real file picker input and download on a disposable
+browser profile. It checks strict rejection, the bounded import queue, explicit
+save/reload, protected files and preservation of sync warnings. All three
+probes run in the web CI job. The runner also has a negative-control
 check (`python3 tests/web/test_biscuit_runner.py`) ensuring a timeout after an
 earlier passing probe fails the run. A production build excludes --instrument
 and the test hooks; the normal site build remains web/build.sh. Browsers may
