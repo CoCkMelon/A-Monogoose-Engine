@@ -393,6 +393,8 @@ static void au_apply_cmd(ame_aucmd c) {
 }
 
 void audio_render(float *out, int frames) {
+    if (!out || frames <= 0 || S.rate <= 0 || S.channels <= 0)
+        return;
     /* pull all pending commands first (ordered) */
     ame_aucmd c;
     while (au_pop(&c))
