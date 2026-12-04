@@ -806,41 +806,32 @@ bool ame_geo_raycast(ame_ray r, ame_hit *best) {
     best->t = FLT_MAX;
     best->shape = -1;
     best->flags = 0;
-    if (W.count == 0 || W.dim_n[0] == 0)
+    if (W.count == 0 || W.dim_n[0] == 0 || r.tmax < 0.0f || isnan(r.tmax))
         return false;
-
-    /* v0: walk cells along the ray's AABB span. The ray may be long, but the
-     * slab test per shape is cheap and the grid prunes candidates; a DDA
-     * march can replace this if profiling ever demands it. */
-    ame_aabb ray_box;
-    float end[AME_DIM];
-    for (int i = 0; i < AME_DIM; i++)
-        end[i] = r.o[i] + r.d[i] * r.tmax;
     for (int i = 0; i < AME_DIM; i++) {
-        float lo = r.o[i] < end[i] ? r.o[i] : end[i];
-        float hi = r.o[i] < end[i] ? end[i] : r.o[i];
-        ray_box.c[i] = (lo + hi) * 0.5f;
-        ray_box.h[i] = (hi - lo) * 0.5f;
-    }
-    /* audit fix: a ray whose AABB misses the WORLD bounds cannot hit any
-     * shape (shapes live inside the bounds) - skip instead of letting the
-     * clamped cell walk test edge cells that exact tests must reject */
-    {
-        ame_aabb wb;
-        for (int i = 0; i < AME_DIM; i++) {
-            wb.c[i] = 0.5f * (W.world_min[i] + W.world_max[i]);
-            wb.h[i] = 0.5f * (W.world_max[i] - W.world_min[i]);
-        }
-        if (!ame_geo_aabb_overlap(ray_box, wb))
+        if (!isfinite(r.o[i]) || !isfinite(r.d[i]))
             return false;
     }
+
+    /* v0: walk cells along the ray's clamped world-AABB span. Clamp against
+     * world_min/world_max BEFORE floorf() -> (int) so long/infinite rays
+     * (e.g. tmax = FLT_MAX) never produce inf/NaN or float-to-int overflow. */
     int lo[3], hi[3];
     const float inv_cell = 1.0f / W.cell;
     const float eps = W.cell * 1e-5f;
     for (int k = 0; k < 3; k++) {
         if (k >= AME_DIM) { lo[k] = hi[k] = 0; continue; }
-        lo[k] = (int)floorf((ray_box.c[k] - ray_box.h[k] - W.world_min[k] - eps) * inv_cell);
-        hi[k] = (int)floorf((ray_box.c[k] + ray_box.h[k] - W.world_min[k] + eps) * inv_cell);
+        float end_k = (r.d[k] == 0.0f || r.tmax == 0.0f)
+                          ? r.o[k]
+                          : r.o[k] + r.d[k] * r.tmax;
+        float rlo = r.o[k] < end_k ? r.o[k] : end_k;
+        float rhi = r.o[k] < end_k ? end_k : r.o[k];
+        if (rhi < W.world_min[k] || rlo > W.world_max[k])
+            return false;
+        rlo = fmaxf(rlo, W.world_min[k]);
+        rhi = fminf(rhi, W.world_max[k]);
+        lo[k] = (int)floorf((rlo - W.world_min[k] - eps) * inv_cell);
+        hi[k] = (int)floorf((rhi - W.world_min[k] + eps) * inv_cell);
         lo[k] = lo[k] < 0 ? 0 : (lo[k] > AME_GEO_GRID_CELLS - 1 ? AME_GEO_GRID_CELLS - 1 : lo[k]);
         hi[k] = hi[k] < 0 ? 0 : (hi[k] > AME_GEO_GRID_CELLS - 1 ? AME_GEO_GRID_CELLS - 1 : hi[k]);
     }
@@ -894,13 +885,8 @@ bool ame_geo_raycast(ame_ray r, ame_hit *best) {
 int ame_geo_overlap_world(ame_aabb box, int *out_indices, int max) {
     if (!out_indices || max <= 0 || W.count == 0 || W.dim_n[0] == 0)
         return 0;
-    {
-        ame_aabb wb;
-        for (int i = 0; i < AME_DIM; i++) {
-            wb.c[i] = 0.5f * (W.world_min[i] + W.world_max[i]);
-            wb.h[i] = 0.5f * (W.world_max[i] - W.world_min[i]);
-        }
-        if (!ame_geo_aabb_overlap(box, wb))
+    for (int i = 0; i < AME_DIM; i++) {
+        if (!isfinite(box.c[i]) || !isfinite(box.h[i]) || box.h[i] < 0.0f)
             return 0;
     }
     int lo[3], hi[3];
@@ -908,8 +894,14 @@ int ame_geo_overlap_world(ame_aabb box, int *out_indices, int max) {
     const float eps = W.cell * 1e-5f;
     for (int k = 0; k < 3; k++) {
         if (k >= AME_DIM) { lo[k] = hi[k] = 0; continue; }
-        lo[k] = (int)floorf((box.c[k] - box.h[k] - W.world_min[k] - eps) * inv_cell);
-        hi[k] = (int)floorf((box.c[k] + box.h[k] - W.world_min[k] + eps) * inv_cell);
+        float blo = box.c[k] - box.h[k];
+        float bhi = box.c[k] + box.h[k];
+        if (bhi < W.world_min[k] || blo > W.world_max[k])
+            return 0;
+        blo = fmaxf(blo, W.world_min[k]);
+        bhi = fminf(bhi, W.world_max[k]);
+        lo[k] = (int)floorf((blo - W.world_min[k] - eps) * inv_cell);
+        hi[k] = (int)floorf((bhi - W.world_min[k] + eps) * inv_cell);
         lo[k] = lo[k] < 0 ? 0 : (lo[k] > AME_GEO_GRID_CELLS - 1 ? AME_GEO_GRID_CELLS - 1 : lo[k]);
         hi[k] = hi[k] < 0 ? 0 : (hi[k] > AME_GEO_GRID_CELLS - 1 ? AME_GEO_GRID_CELLS - 1 : hi[k]);
     }

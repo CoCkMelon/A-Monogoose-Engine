@@ -313,6 +313,23 @@ int main(void)
         UT_ASSERT(ame_mesh_group_find(&m2, "x") == NULL);
         ame_mesh_free(&m2);
         remove(TMP_OBJ);
+
+        /* Tab separators and rejection of non-finite floats */
+        const char *tab_obj =
+            "v\t0.0\t0.0\t0.0\n"
+            "v\t1.5e0\t0.0\t0.0\n"
+            "v\t0.0\t2.5\t0.0\n"
+            "vt\t0.0\t1.0\n"
+            "vn\t0.0\t0.0\t1.0\n"
+            "f\t1/1/1\t2/1/1\t3/1/1\n";
+        ame_mesh m3;
+        UT_ASSERT(ame_obj_parse(tab_obj, &m3) == 0);
+        UT_ASSERT(m3.vert_count == 3 && m3.idx_count == 3);
+        ame_mesh_free(&m3);
+
+        ame_mesh m4;
+        UT_ASSERT(ame_obj_parse("v nan 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", &m4) == -1);
+        UT_ASSERT(ame_obj_parse("v 1e50 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", &m4) == -1);
         UT_OK();
     }
 

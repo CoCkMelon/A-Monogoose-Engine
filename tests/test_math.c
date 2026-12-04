@@ -2,6 +2,7 @@
 #include "utest.h"
 #include <ame/ame.h>
 #include <ame/math.h>
+#include <limits.h>
 
 static int t_common(void) {
     UT_CASE("rand determinism + range");
@@ -156,6 +157,13 @@ static int t_snapshot(void) {
     w.v = 3;
     snap_t_publish(&s, &w);
     UT_ASSERT(snap_t_latest_copy(&s, &r) && r.v == 3);
+
+    UT_CASE("ame_rand_range edge bounds (hi == lo - 1, hi < lo, full int32)");
+    uint32_t rng = 0x12345678u;
+    UT_ASSERT(ame_rand_range(&rng, 5, 4) == 5);
+    UT_ASSERT(ame_rand_range(&rng, 5, 0) == 5);
+    UT_ASSERT(ame_rand_range(&rng, 5, 5) == 5);
+    (void)ame_rand_range(&rng, INT_MIN, INT_MAX);
     UT_OK();
     return 0;
 }

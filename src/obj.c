@@ -13,6 +13,7 @@
 #include "ame/fs.h"
 
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -128,17 +129,90 @@ static const char *tok_int(const char *s, const char *end, int *out)
     return s;
 }
 
+static int is_obj_sep(char c)
+{
+    return c == ' ' || c == '\t';
+}
+
+/* Locale-independent, line-bounded C float parser; rejects NaN/Inf. */
 static const char *tok_float(const char *s, const char *end, float *out)
 {
-    char *e = NULL;
-    float v;
     if (s >= end)
         return NULL;
-    v = strtof(s, &e);
-    if (e == s || e > end)
+    const char *p = s;
+    int neg = 0;
+    if (*p == '-' || *p == '+') {
+        neg = (*p == '-');
+        p++;
+    }
+    uint64_t mant = 0;
+    int digits = 0;
+    int any_digit = 0;
+    int frac_exp = 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+        any_digit = 1;
+        if (mant != 0 || *p != '0') {
+            if (digits < 18) {
+                mant = mant * 10u + (uint64_t)(*p - '0');
+                digits++;
+            } else if (frac_exp < 1000) {
+                frac_exp++;
+            }
+        }
+        p++;
+    }
+    if (p < end && *p == '.') {
+        p++;
+        while (p < end && *p >= '0' && *p <= '9') {
+            any_digit = 1;
+            if (mant != 0 || *p != '0') {
+                if (digits < 18) {
+                    mant = mant * 10u + (uint64_t)(*p - '0');
+                    digits++;
+                    frac_exp--;
+                }
+            } else if (frac_exp > -1000) {
+                frac_exp--;
+            }
+            p++;
+        }
+    }
+    if (!any_digit)
+        return NULL;
+    int exp10 = 0;
+    if (p < end && (*p == 'e' || *p == 'E')) {
+        const char *ep = p + 1;
+        int eneg = 0;
+        if (ep < end && (*ep == '-' || *ep == '+')) {
+            eneg = (*ep == '-');
+            ep++;
+        }
+        if (ep < end && *ep >= '0' && *ep <= '9') {
+            int ev = 0;
+            while (ep < end && *ep >= '0' && *ep <= '9') {
+                if (ev < 10000)
+                    ev = ev * 10 + (*ep - '0');
+                ep++;
+            }
+            exp10 = eneg ? -ev : ev;
+            p = ep;
+        }
+    }
+    double val = (double)mant;
+    if (mant != 0) {
+        int total_exp = exp10 + frac_exp;
+        if (total_exp > 308)
+            return NULL;
+        if (total_exp < -324)
+            val = 0.0;
+        else if (total_exp != 0)
+            val *= pow(10.0, (double)total_exp);
+    }
+    float v = neg ? -(float)val : (float)val;
+    if (!isfinite(v))
         return NULL;
     *out = v;
-    return e;
+    return p;
 }
 
 /* one face corner: v | v/t | v//n | v/t/n (indices may be negative) */
@@ -238,9 +312,9 @@ int ame_obj_parse(const char *text, ame_mesh *out)
         const char *s = skip_ws(p, end);
 
         if (s < end && s[0] == 'v') {
-            if (s + 1 < end && s[1] == ' ') { /* position */
+            if (s + 1 < end && is_obj_sep(s[1])) { /* position */
                 float x = 0, y = 0, z = 0;
-                const char *q = tok_float(s + 2, end, &x);
+                const char *q = tok_float(skip_ws(s + 2, end), end, &x);
                 if (q)
                     q = tok_float(skip_ws(q, end), end, &y);
                 if (q)
@@ -252,9 +326,9 @@ int ame_obj_parse(const char *text, ame_mesh *out)
                     break;
                 }
                 ok = fa_push3(&pos, x, y, z);
-            } else if (s + 1 < end && s[1] == 't') { /* texcoord */
+            } else if (s + 2 < end && s[1] == 't' && is_obj_sep(s[2])) { /* texcoord */
                 float u = 0, v = 0;
-                const char *q = tok_float(skip_ws(s + 2, end), end, &u);
+                const char *q = tok_float(skip_ws(s + 3, end), end, &u);
                 if (q)
                     q = tok_float(skip_ws(q, end), end, &v);
                 if (!q) {
@@ -264,9 +338,9 @@ int ame_obj_parse(const char *text, ame_mesh *out)
                     break;
                 }
                 ok = fa_push3(&uv, u, v, 0.0f);
-            } else if (s + 1 < end && s[1] == 'n') { /* normal */
+            } else if (s + 2 < end && s[1] == 'n' && is_obj_sep(s[2])) { /* normal */
                 float x = 0, y = 0, z = 1;
-                const char *q = tok_float(skip_ws(s + 2, end), end, &x);
+                const char *q = tok_float(skip_ws(s + 3, end), end, &x);
                 if (q)
                     q = tok_float(skip_ws(q, end), end, &y);
                 if (q)
@@ -280,7 +354,7 @@ int ame_obj_parse(const char *text, ame_mesh *out)
                 ok = fa_push3(&nrm, x, y, z);
             }
         } else if (s < end && (s[0] == 'o' || s[0] == 'g')
-                   && s + 1 < end && s[1] == ' ') {
+                   && s + 1 < end && is_obj_sep(s[1])) {
             if (ngrp + 1 > capgrp) {
                 int nc = capgrp ? capgrp * 2 : 16;
                 obj_grp_t *ng =
@@ -307,7 +381,7 @@ int ame_obj_parse(const char *text, ame_mesh *out)
             g->first_idx = idx.n;
             g->first_vert = verts.n;
             g->first_pos = pos.n / 3;
-        } else if (s < end && s[0] == 'f' && s + 1 < end && s[1] == ' ') {
+        } else if (s < end && s[0] == 'f' && s + 1 < end && is_obj_sep(s[1])) {
             const int nv = pos.n / 3, nvt = uv.n / 3, nvn = nrm.n / 3;
             cor.n = 0;
             const char *q = skip_ws(s + 2, end);

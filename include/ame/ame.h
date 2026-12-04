@@ -102,9 +102,14 @@ static inline float ame_randf(uint32_t *state) {
     return (float)(ame_rand(state) >> 8) * (1.0f / 8388608.0f); /* 23 bits */
 }
 
-/* uniform int [lo, hi] inclusive */
+/* uniform int [lo, hi] inclusive (if hi <= lo, returns lo). */
 static inline int ame_rand_range(uint32_t *state, int lo, int hi) {
-    return lo + (int)(ame_rand(state) % (uint32_t)(hi - lo + 1));
+    if (hi <= lo)
+        return lo;
+    uint32_t span = (uint32_t)hi - (uint32_t)lo + 1u;
+    if (span == 0u)
+        return (int)((uint32_t)lo + ame_rand(state));
+    return (int)((uint32_t)lo + (ame_rand(state) % span));
 }
 
 /* --- FNV-1a hash: golden tests, content checksums ------------------------- */

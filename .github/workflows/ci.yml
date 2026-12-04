@@ -319,6 +319,61 @@ jobs:
             build/biscuit_shot.ppm
           if-no-files-found: warn
 
+  audio-backends:
+    name: "linux (audio backends ${{ matrix.backend }}, #134 criteria 4-7)"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [miniaudio, dummy]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: toolchain (same pin as the linux job)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 cmake ninja-build libegl1 \
+            libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev \
+            libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev \
+            libxxf86vm-dev libxss-dev libxtst-dev libfreetype-dev \
+            libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
+
+      - name: SDL3 from source (same pin as the linux job)
+        run: |
+          git clone --depth 1 --branch release-3.4.16 \
+            https://github.com/libsdl-org/SDL.git /tmp/sdl3
+          cmake -S /tmp/sdl3 -B /tmp/sdl3/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF
+          cmake --build /tmp/sdl3/build
+          sudo cmake --install /tmp/sdl3/build
+          rm -rf /tmp/sdl3
+
+      - name: configure + build (AME_WITH_AUDIO_BACKEND=${{ matrix.backend }})
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_C_COMPILER=clang-19 -DCMAKE_BUILD_TYPE=Debug \
+            -DAME_WITH_AUDIO_BACKEND=${{ matrix.backend }} \
+            -DAME_REQUIRE_OPTIONAL_DEPS=ON
+          cmake --build build
+
+      - name: "ctest (criterion 4 - the suite passes with this backend)"
+        run: ctest --test-dir build --output-on-failure
+
+      - name: "no SDL3 header reaches the audio component (criterion 6)"
+        run: |
+          # the compiler dep-files record what was ACTUALLY included; the
+          # miniaudio/dummy builds must show zero SDL3 references for the
+          # audio TUs (a link-line check would not see a stray #include)
+          if cat build/CMakeFiles/ame_comp_audio_*.dir/src/*.d | grep -q SDL3; then
+            echo "audio TUs included SDL3 headers in the ${{ matrix.backend }} build"
+            cat build/CMakeFiles/ame_comp_audio_*.dir/src/*.d | grep SDL3
+            exit 1
+          fi
+          echo "audio dep-files are SDL3-free in the ${{ matrix.backend }} build"
+
   android-cross:
     name: android (NDK cross, build-only coverage)
     runs-on: ubuntu-latest
