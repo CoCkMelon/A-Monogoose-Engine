@@ -25,6 +25,8 @@ static int utest_soak_writer(void *arg) {
             in_on_device_add(AME_DEV_GAMEPAD, 1, "soakpad");
         if ((i & 7) == 4)
             in_on_device_remove(AME_DEV_GAMEPAD, 1);
+        if ((i & 63) == 63)
+            in_clear_down();
     }
     return 0;
 }
@@ -511,6 +513,39 @@ static int utest_devices_tail(void) {
     in_begin_step();
     UT_ASSERT(!in_released(AME_ACT_JUMP));
 
+    UT_CASE("in_clear_down clears gp_axis and pre-clear clicks/taps (#137)");
+    in_reset();
+    UT_ASSERT(in_bind_gamepad_axis(AME_ACT_RIGHT, 0, AME_GP_AXIS_LX, 0.5f));
+    in_on_gamepad_axis(0, AME_GP_AXIS_LX, 0.9f);
+    in_begin_step();
+    UT_ASSERT(in_held(AME_ACT_RIGHT));
+    UT_ASSERT_NEAR(in_gamepad_axis(0, AME_GP_AXIS_LX), 0.9f, 1e-3f);
+    in_on_mouse_button_at(AME_BTN_LEFT, true, 10.0f, 20.0f);
+    in_on_mouse_button_at(AME_BTN_LEFT, false, 10.0f, 20.0f);
+    in_on_touch(1, 0.25f, 0.75f, true);
+    in_on_touch(1, 0.25f, 0.75f, false);
+    in_clear_down();
+    /* Post-clear click and tap must survive while pre-clear ones are gone. */
+    in_on_mouse_button_at(AME_BTN_LEFT, true, 77.0f, 88.0f);
+    in_on_mouse_button_at(AME_BTN_LEFT, false, 77.0f, 88.0f);
+    in_on_touch(2, 0.60f, 0.40f, true);
+    in_on_touch(2, 0.60f, 0.40f, false);
+    float post_cx = 0.0f, post_cy = 0.0f, post_tx = 0.0f, post_ty = 0.0f;
+    UT_ASSERT(in_click_consumed(&post_cx, &post_cy));
+    UT_ASSERT_NEAR(post_cx, 77.0f, 1e-2f);
+    UT_ASSERT_NEAR(post_cy, 88.0f, 1e-2f);
+    UT_ASSERT(!in_click_consumed(NULL, NULL));
+    UT_ASSERT(in_tap_consumed(&post_tx, &post_ty));
+    UT_ASSERT_NEAR(post_tx, 0.60f, 1e-2f);
+    UT_ASSERT_NEAR(post_ty, 0.40f, 1e-2f);
+    UT_ASSERT(!in_tap_consumed(NULL, NULL));
+    in_begin_step();
+    UT_ASSERT(!in_held(AME_ACT_RIGHT));
+    UT_ASSERT(in_released(AME_ACT_RIGHT));
+    UT_ASSERT_NEAR(in_gamepad_axis(0, AME_GP_AXIS_LX), 0.0f, 1e-3f);
+    in_begin_step();
+    UT_ASSERT(!in_released(AME_ACT_RIGHT));
+
     UT_CASE("threaded soak: backend writer vs logic reader (TSan bait)");
     in_reset();
     utest_soak_start();
@@ -522,6 +557,7 @@ static int utest_devices_tail(void) {
         ame_input_touch tp;
         (void)in_touch_point(0, &tp);
         float ax, ay;
+        (void)in_click_consumed(&ax, &ay);
         (void)in_tap_consumed(&ax, &ay);
         float v[3]; unsigned long long ts;
         (void)in_sensor_get(AME_SENSOR_ACCEL, v, &ts);
@@ -531,6 +567,20 @@ static int utest_devices_tail(void) {
     }
     utest_soak_stop();
     UT_ASSERT(in_touch_count() >= 0);
+
+    UT_CASE("key binds with scancode >= AME_BUTTON_MAX do not read S.btns OOB (#150)");
+    in_reset();
+    UT_ASSERT(in_bind_key(0, AME_KEY_W));
+    UT_ASSERT(in_bind_key(1, AME_KEY_S));
+    UT_ASSERT(in_bind_key(7, AME_KEY_RETURN));
+    UT_ASSERT(in_bind_key(8, AME_KEYS_MAX - 1));
+    for (int step = 0; step < 5; step++) {
+        in_begin_step();
+        UT_ASSERT(!in_pressed(7));
+        UT_ASSERT(!in_released(7));
+        UT_ASSERT(!in_pressed(8));
+        UT_ASSERT(!in_released(8));
+    }
 
     in_set_backend(NULL);
     return 0;

@@ -57,6 +57,7 @@ typedef struct {
     int      picks;            /* total cards opened (stats) */
     bool     resolved;         /* RESOLVE entry work done this turn */
     bool     was_match;        /* last turn resolved as a match */
+    bool     net_mirror;       /* client mirror: server drives turn/win */
     float    over_t;           /* sim t the game ended (effect stamp) */
     uint32_t rng;              /* seeded at reset; drives shuffle only */
     float    t;                /* deterministic seconds since reset
