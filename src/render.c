@@ -125,7 +125,7 @@
     X(CLEARDEPTHF, ClearDepthf) /* GLES3 has NO glClearDepth (double):\
                                     * WebGL2 and the Android NDK reject it,\
                                     * which is how this got caught */          \
-    X(READPIXELS, ReadPixels)       X(GETERROR, GetError)                       \
+    X(READPIXELS, ReadPixels)       X(GETERROR, GetError) X(FINISH, Finish)     \
     X(GETBOOLEANV, GetBooleanv)     X(GETFLOATV, GetFloatv)                     \
     X(GETSTRING, GetString)         X(DELETETEXTURES, DeleteTextures)           \
     X(DELETEBUFFERS, DeleteBuffers) X(DELETEVERTEXARRAYS, DeleteVertexArrays)   \
@@ -3788,6 +3788,14 @@ order_ready:
                                        1000000000ULL);
             glDeleteSync_(sync);
             S.vbo_fence = NULL;
+            /* Only ALREADY_SIGNALED / CONDITION_SATISFIED prove GPU completion;
+             * on GL_WAIT_FAILED fall back to a synchronous drain before writing
+             * into the shared persistent mapping. */
+            if (wr != GL_ALREADY_SIGNALED && wr != GL_CONDITION_SATISFIED) {
+                ame_set_error(AME_ERR_PLATFORM,
+                              "render: glClientWaitSync failed; draining with glFinish");
+                glFinish();
+            }
         }
 #endif
         sort_u32(S.batch.dirty, S.batch.dirty_count);
@@ -3935,6 +3943,11 @@ skip_batch:
         if (S.vbo_fence)
             glDeleteSync_((GLsync)S.vbo_fence);
         S.vbo_fence = (void *)glFenceSync_(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if (!S.vbo_fence) {
+            ame_set_error(AME_ERR_PLATFORM,
+                          "render: glFenceSync returned NULL; draining with glFinish");
+            glFinish();
+        }
     }
 #endif
     /* every pass has drawn: put the frame's own target back, whatever the

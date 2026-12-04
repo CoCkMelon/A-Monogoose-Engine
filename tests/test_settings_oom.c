@@ -59,7 +59,40 @@ static const char doc[] = "[[category]]\nname='text'\nlabel='Text settings'\n"
                           "\nsupport='supported'\nlive=true\nkeywords=['font','size']\n"
                           "[[category.setting]]\nid='b'\nlabel='B'\ntype='string'\ndefault='two'"
                           "\nsupport='supported'\nlive=true\n";
+static void test_index_reset_oom(void) {
+    const char *text = "[[category]]\nname='same'\n"
+        "[[category.setting]]\nid='a'\nlabel='A'\ntype='string'\ndefault='a0'\nsupport='supported'\nlive=true\n"
+        "[[category.setting]]\nid='b'\nlabel='B'\ntype='string'\ndefault='b0'\nsupport='supported'\nlive=true\n"
+        "[[category]]\nname='same'\n"
+        "[[category.setting]]\nid='c'\nlabel='C'\ntype='string'\ndefault='c0'\nsupport='supported'\nlive=true\n";
+    inject(0);
+    ame_settings *s = ame_settings_create(text, strlen(text));
+    CHECK(s != NULL);
+    if (!s) return;
+    CHECK(ame_settings_bind(s, "a", NULL, NULL));
+    CHECK(ame_settings_bind(s, "b", NULL, NULL));
+    CHECK(ame_settings_bind(s, "c", NULL, NULL));
+    ame_setting_value v = {.type=AME_SETTING_STRING, .as.s="changed"}, out;
+    CHECK(ame_settings_set(s, "a", &v));
+    CHECK(ame_settings_set(s, "b", &v));
+    CHECK(ame_settings_set(s, "c", &v));
+    for (int n = 1; n <= 3; ++n) {
+        inject(n);
+        CHECK(!ame_settings_reset_category_at(s, 0));
+        CHECK(ame_last_error_code() == AME_ERR_OUT_OF_MEMORY);
+        CHECK(ame_settings_pending(s, "a", &out) && !strcmp(out.as.s, "changed"));
+        CHECK(ame_settings_pending(s, "b", &out) && !strcmp(out.as.s, "changed"));
+        CHECK(ame_settings_pending(s, "c", &out) && !strcmp(out.as.s, "changed"));
+    }
+    inject(0);
+    CHECK(ame_settings_reset_category_at(s, 0));
+    CHECK(ame_settings_pending(s, "a", &out) && !strcmp(out.as.s, "a0"));
+    CHECK(ame_settings_pending(s, "b", &out) && !strcmp(out.as.s, "b0"));
+    CHECK(ame_settings_pending(s, "c", &out) && !strcmp(out.as.s, "changed"));
+    ame_settings_destroy(s);
+}
 int main(void) {
+    test_index_reset_oom();
     int saw_success = 0;
     for (int n = 1; n < 100; ++n) {
         inject(n);

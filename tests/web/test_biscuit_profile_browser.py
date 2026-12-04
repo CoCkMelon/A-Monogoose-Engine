@@ -183,8 +183,20 @@ with tempfile.TemporaryDirectory() as directory:
         else: raise RuntimeError('seed timeout')
         refresh()
         import_bytes('on.toml', b'[settings]\n"debug.watch"=true\n', 'save disabled to protect')
+        # Combined #129 sequence: rejected/unknown persisted settings leave
+        # save disabled; a valid profile import still changes the session in
+        # memory; explicit save is refused; reload preserves the original
+        # rejected bytes and still refuses saves.
+        assert 'true' in download() and read_file() == bad, \
+            'import must change the session without writing through'
         click('[data-action="_biscuit_request_watch_save"]')
         wait('protected save', lambda s: 'settings save failed or is disabled' in s['status'].lower())
+        assert read_file() == bad
+        assert 'true' in download(), 'refused save must not change the session'
+        refresh()
+        assert read_file() == bad, 'refused save must preserve original bytes through reload'
+        click('[data-action="_biscuit_request_watch_save"]')
+        wait('protected save after reload', lambda s: 'settings save failed or is disabled' in s['status'].lower())
         assert read_file() == bad
         print('PASS Biscuit browser profile download/import, strict rejection, explicit save and storage protection', flush=True)
     finally:

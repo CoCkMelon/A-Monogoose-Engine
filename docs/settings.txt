@@ -336,7 +336,12 @@ DATA LAYER (settings.h / settings.c)
   hidden and unbound rows are left untouched. It is transactional on allocation
   failure, takes effect immediately for live values, and requires apply for
   non-live values. An unknown/empty category fails; an existing empty category
-  succeeds. Neither apply, revert nor reset writes a file automatically. Strings returned by queries are borrowed (see settings.h).
+  succeeds. reset_category_at stages defaults for only the indexed category
+  entry, even if other entries share its name; use this for per-section reset
+  buttons. Its index is the category_at index, and an invalid index fails
+  without changing any row. An empty section succeeds. Both reset forms are
+  transactional and do not invoke appliers. Neither apply, revert nor reset
+  writes a file automatically. Strings returned by queries are borrowed (see settings.h).
   Callbacks must not mutate/destroy/reenter the same settings object; these
   attempts are refused. App threads must synchronize access to each object.
   Parsing allocates; getters allocate nothing; editing/applying/reverting

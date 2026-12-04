@@ -191,6 +191,14 @@ foreach(_c ${AME_WITH_COMPONENTS})
                        "(no target; linking it fails loudly)")
         # a component that is gone cannot be an example's dependency either
         list(APPEND AME_ABSENT_COMPONENTS "${_c}")
+        # #134's audio backend TUs are NOT src/audio.c, so the filter above left
+        # them in the glob: AME_WITH_AUDIO=OFF still tried to compile
+        # audio_backend_miniaudio.c, against a vendor include path that only
+        # exists when the miniaudio backend is selected. A module that is off
+        # must be ABSENT - all of it, not its main file.
+        if(_c STREQUAL "audio")
+            list(FILTER AME_ENGINE_SRC EXCLUDE REGEX ".*/audio_backend(_sdl3|_dummy|_miniaudio)?\\.c$")
+        endif()
     endif()
 endforeach()
 

@@ -842,6 +842,14 @@ SDL_AppResult SDL_AppIterate(void *appstate) {
     (void)ame_error_drain();
     if (app_render() != 0)
         return SDL_APP_SUCCESS;
+    /* AME_SHOT_PPM IS an exit: the capture is requested by CI and by every
+     * headless check, and the app must STOP once it has written one. Without
+     * this the frame was written and the app then ran forever - measured on a
+     * default Release build, 19913 steps in a 20 s timeout - so every caller
+     * depended on `timeout` to end it, and exit code 124 was the "success".
+     * That masked the real question (did the app shut down CLEANLY?) behind a
+     * kill, and it is what made the #134 audio-backend jobs fail: their step
+     * runs two apps under one timeout budget and never got to the second. */
     if (g_shot_left > 0 && --g_shot_left == 0 && g_shot_path[0]) {
         int w = 0, h = 0;
         SDL_GetWindowSizeInPixels(g_window, &w, &h);
@@ -877,6 +885,8 @@ SDL_AppResult SDL_AppIterate(void *appstate) {
             free(rgba);
             free(row);
         }
+        SDL_GL_SwapWindow(g_window);
+        return SDL_APP_SUCCESS;  /* capture done: the app's job is over */
     }
     SDL_GL_SwapWindow(g_window);
     return SDL_APP_CONTINUE;
