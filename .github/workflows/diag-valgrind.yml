@@ -1,0 +1,84 @@
+# Diagnostic workflow: run the valgrind sweep the way the CI job does, but
+# capture PER-SUITE logs and upload them as an artifact so the exact error
+# class and frames are readable. Temporary - evidence gathering for the
+# suppression fix; remove once the fix lands.
+name: diag-valgrind
+on:
+  workflow_dispatch:
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 cmake ninja-build valgrind libegl1 \
+            libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev libxxf86vm-dev libxss-dev libxtst-dev libfreetype-dev libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
+      - name: SDL3 from source (pinned release)
+        run: |
+          git clone --depth 1 --branch release-3.4.16 \
+            https://github.com/libsdl-org/SDL.git /tmp/sdl3
+          cmake -S /tmp/sdl3 -B /tmp/sdl3/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF
+          cmake --build /tmp/sdl3/build
+          sudo cmake --install /tmp/sdl3/build
+          rm -rf /tmp/sdl3
+      - name: build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang-19 \
+            -DCMAKE_BUILD_TYPE=Debug -DAME_REQUIRE_OPTIONAL_DEPS=ON
+          cmake --build build
+      - name: environment fingerprint
+        run: |
+          mkdir -p /tmp/vgdiag
+          {
+            valgrind --version
+            lsb_release -a || true
+            ldconfig -p | grep -i -E 'llvm|gallium|mesa' || true
+            dpkg -l | grep -E 'libllvm|mesa|valgrind' || true
+          } > /tmp/vgdiag/environment.txt 2>&1
+      - name: valgrind sweep with per-suite logs
+        run: |
+          ctest --test-dir build --show-only=json-v1 > /tmp/tests.json
+          export LIBGL_ALWAYS_SOFTWARE=1 SDL_VIDEODRIVER=offscreen \
+                 SDL_AUDIO_DRIVER=dummy
+          VG="valgrind --track-origins=yes --error-exitcode=99 \
+              --num-callers=40 \
+              --errors-for-leak-kinds=none --leak-check=no \
+              --suppressions=$GITHUB_WORKSPACE/tools/valgrind_suppressions.txt"
+          mkdir -p /tmp/vgdiag/suites
+          : > /tmp/vgdiag/summary.txt
+          python3 - > /tmp/cmds.txt <<'PYEOF'
+          import json
+          d = json.load(open('/tmp/tests.json'))
+          for t in d['tests']:
+              if t.get('name', '') in ('bench_core', 'bench_render_sort'):
+                  continue
+              cmd = ' '.join(t['command']).replace('"', '\\"')
+              print('%s\t%s' % (t['name'], cmd))
+          PYEOF
+          set +e
+          while IFS=$(printf '\t') read -r name cmd; do
+            [ -z "$name" ] && continue
+            eval "$VG $cmd" > "/tmp/vgdiag/suites/$name.log" 2>&1
+            rc=$?
+            echo "$rc $name" >> /tmp/vgdiag/summary.txt
+          done < /tmp/cmds.txt
+          cat /tmp/vgdiag/summary.txt
+      - name: collect error classes
+        run: |
+          for f in /tmp/vgdiag/suites/*.log; do
+            if grep -q 'uninitialised\|Uninitialised' "$f"; then
+              echo "== $(basename "$f")" >> /tmp/vgdiag/error-classes.txt
+              grep -E 'Conditional jump|Use of uninitialised|Invalid |uninitialised value was created|Uninitialised value was created|ERROR SUMMARY' "$f" | head -12 >> /tmp/vgdiag/error-classes.txt
+            fi
+          done
+          cat /tmp/vgdiag/error-classes.txt || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vgdiag
+          path: /tmp/vgdiag
