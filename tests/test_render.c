@@ -4968,6 +4968,24 @@ ame_rp_desc d_restore = {
                    "an empty frame drew %d quads - old order leaked through",
                    rp_quads_last_frame());
         rp_shutdown();
+
+        /* large batch (16384 quads) exercises O(1) dirty tracking and
+         * batch-owned want_idx without O(N^2) push cost or shutdown leaks */
+        UT_ASSERT(rp_init(&(ame_rp_desc){
+            .width = 64, .height = 64, .max_quads = 16384, .cam = bcam,
+            .depth_test = false, .blend = false,
+            .clear = { 0, 0, 0, 1 } }) == AME_ERR_OK);
+        rp_begin_frame();
+        for (int i = 0; i < 16384; i++) {
+            rp_push_sprite(&(ame_rp_sprite){
+                .tex = 0, .x = (float)(i & 63), .y = (float)((i >> 6) & 63),
+                .w = 1, .h = 1, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                .tint = { 1, 1, 1, 1 }, .layer = (float)(i & 7) });
+        }
+        rp_end_frame();
+        UT_ASSERTF(rp_quads_last_frame() == 16384,
+                   "expected 16384 quads, got %d", rp_quads_last_frame());
+        rp_shutdown();
     }
 
     UT_CASE("freed texture slot falls back to white texture, not unbound GL 0");

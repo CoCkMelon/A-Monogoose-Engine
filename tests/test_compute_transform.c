@@ -271,6 +271,40 @@ int main(void) {
     rp_compute_buffer_free(pbuf);
     rp_compute_buffer_free(buf);
     rp_shutdown();
+
+    UT_CASE("rp_shutdown releases compute SSBOs and program cache (#123)");
+    UT_ASSERT(!rp_compute_write(1, packed, sizeof packed));
+    UT_ASSERT(ame_last_error_code() == AME_ERR_UNSUPPORTED);
+    rp_set_gl_loader(egl_proc);
+    UT_ASSERT(rp_init(&(ame_rp_desc){
+        .width = W, .height = H, .max_quads = 256, .cam = cam,
+        .depth_test = false, .blend = false,
+        .clear = { 0, 0, 0, 1 } }) == AME_ERR_OK);
+    int all_bufs[32];
+    for (int i = 0; i < 32; i++) {
+        all_bufs[i] = rp_compute_buffer(sizeof packed);
+        UT_ASSERTF(all_bufs[i] > 0,
+                   "slot %d unavailable after rp_shutdown()", i);
+    }
+    UT_ASSERT(rp_compute_write(all_bufs[0], packed, sizeof packed));
+    UT_ASSERT(rp_compute_run(
+        &(ame_rp_compute_desc){ .count = N, .block_x = 64 },
+        txk, all_bufs[0]) == AME_ERR_OK);
+    rp_shutdown();
+
+    rp_set_gl_loader(egl_proc);
+    UT_ASSERT(rp_init(&(ame_rp_desc){
+        .width = W, .height = H, .max_quads = 256, .cam = cam,
+        .depth_test = false, .blend = false,
+        .clear = { 0, 0, 0, 1 } }) == AME_ERR_OK);
+    int b_after = rp_compute_buffer(16);
+    UT_ASSERTF(b_after == 1,
+               "expected slot 1 after full 32-buffer cycle + rp_shutdown, got %d",
+               b_after);
+    rp_shutdown();
+    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    eglDestroyContext(dpy, ctx);
+    eglTerminate(dpy);
     printf("=== test_compute_transform: all checks passed ===\n");
     return 0;
 }
