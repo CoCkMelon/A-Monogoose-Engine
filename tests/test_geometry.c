@@ -872,6 +872,31 @@ static int t_hit_buffer(void) {
         }
         ame_geo_shutdown();
     }
+    UT_CASE("raycast with FLT_MAX and huge overlap box clamp cleanly (#141)");
+    {
+        ame_geo_init(0);
+        ame_aabb b = {0};
+        for (int i = 0; i < AME_DIM; i++) { b.c[i] = 0.0f; b.h[i] = 1.0f; }
+        int sid = ame_geo_add_aabb(b, 1);
+        UT_ASSERT(sid == 0);
+        ame_geo_rebuild_broadphase();
+
+        ame_ray r = {0};
+        r.o[0] = -100.0f;
+        r.d[0] = 1.0f;
+        r.tmax = FLT_MAX;
+        ame_hit h;
+        UT_ASSERTF(ame_geo_raycast(r, &h) && h.shape == 0 && fabsf(h.t - 99.0f) < 1e-3f,
+                   "raycast with tmax=FLT_MAX must clamp to world bounds (ok=%d t=%f)",
+                   ame_geo_raycast(r, &h), h.t);
+
+        ame_aabb big = {0};
+        big.c[0] = -5e29f; big.h[0] = 6e29f;
+        for (int i = 1; i < AME_DIM; i++) { big.c[i] = 0.0f; big.h[i] = 1.0f; }
+        int idx[4];
+        UT_ASSERT(ame_geo_overlap_world(big, idx, 4) == 1 && idx[0] == 0);
+        ame_geo_shutdown();
+    }
     return 0;
 }
 

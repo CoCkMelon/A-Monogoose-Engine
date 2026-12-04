@@ -2,6 +2,7 @@
 #include "utest.h"
 #include <ame/ame.h>
 #include <ame/math.h>
+#include <limits.h>
 
 static int t_common(void) {
     UT_CASE("rand determinism + range");
@@ -74,6 +75,27 @@ static int t_quat_m3(void) {
     UT_ASSERT_NEAR(ame_quat_dot(qn, qn), 1.0f, 1e-6);
     ame_quat qz = ame_quat_norm(ame_quat_(0.0f, 0.0f, 0.0f, 0.0f));
     UT_ASSERT(qz.x == 0.0f && qz.y == 0.0f && qz.z == 0.0f && qz.w == 1.0f);
+
+    /* quat_from_m4: exercise all four branches (tr > 0, x/y/z dominant) */
+    const ame_quat cases[4] = {
+        ame_quat_norm(ame_quat_(0.2f, -0.3f, 0.4f, 0.8f)), /* tr > 0 */
+        ame_quat_(0.8f, 0.1f, 0.6f, 0.0f),                 /* m[0] dominant (#122) */
+        ame_quat_(0.1f, 0.8f, 0.6f, 0.0f),                 /* m[5] dominant */
+        ame_quat_(0.1f, 0.6f, 0.8f, 0.0f),                 /* m[10] dominant */
+    };
+    for (int ci = 0; ci < 4; ci++) {
+        ame_quat qc = ame_quat_norm(cases[ci]);
+        ame_m4 m = ame_quat_mat4(qc);
+        ame_quat qr2 = ame_quat_from_m4(m);
+        ame_m4 m2 = ame_quat_mat4(qr2);
+        for (int k = 0; k < 16; k++)
+            UT_ASSERT_NEAR(m2.m[k], m.m[k], 1e-5f);
+        float sgn = ame_quat_dot(qc, qr2) < 0.0f ? -1.0f : 1.0f;
+        UT_ASSERT_NEAR(qr2.x * sgn, qc.x, 1e-5f);
+        UT_ASSERT_NEAR(qr2.y * sgn, qc.y, 1e-5f);
+        UT_ASSERT_NEAR(qr2.z * sgn, qc.z, 1e-5f);
+        UT_ASSERT_NEAR(qr2.w * sgn, qc.w, 1e-5f);
+    }
     UT_OK();
     return 0;
 }
@@ -135,6 +157,13 @@ static int t_snapshot(void) {
     w.v = 3;
     snap_t_publish(&s, &w);
     UT_ASSERT(snap_t_latest_copy(&s, &r) && r.v == 3);
+
+    UT_CASE("ame_rand_range edge bounds (hi == lo - 1, hi < lo, full int32)");
+    uint32_t rng = 0x12345678u;
+    UT_ASSERT(ame_rand_range(&rng, 5, 4) == 5);
+    UT_ASSERT(ame_rand_range(&rng, 5, 0) == 5);
+    UT_ASSERT(ame_rand_range(&rng, 5, 5) == 5);
+    (void)ame_rand_range(&rng, INT_MIN, INT_MAX);
     UT_OK();
     return 0;
 }

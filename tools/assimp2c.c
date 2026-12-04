@@ -75,7 +75,8 @@ int main(int argc, char **argv) {
     fprintf(f, "};\n");
     unsigned idx_total = 0;
     for (unsigned i = 0; i < m->mNumFaces; i++)
-        idx_total += m->mFaces[i].mNumIndices; /* triangles: 3 each */
+        if (m->mFaces[i].mNumIndices == 3)
+            idx_total += 3; /* only triangle faces are emitted below */
     fprintf(f, "const int %s_idx_count = %u;\n", sym, idx_total);
     fprintf(f, "const unsigned int %s_idx[] = {\n", sym);
     for (unsigned i = 0; i < m->mNumFaces; i++) {

@@ -54,6 +54,28 @@ const char *ame_fs_write_path(const char *rel, char *buf, size_t n);
 /* fopen with the resolution above; mode is stdio's ("rb", "wb", ...). */
 FILE *ame_fs_fopen(const char *rel, const char *mode);
 
+/* Replace dst with an already-written, CLOSED temp file. Both relative paths
+ * resolve using WRITE semantics (under pref, not cwd-first read semantics);
+ * absolute paths pass through. Use a temp on the same filesystem as dst.
+ * Returns 0 on success, -1 on failure. On success the temp path is consumed;
+ * on failure the existing dst is not deliberately truncated or removed.
+ * Empty, NULL, identical resolved and overlong paths fail. The rename alone
+ * does not flush file contents or directory metadata and is not a power-loss
+ * durability guarantee. Web virtual-filesystem replacement alone does not
+ * persist data across reload. Callers own temp naming, cleanup and syncing. */
+int ame_fs_replace_file(const char *tmp_path, const char *dst_path);
+
+/* Flush browser-backed filesystem state, with completion callback (1 success,
+ * 0 failure). Native builds invoke the callback immediately with 1: this is a
+ * no-op, NOT fsync and NOT a power-loss guarantee. On web this starts an
+ * asynchronous IDBFS sync for the already-mounted, populated pref path; an
+ * absent/non-IDBFS pref path, busy sync or JS error reports failure instead
+ * of claiming persistence. The application must mount/populate IDBFS and keep
+ * user data alive until completion. Web calls must run on the browser main
+ * thread. Only one web sync may be in flight per module. A NULL callback is
+ * allowed but cannot report failure. Do not infer durability before success. */
+void ame_fs_sync(void (*callback)(int ok, void *user), void *user);
+
 #ifdef __cplusplus
 }
 #endif

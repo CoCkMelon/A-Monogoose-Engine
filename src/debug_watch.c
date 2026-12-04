@@ -142,6 +142,10 @@ static int watch_compose(char *names, size_t nsz, char *vals, size_t vsz)
 {
     int n = 0;
     size_t no = 0, vo = 0;
+    if (nsz > 0)
+        names[0] = '\0';
+    if (vsz > 0)
+        vals[0] = '\0';
     for (int k = 0; k < AME_DEBUG_WATCH_MAX && n < AME_DEBUG_WATCH_MAX; k++) {
         if (!g_watch[k].used)
             continue;
@@ -153,8 +157,13 @@ static int watch_compose(char *names, size_t nsz, char *vals, size_t vsz)
         else
             wv = snprintf(vals + vo, vsz - vo, "%d\n", *g_watch[k].i);
         if (wn <= 0 || wv <= 0 || no + (size_t)wn >= nsz
-            || vo + (size_t)wv >= vsz)
+            || vo + (size_t)wv >= vsz) {
+            if (nsz > 0)
+                names[no] = '\0';
+            if (vsz > 0)
+                vals[vo] = '\0';
             break;
+        }
         no += (size_t)wn;
         vo += (size_t)wv;
         n++;

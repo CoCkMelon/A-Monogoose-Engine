@@ -101,7 +101,22 @@ jobs:
           # Hashes are PRINTED, not compared: CI stability under this recipe is
           # the thing to measure first (see the biscuit_shot history in
           # tools/golden_gate.sh). Pin them only after several runs agree.
-          for e in line_draw raymarch_arcade text_pad; do
+          # line_draw is captured TWICE: once on the default CPU sort and once
+          # with AME_SORT_PIPELINE=1 through the compute pipeline. The gate
+          # pins app_line_draw.ppm; the second capture is compared to it HERE,
+          # which is the whole of docs/compute_geometry.txt prerequisite (b)'s
+          # last step - a PINNED capture drawn by the GPU sort must be the same
+          # picture as the one drawn by the C sort.
+          #
+          # It is a byte comparison in the step, not a second reference in
+          # tools/golden_gate.sh, deliberately: the claim is EQUIVALENCE OF THE
+          # TWO PATHS on the same device, not "this hash is the one true hash".
+          # A second reference would double the evidence burden and would go red
+          # on a machine where only one of the two paths exists.
+          # biscuit is included so the pipeline sweep below has a fourth scene
+          # to compare; it needs the fixed frame step to be deterministic at all
+          # (measured: without it, two runs of the SAME sort differ).
+          for e in line_draw raymarch_arcade text_pad biscuit; do
             # Keep the app's own output. The first version sent it to
             # /dev/null, so "NO CAPTURE" on the runner came with no reason
             # attached - and an app that dies at startup and an app that hangs
@@ -119,7 +134,9 @@ jobs:
             # first version of this loop did, and why it reported NO CAPTURE
             # three times while the same binaries worked locally.
             SDL_VIDEODRIVER=offscreen SDL_AUDIO_DRIVER=dummy \
+            AME_FIXED_FRAME_DT=0.0166667 AME_SEED=1 \
             AME_WINDOW_W=320 AME_WINDOW_H=180 AME_SHOT_FRAMES=8 AME_SHOT_NOFLIP=1 \
+            AME_LINE_DEMO=1 \
             AME_SHOT_PPM="app_$e.ppm" \
               timeout -s KILL 60 "./examples/$e/$e" 2>&1 | tail -5 || true
             if [ -s "app_$e.ppm" ]; then
@@ -128,6 +145,96 @@ jobs:
               echo "app_$e.ppm NO CAPTURE (see the app output above)"
             fi
           done
+          # --- the pipeline sort must draw the SAME pinned capture -----------
+          # EVERY CAPTURE APP, not just line_draw. docs/compute_geometry.txt (c)
+          # said the switch's coverage was partial: AME_SORT_PIPELINE used to be
+          # read by line_draw's own app_init, so only that one scene ever ran
+          # through the pipeline and the other captures proved nothing about it.
+          # It is now an ENGINE-level override in rp_init, so this loop can sweep
+          # any app without a per-app hook to forget - and one added later is
+          # covered without anyone remembering to come back here.
+          #
+          # Only where compute exists; a device without it REFUSES rather than
+          # downgrading (rp_init, measured), so a missing capture is reported
+          # explicitly instead of passing quietly.
+          #
+          # biscuit needs AME_FIXED_FRAME_DT: without it the app is
+          # time-dependent and two runs of the SAME sort differ, which would look
+          # exactly like a sort bug. Measured before trusting it (two identical
+          # runs at 0.0166667), because a comparison that fails for an unrelated
+          # reason teaches nothing.
+          for e in line_draw text_pad biscuit; do
+            [ -x "./examples/$e/$e" ] || { echo "$e: no binary, skipped"; continue; }
+            [ -s "app_$e.ppm" ] || { echo "$e: no reference capture, skipped"; continue; }
+            if AME_SORT_PIPELINE=1 SDL_VIDEODRIVER=offscreen \
+               SDL_AUDIO_DRIVER=dummy AME_FIXED_FRAME_DT=0.0166667 AME_SEED=1 \
+               AME_LINE_DEMO=1 AME_WINDOW_W=320 AME_WINDOW_H=180 \
+               AME_SHOT_FRAMES=8 AME_SHOT_NOFLIP=1 \
+               AME_SHOT_PPM="app_${e}_pipeline.ppm" \
+                 timeout -s KILL 60 "./examples/$e/$e" 2>&1 | tail -3
+            then :; fi
+            if [ -s "app_${e}_pipeline.ppm" ]; then
+              if cmp -s "app_$e.ppm" "app_${e}_pipeline.ppm"; then
+                echo "$e: pipeline sort reproduces the pinned capture exactly"
+              else
+                echo "PIPELINE SORT CHANGED $e's CAPTURE"
+                echo "  cpu      $(md5sum < "app_$e.ppm")"
+                echo "  pipeline $(md5sum < "app_${e}_pipeline.ppm")"
+                echo "  The pipeline is the SAME sort with COUNT and SCAN on"
+                echo "  kernels; a different picture means the stable-scatter"
+                echo "  guarantee broke. Find it; do not repin the reference."
+                exit 1
+              fi
+            else
+              # No capture means the app refused the pipeline (no compute on
+              # this device) - named, never silently green.
+              echo "$e: pipeline sort SKIPPED (no capture: compute unavailable)"
+            fi
+          done
+          # --- the CPU fallback, EXERCISED rather than assumed --------------
+          # docs/compute_geometry.txt (d): "a CPU fallback that is the same code
+          # path". Until now the fallback was only ever run on devices that
+          # never had compute, so the claim rested on code nobody ran on this
+          # runner. AME_NO_COMPUTE=1 forces the capability false at the source,
+          # and the CPU sort must still draw the SAME pinned capture.
+          if [ -x ./examples/line_draw/line_draw ]; then
+            if AME_NO_COMPUTE=1 AME_LINE_DEMO=1 SDL_VIDEODRIVER=offscreen \
+               SDL_AUDIO_DRIVER=dummy AME_WINDOW_W=320 AME_WINDOW_H=180 \
+               AME_SHOT_FRAMES=8 AME_SHOT_NOFLIP=1 \
+               AME_SHOT_PPM=app_line_draw_nocompute.ppm \
+                 timeout -s KILL 60 ./examples/line_draw/line_draw 2>&1 | tail -3
+            then :; fi
+            if [ -s app_line_draw_nocompute.ppm ]; then
+              if cmp -s app_line_draw.ppm app_line_draw_nocompute.ppm; then
+                echo "cpu fallback (AME_NO_COMPUTE=1): reproduces byte-identically"
+              else
+                echo "CPU FALLBACK DREW A DIFFERENT FRAME"
+                echo "  compute  $(md5sum < app_line_draw.ppm)"
+                echo "  fallback $(md5sum < app_line_draw_nocompute.ppm)"
+                echo "  These must be the same picture: the fallback IS the same"
+                echo "  code path with the capability forced off."
+                exit 1
+              fi
+            else
+              echo "CPU FALLBACK WROTE NO CAPTURE - it must draw, not refuse"
+              exit 1
+            fi
+            # ...and asking for the pipeline WITH compute disabled must REFUSE.
+            # A silent downgrade here would make the pipeline label a lie.
+            if AME_NO_COMPUTE=1 AME_SORT_PIPELINE=1 SDL_VIDEODRIVER=offscreen \
+               SDL_AUDIO_DRIVER=dummy AME_WINDOW_W=320 AME_WINDOW_H=180 \
+               AME_SHOT_FRAMES=8 \
+               AME_SHOT_PPM=app_line_draw_mustnotexist.ppm \
+                 timeout -s KILL 60 ./examples/line_draw/line_draw >/dev/null 2>&1
+            then :; fi
+            if [ -s app_line_draw_mustnotexist.ppm ]; then
+              echo "PIPELINE WAS SILENTLY DOWNGRADED WITH COMPUTE DISABLED"
+              exit 1
+            else
+              echo "pipeline + no compute: refused, wrote no capture (correct)"
+              rm -f app_line_draw_mustnotexist.ppm
+            fi
+          fi
           # PRINT the two hashes the golden gate is still missing evidence for.
           # game_shot.png and render_golden.png are not gated in
           # tools/golden_gate.sh because no multi-run hash for either was ever
@@ -211,6 +318,81 @@ jobs:
             build/render_golden.png
             build/biscuit_shot.ppm
           if-no-files-found: warn
+
+  audio-backends:
+    name: "linux (audio backends ${{ matrix.backend }}, #134 criteria 4-7)"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [miniaudio, dummy]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: toolchain (same pin as the linux job)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 cmake ninja-build libegl1 \
+            libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev \
+            libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev \
+            libxxf86vm-dev libxss-dev libxtst-dev libfreetype-dev \
+            libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
+
+      - name: SDL3 from source (same pin as the linux job)
+        run: |
+          git clone --depth 1 --branch release-3.4.16 \
+            https://github.com/libsdl-org/SDL.git /tmp/sdl3
+          cmake -S /tmp/sdl3 -B /tmp/sdl3/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF
+          cmake --build /tmp/sdl3/build
+          sudo cmake --install /tmp/sdl3/build
+          rm -rf /tmp/sdl3
+
+      - name: configure + build (AME_WITH_AUDIO_BACKEND=${{ matrix.backend }})
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_C_COMPILER=clang-19 -DCMAKE_BUILD_TYPE=Debug \
+            -DAME_WITH_AUDIO_BACKEND=${{ matrix.backend }} \
+            -DAME_REQUIRE_OPTIONAL_DEPS=ON
+          cmake --build build
+
+      - name: "ctest (criterion 4 - the suite passes with this backend)"
+        run: ctest --test-dir build --output-on-failure
+
+      - name: "no SDL3 header reaches the audio component (criterion 6)"
+        run: |
+          # the compiler dep-files record what was ACTUALLY included; the
+          # miniaudio/dummy builds must show zero SDL3 references for the
+          # audio TUs (a link-line check would not see a stray #include)
+          if cat build/CMakeFiles/ame_comp_audio_*.dir/src/*.d | grep -q SDL3; then
+            echo "audio TUs included SDL3 headers in the ${{ matrix.backend }} build"
+            cat build/CMakeFiles/ame_comp_audio_*.dir/src/*.d | grep SDL3
+            exit 1
+          fi
+          echo "audio dep-files are SDL3-free in the ${{ matrix.backend }} build"
+
+      - name: "examples that use audio run with this backend (headless)"
+        run: |
+          # spec Testing section: memory_game and raymarch_arcade must WORK
+          # under each device path. Same headless recipe as the linux job's
+          # smoke, with the backend explicitly selected: the miniaudio case
+          # exercises the frame pump + SPSC ring in a real app loop, the
+          # dummy case the discard path. AME_SHOT_PPM is the engine-level
+          # Stage-0 capture, so a successful write proves the app booted,
+          # stepped and shut down cleanly - not just that it linked.
+          cd build
+          for e in memory_game raymarch_arcade; do
+            SDL_VIDEODRIVER=offscreen SDL_AUDIO_DRIVER=dummy \
+            AME_FIXED_FRAME_DT=0.0166667 AME_SEED=1 \
+            AME_AUDIO_BACKEND=${{ matrix.backend }} \
+            AME_SHOT_PPM=app_${e}_${{ matrix.backend }}.ppm AME_SHOT_FRAMES=5 \
+              timeout 60 ./examples/$e/$e
+            test -s app_${e}_${{ matrix.backend }}.ppm \
+              || { echo "NO CAPTURE for $e under ${{ matrix.backend }}"; exit 1; }
+          done
 
   android-cross:
     name: android (NDK cross, build-only coverage)
@@ -828,6 +1010,23 @@ jobs:
         run: |
           for f in docs/games/*.js; do node --check "$f"; done
           test -s docs/index.html
+      - name: run settings data and profile export in WebAssembly
+        run: |
+          emcc -std=c23 -Wall -Wextra -Werror -Iinclude src/fs.c src/error.c \
+            src/settings.c src/internal/toml_private.c tests/test_settings_export.c \
+            -sENVIRONMENT=node -sSINGLE_FILE=1 -o "$RUNNER_TEMP/settings-export.js"
+          node "$RUNNER_TEMP/settings-export.js"
+          emcc -std=c23 -Wall -Wextra -Werror -Iinclude src/fs.c src/error.c \
+            src/settings.c src/internal/toml_private.c tests/test_settings.c \
+            -sENVIRONMENT=node -sSINGLE_FILE=1 -o "$RUNNER_TEMP/settings-data.js"
+          node "$RUNNER_TEMP/settings-data.js"
+      - name: test browser runner failure propagation
+        run: python3 tests/web/test_biscuit_runner.py
+      - name: build instrumented Biscuit browser test
+        run: sh tests/web/build_biscuit_full.sh "$RUNNER_TEMP/biscuit-browser" --instrument
+      - name: test Biscuit browser persistence
+        timeout-minutes: 5
+        run: python3 tests/web/run_biscuit_full_browser.py "$RUNNER_TEMP/biscuit-browser"
   drift:
     name: spec/code drift (public header -> docs/)
     runs-on: ubuntu-latest

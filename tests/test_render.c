@@ -1067,6 +1067,41 @@ ame_rp_desc d_restore = {
         rp_set_camera(&cam3); /* restore */
     }
 
+    UT_CASE("Stage 2 particles: +/-X camera with zero/parallel up keeps billboards upright (#84)");
+    {
+        ame_v3 ups[2] = { { 0.0f, 0.0f, 0.0f }, { 1.0f, 0.0f, 0.0f } };
+        for (int u = 0; u < 2; u++) {
+            ame_camera xcam = camera_make(&(ame_cam_desc){
+                .kind = AME_CAM_PERSP3D,
+                .pos = { -4.0f, 0.0f, 0.0f }, .look = { 0, 0, 0 }, .up = ups[u],
+                .fov_deg = 50.0f, .zn = 0.1f, .zf = 100.0f,
+                .zoom = 1, .snap = 0, .vw = W, .vh = H,
+            });
+            UT_ASSERT(ame_last_error_code() == AME_ERR_OK);
+            rp_set_camera(&xcam);
+            ame_particles *pt = &(ame_particles){ 0 };
+            pt_init(pt);
+            uint8_t c0[4] = { 255, 255, 255, 255 }, c1[4] = { 255, 255, 255, 0 };
+            for (int i = 0; i < 9; i++)
+                pt_spawn(pt, 0.0f, -0.4f + 0.1f * i, -0.4f + 0.1f * i,
+                         0, 0, 0, 1.0f, 0.25f, 0.25f, c0, c1);
+            rp_begin_frame();
+            int drawn = pt_draw(pt, &xcam, rp_white_texture(), 30);
+            rp_end_frame();
+            UT_ASSERT(drawn == 9);
+            rp_read_pixels(px, W, H);
+            int bright = 0;
+            for (long i = 0; i < W * H; i++)
+                if (px[i * 4] > 200 && px[i * 4 + 1] > 200
+                    && px[i * 4 + 2] > 200)
+                    bright++;
+            UT_ASSERTF(bright > 200,
+                       "+X camera (up case %d) collapsed billboards: %d bright px",
+                       u, bright);
+        }
+        rp_set_camera(&cam3); /* restore */
+    }
+
     UT_CASE("Stage 2 mesh: Assimp-baked cube under world matrices");
     {
 #include "assets/baked_cube.h"
@@ -4950,6 +4985,65 @@ ame_rp_desc d_restore = {
         rp_end_frame();
         UT_ASSERTF(rp_quads_last_frame() == 16384,
                    "expected 16384 quads, got %d", rp_quads_last_frame());
+        rp_shutdown();
+    }
+
+    UT_CASE("Stage 2 particles: ORTHO2D XY orientation and rp_push_quad drop reporting (#84)");
+    {
+        ame_camera oc = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = W, .vh = H,
+            .pos = { 200.0f, 120.0f, 0.0f }, .zn = -1000.0f, .zf = 1000.0f,
+            .zoom = 1, .snap = 0 });
+        ame_particles *pt = &(ame_particles){ 0 };
+        pt_init(pt);
+        uint8_t c0[4] = { 255, 255, 255, 255 }, c1[4] = { 255, 255, 255, 255 };
+        pt_spawn(pt, 200.0f, 120.0f, 0.0f, 0, 0, 0, 1.0f, 40.0f, 40.0f, c0, c1);
+
+        /* Before rp_init: rp_push_quad fails -> pt_draw returns 0 + NOT_INITIALIZED */
+        ame_clear_error();
+        UT_ASSERT(pt_draw(pt, &oc, 0, 1) == 0);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_NOT_INITIALIZED);
+
+        /* Init with tight max_quads=4 to test ORTHO2D rendering and overflow count */
+        UT_ASSERT(rp_init(&(ame_rp_desc){
+            .width = W, .height = H, .max_quads = 4, .depth_test = false,
+            .blend = false, .clear = { 0, 0, 0, 1 }, .cam = oc,
+            .max_passes = 4, .max_textures = 4 }) == AME_ERR_OK);
+
+        rp_begin_frame();
+        UT_ASSERT(pt_draw(pt, &oc, rp_white_texture(), 1) == 1);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_OK);
+        rp_end_frame();
+        rp_read_pixels(px, W, H);
+        int bright = 0;
+        for (long i = 0; i < W * H; i++)
+            if (px[i * 4] > 200 && px[i * 4 + 1] > 200 && px[i * 4 + 2] > 200)
+                bright++;
+        UT_ASSERTF(bright >= 1200,
+                   "ORTHO2D 40x40 particle failed to render flat in XY: %d px",
+                   bright);
+
+        /* Overflow: 10 particles into max_quads=4 must return 4 and BATCH_FULL */
+        for (int i = 0; i < 9; i++)
+            pt_spawn(pt, 200.0f + (float)i, 120.0f, 0.0f,
+                     0, 0, 0, 1.0f, 10.0f, 10.0f, c0, c1);
+        rp_begin_frame();
+        int pushed = pt_draw(pt, &oc, rp_white_texture(), 1);
+        UT_ASSERTF(pushed == 4, "expected 4 quads pushed before cap, got %d", pushed);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_BATCH_FULL,
+                   "expected AME_ERR_BATCH_FULL, got %s",
+                   ame_error_name(ame_last_error_code()));
+        rp_end_frame();
+
+        /* DEPTH_ONLY target rejected -> returns 0 + TEXTURE_FORMAT */
+        int dz = rp_render_target(&(ame_rp_target_desc){
+            .width = 16, .height = 16, .kind = AME_RP_TARGET_DEPTH_ONLY });
+        UT_ASSERT(dz > 0);
+        rp_begin_frame();
+        UT_ASSERT(pt_draw(pt, &oc, dz, 1) == 0);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_TEXTURE_FORMAT);
+        rp_end_frame();
+        rp_free_render_target(dz);
         rp_shutdown();
     }
 
