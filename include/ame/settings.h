@@ -120,6 +120,19 @@ int ame_settings_load_file(ame_settings *settings, const char *path, size_t max_
 int ame_settings_stage_toml(ame_settings *settings, const char *toml, size_t len, bool strict,
                             ame_settings_diagnostic diagnostic, void *user);
 
+/* Encode the same [settings] snapshot as save_file into caller storage, with
+ * no explicit allocation or file access. Only applied values of bound/implemented rows
+ * are included; dirty pending values are not exported. On success *length is
+ * the byte count excluding the NUL terminator. Pass buffer=NULL, capacity=0
+ * to query that count. For output capacity must be greater than *length; an
+ * undersized buffer is not modified and *length receives the required count.
+ * buffer and length must not overlap each other, the settings object or its
+ * borrowed strings. The caller must keep the object and process locale stable
+ * between sizing and writing. Invalid arguments and reentrant calls fail. No apply, save or web
+ * synchronization is performed. */
+bool ame_settings_export_toml(const ame_settings *settings, char *buffer, size_t capacity,
+                              size_t *length);
+
 /* Write only applied values of bound/implemented rows to an exclusively
  * created same-directory temp with a per-attempt suffix, close, then replace
  * path. Existing temps are not truncated or removed; up to 128 collisions are

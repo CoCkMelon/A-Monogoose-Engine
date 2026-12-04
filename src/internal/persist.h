@@ -53,7 +53,7 @@ static bool ame_persist_valid_utf8(const char *s) {
 }
 
 /* TOML 1.0 basic strings: escape ASCII controls and quotes. */
-static void ame_persist_write_quoted(FILE *f, const char *s) {
+static inline void ame_persist_write_quoted(FILE *f, const char *s) {
     fputc('"', f);
     for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
         if (*p == '"' || *p == '\\') {
@@ -67,7 +67,8 @@ static void ame_persist_write_quoted(FILE *f, const char *s) {
     fputc('"', f);
 }
 
-static bool ame_persist_write_float(FILE *f, double value) {
+/* Returns a TOML float spelling into caller storage; no process locale change. */
+static bool ame_persist_format_float(char *out, size_t cap, double value) {
     char raw[128], fixed[128];
     int n = snprintf(raw, sizeof raw, "%.*g", DBL_DECIMAL_DIG, value);
     if (n < 0 || (size_t)n >= sizeof raw)
@@ -83,11 +84,21 @@ static bool ame_persist_write_float(FILE *f, double value) {
         memcpy(fixed + before + 1, found + plen, after + 1);
     } else
         memcpy(fixed, raw, (size_t)n + 1);
-    if (fputs(fixed, f) < 0)
+    bool suffix = !strchr(fixed, '.') && !strchr(fixed, 'e') && !strchr(fixed, 'E');
+    size_t len = strlen(fixed);
+    if (len + (suffix ? 2u : 0u) >= cap)
         return false;
-    if (!strchr(fixed, '.') && !strchr(fixed, 'e') && !strchr(fixed, 'E'))
-        return fputs(".0", f) >= 0;
+    memcpy(out, fixed, len);
+    if (suffix) {
+        out[len++] = '.';
+        out[len++] = '0';
+    }
+    out[len] = '\0';
     return true;
+}
+static inline bool ame_persist_write_float(FILE *f, double value) {
+    char buf[128];
+    return ame_persist_format_float(buf, sizeof buf, value) && fputs(buf, f) >= 0;
 }
 
 /* Never truncate an existing temp. Older Windows msvcrt may ignore fopen x. */

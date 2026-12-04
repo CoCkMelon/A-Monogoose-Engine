@@ -15,6 +15,14 @@ static void *test_calloc(size_t n, size_t size) {
         return NULL;
     return calloc(n, size);
 }
+static int fail_write_at, writes;
+static size_t test_fwrite(const void *ptr, size_t size, size_t count, FILE *f) {
+    if (++writes == fail_write_at) {
+        errno = EIO;
+        return 0;
+    }
+    return fwrite(ptr, size, count, f);
+}
 static int fail_flush;
 static int test_fflush(FILE *f) {
     if (fail_flush) {
@@ -26,10 +34,12 @@ static int test_fflush(FILE *f) {
 #define malloc test_malloc
 #define calloc test_calloc
 #define fflush test_fflush
+#define fwrite test_fwrite
 #include "../src/settings.c"
 #undef malloc
 #undef calloc
 #undef fflush
+#undef fwrite
 
 #include <stdio.h>
 static int failures;
@@ -122,6 +132,14 @@ int main(void) {
     CHECK(ame_settings_pending(s, "a", &out) && !strcmp(out.as.s, "preset-a"));
     CHECK(ame_settings_pending(s, "b", &out) && !strcmp(out.as.s, "preset-b"));
     CHECK(ame_settings_revert(s));
+    /* Profile export is allocation-free, even with allocation failure armed. */
+    inject(1);
+    size_t export_len = 0;
+    char exported[256];
+    CHECK(ame_settings_export_toml(s, NULL, 0, &export_len));
+    CHECK(ame_settings_export_toml(s, exported, sizeof exported, &export_len));
+    CHECK(allocation == 0 && strstr(exported, "new-a") && strstr(exported, "new-b"));
+    inject(0);
     /* Fail each settings-owned load allocation (read, staging, two strings).
      * Neither first nor second pending value may change on a fatal failure. */
     ame_fs_ops fsops = {0};
@@ -144,6 +162,20 @@ int main(void) {
     CHECK(ame_settings_load_file(s, "settings_oom_values.toml", 0, NULL, NULL) == 0);
     CHECK(ame_settings_pending(s, "a", &out) && !strcmp(out.as.s, "loaded-a"));
     CHECK(ame_settings_pending(s, "b", &out) && !strcmp(out.as.s, "loaded-b"));
+    /* A mid-stream encoder failure must never replace the old file. */
+    writes = 0;
+    fail_write_at = 5;
+    CHECK(!ame_settings_save_file(s, "settings_oom_values.toml"));
+    fail_write_at = 0;
+    CHECK(writes >= 5);
+    FILE *unchanged = fopen(path, "rb");
+    CHECK(unchanged != NULL);
+    if (unchanged) {
+        char buffer[128] = {0};
+        size_t len = fread(buffer, 1, sizeof buffer - 1, unchanged);
+        CHECK(len > 0 && !strcmp(buffer, "[settings]\na='loaded-a'\nb='loaded-b'\n"));
+        fclose(unchanged);
+    }
     /* Failed flush never replaces the previous destination. */
     fail_flush = 1;
     CHECK(!ame_settings_save_file(s, "settings_oom_values.toml"));

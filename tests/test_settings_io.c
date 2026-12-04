@@ -38,6 +38,8 @@ static void guarded_diagnostic(const char *id, const char *reason, void *user) {
     (void)reason;
     CHECK(!ame_settings_set(s, "count", &v));
     CHECK(!ame_settings_save_file(s, "forbidden.toml"));
+    size_t n = 0;
+    CHECK(!ame_settings_export_toml(s, NULL, 0, &n));
     CHECK(ame_settings_stage_toml(s, "[settings]", 10, true, NULL, NULL) == -1);
     ame_settings_destroy(s); /* refused during diagnostic */
     ++skipped;
@@ -118,6 +120,110 @@ static void test_profile_stage(void) {
     CHECK(ame_settings_apply(s) == 0 && calls == 1);
     CHECK(ame_settings_applied(s, "count", &out) && out.as.i == 8);
     ame_settings_destroy(s);
+}
+static void test_profile_export(void) {
+    int calls = 0;
+    ame_fs_ops ops = {.pref_path = pref, .asset_to_file = NULL};
+    ame_fs_set_ops(&ops);
+    ame_settings *s = make(&calls), *target = make(&calls);
+    if (!s || !target) goto done;
+    ame_setting_value value = {.type = AME_SETTING_STRING,
+        .as.s = "quote \" slash \\\n\\t\001 snow ☃"}, out;
+    CHECK(ame_settings_set(s, "name", &value));
+    value = (ame_setting_value){.type = AME_SETTING_INT, .as.i = 42};
+    CHECK(ame_settings_set(s, "count", &value));
+    value = (ame_setting_value){.type = AME_SETTING_FLOAT, .as.f = -0.0};
+    CHECK(ame_settings_set(s, "gain", &value));
+    CHECK(ame_settings_apply(s) == 0);
+    value = (ame_setting_value){.type = AME_SETTING_INT, .as.i = 61};
+    CHECK(ame_settings_set(s, "count", &value)); /* must not export pending */
+    size_t n = 0, n2 = 0;
+    CHECK(!ame_settings_export_toml(NULL, NULL, 0, &n));
+    CHECK(!ame_settings_export_toml(s, NULL, 1, &n));
+    CHECK(!ame_settings_export_toml(s, NULL, 0, NULL));
+    CHECK(ame_settings_export_toml(s, NULL, 0, &n) && n > 0);
+    char *buf = malloc(n + 2);
+    CHECK(buf != NULL);
+    if (!buf) goto done;
+    memset(buf, 'X', n + 2);
+    CHECK(!ame_settings_export_toml(s, buf, n, &n2) && n2 == n);
+    for (size_t i = 0; i < n + 2; ++i) CHECK(buf[i] == 'X');
+    CHECK(ame_settings_export_toml(s, buf, n + 1, &n2) && n2 == n);
+    CHECK(buf[n] == '\0' && buf[n + 1] == 'X' && strlen(buf) == n);
+    CHECK(strstr(buf, "future") == NULL);
+    CHECK(ame_settings_save_file(s, "export-compare.toml"));
+    CHECK(file_equals("./ame_settings_io_pref/export-compare.toml", buf));
+    CHECK(ame_settings_stage_toml(target, buf, n, true, diagnostic, NULL) == 0);
+    CHECK(ame_settings_pending(target, "count", &out) && out.as.i == 42);
+    CHECK(ame_settings_pending(target, "name", &out) &&
+          !strcmp(out.as.s, "quote \" slash \\\n\\t\001 snow ☃"));
+    CHECK(ame_settings_pending(target, "gain", &out) && out.as.f == 0.0 && signbit(out.as.f));
+    free(buf);
+    remove("./ame_settings_io_pref/export-compare.toml");
+    /* Check textual equivalence to the existing file writer for float extremes. */
+    const double nums[] = {0.0, -0.0, 1.0, 1.25, 1e20, 1e-20, DBL_MAX, DBL_MIN, DBL_TRUE_MIN};
+    for (size_t i = 0; i < sizeof nums / sizeof nums[0]; ++i) {
+        value = (ame_setting_value){.type = AME_SETTING_FLOAT, .as.f = nums[i]};
+        CHECK(ame_settings_set(s, "gain", &value));
+        CHECK(ame_settings_apply(s) == 0);
+        CHECK(ame_settings_export_toml(s, NULL, 0, &n));
+        buf = malloc(n + 1);
+        CHECK(buf != NULL);
+        if (!buf) break;
+        CHECK(ame_settings_export_toml(s, buf, n + 1, &n2));
+        CHECK(ame_settings_save_file(s, "export-compare.toml"));
+        CHECK(file_equals("./ame_settings_io_pref/export-compare.toml", buf));
+        CHECK(ame_settings_stage_toml(target, buf, n, true, NULL, NULL) == 0);
+        CHECK(ame_settings_pending(target, "gain", &out) && out.as.f == nums[i]);
+        if (nums[i] == 0.0) CHECK(signbit(out.as.f) == signbit(nums[i]));
+        free(buf);
+    }
+    remove("./ame_settings_io_pref/export-compare.toml");
+    /* Every non-NUL ASCII control and DEL must survive escaping and parsing. */
+    char controls[33];
+    for (int i = 1; i <= 31; ++i) controls[i - 1] = (char)i;
+    controls[31] = 0x7f;
+    controls[32] = 0;
+    value = (ame_setting_value){.type = AME_SETTING_STRING, .as.s = controls};
+    CHECK(ame_settings_set(s, "name", &value));
+    CHECK(ame_settings_apply(s) == 0);
+    CHECK(ame_settings_export_toml(s, NULL, 0, &n));
+    buf = malloc(n + 1);
+    CHECK(buf != NULL);
+    if (buf) {
+        CHECK(ame_settings_export_toml(s, buf, n + 1, &n2));
+        CHECK(ame_settings_save_file(s, "export-compare.toml"));
+        CHECK(file_equals("./ame_settings_io_pref/export-compare.toml", buf));
+        CHECK(ame_settings_stage_toml(target, buf, n, true, NULL, NULL) == 0);
+        CHECK(ame_settings_pending(target, "name", &out) && !strcmp(out.as.s, controls));
+        free(buf);
+    }
+    remove("./ame_settings_io_pref/export-compare.toml");
+    /* A multi-megabyte sizing query and encode do not truncate offsets. */
+    size_t biglen = 2u * 1024u * 1024u;
+    char *big = malloc(biglen + 1);
+    CHECK(big != NULL);
+    if (big) {
+        memset(big, 'x', biglen);
+        big[biglen] = 0;
+        value.as.s = big;
+        CHECK(ame_settings_set(s, "name", &value));
+        CHECK(ame_settings_apply(s) == 0);
+        CHECK(ame_settings_export_toml(s, NULL, 0, &n) && n > biglen);
+        buf = malloc(n + 1);
+        CHECK(buf != NULL);
+        if (buf) {
+            CHECK(ame_settings_export_toml(s, buf, n + 1, &n2) && n == n2);
+            CHECK(ame_settings_stage_toml(target, buf, n, true, NULL, NULL) == 0);
+            CHECK(ame_settings_pending(target, "name", &out) && !strcmp(out.as.s, big));
+            free(buf);
+        }
+        free(big);
+    }
+done:
+    ame_settings_destroy(s);
+    ame_settings_destroy(target);
+    ame_fs_set_ops(NULL);
 }
 int main(void) {
     ame_fs_ops ops = {.pref_path = pref, .asset_to_file = NULL};
@@ -240,6 +346,7 @@ int main(void) {
     remove("./ame_settings_io_pref/ame_settings_defs.toml");
     ame_fs_set_ops(NULL);
     test_profile_stage();
+    test_profile_export();
     printf("settings persistence: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

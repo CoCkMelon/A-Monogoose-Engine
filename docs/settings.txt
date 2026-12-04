@@ -362,6 +362,15 @@ DATA LAYER (settings.h / settings.c)
     Parse/allocation failure is always transactional. Neither mode applies or
     saves the values; browser import/export UI and sync remain app-owned.
 
+    export_toml encodes the same applied-value snapshot to caller-owned
+    memory, without a temporary file, explicit allocation, apply or sync. A NULL
+    buffer with zero capacity queries the byte count excluding the NUL; pass
+    at least that count plus one to write. A short buffer is left untouched.
+    It includes bound/implemented rows only, not pending edits or unavailable
+    fields. The caller keeps the object and locale stable between calls and
+    provides non-overlapping buffer and length storage. This supplies bytes
+    for an app-owned download/export UX; it does not provide named profiles or file pickers.
+
     save_file writes applied values of bound/implemented settings to a temp
     alongside the destination, closes it, then replaces the destination. It
     never writes pending values from failed appliers. The emitter uses a
