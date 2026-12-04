@@ -14,6 +14,16 @@ CONTRACT (include/ame/audio_backend.h)
 2. Exactly one backend per process. Create after audio_init() (the mixer
    owns rate/channels), destroy before the mixer's rings go away: a live
    device callback may be inside au_pop() holding the command ring.
+
+   DESTROY IS SYNCHRONOUS, AND THAT IS THE WHOLE POINT. destroy() must stop
+   the device thread and join it - not merely signal it - before returning,
+   because audio_shutdown()/audio_init_cap() free or replace the mixer's
+   rings immediately afterwards. A device callback still in flight when those
+   rings go away reads freed memory; the window is small, the bug is not.
+   This was worked out in the review of the superseded vtable proposal
+   (closed PR #181) and applies unchanged here: it is the contract a third
+   backend must meet, so it belongs in writing rather than in the two
+   implementations that happen to get it right today.
 3. Kinds: sdl3 (callback-pull, the legacy path moved verbatim - chunking
    and command timing are part of the BYTES, attested by test_audio's
    two-render equality check (h1 == h2 per binary; not a pinned hex)),

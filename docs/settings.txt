@@ -402,9 +402,26 @@ DATA LAYER (settings.h / settings.c)
     wait for its callback after saving on web. The app must already link,
     mount and populate IDBFS at the pref path. A successful native callback
     is a no-op, not fsync; neither it nor rename proves power-loss durability.
-    No automatic sync, startup mount/population, or settings screen is wired.
+    No automatic sync or startup mount/population is wired. The biscuit
+    example wires the procedural settings screen described above
+    (examples/biscuit/settings_screen.c): F10 opens the category/row walk,
+    edits stage pending values, ENTER commits through appliers, BKSP
+    reverts, F9 resets the selected row's CATEGORY by index
+    (ame_settings_reset_category_at), F8 saves explicitly, and 1/2/3 apply
+    built-in preset value sets staged through the strict import path (a
+    preset is a named value set, not a special applier).
 
-  Deferred: automatic persistence orchestration, actual supported appliers/
-  additional live reads, device/color/action controls, UI and profile selection/
-  import/export UX. See examples/biscuit/README.md for app-specific
-  save/settings integration.
+  WIRING STATUS: the definitions file is examples/biscuit/settings_catalog.toml
+  (the embedded boot fallback in watch_settings.c is asserted byte-identical
+  to it by tests). A biscuit-settings-defs.toml found through the ame_fs read
+  resolution overrides it without a rebuild. Biscuit's v0 wired rows are
+  debug.watch (live), ui.text_scale (live; the settings screen dogfoods it),
+  and audio.master_volume (apply-on-commit applier); video.vsync and
+  input.mouse.raw are listed with their true support state and render
+  disabled. Profile import/export landed earlier (strict in-memory import,
+  explicit save, protected-file guard).
+
+  Deferred: automatic persistence orchestration, device/color/action controls,
+  search and tooltips, per-device input rows and bindings remap, audio device
+  enumeration rows, and Android bootstrap. See examples/biscuit/README.md for
+  app-specific save/settings integration.

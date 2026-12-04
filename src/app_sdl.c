@@ -502,13 +502,17 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
         return SDL_APP_FAILURE;
     }
 
-    /* #134: AME_AUDIO_BACKEND=sdl3|miniaudio|dummy picks the device path.
-     * Unset: the first compiled kind, sdl3 first - the CMake default. An
-     * EXPLICIT choice this build does not compile fails loudly (the
-     * dispatcher's AME_ERR_UNSUPPORTED names AME_WITH_AUDIO_BACKEND).
-     * AFTER app_init, on purpose (#134 audit): the device opens against
-     * the mixer's ACTUAL format - an app that calls audio_init(44100, 2)
-     * in app_init must get a 44100 Hz device and pump, not hardcoded 48000. */
+    /* #134: create the device backend AFTER app_init(), on purpose. Two
+     * reasons, both fatal if ignored:
+     *  - apps call audio_init[_cap]() in app_init(), and init_cap() memsets
+     *    the mixer state; a device callback already running would race it.
+     *  - the device must open against the mixer's ACTUAL format: an app that
+     *    calls audio_init(44100, 2) must get a 44100 Hz device and pump, not
+     *    a hardcoded 48000.
+     * AME_AUDIO_BACKEND=sdl3|miniaudio|dummy picks the device path (unset =
+     * first compiled kind, sdl3 first - the CMake default). An EXPLICIT choice
+     * this build does not compile fails loudly (the dispatcher's
+     * AME_ERR_UNSUPPORTED names AME_WITH_AUDIO_BACKEND). */
     {
         const char *ab = SDL_getenv("AME_AUDIO_BACKEND");
         const ame_audio_backend_kind chain[3] = {

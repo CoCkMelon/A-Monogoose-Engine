@@ -86,9 +86,9 @@ typedef struct {
 } miniaudio_backend;
 
 static uint32_t ma_pow2_at_least(uint32_t v) {
-    /* saturate at 2^31: past it p <<= 1 wraps to 0 and this loop hangs
-     * (#134 audit). create()'s bound makes it unreachable; a helper that
-     * can hang is a landmine for the next caller. */
+    /* saturate at 2^31: past it p <<= 1 wraps to 0 and this loop would spin
+     * forever (#134 audit). The loop bound makes the check local, so every
+     * caller is safe - not just create(), which also bounds its request. */
     uint32_t p = 1;
     while (p < v && p < 0x80000000u)
         p <<= 1;
@@ -177,6 +177,9 @@ ame_audio_backend *ame_audio_backend_miniaudio_create(int sample_rate,
      * period is clamped to 4096 frames. Deep buffering must not mean huge
      * periods or slow teardown. */
     uint32_t request = buffer_frames > 0 ? (uint32_t)buffer_frames : 1024u;
+    if (request > 65536u)
+        request = 65536u; /* #202: bounds the period below and the 4x ring
+                           * request before either can overflow uint32 */
     uint32_t period = request > 4096u ? 4096u : request;
     uint32_t cap_frames = ma_pow2_at_least(request * 4u);
     if (cap_frames < 4096u)

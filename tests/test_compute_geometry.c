@@ -11,6 +11,7 @@
  * different last bit from sinf/cosf than another driver, and this pass exists
  * so that GPU-side geometry can be compared to a reference at all.
  */
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -425,6 +426,80 @@ int main(void) {
                == AME_ERR_INVALID_ARGUMENT, "block_x=128 was not refused");
     UT_ASSERTF(rp_compute_geometry_quad(gq, NQ, out, 64) == AME_ERR_OK,
                "block_x=64 (the kernel's local size) was refused");
+
+    UT_CASE("compute edge cases: out_buf-only, zero-count validation, overflow, cache");
+    {
+        /* 1. buf == 0 with out_buf > 0 (and no out_tex) is valid */
+        int ob = rp_compute_buffer(4 * sizeof(int32_t));
+        UT_ASSERT(ob > 0);
+        const char *K_OUT_ONLY =
+            "layout(local_size_x = 64) in;\n"
+            "layout(std430, binding = 2) writeonly buffer Out { int v[]; };\n"
+            "void main() {\n"
+            "    uint i = gl_GlobalInvocationID.x;\n"
+            "    if (i < 4u) v[i] = int(i * 10u + 7u);\n"
+            "}\n";
+        UT_ASSERTF(rp_compute_run(&(ame_rp_compute_desc){
+                       .count = 4, .out_buf = ob }, K_OUT_ONLY, 0) == AME_ERR_OK,
+                   "buf=0 with out_buf>0 failed: %s", ame_last_error());
+        int32_t ob_got[4] = { 0 };
+        UT_ASSERT(rp_compute_read_back(ob, ob_got, sizeof ob_got));
+        for (int i = 0; i < 4; i++)
+            UT_ASSERTF(ob_got[i] == i * 10 + 7, "out_buf[%d]=%d", i, ob_got[i]);
+
+        /* 2. count == 0 validates program & out_tex before no-op return */
+        UT_ASSERTF(rp_compute_run(&(ame_rp_compute_desc){
+                       .count = 0, .out_buf = ob }, "not valid glsl", 0)
+                   == AME_ERR_SHADER_COMPILE,
+                   "zero-count dispatch skipped program validation");
+        UT_ASSERTF(rp_compute_run(&(ame_rp_compute_desc){
+                       .count = 0, .out_tex = 999999, .image_format = 0x8058 },
+                       K_OUT_ONLY, 0) == AME_ERR_INVALID_ARGUMENT,
+                   "zero-count dispatch skipped out_tex validation");
+        UT_ASSERTF(rp_compute_run(&(ame_rp_compute_desc){
+                       .count = 0, .out_buf = ob }, K_OUT_ONLY, 0) == AME_ERR_OK,
+                   "valid zero-count dispatch was refused");
+
+        /* 3. large count / group_count does not overflow uint32 or signed int */
+        UT_ASSERTF(rp_compute_run(&(ame_rp_compute_desc){
+                       .count = INT_MAX, .block_x = 1, .out_buf = ob },
+                       K_OUT_ONLY, 0) == AME_ERR_INVALID_ARGUMENT,
+                   "INT_MAX count with block_x=1 was not refused");
+        UT_ASSERTF(rp_compute_run(&(ame_rp_compute_desc){
+                       .group_count = UINT32_MAX, .out_buf = ob },
+                       K_OUT_ONLY, 0) == AME_ERR_INVALID_ARGUMENT,
+                   "UINT32_MAX group_count was not refused");
+
+        /* 4. first_quad + quad_count signed int overflow in rp_push_gpu_geometry_at */
+        rp_begin_frame();
+        UT_ASSERTF(rp_push_gpu_geometry_at(ob, INT_MAX, 1, 0, 0.0f) == 0 &&
+                   ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "first_quad=INT_MAX overflow was not refused cleanly");
+        rp_end_frame();
+
+        /* 5. dynamic source buffer overwritten in-place is not aliased */
+        char dyn_src[512];
+        snprintf(dyn_src, sizeof dyn_src,
+            "layout(local_size_x = 64) in;\n"
+            "layout(std430, binding = 2) writeonly buffer Out { int v[]; };\n"
+            "void main() { if (gl_GlobalInvocationID.x < 4u) v[gl_GlobalInvocationID.x] = 111; }\n");
+        UT_ASSERT(rp_compute_run(&(ame_rp_compute_desc){
+                      .count = 4, .out_buf = ob }, dyn_src, 0) == AME_ERR_OK);
+        UT_ASSERT(rp_compute_read_back(ob, ob_got, sizeof ob_got));
+        UT_ASSERT(ob_got[0] == 111);
+
+        snprintf(dyn_src, sizeof dyn_src,
+            "layout(local_size_x = 64) in;\n"
+            "layout(std430, binding = 2) writeonly buffer Out { int v[]; };\n"
+            "void main() { if (gl_GlobalInvocationID.x < 4u) v[gl_GlobalInvocationID.x] = 222; }\n");
+        UT_ASSERT(rp_compute_run(&(ame_rp_compute_desc){
+                      .count = 4, .out_buf = ob }, dyn_src, 0) == AME_ERR_OK);
+        UT_ASSERT(rp_compute_read_back(ob, ob_got, sizeof ob_got));
+        UT_ASSERTF(ob_got[0] == 222,
+                   "mutated dynamic source hit stale pointer cache (%d)", ob_got[0]);
+
+        rp_compute_buffer_free(ob);
+    }
 
     rp_compute_buffer_free(out);
     rp_shutdown();

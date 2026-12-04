@@ -387,7 +387,7 @@ static int parse_tag(const char *s, uint32_t *out_color, float *out_sec,
     if ((s[1] == 'p' || s[1] == 'P') && s[2] == '=' && s[3] != 0) {
         char *end;
         float v = strtof(s + 3, &end);
-        if (end && *end == '}') {
+        if (end && end != s + 3 && *end == '}' && isfinite(v) && v >= 0.0f) {
             *out_sec = v;
             *out_len = (int)(end - s) + 1;
             return 2;
@@ -538,8 +538,13 @@ static int text_layout_core(const char *utf8, float box_w, int align,
         out->scale = scale;
         out->truncated = 0;
     }
-    if (!utf8)
+    if (!utf8 || !isfinite(scale) || !(scale > 0.0f)) {
+        if (out)
+            out->scale = 0.0f;
         return 0;
+    }
+    if (!isfinite(box_w) || box_w < 0.0f)
+        box_w = 0.0f;
 
     uint32_t color = 0xFFFFFFu;
     int line_first[AME_TXT_MAX_LINES];
@@ -548,6 +553,7 @@ static int text_layout_core(const char *utf8, float box_w, int align,
     double pen_x = 0, pen_y = 0;
     double max_line_w = 0;       /* max over lines of last-STORED pen end */
     double stored_line_end = -1; /* this line's pen after its last store */
+    double stored_h = (double)cur_line_h(face) * scale;
     bool wrapped = false;        /* last break was a wrap (space dropping) */
     int total = 0;
 
@@ -594,7 +600,10 @@ static int text_layout_core(const char *utf8, float box_w, int align,
             pen_x = 0;
             stored_line_end = -1;
             wrapped = false; /* indentation after '\n' is content */
-            pen_y += (double)cur_line_h(face) * scale;
+            if (!out || out->count < cap_of(out)) {
+                pen_y += (double)cur_line_h(face) * scale;
+                stored_h = pen_y + (double)cur_line_h(face) * scale;
+            }
             continue;
         }
 
@@ -614,7 +623,10 @@ static int text_layout_core(const char *utf8, float box_w, int align,
                 pen_x = 0;
                 stored_line_end = -1;
                 wrapped = true; /* only NOW may a leading space drop */
-                pen_y += (double)cur_line_h(face) * scale;
+                if (!out || out->count < cap_of(out)) {
+                    pen_y += (double)cur_line_h(face) * scale;
+                    stored_h = pen_y + (double)cur_line_h(face) * scale;
+                }
             }
         }
         if (cp == ' ' && pen_x == 0 && total > 0 && wrapped)
@@ -629,6 +641,7 @@ static int text_layout_core(const char *utf8, float box_w, int align,
             e->src_byte = (uint32_t)(el_start - base);
             out->count++;
             stored_line_end = pen_x + (double)adv;
+            stored_h = pen_y + (double)cur_line_h(face) * scale;
         } else if (out) {
             out->truncated |= 1; /* glyph cap: further pens don't exist */
         }
@@ -665,7 +678,7 @@ static int text_layout_core(const char *utf8, float box_w, int align,
     }
 
     out->w = pen_snap(max_line_w); /* EOL caret sits here exactly */
-    out->h = (float)(pen_y + (double)cur_line_h(face) * scale);
+    out->h = (float)stored_h;
 
     /* tight ink box: same per-face cell math the draw paths use, so a
      * caller fitting text to a surface centres/sizes by real ink. */

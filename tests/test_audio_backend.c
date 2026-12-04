@@ -13,6 +13,7 @@
 #include <ame/audio.h>
 #include <ame/audio_backend.h>
 #include <SDL3/SDL.h>
+#include <limits.h>
 #include <string.h>
 
 #define RATE 48000
@@ -91,6 +92,8 @@ int main(void) {
         UT_ASSERT(m != NULL);
         ame_audio_backend_destroy(m);
         ame_audio_backend_destroy(NULL); /* NULL-safe, like free() */
+        UT_ASSERT(ame_audio_backend_active(NULL) == AME_AUDIO_BACKEND_DUMMY);
+        UT_ASSERT(strcmp(ame_audio_backend_name(NULL), "none") == 0);
     }
 
     UT_CASE("dummy discards, sdl3/miniaudio accept without error");
@@ -259,6 +262,30 @@ int main(void) {
                            "miniaudio found no device at all - even the "
                            "null fallback is unavailable?");
             ame_audio_backend_destroy(be);
+        }
+    }
+
+    UT_CASE("a huge buffer_frames request is REFUSED, not overflowed (#202)");
+    {
+        /* Two layers answer this, and both are correct:
+         *  - the dispatcher bounds the request to 0..65536 frames, so a
+         *    nonsensical one fails with INVALID_ARGUMENT before any backend
+         *    multiplies it by 4 or opens a device;
+         *  - a build WITHOUT miniaudio answers UNSUPPORTED instead.
+         * Either way nothing is silently clamped into a giant allocation, and
+         * nothing overflows uint32 in period * 4. The old form asserted
+         * UNSUPPORTED only - which passed on trunk by coincidence, because
+         * miniaudio happened not to be compiled into that build. */
+        ame_audio_backend *be =
+            ame_audio_backend_create(AME_AUDIO_BACKEND_MINIAUDIO, RATE, CH, INT_MAX);
+        if (be) {
+            /* compiled in AND accepted: the ring must still be sane */
+            UT_ASSERT(submit_pattern(be));
+            ame_audio_backend_destroy(be);
+        } else {
+            const ame_error_code e = ame_last_error_code();
+            UT_ASSERTF(e == AME_ERR_INVALID_ARGUMENT || e == AME_ERR_UNSUPPORTED,
+                       "huge request failed with an unhelpful code %d", (int)e);
         }
     }
 

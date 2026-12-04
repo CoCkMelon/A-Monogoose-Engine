@@ -19,6 +19,8 @@
 
 #include <EGL/egl.h>
 #include <GL/glcorearb.h>
+#include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -4968,6 +4970,157 @@ ame_rp_desc d_restore = {
                    "an empty frame drew %d quads - old order leaked through",
                    rp_quads_last_frame());
         rp_shutdown();
+
+        /* large batch (16384 quads) exercises O(1) dirty tracking and
+         * batch-owned want_idx without O(N^2) push cost or shutdown leaks */
+        UT_ASSERT(rp_init(&(ame_rp_desc){
+            .width = 64, .height = 64, .max_quads = 16384, .cam = bcam,
+            .depth_test = false, .blend = false,
+            .clear = { 0, 0, 0, 1 } }) == AME_ERR_OK);
+        rp_begin_frame();
+        for (int i = 0; i < 16384; i++) {
+            rp_push_sprite(&(ame_rp_sprite){
+                .tex = 0, .x = (float)(i & 63), .y = (float)((i >> 6) & 63),
+                .w = 1, .h = 1, .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                .tint = { 1, 1, 1, 1 }, .layer = (float)(i & 7) });
+        }
+        rp_end_frame();
+        UT_ASSERTF(rp_quads_last_frame() == 16384,
+                   "expected 16384 quads, got %d", rp_quads_last_frame());
+        rp_shutdown();
+    }
+
+    UT_CASE("freed texture slot falls back to white texture, not unbound GL 0");
+    {
+        ame_camera rcam = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = 32, .vh = 32,
+            .pos = { 16, 16, 0 }, .zn = -100.0f, .zf = 100.0f, .zoom = 1 });
+        UT_ASSERT(rp_init(&(ame_rp_desc){
+            .width = 32, .height = 32, .max_quads = 16, .cam = rcam,
+            .depth_test = false, .blend = false,
+            .clear = { 0, 0, 0, 1 } }) == AME_ERR_OK);
+        uint8_t px[4] = { 0, 0, 0, 255 };
+        int dead_tex = rp_load_texture(px, 1, 1, 4, true);
+        UT_ASSERT(dead_tex > 0);
+        rp_free_texture(dead_tex);
+
+        rp_begin_frame();
+        rp_push_sprite(&(ame_rp_sprite){
+            .tex = dead_tex, .x = 0, .y = 0, .w = 32, .h = 32,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 0, 1, 0, 1 }, .layer = 0 });
+        rp_end_frame();
+
+        uint8_t out_px[32 * 32 * 4];
+        UT_ASSERT(rp_read_pixels(out_px, 32, 32));
+        /* white texture (1,1,1,1) * green tint = bright green; unbound GL 0
+         * would sample black (0,0,0,1) */
+        int c = (16 * 32 + 16) * 4;
+        UT_ASSERTF(out_px[c + 0] < 10 && out_px[c + 1] > 240 && out_px[c + 2] < 10,
+                   "freed tex fallback drew (%u,%u,%u) instead of white*green",
+                   out_px[c + 0], out_px[c + 1], out_px[c + 2]);
+        rp_shutdown();
+    }
+
+    UT_CASE("self-sampling fallback does not skip a later clearing pass");
+    {
+        ame_camera rcam = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = 32, .vh = 32,
+            .pos = { 16, 16, 0 }, .zn = -100.0f, .zf = 100.0f, .zoom = 1 });
+        UT_ASSERT(rp_init(&(ame_rp_desc){
+            .width = 32, .height = 32, .max_quads = 16, .cam = rcam,
+            .depth_test = false, .blend = false,
+            .clear = { 0, 0, 0, 1 } }) == AME_ERR_OK);
+        int t = rp_render_target(&(ame_rp_target_desc){
+            .width = 32, .height = 32, .nearest = true });
+        UT_ASSERT(t > 0);
+
+        /* First frame: seed t with solid red */
+        int p_seed = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 10, .target = t,
+            .clear = AME_RP_CLEAR_COLOR, .clear_color = { 1, 0, 0, 1 } });
+        UT_ASSERT(p_seed >= 0);
+        rp_begin_frame();
+        rp_end_frame();
+
+        /* Second frame: pass 1 self-samples t (falls back to window and must
+         * NOT count as touching/clearing t), pass 2 clears t to green. */
+        rp_pass_clear(p_seed, AME_RP_CLEAR_INHERIT, NULL, -1.0f);
+        int p_self = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 5, .target = t,
+            .clear = AME_RP_CLEAR_COLOR, .clear_color = { 0, 0, 1, 1 } });
+        int p_clear = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 20, .target = t,
+            .clear = AME_RP_CLEAR_COLOR, .clear_color = { 0, 1, 0, 1 } });
+        UT_ASSERT(p_self >= 0 && p_clear >= 0);
+
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = p_self });
+        rp_push_sprite(&(ame_rp_sprite){
+            .tex = t, .x = 0, .y = 0, .w = 32, .h = 32,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+        ame_clear_error();
+
+        /* Sample t onto the window to read its contents */
+        int p_show = rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_TEXTURED, .order = 30 });
+        UT_ASSERT(p_show >= 0);
+        rp_pass_clear(p_self, AME_RP_CLEAR_INHERIT, NULL, -1.0f);
+        rp_pass_clear(p_clear, AME_RP_CLEAR_INHERIT, NULL, -1.0f);
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = p_show });
+        rp_push_sprite(&(ame_rp_sprite){
+            .tex = t, .x = 0, .y = 0, .w = 32, .h = 32,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+
+        uint8_t out_px[32 * 32 * 4];
+        UT_ASSERT(rp_read_pixels(out_px, 32, 32));
+        int c = (16 * 32 + 16) * 4;
+        UT_ASSERTF(out_px[c + 0] < 10 && out_px[c + 1] > 240 && out_px[c + 2] < 10,
+                   "target t should be green (cleared by p_clear), got (%u,%u,%u)",
+                   out_px[c + 0], out_px[c + 1], out_px[c + 2]);
+        rp_shutdown();
+    }
+
+    UT_CASE("present_target and post_pass compose without overwriting post output");
+    {
+        ame_camera rcam = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = 32, .vh = 32,
+            .pos = { 16, 16, 0 }, .zn = -100.0f, .zf = 100.0f, .zoom = 1 });
+        UT_ASSERT(rp_init(&(ame_rp_desc){
+            .width = 32, .height = 32, .max_quads = 16, .cam = rcam,
+            .depth_test = false, .blend = false,
+            .clear = { 1, 1, 1, 1 } }) == AME_ERR_OK);
+        UT_ASSERT(rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_POST }) >= 0);
+        rp_post(&(ame_rp_post){ .tint = { 0.0f, 1.0f, 0.0f }, .vignette = 0.0f });
+
+        int pt = rp_render_target(&(ame_rp_target_desc){
+            .width = 32, .height = 32, .nearest = true });
+        UT_ASSERT(pt > 0);
+        rp_present_target(pt, AME_RP_PRESENT_EVERY_FRAME);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_OK);
+
+        rp_begin_frame();
+        rp_push_sprite(&(ame_rp_sprite){
+            .tex = 0, .x = 0, .y = 0, .w = 32, .h = 32,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1, 1, 1, 1 }, .layer = 0 });
+        rp_end_frame();
+
+        uint8_t out_px[32 * 32 * 4];
+        UT_ASSERT(rp_read_pixels(out_px, 32, 32));
+        int c = (16 * 32 + 16) * 4;
+        /* White scene * green post tint = green, NOT overwritten by an
+         * untouched black/unrendered present_target */
+        UT_ASSERTF(out_px[c + 0] < 10 && out_px[c + 1] > 240 && out_px[c + 2] < 10,
+                   "present_target+post_pass produced (%u,%u,%u) instead of green",
+                   out_px[c + 0], out_px[c + 1], out_px[c + 2]);
+        rp_shutdown();
     }
 
     UT_CASE("Stage 2 particles: ORTHO2D XY orientation and rp_push_quad drop reporting (#84)");
@@ -5029,7 +5182,40 @@ ame_rp_desc d_restore = {
         rp_shutdown();
     }
 
-    rp_shutdown();
+    UT_CASE("NaN tint/layer, empty custom shader, and compute buffer size guard (#203)");
+    {
+        ame_camera oc203 = camera_make(&(ame_cam_desc){
+            .kind = AME_CAM_ORTHO2D, .vw = 64.0f, .vh = 64.0f,
+            .zn = -10.0f, .zf = 10.0f, .zoom = 1 });
+        ame_rp_desc d203 = {
+            .width = 64, .height = 64, .max_quads = 16,
+            .depth_test = false, .blend = false, .clear = { 0, 0, 0, 1 },
+            .cam = oc203
+        };
+        UT_ASSERT(rp_init(&d203) == AME_ERR_OK);
+        rp_begin_frame();
+        float nan_tint[4] = { NAN, -1.0f, 2.0f, NAN };
+        rp_push_sprite(&(ame_rp_sprite){
+            .x = 0, .y = 0, .w = 8, .h = 8,
+            .tint = { nan_tint[0], nan_tint[1], nan_tint[2], nan_tint[3] },
+            .layer = NAN
+        });
+        rp_end_frame();
+        UT_ASSERT(rp_quads_last_frame() == 1);
+
+        ame_clear_error();
+        UT_ASSERT(rp_pass_create(&(ame_rp_pass_desc){
+            .kind = AME_RP_PASS_CUSTOM, .order = 1, .vs_src = "", .fs_src = ""
+        }) < 0);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_SHADER_SOURCE);
+
+        if (rp_caps()->compute_available) {
+            ame_clear_error();
+            UT_ASSERT(rp_compute_buffer((size_t)PTRDIFF_MAX + 1u) < 0);
+            UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        }
+        rp_shutdown();
+    }
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroyContext(dpy, ctx);
     eglTerminate(dpy);

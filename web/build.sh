@@ -110,7 +110,7 @@ build_game biscuit 2D "Biscuit Fuel — ame-next" 1280 720 AmeBiscuit \
     examples/biscuit/bf_audio.c examples/biscuit/dialogue_manager.c \
     examples/biscuit/gameplay.c examples/biscuit/input.c examples/biscuit/level_gen.c \
     examples/biscuit/phys_geo.c examples/biscuit/physics.c examples/biscuit/triggers.c \
-    examples/biscuit/ui.c examples/biscuit/save_game.c examples/biscuit/watch_settings.c \
+    examples/biscuit/ui.c examples/biscuit/save_game.c examples/biscuit/watch_settings.c examples/biscuit/settings_screen.c \
     examples/biscuit/web_persist.c examples/biscuit/entities/car.c \
     examples/biscuit/entities/human.c examples/biscuit/render/pipeline.c src/app_web.c
 

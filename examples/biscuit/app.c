@@ -28,12 +28,16 @@ EMSCRIPTEN_KEEPALIVE void biscuit_request_watch_reset(void) { web_watch_reset_re
 #include <ame/save.h>
 #endif
 #if defined(BF_WITH_SETTINGS) && APP_DEBUG_DRAW
+#include "settings_screen.h"
 #include "watch_settings.h"
 #endif
 
 #include <ame/ame.h>
 #include <ame/app.h>
+#include <ame/audio.h>
 #include <ame/input.h>
+
+#include <stdio.h>
 #include <ame/debug.h>
 #include <ame/render.h>
 #include <ame/text.h>
@@ -46,6 +50,42 @@ static double T0;
 #if defined(BF_WITH_SETTINGS) && APP_DEBUG_DRAW
 static BfWatchSettings WATCH_SETTINGS;
 static const char *const SETTINGS_PATH = "biscuit-settings.toml";
+static BfSettingsScreen SCREEN;
+/* apply-on-commit applier (settings.txt): sets the real thing once. */
+static int apply_master_volume(const char *id, const ame_setting_value *v, void *user)
+{
+    (void)id;
+    (void)user;
+    if (v->type == AME_SETTING_INT)
+        audio_master((float)v->as.i / 100.0f);
+    return 0;
+}
+/* App-specific appliers bind BEFORE the load prunes unbound rows. */
+static void bind_app_settings(ame_settings *st, void *user)
+{
+    (void)user;
+    ame_settings_bind(st, "audio.master_volume", apply_master_volume, NULL);
+}
+/* Built-in preset value sets (settings.txt PRESETS): staged through the
+ * strict import path and applied; saving stays explicit. */
+static const char PRESET_LOW[] =
+    "[settings]\n'ui.text_scale' = 90\n'audio.master_volume' = 40\n";
+static const char PRESET_MED[] =
+    "[settings]\n'ui.text_scale' = 100\n'audio.master_volume' = 70\n";
+static const char PRESET_HIGH[] =
+    "[settings]\n'ui.text_scale' = 130\n'audio.master_volume' = 90\n";
+static void apply_preset(const char *span, size_t len, const char *name)
+{
+    if (ame_settings_stage_toml(WATCH_SETTINGS.settings, span, len, true, NULL,
+                                NULL) != 0 ||
+        ame_settings_apply(WATCH_SETTINGS.settings) != 0) {
+        ame_log_last_error();
+        snprintf(SCREEN.notice, sizeof SCREEN.notice, "Preset rejected.");
+        return;
+    }
+    ame_log(AME_LOG_INFO, "Biscuit: preset %s applied (F8 saves)", name);
+    snprintf(SCREEN.notice, sizeof SCREEN.notice, "Preset %s applied.", name);
+}
 #ifdef BF_WEB_PERSIST
 /* Browser builds are single-threaded. The loader copies bounded file bytes
  * into this buffer and queues them; only app_fixed edits WATCH_SETTINGS. */
@@ -164,7 +204,9 @@ int app_init(void)
 
     bf_audio_init();
 #if defined(BF_WITH_SETTINGS) && APP_DEBUG_DRAW
-    int settings_status = bf_watch_settings_init(&WATCH_SETTINGS, SETTINGS_PATH);
+    int settings_status =
+        bf_watch_settings_init(&WATCH_SETTINGS, SETTINGS_PATH, bind_app_settings, NULL);
+    bf_screen_init(&SCREEN, WATCH_SETTINGS.settings);
     if (settings_status == -2)
         ame_log(AME_LOG_INFO, "Biscuit: default watch; F7 toggles, F8 saves settings");
     else if (settings_status < 0) {
@@ -192,7 +234,26 @@ int app_init(void)
 
 int app_fixed(float dt)
 {
-    game_input_poll();
+    /* The settings screen is modal: F10 toggles it; while open the gameplay
+     * poll is suppressed (holds zeroed) and the screen keys are read below. */
+    int screen_open = 0;
+#if defined(BF_WITH_SETTINGS) && APP_DEBUG_DRAW
+    if (in_pressed(BF_ACT_SETTINGS)) {
+        bf_screen_set_open(&SCREEN, !SCREEN.open);
+        ame_log(AME_LOG_INFO, "Biscuit: settings screen %s",
+                SCREEN.open ? "open" : "closed");
+        game_input_reset();
+    }
+    screen_open = SCREEN.open;
+#endif
+    if (screen_open) {
+        bf_hold_accel(0);
+        bf_hold_yaw(0);
+        bf_hold_move(0);
+        bf_hold_boost(0);
+    } else {
+        game_input_poll();
+    }
 #ifdef BF_WEB_PERSIST
     int web_save = web_save_request, web_toggle = web_watch_toggle_request;
     int web_watch_save = web_watch_save_request, web_retry = web_retry_request;
@@ -226,14 +287,55 @@ int app_fixed(float dt)
         }
     }
 #endif
-    if (in_pressed(BF_ACT_WATCH_TOGGLE) || web_toggle) {
+    if (screen_open) {
+        /* modal keys: navigation/edit; commit/revert; indexed group reset;
+         * presets; ESC closes the screen without touching pending edits. */
+        if (in_pressed(BF_ACT_QUIT))
+            bf_screen_set_open(&SCREEN, false);
+        bf_screen_input(&SCREEN, in_pressed(BF_ACT_UP), in_pressed(BF_ACT_DOWN),
+                        in_pressed(BF_ACT_LEFT), in_pressed(BF_ACT_RIGHT));
+        if (in_pressed(BF_ACT_ADVANCE)) {
+            if (ame_settings_apply(WATCH_SETTINGS.settings) != 0) {
+                ame_log_last_error();
+                snprintf(SCREEN.notice, sizeof SCREEN.notice, "Apply failed.");
+                ame_log(AME_LOG_WARN, "Biscuit: settings apply failed");
+            } else {
+                snprintf(SCREEN.notice, sizeof SCREEN.notice, "Applied.");
+                ame_log(AME_LOG_INFO, "Biscuit: settings applied");
+            }
+        }
+        if (in_pressed(BF_ACT_UI_REVERT)) {
+            ame_settings_revert(WATCH_SETTINGS.settings);
+            snprintf(SCREEN.notice, sizeof SCREEN.notice, "Edits reverted.");
+            ame_log(AME_LOG_INFO, "Biscuit: settings edits reverted");
+        }
+        if (in_pressed(BF_ACT_WATCH_RESET)) {
+            int cat = bf_screen_selected_category(&SCREEN);
+            if (cat < 0 ||
+                !ame_settings_reset_category_at(WATCH_SETTINGS.settings,
+                                                (size_t)cat) ||
+                ame_settings_apply(WATCH_SETTINGS.settings) != 0) {
+                ame_log_last_error();
+                snprintf(SCREEN.notice, sizeof SCREEN.notice, "Reset failed.");
+            } else
+                snprintf(SCREEN.notice, sizeof SCREEN.notice,
+                         "Group reset to defaults.");
+        }
+        if (in_pressed(BF_ACT_PRESET_LOW))
+            apply_preset(PRESET_LOW, sizeof PRESET_LOW - 1, "Low");
+        if (in_pressed(BF_ACT_PRESET_MED))
+            apply_preset(PRESET_MED, sizeof PRESET_MED - 1, "Medium");
+        if (in_pressed(BF_ACT_PRESET_HIGH))
+            apply_preset(PRESET_HIGH, sizeof PRESET_HIGH - 1, "High");
+    }
+    if (!screen_open && (in_pressed(BF_ACT_WATCH_TOGGLE) || web_toggle)) {
         if (!bf_watch_toggle(&WATCH_SETTINGS))
             ame_log_last_error();
         else
             ame_log(AME_LOG_INFO, "Biscuit: debug watch %s (F8 saves)",
                     bf_watch_visible(&WATCH_SETTINGS) ? "on" : "off");
     }
-    if (in_pressed(BF_ACT_WATCH_RESET) || web_reset) {
+    if (!screen_open && (in_pressed(BF_ACT_WATCH_RESET) || web_reset)) {
         if (!bf_watch_reset(&WATCH_SETTINGS)) {
             ame_log_last_error();
 #ifdef BF_WEB_PERSIST
@@ -304,7 +406,7 @@ int app_fixed(float dt)
 #undef web_watch_save
 #undef web_reset
 #endif
-    if (in_pressed(BF_ACT_RELOAD)) {
+    if (!screen_open && in_pressed(BF_ACT_RELOAD)) {
         /* dev hot reload (levels.txt): rebuild the immutable mesh and the
          * course exactly once, the same way a cold load does */
         bf_view_reload_level(&VIEW);
@@ -329,6 +431,9 @@ int app_render(void)
     (void)BfSnap_latest_copy(&SNAP, &frame);
     bf_view_draw(&VIEW, &frame);
     ui_render_hud(&frame, VIEW.vw, VIEW.vh); /* same batch as the world */
+#if defined(BF_WITH_SETTINGS) && APP_DEBUG_DRAW
+    bf_screen_render(&SCREEN, VIEW.vw, VIEW.vh);
+#endif
 #if APP_DEBUG_DRAW
 #if defined(BF_WITH_SETTINGS)
     if (bf_watch_visible(&WATCH_SETTINGS))
