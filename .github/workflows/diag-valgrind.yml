@@ -5,6 +5,8 @@
 name: diag-valgrind
 on:
   workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened]
 jobs:
   diag:
     runs-on: ubuntu-latest
