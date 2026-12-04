@@ -744,21 +744,92 @@ int ame_settings_stage_toml(ame_settings *s, const char *text, size_t len, bool 
     return skipped;
 }
 
-static bool write_value(FILE *f, const ame_setting_value *v) {
+/* Count first, then write, so a short caller buffer is never partially filled. */
+typedef struct settings_output {
+    char *buffer;
+    FILE *file;
+    size_t capacity, length;
+} settings_output;
+static bool output_bytes(settings_output *out, const char *bytes, size_t n) {
+    if (n > SIZE_MAX - out->length || (out->buffer && n > out->capacity - out->length))
+        return false;
+    if (out->buffer)
+        memcpy(out->buffer + out->length, bytes, n);
+    else if (out->file && fwrite(bytes, 1, n, out->file) != n)
+        return false;
+    out->length += n;
+    return true;
+}
+static bool output_text(settings_output *out, const char *text) {
+    return output_bytes(out, text, strlen(text));
+}
+static bool output_quoted(settings_output *out, const char *text) {
+    static const char hex[] = "0123456789abcdef";
+    if (!output_text(out, "\""))
+        return false;
+    for (const unsigned char *p = (const unsigned char *)text; *p; ++p) {
+        if (*p == '\"' || *p == '\\') {
+            char escape[] = {'\\', (char)*p};
+            if (!output_bytes(out, escape, sizeof escape))
+                return false;
+        } else if (*p < 0x20 || *p == 0x7f) {
+            char escape[] = {'\\', 'u', '0', '0', hex[*p >> 4], hex[*p & 15]};
+            if (!output_bytes(out, escape, sizeof escape))
+                return false;
+        } else if (!output_bytes(out, (const char *)p, 1))
+            return false;
+    }
+    return output_text(out, "\"");
+}
+static bool output_value(settings_output *out, const ame_setting_value *v) {
+    char number[128];
     switch (v->type) {
     case AME_SETTING_BOOL:
-        return fputs(v->as.b ? "true" : "false", f) >= 0;
-    case AME_SETTING_INT:
-        return fprintf(f, "%lld", (long long)v->as.i) >= 0;
+        return output_text(out, v->as.b ? "true" : "false");
+    case AME_SETTING_INT: {
+        int n = snprintf(number, sizeof number, "%lld", (long long)v->as.i);
+        return n >= 0 && (size_t)n < sizeof number && output_bytes(out, number, (size_t)n);
+    }
     case AME_SETTING_FLOAT:
-        return ame_persist_write_float(f, v->as.f);
+        return ame_persist_format_float(number, sizeof number, v->as.f) && output_text(out, number);
     case AME_SETTING_STRING:
     case AME_SETTING_ENUM:
-        ame_persist_write_quoted(f, v->as.s);
-        return !ferror(f);
+        return output_quoted(out, v->as.s);
     }
     return false;
 }
+static bool output_settings(settings_output *out, const ame_settings *s) {
+    if (!output_text(out, "[settings]\n"))
+        return false;
+    for (size_t i = 0; i < s->count; ++i) {
+        const entry *e = &s->entries[i];
+        if (support(e) != AME_SETTING_IMPLEMENTED)
+            continue;
+        if (!output_quoted(out, e->id) || !output_text(out, " = ") ||
+            !output_value(out, &e->applied) || !output_text(out, "\n"))
+            return false;
+    }
+    return true;
+}
+bool ame_settings_export_toml(const ame_settings *s, char *buffer, size_t capacity,
+                              size_t *length) {
+    if (!s || s->applying || !length || (!buffer && capacity))
+        return fail(NULL, "invalid object, output or reentrant export");
+    settings_output count = {0};
+    if (!output_settings(&count, s) || count.length == SIZE_MAX)
+        return fail(NULL, "settings output too large or cannot be formatted");
+    *length = count.length;
+    if (!buffer)
+        return true;
+    if (capacity <= count.length)
+        return fail(NULL, "settings output buffer too small");
+    settings_output out = {.buffer = buffer, .capacity = capacity - 1};
+    if (!output_settings(&out, s) || out.length != count.length)
+        return fail(NULL, "settings changed or could not be formatted during export");
+    buffer[out.length] = '\0';
+    return true;
+}
+
 bool ame_settings_save_file(const ame_settings *s, const char *path) {
     if (!s || s->applying || !path || !*path)
         return fail(NULL, "invalid object, path or reentrant save");
@@ -771,14 +842,8 @@ bool ame_settings_save_file(const ame_settings *s, const char *path) {
         ame_set_errorf(AME_ERR_FILE_OPEN, "settings temp for %s (errno %d)", path, err);
         return false;
     }
-    bool ok = fputs("[settings]\n", f) >= 0;
-    for (size_t i = 0; i < s->count && ok; ++i) {
-        const entry *e = &s->entries[i];
-        if (support(e) != AME_SETTING_IMPLEMENTED)
-            continue;
-        ame_persist_write_quoted(f, e->id);
-        ok = fputs(" = ", f) >= 0 && write_value(f, &e->applied) && fputc('\n', f) != EOF;
-    }
+    settings_output output = {.file = f};
+    bool ok = output_settings(&output, s);
     if (ferror(f) || fflush(f) != 0)
         ok = false;
     if (fclose(f) != 0)

@@ -26,6 +26,14 @@ success; the following separate check runs without a browser:
     -o /tmp/ame-fs-web-test/no-idbfs.js
   node /tmp/ame-fs-web-test/no-idbfs.js
 
+Settings in-memory profile export also runs in WebAssembly under Node, in
+addition to native 2D/3D tests (this does not exercise browser storage):
+
+  emcc -std=c23 -Wall -Wextra -Werror -Iinclude src/fs.c src/error.c \
+    src/settings.c src/internal/toml_private.c tests/test_settings_export.c \
+    -sENVIRONMENT=node -sSINGLE_FILE=1 -o /tmp/settings-export.js
+  node /tmp/settings-export.js
+
 Settings persistence browser probe (requires the settings + fs increments):
 
   emcc -std=c23 -Wall -Wextra -Werror -Iinclude src/fs.c src/error.c \
