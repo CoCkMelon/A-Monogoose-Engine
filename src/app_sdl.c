@@ -47,7 +47,6 @@ static FILE *ame_shot_fopen(const char *path, const char *mode) {
 #include <ame/render.h>
 
 #include <SDL3/SDL.h>
-#include <SDL3/SDL_opengl.h>
 #include <stdatomic.h>
 
 static SDL_Window *g_window = NULL;
