@@ -181,7 +181,7 @@ set(AME_BOOTSTRAP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/app_sdl.c")
 set(AME_ABSENT_COMPONENTS "" CACHE STRING
     "components absent from this build (AME_WITH_*=OFF, or a dependency is off)")
 set(AME_WITH_COMPONENTS render audio dialogue audio_ray text mesh input prefab
-                        particles tilemap obj debug_watch events time camera)
+                        particles tilemap obj debug_watch events time camera settings save)
 foreach(_c ${AME_WITH_COMPONENTS})
     string(TOUPPER "${_c}" _C)
     set(_opt "AME_WITH_${_C}")
@@ -238,6 +238,68 @@ endwhile()
 message(STATUS "ame: components ABSENT from this build: "
                "[${AME_ABSENT_COMPONENTS}]")
 
+# ---------------------------------------------------------------------------
+# AME_WITH_AUDIO_BACKEND: WHICH DEVICE PATH THE AUDIO COMPONENT SHIPS (#134).
+#
+#   -DAME_WITH_AUDIO_BACKEND=sdl3      (default) the legacy SDL3 device path;
+#                                      miniaudio + dummy compile too, so the
+#                                      test can drive every backend
+#   -DAME_WITH_AUDIO_BACKEND=miniaudio miniaudio + dummy; the audio component
+#                                      includes NO SDL3 header
+#   -DAME_WITH_AUDIO_BACKEND=dummy     silent backend only (headless CI)
+#
+# The dummy backend is in EVERY build: it is the CI fallback and must never be
+# absent. A backend TU that is not selected is not compiled at all - the
+# dispatcher reports AME_ERR_UNSUPPORTED for its kind (absence, not a stub).
+set(AME_WITH_AUDIO_BACKEND "sdl3" CACHE STRING
+    "audio device backend: sdl3 (default) | miniaudio | dummy")
+set_property(CACHE AME_WITH_AUDIO_BACKEND PROPERTY STRINGS sdl3 miniaudio dummy)
+string(TOLOWER "${AME_WITH_AUDIO_BACKEND}" AME_AUDIO_BACKEND_CHOICE)
+if(NOT AME_AUDIO_BACKEND_CHOICE MATCHES "^(sdl3|miniaudio|dummy)$")
+    message(FATAL_ERROR "ame: AME_WITH_AUDIO_BACKEND=${AME_WITH_AUDIO_BACKEND} "
+                        "- expected sdl3, miniaudio or dummy")
+endif()
+set(AME_AUDIO_BACKEND_SDL3 FALSE)
+set(AME_AUDIO_BACKEND_MINIAUDIO FALSE)
+if(AME_AUDIO_BACKEND_CHOICE STREQUAL "sdl3")
+    set(AME_AUDIO_BACKEND_SDL3 TRUE)
+    set(AME_AUDIO_BACKEND_MINIAUDIO TRUE)
+elseif(AME_AUDIO_BACKEND_CHOICE STREQUAL "miniaudio")
+    set(AME_AUDIO_BACKEND_MINIAUDIO TRUE)
+endif()
+message(STATUS "ame: audio backend '${AME_AUDIO_BACKEND_CHOICE}' "
+               "(sdl3=${AME_AUDIO_BACKEND_SDL3} "
+               "miniaudio=${AME_AUDIO_BACKEND_MINIAUDIO} dummy=always)")
+
+# miniaudio vendor lib (external/miniaudio, see AME-VENDOR.txt): ONE static
+# library with stock flags - vendored code is not held to the engine's
+# warning set - shared by both dimension builds (it is dimension-agnostic C,
+# so the per-dimension component rule costs nothing here).
+set(AME_MINIAUDIO_TARGET "")
+if(AME_AUDIO_BACKEND_MINIAUDIO)
+    add_library(ame_miniaudio STATIC external/miniaudio/miniaudio.c)
+    # BUILD/INSTALL split: the exported ameTargets must carry an install
+    # location for the vendored header, never this checkout's absolute path
+    target_include_directories(ame_miniaudio PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/external/miniaudio>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/ame/miniaudio>)
+    set_target_properties(ame_miniaudio PROPERTIES EXPORT_NAME miniaudio)
+    set(AME_MINIAUDIO_TARGET ame_miniaudio)
+    if(APPLE)
+        target_link_libraries(ame_miniaudio PUBLIC
+            "-framework CoreAudio" "-framework AudioToolbox")
+    elseif(UNIX)
+        find_package(Threads REQUIRED)
+        target_link_libraries(ame_miniaudio PUBLIC
+            Threads::Threads ${CMAKE_DL_LIBS})
+    endif()
+    if(AME_ENABLE_ASAN)
+        target_compile_options(ame_miniaudio PUBLIC
+            -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(ame_miniaudio PUBLIC -fsanitize=address,undefined)
+    endif()
+endif()
+
 # dialogue needs libfyaml (dialogue.txt; system package OK). Without it
 # the engine still builds - dialogue.c drops out and the test skips.
 
@@ -285,7 +347,7 @@ ame_require_dep("${FYAML_FOUND}" "libfyaml"
 set(AME_CORE_SRC error fs)
 set(AME_COMPONENT_SRC audio audio_ray geometry camera render text
                        time events prefab input input_asyncinput mesh
-                       particles tilemap debug_watch dialogue obj)
+                       particles tilemap debug_watch dialogue obj settings save)
 
 function(ame_component name dim)
     set(src "${CMAKE_CURRENT_SOURCE_DIR}/src/${name}.c")
@@ -300,7 +362,12 @@ function(ame_component name dim)
         $<INSTALL_INTERFACE:include>)
     target_compile_options(${tgt} PRIVATE ${AME_WARN_FLAGS} ${AME_FP_FLAGS})
     target_compile_definitions(${tgt} PUBLIC AME_${dim}D=1)
-    target_link_libraries(${tgt} PUBLIC ${AME_SDL3_LINK})
+    # SDL3 is the app shell's dependency, not a component's (#134): the audio
+    # component keeps it only when the sdl3 backend is in the build. A
+    # miniaudio/dummy build then compiles NO SDL3 header from audio at all.
+    if(NOT ("${name}" STREQUAL "audio" AND NOT AME_AUDIO_BACKEND_SDL3))
+        target_link_libraries(${tgt} PUBLIC ${AME_SDL3_LINK})
+    endif()
     if(UNIX AND NOT APPLE)
         target_link_libraries(${tgt} PUBLIC m)
     endif()
@@ -365,10 +432,42 @@ function(ame_core_lib dim)
 endfunction()
 
 function(ame_components_for dim)
+    # Settings embeds its private parser in the component archive so installed
+    # and component-only consumers do not need a separate parser target.
+    ame_component(settings ${dim})
+    if(TARGET ame_comp_settings_${dim}d)
+        target_sources(ame_comp_settings_${dim}d PRIVATE src/internal/toml_private.c)
+        target_link_libraries(ame_comp_settings_${dim}d PUBLIC ame_core_${dim}d)
+    endif()
+    ame_component(save ${dim})
+    if(TARGET ame_comp_save_${dim}d)
+        target_sources(ame_comp_save_${dim}d PRIVATE src/internal/toml_private.c)
+        target_link_libraries(ame_comp_save_${dim}d PUBLIC ame_core_${dim}d)
+    endif()
     # audio: the device + command ring + decode. Self-contained except fs.
     ame_component(audio ${dim})
     if(TARGET ame_comp_audio_${dim}d)
         target_link_libraries(ame_comp_audio_${dim}d PUBLIC ame_core_${dim}d)
+        # audio backends (#134): the dispatcher and the dummy (CI fallback)
+        # are in EVERY build; the sdl3/miniaudio TUs follow
+        # AME_WITH_AUDIO_BACKEND. A TU that is not selected is not compiled:
+        # create() reports AME_ERR_UNSUPPORTED for its kind, never a stub.
+        target_sources(ame_comp_audio_${dim}d PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/audio_backend.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/audio_backend_dummy.c)
+        if(AME_AUDIO_BACKEND_SDL3)
+            target_sources(ame_comp_audio_${dim}d PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/audio_backend_sdl3.c)
+            target_compile_definitions(ame_comp_audio_${dim}d PRIVATE
+                AME_AUDIO_HAVE_SDL3=1)
+        endif()
+        if(AME_AUDIO_BACKEND_MINIAUDIO)
+            target_sources(ame_comp_audio_${dim}d PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/audio_backend_miniaudio.c)
+            target_compile_definitions(ame_comp_audio_${dim}d PRIVATE
+                AME_AUDIO_HAVE_MINIAUDIO=1)
+            target_link_libraries(ame_comp_audio_${dim}d PRIVATE ame_miniaudio)
+        endif()
     endif()
     if(TARGET ame_comp_audio_${dim}d AND OPUSFILE_FOUND)
         target_compile_definitions(ame_comp_audio_${dim}d PRIVATE AME_HAVE_OPUSFILE=1)
@@ -573,6 +672,12 @@ function(ame_dim_lib dim)
         list(REMOVE_ITEM AME_UMBRELLA_SRC
              "${CMAKE_CURRENT_SOURCE_DIR}/src/${c}.c")
     endforeach()
+    # audio_backend*.c (#134) are AUDIO-COMPONENT TUs, not umbrella sources:
+    # they need AME_AUDIO_HAVE_* and the miniaudio vendor include, which live
+    # on the component - anything else would compile a second, define-less
+    # copy and break the EMPTY-umbrella goal state below.
+    list(FILTER AME_UMBRELLA_SRC EXCLUDE REGEX
+         ".*/audio_backend(_[a-z0-9]+)?\\.c$")
 
     # AME_UMBRELLA_SRC is EMPTY at this point, and that is the goal state of
     # the link split, not a mistake: every src/*.c is either a component or
@@ -820,6 +925,16 @@ if(AME_BUILD_TESTS AND NOT AME_BUILD_EXAMPLES AND NOT WIN32)
     set(AME_MEM_SERVER_INTERNAL ON CACHE INTERNAL "mem_server built here")
 endif()
 
+# Separate parser target for dependency tests and the parser benchmark.
+# Production settings/save components embed the same private implementation.
+if(AME_BUILD_TESTS OR AME_BUILD_BENCHES)
+    add_library(ame_toml_private STATIC src/internal/toml_private.c)
+    if(AME_ENABLE_ASAN)
+        target_compile_options(ame_toml_private PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(ame_toml_private PUBLIC -fsanitize=address,undefined)
+    endif()
+endif()
+
 if(AME_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
@@ -863,7 +978,7 @@ endif()
 
 install(TARGETS ame_2d ame_3d ame_font
         ame_bootstrap_sdl_2d ame_bootstrap_sdl_3d
-        ${AME_COMPONENT_TARGETS}
+        ${AME_COMPONENT_TARGETS} ${AME_MINIAUDIO_TARGET}
     EXPORT ameTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
@@ -878,6 +993,12 @@ install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/templates/game"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/ame/templates")
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/ame")
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/external/tomlc17/LICENSE"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/ame/licenses" RENAME "tomlc17-LICENSE")
+if(AME_MINIAUDIO_TARGET)
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/external/miniaudio/miniaudio.h"
+            DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ame/miniaudio")
+endif()
 install(EXPORT ameTargets
     FILE ameTargets.cmake
     NAMESPACE ame::

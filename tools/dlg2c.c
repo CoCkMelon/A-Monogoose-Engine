@@ -24,9 +24,20 @@ static FILE *g_out;
 static void esc(const char *s) {
     fputc('"', g_out);
     for (; *s; s++) {
-        if (*s == '"' || *s == '\\')
-            fputc('\\', g_out);
-        fputc(*s, g_out);
+        unsigned char c = (unsigned char)*s;
+        switch (c) {
+        case '"':  fputs("\\\"", g_out); break;
+        case '\\': fputs("\\\\", g_out); break;
+        case '\n': fputs("\\n", g_out);  break;
+        case '\r': fputs("\\r", g_out);  break;
+        case '\t': fputs("\\t", g_out);  break;
+        default:
+            if (c < 0x20 || c == 0x7f)
+                fprintf(g_out, "\\%03o", c);
+            else
+                fputc(c, g_out);
+            break;
+        }
     }
     fputc('"', g_out);
 }

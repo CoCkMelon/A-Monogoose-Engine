@@ -124,15 +124,14 @@ static uint16_t free_port(void) {
     return port;
 }
 
-static pid_t spawn_server(const char *path, uint16_t port) {
+static pid_t spawn_server(const char *path, uint16_t port, const char *scale) {
     pid_t pid = fork();
     if (pid < 0)
         return -1;
     if (pid == 0) {
         char p[16];
         snprintf(p, sizeof p, "%u", port);
-        setenv("MEM_TIME_SCALE", "6", 1); /* authoritative sim runs
-                                           * ahead of the mirrors */
+        setenv("MEM_TIME_SCALE", scale, 1);
         setenv("MEM_IDLE_EXIT", "30", 1);
         execl(path, "mem_server", p, (char *)NULL);
         _exit(127);
@@ -226,7 +225,8 @@ typedef struct {
 } game_log;
 
 /* both clients play with the policy until the server broadcasts WIN */
-static int play_until_win(cli *A, cli *B, game_log *lg, int timeout_ms) {
+static int play_until_win_scaled(cli *A, cli *B, game_log *lg, int timeout_ms,
+                                 float client_scale) {
     long deadline = now_ms() + timeout_ms;
     memset(lg, 0, sizeof *lg);
     int won = 0;
@@ -238,10 +238,8 @@ static int play_until_win(cli *A, cli *B, game_log *lg, int timeout_ms) {
         if (dt > 0.05f)
             dt = 0.05f;
         last = tnow;
-        mem_step(&A->c.g, dt * 4.0f); /* mirrors animate locally (4x:
-                                       * purely cosmetic pacing); decisions
-                                       * come only from server messages */
-        mem_step(&B->c.g, dt * 4.0f);
+        mem_step(&A->c.g, dt * client_scale);
+        mem_step(&B->c.g, dt * client_scale);
         for (int k = 0; k < 2; k++) {
             cli *c = cs[k];
             mem_game *g = &c->c.g;
@@ -278,16 +276,79 @@ static int play_until_win(cli *A, cli *B, game_log *lg, int timeout_ms) {
     return 1;
 }
 
+static int play_until_win(cli *A, cli *B, game_log *lg, int timeout_ms) {
+    return play_until_win_scaled(A, B, lg, timeout_ms, 4.0f);
+}
+
 int main(int argc, char **argv) {
     printf("=== test_mem_net (Stage 1 exit) ===\n");
     if (argc < 2) {
         printf("usage: test_mem_net <mem_server-binary>\n");
         return ut_done("test_mem_net");
     }
+
+    UT_CASE("mirror preserves mid-turn STATE and honors TURN/MATCH/NOMATCH/WIN (#135)");
+    {
+        mem_game srv;
+        mem_reset(&srv, 4, 4, 77);
+        int c0 = 0, c1 = -1;
+        for (int i = 1; i < srv.count; i++) {
+            if (srv.card[i].pair == srv.card[c0].pair) {
+                c1 = i;
+                break;
+            }
+        }
+        UT_ASSERT(c1 > 0);
+        UT_ASSERT(mem_pick(&srv, c0));
+        for (int i = 0; i < 500; i++)
+            mem_step(&srv, 0.001f);
+        UT_ASSERT(srv.phase == MEM_PHASE_PICK2 && srv.first == c0);
+
+        uint8_t buf[MEM_NET_MAX_PAYLOAD];
+        uint16_t len = 0;
+        mem_net_encode_state(&srv, buf, &len);
+
+        mem_client cli_m;
+        mem_client_init(&cli_m);
+        mem_msgv m_state = { .type = MEM_MSG_STATE, .len = len };
+        memcpy(m_state.payload, buf, len);
+        mem_client_on(&cli_m, &m_state);
+        UT_ASSERT(cli_m.g.phase == MEM_PHASE_PICK2);
+        UT_ASSERT(cli_m.g.first == c0);
+        /* send_state_to() follows STATE with TURN for the same turn */
+        mem_msgv m_turn0 = { .type = MEM_MSG_TURN, .a = (uint8_t)srv.turn };
+        mem_client_on(&cli_m, &m_turn0);
+        UT_ASSERT(cli_m.g.phase == MEM_PHASE_PICK2 && cli_m.g.first == c0);
+
+        /* batched OPENED #1 -> OPENED #2 without stepping REVEAL1 in between */
+        mem_client cli_b;
+        mem_client_init(&cli_b);
+        mem_game fresh;
+        mem_reset(&fresh, 4, 4, 77);
+        mem_net_encode_state(&fresh, buf, &len);
+        m_state.len = len;
+        memcpy(m_state.payload, buf, len);
+        mem_client_on(&cli_b, &m_state);
+        mem_msgv o1 = { .type = MEM_MSG_OPENED, .a = 0, .b = (uint8_t)c0,
+                        .c = srv.card[c0].pair };
+        mem_msgv o2 = { .type = MEM_MSG_OPENED, .a = 0, .b = (uint8_t)c1,
+                        .c = srv.card[c1].pair };
+        mem_client_on(&cli_b, &o1);
+        mem_client_on(&cli_b, &o2);
+        UT_ASSERT(cli_b.g.phase == MEM_PHASE_REVEAL2 && cli_b.g.second == c1);
+        /* mirror waits in RESOLVE until server broadcasts TURN */
+        for (int i = 0; i < 2000; i++)
+            mem_step(&cli_b.g, 0.002f);
+        UT_ASSERT(cli_b.g.phase == MEM_PHASE_RESOLVE && cli_b.g.turn == 0);
+        mem_msgv m_turn1 = { .type = MEM_MSG_TURN, .a = 1 };
+        mem_client_on(&cli_b, &m_turn1);
+        UT_ASSERT(cli_b.g.phase == MEM_PHASE_PICK1 && cli_b.g.turn == 1);
+    }
+
     uint16_t port = free_port();
     UT_ASSERTF(port > 0, "no free port");
 
-    pid_t srv = spawn_server(argv[1], port);
+    pid_t srv = spawn_server(argv[1], port, "6");
     UT_ASSERTF(srv > 0, "fork failed");
     UT_CASE("join + full game to WIN (two clients, one server process)");
     cli A, B;
@@ -459,6 +520,26 @@ int main(int argc, char **argv) {
     close(A.fd);
     if (B2.fd >= 0)
         close(B2.fd);
+
+    UT_CASE("clock skew: fast clients (8x) vs slower server (2x) complete cleanly (#135)");
+    {
+        uint16_t port2 = free_port();
+        UT_ASSERTF(port2 > 0, "no free port");
+        pid_t srv2 = spawn_server(argv[1], port2, "2");
+        UT_ASSERTF(srv2 > 0, "fork failed");
+        cli C, D;
+        UT_ASSERTF(cli_connect(&C, port2) == 0, "C connect");
+        UT_ASSERTF(cli_connect(&D, port2) == 0, "D connect");
+        game_log g3;
+        int rc3 = play_until_win_scaled(&C, &D, &g3, 30000, 8.0f);
+        UT_ASSERTF(rc3 == 1, "clock-skew game must finish without deadlock (rc=%d)", rc3);
+        UT_ASSERTF(g3.s0 + g3.s1 == 8, "scores sum to 8 (%d+%d)", g3.s0, g3.s1);
+        kill(srv2, SIGTERM);
+        int st2 = 0;
+        UT_ASSERTF(waitpid(srv2, &st2, 0) == srv2, "srv2 reaped");
+        close(C.fd);
+        close(D.fd);
+    }
 
     UT_OK();
     return ut_done("test_mem_net");

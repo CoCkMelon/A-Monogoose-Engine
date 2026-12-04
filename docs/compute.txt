@@ -434,3 +434,254 @@ A NOTE ON `half`. It is a GLSL reserved word. A kernel variable named `half`
 fails to compile with "illegal use of reserved word", which is a plain compile
 error and therefore the least dangerous trap in this file - listed because it
 cost a build cycle here.
+
+=== THE DISPATCH GRID IS STATED, NOT DERIVED ===
+
+Until this change `rp_compute_run` could only dispatch (groups, 1, 1): one row of
+workgroups along X. That is enough for a kernel over a flat array, and it is why
+every kernel in this tree until now unpacked its own coordinates out of a single
+invocation index -- `i = inv % LON`, `j = inv / LON`. That unpacking is not
+merely ugly, it is where a specific bug lived.
+
+THE TRAP. A 64x64 fill was written as
+
+    .count = 64 * 64, .block_x = 16
+
+and "worked": it exited zero, wrote nothing out of range, and produced a
+plausible-looking result -- the first 16 rows. `count` is a TOTAL number of
+invocations. It does not say how wide the data is, so no expression of `count`
+and `block_x` can produce a two-axis grid. The first attempt at a fix derived
+
+    groups_y = ceil(count / block_y),  groups = 1
+
+which is wrong in a subtler way: one workgroup covers `block_x` columns and
+`block_y` rows, so with `block_x < block_y` the covered region is a diagonal
+band, not the array. The 64x48 grid wrote 768 of 3072 cells.
+
+THE RULE, and it is the same rule glDispatchCompute itself follows: the grid is
+given, both axes, by the caller.
+
+    .block_x = 16, .block_y = 16,
+    .group_count = 4, .group_count_y = 3        /* 64 x 48 */
+
+Nothing is inferred. The refusals are loud, because each one is a caller that
+meant 2-D and would otherwise get a silently partial result:
+
+  * `block_y != 0` and `group_count_y == 0` -> INVALID_ARGUMENT (one axis of
+    the grid is unknown). Note that `block_y` set with `group_count_y` absent is
+    the *derived* shape that was tried and was wrong, so it is refused rather
+    than tolerated.
+  * `group_count_y != 0` and `block_y == 0` -> INVALID_ARGUMENT. Silently
+    ignoring a Y grid the caller set is how half a result ships.
+  * either axis > GL_MAX_COMPUTE_WORK_GROUP_COUNT -> INVALID_ARGUMENT.
+  * `block_x * block_y` > GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS -> refused. The
+    limit is queried (0x90EB) and falls back to the 128 the spec guarantees;
+    the 64x64 = 4096 case that used to be accepted is now a stated error.
+
+THE 1-D PATH IS UNCHANGED. `block_y == 0` keeps the old meaning exactly:
+`group_count` if given, else derived from `count`, dispatched (groups, 1, 1).
+Existing kernels did not move.
+
+PROOF THAT THE 2-D FORM IS EQUIVALENT, NOT MERELY CLOSE. `examples/solar_gpu`
+was converted: the rings stay 1-D (a flat run of segments is honestly 1-D) and
+the spheres became a genuine 2-D grid, one invocation per (longitude, latitude)
+cell, reading `gl_GlobalInvocationID.xy` instead of unpacking an index. The
+frame rendered before and after the change is BYTE-IDENTICAL
+(md5 360b9845d80a1547517a6b4e1f9226f6), so the tessellation, winding, packed
+vertex slots and normals all survived the rewrite exactly.
+
+Two mutations confirm the test is load-bearing rather than decorative:
+
+  * dispatch reverted to (groups, 1, 1) -> `test_compute_sim` reports
+    "2816 of 3072 cells were never written", AND the example's screenshot hash
+    changes because the spheres disappear. A gate that only exists in the unit
+    test would have let this through to a drawn frame.
+  * a workgroup of 64x64 -> refused with the invocation count in the message.
+
+What a stated grid does NOT fix, and should not be read as fixing: the sort is
+still CPU-side. A 2-D dispatch makes the geometry kernel's *coordinates* honest;
+it does not touch draw order. Prerequisite (b) in compute_geometry.txt is still
+open -- the sort moves, or the kernel learns it.
+
+=== THE SORT IS THREE PHASES, AND ONLY ONE OF THEM IS ORDER-FREE ===
+
+docs/compute_geometry.txt prerequisite (b) was "the sort moves, or the kernel
+learns it". The sort is a counting sort, which separates into
+
+    COUNT    histogram keys into buckets     order-free
+    SCAN     exclusive prefix sum            a scan
+    SCATTER  order[starts[key]++] = i        SEQUENTIAL BY CONSTRUCTION
+
+The classification is the whole result, because it decides what may move.
+
+WHY THE SCATTER DOES NOT MOVE. Several keys in one bucket must take distinct
+slots in ARRIVAL order. That is not a detail of this implementation - it is the
+definition of the stable sort the draw path promises. Two translucent quads that
+share a texture and a layer are distinguishable ONLY by arrival order, so
+swapping them changes the blended result. A parallel scatter with an atomic hands
+out slots in whatever order invocations happen to run; a per-element secondary
+sort changes the answer too. Both are correct on opaque geometry and wrong on the
+frame that introduces transparency, which is the worst possible failure shape -
+it looks fine until content changes.
+
+So `rp_sort_batch_caps()` says `scatter_on_gpu = false`, and says it always. The
+test asserts that it says so: a capability that reports work it did not do is the
+same lie as a dispatch that reports success over a half-covered grid.
+
+WHY THE COUNT MOVES, AND THE TRICK THAT MAKES IT EXACT. A GPU histogram needs
+its buckets cleared first, and clearing is either a second dispatch plus a
+barrier or a full O(buckets) zero every frame. The count kernel is instead
+SELF-CLEARING:
+
+    atomicCompSwap(o[key], 0u, 1u);   /* first arrival plants the seed */
+    atomicAdd(o[key], 1u);           /* every arrival, including that one */
+
+so a bucket ends at (count + 1) and needs no prior clear. The CPU reads it,
+subtracts the 1, and STORES ZERO - which is precisely the state a CPU count phase
+leaves behind. Two consequences, both load-bearing:
+
+  * the same batch counted twice gives the same answer, and three times gives the
+    same answer, so a missing clear cannot hide behind a first run that worked;
+  * the buffers never need a clear pass, so there is no second dispatch and no
+    barrier between frames.
+
+The compare-swap's RESULT IS DISCARDED deliberately. An earlier draft stored it
+back when it was nonzero; that write can land over a concurrent increment and
+lose a count, and the loss appears only under contention - a bug that would pass
+a single-run test and fail intermittently on a busy GPU.
+
+WHAT THE TEST INSISTS ON (tests/test_sort_pipeline.c)
+
+  1. The GPU count matches a C counting sort EXACTLY, over 40 random batches
+     that collide hard (2-5 distinct keys across 4096 elements) plus one batch
+     that touches all 257 buckets. Collision is the case an unstable or lossy
+     histogram breaks on.
+  2. Three consecutive runs of one batch agree with each other AND with the
+     truth, because the no-clear property is invisible in a single run.
+  3. The full pipeline - GPU count, CPU scan, CPU scatter - produces a
+     BYTE-IDENTICAL order list. Not "a valid order": the same one. A different
+     valid order is a different picture.
+  4. The counts must SUM to the batch size before anything scatters. This was
+     added after a mutant made the test CRASH instead of fail - the scatter wrote
+     past the order buffer and the run died of heap corruption with no verdict.
+     A test that can only fail by crashing names no invariant.
+  5. An out-of-range key is refused by name: the kernel writes o[key], so a key
+     past the histogram is an out-of-bounds write inside a shader.
+  6. A workspace request past the cap is refused, not truncated, and the cap is
+     READABLE (caps.max_elements) rather than discoverable only by being refused.
+
+MUTATION RESULTS. Each of these was injected and reverted:
+
+  | injected bug                                  | caught by                        |
+  |-----------------------------------------------|----------------------------------|
+  | CPU forgets to subtract the seed from the count| all 40 batches: wrong order      |
+  | no store-back, so the histogram keeps its counts| 39/40 batches: counts do not sum |
+  | the compare-swap seed removed                 | wrong order + 5 wrong counts     |
+
+THE CAP IS THE APP'S. The workspace is rp_sort_batch_prepare(count, buckets) and
+RP_SORT_MAX_ELEMENTS bounds it (overridable at compile time, default 1 Mi
+elements). Nothing is compiled in and nothing truncates silently: a request past
+the cap is an error that names the cap.
+
+WHAT IS NOT DONE, STATED PLAINLY. The DRAW PATH still runs its own CPU sort.
+This pipeline is a tested alternative, not the live one. Switching the batch to
+it is the remaining step, and it is gated on (c) in compute_geometry.txt - the
+golden gate has to prove the switch is exact, which is why fixed-point keys make
+it achievable at all. A scan kernel is also absent: phase 2 is a scan and a scan
+kernel is the obvious next move, but the batch sizes here do not yet justify the
+extra dispatch.
+
+=== THE SWITCH: THE BATCH DRAWS THE SAME PIXELS ON THE PIPELINE SORT ===
+
+The sort pipeline above was a tested alternative. `.sort_mode` makes it the
+live path for an app that asks for it, and this section is about how that switch
+is held to account.
+
+THE FIELD IS A DEMAND. `RP_SORT_PIPELINE` is refused at `rp_init` when compute
+is absent, when the workspace cannot be allocated, or when the batch is past
+`RP_SORT_MAX_ELEMENTS`. It never downgrades to the CPU, because a downgrade
+leaves the app believing it is exercising the GPU path while drawing through C -
+the same class of claim as a capability reporting work it did not do. There is
+also no `RP_SORT_AUTO`: "pick the faster one at runtime" needs a measurement to
+decide, and a decision that varies by machine makes the DRAW ORDER vary by
+machine. The app states what it wants.
+
+THE FIELD IS TIER -1 in tools/tier_gate.sh, on the same measured basis as the
+caps: zero is `RP_SORT_CPU`, the sort every golden in this tree was captured
+with, so omitting it cannot change a frame.
+
+THE PROOF IS PIXELS. `tests/test_sort_switch.c` draws three scenes through both
+modes, in separate `rp_init`/`rp_shutdown` cycles, and compares framebuffers
+byte for byte:
+
+  scene 1  twelve translucent quads sharing pass, texture AND layer, in a
+           staircase overlap. Same key means arrival order decides the order, so
+           this is the ONLY geometry that can detect an unstable scatter, and it
+           is the scene a sort change breaks first.
+  scene 2  200 distinct layers, so the scatter crosses buckets.
+  scene 3  nine layers over 150 overlapping translucent quads - both at once,
+           which is what a real frame looks like.
+
+TWO FRAMES PER MODE, not one. The first draft drew one frame and a mutation
+showed why that is not enough: with the pipeline's per-bucket state left dirty,
+a single-frame test still passed, because a leak across frames is invisible
+within one frame. Both frames are now hashed and compared.
+
+WHAT THE VACUOUS PASS LOOKED LIKE. Under surfaceless EGL there is no default
+framebuffer. Every draw went nowhere, both modes read back BLACK, the hashes
+matched, and the test reported success. The `lum > 0` assertion exists for
+exactly this and caught it - a comparison of two empty things is the one failure
+mode an equality test cannot see. Reading pixels also has to happen AFTER
+`rp_end_frame`, since the draw itself happens at present time; reading before it
+compares two cleared buffers.
+
+MUTATION RESULTS, all caught by changed pixels:
+
+  | injected bug                              | result                        |
+  |-------------------------------------------|-------------------------------|
+  | scatter reversed within each bucket       | all 3 scenes differ by name   |
+  | off-by-one in the scan offsets            | all 3 scenes differ by name   |
+  | scan dropped entirely                     | all 3 scenes differ by name   |
+
+A NOTE ON WHAT THE PIPELINE PATH DOES NOT DO. The batch's `counts[]`/`touched[]`
+workspace is untouched on the pipeline path, because `rp_sort_batch_count()`
+owns its own histogram and writes `starts` from scratch. An earlier draft built
+the touched list "for consistency" and cleared it at the end; deleting the clear
+changed nothing, which is what dead code looks like when it is arranged to look
+load-bearing. It is gone, and the comment in render.c says why rather than
+leaving an absence.
+
+
+=== A PINNED CAPTURE RUNS THROUGH THE PIPELINE SORT ===
+
+The proof in test_sort_switch used scenes of its own. That left the honest
+question "does a SHIPPED capture survive the pipeline", and it now has a real
+answer rather than an assumed one.
+
+line_draw reads AME_SORT_PIPELINE at init. ci.yml captures it twice - the
+default C sort into app_line_draw.ppm, then the pipeline into
+app_line_draw_pipeline.ppm - and `cmp`s them. Measured locally on this tree:
+both are 76cfd78a64c90a93fa2bef85ac7f05b8, the pinned reference, byte for byte.
+
+WHY THE COMPARISON LIVES IN THE STEP, NOT IN golden_gate.sh. The claim is
+EQUIVALENCE OF TWO PATHS ON ONE DEVICE. A second reference hash would double the
+evidence burden and would go red on any machine where only one path exists -
+the opposite of what the check is for.
+
+TWO THINGS THAT HAD TO BE GOT RIGHT, both found by running it:
+
+  - The app must NOT test the capability before rp_init. glGetString and the
+    caps are meaningless before the loader runs; an early check reported
+    "compute unavailable (renderer '(none)')" on a machine that has compute.
+    rp_init is the authority - it refuses the pipeline when compute is absent -
+    so the app states intent and reports the outcome afterwards.
+
+  - Provenance goes to STDERR. The capture harness ends with
+    `timeout -s KILL`, so stdout is block-buffered into a pipe and never
+    flushed: the line was written and thrown away. The CI log now carries
+    "line_draw: sort=pipeline compute=yes renderer=..." for every capture, so
+    which sort drew a golden is a fact in the log rather than an assumption.
+
+THE REFUSAL IS EXERCISED, NOT TRUSTED. With compute unavailable the app exits
+with "rp_init failed (pipeline sort): ... needs compute" and writes NO capture,
+so a pipeline-labelled image can never be a CPU-sorted frame wearing a label.

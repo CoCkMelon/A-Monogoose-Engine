@@ -70,6 +70,7 @@ check() {
              -Iexternal/khronos \
              -Wall -Wextra -Werror \
              -Wunused-function -Wunused-variable -Wunused-but-set-variable \
+             -Wunused-parameter -Wunused-const-variable \
              "$@" src/render.c 2>"$TMP/err"; then
         echo "  ok   src/render.c  [$label]"
     else
@@ -90,6 +91,18 @@ check "desktop: loader table"
 # reported on itself before it was fixed.
 check "direct-bind: web / android / apple" -DAME_GL_DIRECT=1 -D__ANDROID__=1 \
       -DAME_GL_TARGET_CHECK=1
+# WEB's own flag set, because a desktop or android syntax check does NOT cover
+# it: the web bundle is compiled with -DAME_3D=1 and -DAME_INPUT_SDL=1, and the
+# 3D component is what makes some helpers reachable/unreachable differently.
+# Measured: a missing RP_MAYBE_UNUSED on the direct-bind branch was an
+# unused-function ERROR on the emscripten job while this script stayed green,
+# because every configuration here happened to be 2D. Cheap to run, and it is
+# the difference between a gate and a spot check.
+# (the script's outer -DAME_2D=1 must be overridden explicitly: ame.h refuses
+# "2D and 3D both", and a plain -DAME_3D=1 leaves both defined.)
+check "direct-bind: web flags (3D + SDL input)" -DAME_GL_DIRECT=1 \
+      -D__EMSCRIPTEN__=1 -DAME_GL_TARGET_CHECK=1 -UAME_2D -DAME_3D=1 \
+      -DAME_INPUT_SDL=1
 
 if [ "$fails" -ne 0 ]; then
     echo "GL TARGET CHECK: FAIL ($fails configuration(s))"

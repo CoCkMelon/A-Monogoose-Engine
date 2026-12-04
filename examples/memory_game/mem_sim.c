@@ -149,7 +149,8 @@ void mem_step(mem_game *g, float dt) {
                 start_flip(&g->card[g->second], MEM_CARD_CLOSING);
             }
         }
-        if (anim_done(g, dt)
+        bool done = anim_done(g, dt);
+        if (!g->net_mirror && done
             && g->phase_t >= (g->was_match ? MEM_RESOLVE_TIME : 0.1f))
             pass_turn(g);
         break;

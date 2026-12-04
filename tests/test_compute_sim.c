@@ -454,7 +454,100 @@ int main(void) {
             UT_OK("input actually reaches the simulation");
     }
 
+    /* ==================================================================
+     * 2-D DISPATCH. This is the failure the 1-D limitation caused, stated as a
+     * test: a kernel that asks for a WxH grid must cover EVERY cell, not just
+     * the first row band.
+     *
+     * The old API could only flatten, so a kernel declaring local_size 16x16
+     * with group_count 16 covered 16 groups x 16 invocations = 256 work items
+     * and wrote 4 rows of a 64-wide image, then reported success. Here the
+     * height is named, so the grid is squared up and every cell is reached.
+     * ================================================================== */
+    UT_CASE("a 2-D dispatch covers the whole grid, not one row band");
+    {
+        enum { W = 64, H = 48, CELLS = W * H };
+        int grid = rp_compute_buffer(CELLS * sizeof(int));
+        UT_ASSERTF(grid > 0, "grid buffer: %s", ame_last_error());
+        /* seed with a value no cell will produce, so an untouched cell is
+         * distinguishable from a written one */
+        int *seed = malloc(sizeof(int) * CELLS);
+        UT_ASSERT(seed != NULL);
+        for (int i = 0; i < CELLS; i++) seed[i] = -1;
+        UT_ASSERT(rp_compute_write(grid, seed, sizeof(int) * CELLS));
+
+        static const char *K =
+            "layout(local_size_x = 16, local_size_y = 4) in;\n"
+            "layout(std430, binding = 0) buffer Out { int v[]; };\n"
+            "uniform int u0;   /* width  */\n"
+            "uniform int u1;   /* height */\n"
+            "void main() {\n"
+            "    ivec2 p = ivec2(gl_GlobalInvocationID.xy);\n"
+            "    if (p.x >= u0 || p.y >= u1) return;\n"
+            "    v[p.y * u0 + p.x] = p.y * 1000 + p.x;\n"
+            "}\n";
+        /* the grid is STATED: 16x4 per workgroup, 4 workgroups across (64 px)
+         * and 12 down (48 rows) */
+        ame_error_code rc = rp_compute_run(&(ame_rp_compute_desc){
+            .count = CELLS, .block_x = 16, .block_y = 4,
+            .group_count = W / 16, .group_count_y = H / 4,
+            .uniforms = { W, H }, .uniform_count = 2
+        }, K, grid);
+        UT_ASSERTF(rc == AME_ERR_OK, "2-D dispatch failed: %s", ame_last_error());
+
+        int *got = malloc(sizeof(int) * CELLS);
+        UT_ASSERT(got != NULL);
+        UT_ASSERT(rp_compute_read_back(grid, got, sizeof(int) * CELLS));
+        int unwritten = 0, wrong = 0;
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) {
+                int i = y * W + x;
+                if (got[i] == -1) unwritten++;
+                else if (got[i] != y * 1000 + x) wrong++;
+            }
+        UT_ASSERTF(unwritten == 0, "%d of %d cells were never written - the "
+                   "dispatch did not cover the grid (this is exactly what the "
+                   "flattened 1-D form silently did)", unwritten, CELLS);
+        UT_ASSERTF(wrong == 0, "%d cells hold the wrong value", wrong);
+        if (unwritten == 0 && wrong == 0)
+            UT_OK("every cell written, by its own coordinates");
+
+        free(seed);
+        free(got);
+        rp_compute_buffer_free(grid);
+    }
+
+    /* a workgroup larger than the device allows must be REFUSED, not clamped */
+    UT_CASE("an oversized workgroup is refused");
+    {
+        int b = rp_compute_buffer(64 * sizeof(int));
+        UT_ASSERT(b > 0);
+        static const char *K =
+            "layout(local_size_x = 16, local_size_y = 16) in;\n"
+            "layout(std430, binding = 0) buffer Out { int v[]; };\n"
+            "void main() { v[0] = 1; }\n";
+        /* 4096 invocations per workgroup: above every real device limit, and
+         * the point is that it is an ERROR rather than a partial dispatch */
+        UT_ASSERTF(rp_compute_run(&(ame_rp_compute_desc){
+                       .count = 64, .block_x = 64, .block_y = 64,
+                       .group_count = 1, .group_count_y = 1 }, K, b)
+                   == AME_ERR_INVALID_ARGUMENT,
+                   "an impossible workgroup shape was accepted");
+        /* and a Y grid without a workgroup height is refused rather than
+         * ignored, because the caller meant 2-D */
+        UT_ASSERTF(rp_compute_run(&(ame_rp_compute_desc){
+                       .count = 64, .group_count = 1, .group_count_y = 4 }, K, b)
+                   == AME_ERR_INVALID_ARGUMENT,
+                   "group_count_y without block_y was silently accepted");
+        UT_OK("refused with a reason, both ways");
+        rp_compute_buffer_free(b);
+    }
+
     rp_compute_buffer_free(buf);
+    /* build_kernel_src mallocs; LSan only sees this on machines where compute
+     * is available (CI headless SKIPs before allocating). Assert-failure
+     * paths still leak it, but those exits are red already. */
+    free(src);
     rp_shutdown();
     printf(g_fail ? "\n=== test_compute_sim: %d FAILURE(S) ===\n"
                   : "\n=== test_compute_sim: all checks passed ===\n", g_fail);

@@ -2,6 +2,9 @@
 
 include(CMakeFindDependencyMacro)
 find_dependency(SDL3 CONFIG REQUIRED)
+# Threads: the engine's own TUs use it, and #193 already required it in the
+# exported config. #156 wants it REQUIRED plus an xkbcommon probe for the native
+# input path - both are additive, so take the union rather than either side.
 find_dependency(Threads REQUIRED)
 find_package(PkgConfig QUIET)
 if(PkgConfig_FOUND)

@@ -3,7 +3,9 @@
 
 Authoring source is cubic Beziers in XY (gameplay plane). Each curve is
 extruded in Z into a solid ribbon. Collide=true curves also emit one-sided
-XY segments. Boxes stay AABBs (wall / shelf). Markers place pickups.
+XY segments. Boxes stay AABBs (wall / shelf). Markers place pickups. Each
+marker requires an explicit unique kind-prefixed id that remains stable across
+list edits; old authoring files without ids must be updated.
 
 Usage:
   tools/level_to_c.py assets/level/biscuit.json --c gen/level_gen.c --h gen/level_gen.h \\
@@ -15,6 +17,7 @@ import argparse
 import json
 import math
 import pathlib
+import re
 import sys
 
 KIND = {
@@ -39,10 +42,6 @@ MK_PREFIX = {
     4: "S_spawn_",
     5: "G_goal_",
 }
-
-
-def marker_name(kind: int, index: int) -> str:
-    return f"{MK_PREFIX[kind]}{index:02d}"
 
 
 def cf(x: float) -> str:
@@ -376,8 +375,8 @@ def write_obj(path: pathlib.Path, mesh: Mesh, segs, boxes, markers, meta: str,
     for b in boxes:
         lines.append(f"# box cx={b[0]} cy={b[1]} w={b[2]} h={b[3]}")
     lines.append("g markers")
-    for i, m in enumerate(markers):
-        name = marker_name(m[0], i)
+    for m in markers:
+        name = m[4]
         lines.append(f"# marker {name} kind={m[0]} x={m[1]} y={m[2]} a={m[3]}")
         lines.append(f"o {name}")
         lines.append(f"v {m[1]:.6f} {m[2]:.6f} 0.000000")
@@ -423,6 +422,7 @@ typedef struct LevelTri {
 typedef struct LevelMarker {
     int kind;
     float x, y, a;
+    const char *id; /* author-owned stable marker name */
 } LevelMarker;
 
 extern const LevelSeg level_segs[];
@@ -463,7 +463,7 @@ def write_ids(path: pathlib.Path, markers):
     for i, m in enumerate(markers):
         lines.append(
             '    { "%s", %d, %d, %s, %s, %s },'
-            % (marker_name(m[0], i), m[0], i, cf(m[1]), cf(m[2]), cf(m[3]))
+            % (m[4], m[0], i, cf(m[1]), cf(m[2]), cf(m[3]))
         )
     if not markers:
         lines.append('    { "G_goal_00", 5, 0, 0.0f, 0.0f, 0.0f },')
@@ -526,10 +526,10 @@ def write_c(path: pathlib.Path, mesh: Mesh, segs, boxes, markers):
     lines.append("")
     lines.append("const LevelMarker level_markers[] = {")
     for m in markers:
-        lines.append("    { %d, %s, %s, %s }," % (m[0], cf(m[1]), cf(m[2]), cf(m[3])))
+        lines.append('    { %d, %s, %s, %s, "%s" },' % (m[0], cf(m[1]), cf(m[2]), cf(m[3]), m[4]))
     if not markers:
-        lines.append("    { 0, 0.0f, 0.0f, 0.0f },")
-        markers = [(0, 0, 0, 0)]
+        lines.append('    { 0, 0.0f, 0.0f, 0.0f, "" },')
+        markers = [(0, 0, 0, 0, "")]
     lines.append("};")
     lines.append(f"const int level_n_marker = {len(markers)};")
     lines.append("")
@@ -564,9 +564,21 @@ def convert(doc: dict):
         add_box_mesh(mesh, cx, cy, w, h, hz=float(b.get("half_z", 0.55)))
         ranges.append((f"box_{bi}", t0, len(mesh.tris)))
     markers = []
+    used_ids = set()
     for m in doc.get("markers", []):
         k = KIND[m["kind"]]
-        markers.append((k, float(m["x"]), float(m["y"]), float(m.get("a", 0.0))))
+        name = m.get("id")
+        # Names are persistent identifiers, not list positions. Restrict the
+        # spelling so generated C and OBJ names cannot be escaped or clipped.
+        if (not isinstance(name, str) or len(name) > 63 or
+                not name.startswith(MK_PREFIX[k]) or
+                not re.fullmatch(r"[A-Za-z0-9_]+", name) or
+                len(name) == len(MK_PREFIX[k])):
+            raise ValueError(f"marker requires an explicit unique id with prefix {MK_PREFIX[k]!r} (max 63 ASCII characters)")
+        if name in used_ids:
+            raise ValueError(f"duplicate marker id: {name}")
+        used_ids.add(name)
+        markers.append((k, float(m["x"]), float(m["y"]), float(m.get("a", 0.0)), name))
     return mesh, segs, boxes, markers, ranges
 
 

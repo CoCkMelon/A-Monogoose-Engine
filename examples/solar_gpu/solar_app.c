@@ -38,6 +38,7 @@
 #include <ame/mesh.h>
 #include <ame/render.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -133,6 +134,7 @@ typedef struct { int32_t flags, frame; } sim_frame;
 AME_SNAP_DEFINE(sim_frame)
 static sim_frame_snap g_sim_snap;
 static int32_t g_frame_no;
+static _Atomic int g_pause_pending;
 
 static ame_camera CAM;
 static ame_cam_desc CAM_desc;
@@ -144,7 +146,7 @@ ame_loop_desc app_loop(void) { return ame_loop_defaults(); }
  * programs BY SOURCE POINTER and holds only 8 distinct sources, so assembling a
  * fresh copy per dispatch would burn a slot each time. */
 static char *g_cs_glsl;
-static char *g_src_sim, *g_src_mesh, *g_src_tex, *g_src_geom;
+static char *g_src_sim, *g_src_mesh, *g_src_tex, *g_src_ring, *g_src_sphere;
 
 static char *assemble(const char *body) {
     size_t n = strlen(body) + strlen(g_cs_glsl) + 32;
@@ -356,22 +358,19 @@ static const char *TEX_KERNEL =
  * vertex come from the MESH kernel with a model matrix applied here, so the
  * transform is the kernel's work too, not the CPU's.
  * ========================================================================= */
-static const char *GEOM_KERNEL =
+/* two geometry kernels, because the two shapes are genuinely different: the
+ * rings are a flat run, the spheres are a 2-D grid of cells. One dispatch shape
+ * for both would mean flattening the spheres again, which is the trap the 2-D
+ * dispatch field exists to remove. */
+static const char *RING_GEOM_KERNEL =
 "layout(local_size_x = 64) in;\n"
 "layout(std430, binding = 0) buffer St  { int s[]; };\n"
 "layout(std430, binding = 2) buffer Out { uint v[]; };\n"
-"\n"
 "uniform int u0;   /* ring segments per orbit */\n"
-"uniform int u1;   /* body count             */\n"
-"uniform int u2;   /* ring quads             */\n"
-"uniform int u3;   /* body quads (tris)      */\n"
-"\n"
-"const int LON = 16, LAT = 8, QUADS = LON * LAT, TRIS = QUADS * 2;\n"
 "\n"
 "int mulq(int a, int b) { return ((a >> 2) * b) >> 14; }\n"
 "float qf(int v) { return float(v) / 65536.0; }\n"
 "\n"
-"/* the packed quad writer: corner k of quad q */\n"
 "void vtx(int q, int k, float px, float py, float pz,\n"
 "         float nx, float ny, float nz, float u, float vv,\n"
 "         uint col, float layer, float lit)\n"
@@ -385,99 +384,119 @@ static const char *GEOM_KERNEL =
 "    v[o +  5u] = floatBitsToUint(nz);\n"
 "    v[o +  6u] = floatBitsToUint(u);\n"
 "    v[o +  7u] = floatBitsToUint(vv);\n"
-"    v[o +  8u] = col;                     /* PACKED, not a float */\n"
-"    v[o +  9u] = floatBitsToUint(layer);  /* float, not a uint    */\n"
+"    v[o +  8u] = col;\n"
+"    v[o +  9u] = floatBitsToUint(layer);\n"
 "    v[o + 10u] = floatBitsToUint(lit);\n"
 "}\n"
 "\n"
 "void main()\n"
 "{\n"
 "    int inv = int(gl_GlobalInvocationID.x);\n"
-"    int rings = u0 * (u1 - 1);\n"
-"    int total = rings + u3;\n"
-"    if (inv >= total) return;\n"
+"    int rings = u0 * (NBODY - 1);\n"
+"    if (inv >= rings) return;\n"
+"    int body = 1 + inv / u0;\n"
+"    int k = inv % u0;\n"
+"    float r = float(ORB[body]) / 256.0;\n"
+"    float hw = r * 0.0055 + 0.003;\n"
+"    int a0 = k * 64 / u0, a1 = (k + 1) * 64 / u0;\n"
+"    float c0 = qf(CS[a0 & 63]), s0 = qf(CS[(a0 + 48) & 63]);\n"
+"    float c1 = qf(CS[a1 & 63]), s1 = qf(CS[(a1 + 48) & 63]);\n"
+"    uint col = 0x55u | (0x66u << 8) | (0xAAu << 16) | (0xFFu << 24);\n"
+"    vtx(inv, 0, c0 * (r - hw), 0.0, s0 * (r - hw), 0.0, 1.0, 0.0, 0.0, 0.0, col, 0.0, 0.0);\n"
+"    vtx(inv, 1, c1 * (r - hw), 0.0, s1 * (r - hw), 0.0, 1.0, 0.0, 1.0, 0.0, col, 0.0, 0.0);\n"
+"    vtx(inv, 2, c1 * (r + hw), 0.0, s1 * (r + hw), 0.0, 1.0, 0.0, 1.0, 1.0, col, 0.0, 0.0);\n"
+"    vtx(inv, 3, c0 * (r + hw), 0.0, s0 * (r + hw), 0.0, 1.0, 0.0, 0.0, 1.0, col, 0.0, 0.0);\n"
+"}\n";
+
+static const char *SPHERE_GEOM_KERNEL =
+"layout(local_size_x = LON_X, local_size_y = 1) in;\n"
+"layout(std430, binding = 0) buffer St  { int s[]; };\n"
+"layout(std430, binding = 2) buffer Out { uint v[]; };\n"
+"uniform int u0;   /* longitude segments = LON_X */\n"
+"uniform int u1;   /* latitude bands                 */\n"
+"uniform int u2;   /* ring quads: where this stream starts */\n"
 "\n"
-"    /* ---- orbit rings: one quad per segment, flat in the XZ plane ---- */\n"
-"    if (inv < rings) {\n"
-"        int body = 1 + inv / u0;\n"
-"        int k = inv % u0;\n"
-"        float r = float(ORB[body]) / 256.0;\n"
-"        float hw = r * 0.0055 + 0.003;\n"
-"        int a0 = k * 64 / u0, a1 = (k + 1) * 64 / u0;\n"
-"        float c0 = qf(CS[a0 & 63]), s0 = qf(CS[(a0 + 48) & 63]);\n"
-"        float c1 = qf(CS[a1 & 63]), s1 = qf(CS[(a1 + 48) & 63]);\n"
-"        /* r | g<<8 | b<<16 | a<<24; an RGBA-ordered literal puts blue in the\n"
-"         * red channel, which is how the first version drew every orbit teal. */\n"
-"        uint col = 0x55u | (0x66u << 8) | (0xAAu << 16) | (0xFFu << 24);\n"
-"        /* p0..p3, counter-clockwise, matching rp_push_quad */\n"
-"        vtx(inv, 0, c0 * (r - hw), 0.0, s0 * (r - hw), 0.0, 1.0, 0.0, 0.0, 0.0, col, 0.0, 0.0);\n"
-"        vtx(inv, 1, c1 * (r - hw), 0.0, s1 * (r - hw), 0.0, 1.0, 0.0, 1.0, 0.0, col, 0.0, 0.0);\n"
-"        vtx(inv, 2, c1 * (r + hw), 0.0, s1 * (r + hw), 0.0, 1.0, 0.0, 1.0, 1.0, col, 0.0, 0.0);\n"
-"        vtx(inv, 3, c0 * (r + hw), 0.0, s0 * (r + hw), 0.0, 1.0, 0.0, 0.0, 1.0, col, 0.0, 0.0);\n"
-"        return;\n"
-"    }\n"
+"int mulq(int a, int b) { return ((a >> 2) * b) >> 14; }\n"
+"float qf(int v) { return float(v) / 65536.0; }\n"
 "\n"
-"    /* ---- body triangles: the GPU-built sphere, transformed HERE ---- */\n"
-"    int t = inv - rings;\n"
-"    int body = t / TRIS;\n"
-"    int tri  = t % TRIS;\n"
-"    int q    = tri / 2;              /* which sphere quad */\n"
-"    int which = tri % 2;              /* which of its two triangles */\n"
-"    int i = q % LON, j = q / LON;\n"
-"    int t0 = i * 64 / LON, t1 = (i + 1) * 64 / LON;\n"
-"    int p0 = j * 32 / LAT, p1 = (j + 1) * 32 / LAT;\n"
-"    float u0f = float(i) / float(LON), u1f = float(i + 1) / float(LON);\n"
-"    float v0f = float(j) / float(LAT), v1f = float(j + 1) / float(LAT);\n"
+"void vtx(int q, int k, float px, float py, float pz,\n"
+"         float nx, float ny, float nz, float u, float vv,\n"
+"         uint col, float layer, float lit)\n"
+"{\n"
+"    uint o = uint(q) * 44u + uint(k) * 11u;\n"
+"    v[o +  0u] = floatBitsToUint(px);\n"
+"    v[o +  1u] = floatBitsToUint(py);\n"
+"    v[o +  2u] = floatBitsToUint(pz);\n"
+"    v[o +  3u] = floatBitsToUint(nx);\n"
+"    v[o +  4u] = floatBitsToUint(ny);\n"
+"    v[o +  5u] = floatBitsToUint(nz);\n"
+"    v[o +  6u] = floatBitsToUint(u);\n"
+"    v[o +  7u] = floatBitsToUint(vv);\n"
+"    v[o +  8u] = col;\n"
+"    v[o +  9u] = floatBitsToUint(layer);\n"
+"    v[o + 10u] = floatBitsToUint(lit);\n"
+"}\n"
 "\n"
-"    int ox = s[8 + 2 * body];\n"
-"    int oz = s[9 + 2 * body];\n"
+"void main()\n"
+"{\n"
+"    /* EACH INVOCATION IS ONE CELL OF THE GRID: x is the longitude band, and the\n"
+"     * row index y covers (body, latitude) - so the coordinates ARE the data,\n"
+"     * and nothing has to be unpacked from a flat index. That is the whole\n"
+"     * reason this dispatch is 2-D. */\n"
+"    int i = int(gl_GlobalInvocationID.x);\n"
+"    int row = int(gl_GlobalInvocationID.y);\n"
+"    int lon = u0, lat = u1;\n"
+"    if (i >= lon) return;\n"
+"    int body = row / lat;\n"
+"    int j = row % lat;\n"
+"    if (body >= NBODY) return;\n"
+"    /* two triangles per cell, so the quad index is the output slot */\n"
+"    int q = u2 + (body * lon * lat + j * lon + i) * 2;\n"
+"    int t0 = i * 64 / lon, t1 = (i + 1) * 64 / lon;\n"
+"    int p0 = j * 32 / lat, p1 = (j + 1) * 32 / lat;\n"
+"    float u0f = float(i) / float(lon), u1f = float(i + 1) / float(lon);\n"
+"    float v0f = float(j) / float(lat), v1f = float(j + 1) / float(lat);\n"
+"\n"
+"    float cx = float(s[8 + 2 * body]) / 256.0;\n"
+"    float cz = float(s[9 + 2 * body]) / 256.0;\n"
 "    int spin = s[8 + 2 * NBODY + body];\n"
-"    float cx = float(ox) / 256.0;\n"
-"    float cz = float(oz) / 256.0;\n"
 "    float sc = float(RAD[body]) / 256.0;\n"
-"    /* rotation about Y, 16.16 -> float, then scale and translate. Built here\n"
-"     * so the CPU never touches a corner. */\n"
 "    float cs = qf(CS[spin & 63]);\n"
 "    float sn = qf(CS[(spin + 48) & 63]);\n"
 "    uint col = uint(COL[body * 3 + 0] & 255)\n"
 "             | (uint(COL[body * 3 + 1] & 255) << 8)\n"
 "             | (uint(COL[body * 3 + 2] & 255) << 16) | (255u << 24);\n"
-"    float lit = (body == 0) ? 0.0 : 1.0;   /* the star is its own light */\n"
+"    float lit = (body == 0) ? 0.0 : 1.0;\n"
 "\n"
-"    /* THE TWO TRIANGLES OF QUAD q, spelled out. The corner lists are explicit\n"
-"     * rather than derived from the index: deriving (th, ph) from k with nested\n"
-"     * ternaries is how the first version of this became unreadable and wrong.\n"
-"     * Quad corners are 00, 10, 11, 01 counter-clockwise, the batch's own\n"
-"     * convention; triangle A is 00-10-11 and B is 00-11-01. */\n"
-"    int th[3]; int ph[3]; float uu[3]; float vv[3];\n"
-"    if (which == 0) {\n"
-"        th[0] = t0; ph[0] = p0; uu[0] = u0f; vv[0] = v0f;\n"
-"        th[1] = t1; ph[1] = p0; uu[1] = u1f; vv[1] = v0f;\n"
-"        th[2] = t1; ph[2] = p1; uu[2] = u1f; vv[2] = v1f;\n"
-"    } else {\n"
-"        th[0] = t0; ph[0] = p0; uu[0] = u0f; vv[0] = v0f;\n"
-"        th[1] = t1; ph[1] = p1; uu[1] = u1f; vv[1] = v1f;\n"
-"        th[2] = t0; ph[2] = p1; uu[2] = u0f; vv[2] = v1f;\n"
-"    }\n"
-"    for (int k = 0; k < 3; k++) {\n"
-"        float sp = qf(CS[(ph[k] + 48) & 63]);\n"
-"        float cp = qf(CS[ph[k] & 63]);\n"
-"        float x = sp * qf(CS[th[k] & 63]);\n"
-"        float z = sp * qf(CS[(th[k] + 48) & 63]);\n"
-"        float y = cp;\n"
-"        /* normal == position on the unit sphere, rotated by the same Y rotation\n"
-"         * as the point, so lighting follows the spin */\n"
-"        float nx =  x * cs + z * sn;\n"
-"        float nz = -x * sn + z * cs;\n"
-"        vtx(inv, k, cx + nx * sc, y * sc, cz + nz * sc,\n"
-"            nx, y, nz, uu[k], vv[k], col, 1.0, lit);\n"
-"    }\n"
-"    /* the 4th slot repeats corner 0: the batch vertex is 4 corners even when\n"
-"     * the source is a triangle, and rp_push_mesh leaves the same degenerate\n"
-"     * corner. Leaving it unset would write whatever the buffer held. */\n"
-"    {\n"
-"        uint o3 = uint(inv) * 44u + 33u;\n"
-"        uint o0 = uint(inv) * 44u;\n"
+"    /* TWO triangles, spelled out: A is 00-10-11 and B is 00-11-01, matching the\n"
+"     * batch corner order. Explicit rather than derived - deriving it with\n"
+"     * nested ternaries is how the first version became both unreadable and\n"
+"     * wrong. */\n"
+"    for (int h = 0; h < 2; h++) {\n"
+"        int th[3]; int ph[3]; float uu[3]; float vv[3];\n"
+"        if (h == 0) {\n"
+"            th[0]=t0; ph[0]=p0; uu[0]=u0f; vv[0]=v0f;\n"
+"            th[1]=t1; ph[1]=p0; uu[1]=u1f; vv[1]=v0f;\n"
+"            th[2]=t1; ph[2]=p1; uu[2]=u1f; vv[2]=v1f;\n"
+"        } else {\n"
+"            th[0]=t0; ph[0]=p0; uu[0]=u0f; vv[0]=v0f;\n"
+"            th[1]=t1; ph[1]=p1; uu[1]=u1f; vv[1]=v1f;\n"
+"            th[2]=t0; ph[2]=p1; uu[2]=u0f; vv[2]=v1f;\n"
+"        }\n"
+"        int slot = q + h;\n"
+"        for (int k = 0; k < 3; k++) {\n"
+"            float sp = qf(CS[(ph[k] + 48) & 63]);\n"
+"            float cp = qf(CS[ph[k] & 63]);\n"
+"            float x = sp * qf(CS[th[k] & 63]);\n"
+"            float z = sp * qf(CS[(th[k] + 48) & 63]);\n"
+"            float y = cp;\n"
+"            float nx =  x * cs + z * sn;\n"
+"            float nz = -x * sn + z * cs;\n"
+"            vtx(slot, k, cx + nx * sc, y * sc, cz + nz * sc,\n"
+"                nx, y, nz, uu[k], vv[k], col, 1.0, lit);\n"
+"        }\n"
+"        /* the 4th corner repeats corner 0 rather than being left unset */\n"
+"        uint o3 = uint(slot) * 44u + 33u, o0 = uint(slot) * 44u;\n"
 "        for (int k = 0; k < 11; k++) v[o3 + uint(k)] = v[o0 + uint(k)];\n"
 "    }\n"
 "}\n";
@@ -529,6 +548,15 @@ static bool gpu_build_texture(int *out, int w, int h, int variant, int seed) {
     return true;
 }
 
+static void free_sources(void) {
+    free(g_cs_glsl);    g_cs_glsl = NULL;
+    free(g_src_sim);    g_src_sim = NULL;
+    free(g_src_mesh);   g_src_mesh = NULL;
+    free(g_src_tex);    g_src_tex = NULL;
+    free(g_src_ring);   g_src_ring = NULL;
+    free(g_src_sphere); g_src_sphere = NULL;
+}
+
 int app_init(void) {
     /* THE GLSL TABLES ARE GENERATED FROM THE C ONES.
      *
@@ -566,8 +594,10 @@ int app_init(void) {
         || !in_bind_key(AME_ACT_RIGHT, AME_KEY_RIGHT)
         || !in_bind_key(AME_ACT_UP,    AME_KEY_UP)
         || !in_bind_key(AME_ACT_DOWN,  AME_KEY_DOWN)
-        || !in_bind_key(AME_ACT_PAUSE, AME_KEY_SPACE))
+        || !in_bind_key(AME_ACT_PAUSE, AME_KEY_SPACE)) {
+        free_sources();
         return 1;
+    }
 
     CAM_desc = (ame_cam_desc){
         .kind = AME_CAM_PERSP3D,
@@ -583,10 +613,13 @@ int app_init(void) {
     if (rp_init(&(ame_rp_desc){
             .width = (int)g_vw, .height = (int)g_vh, .max_quads = MAX_QUADS,
             .clear = { 0.005f, 0.006f, 0.014f, 1.0f },
-            .cam = CAM, .depth_test = true, .blend = true }) != AME_ERR_OK)
+            .cam = CAM, .depth_test = true, .blend = true }) != AME_ERR_OK) {
+        free_sources();
         return 1;
+    }
     if (!rp_caps()->compute_available) {
         rp_shutdown();
+        free_sources();
         ame_log(AME_LOG_ERROR,
                 "solar_gpu: compute is unavailable on this context, and EVERY "
                 "PART OF THIS EXAMPLE runs in a compute shader - including the "
@@ -597,15 +630,32 @@ int app_init(void) {
     g_src_sim  = assemble(SIM_KERNEL);
     g_src_mesh = assemble(MESH_KERNEL);
     g_src_tex  = assemble(TEX_KERNEL);
-    g_src_geom = assemble(GEOM_KERNEL);
-    if (!g_src_sim || !g_src_mesh || !g_src_tex || !g_src_geom) {
+    /* The sphere kernel's workgroup width must match its local_size_x, so the
+     * value is substituted rather than duplicated in two places. */
+    char sph[8192];
+    {
+        const char *a = "layout(local_size_x = LON_X, local_size_y = 1) in;";
+        char fixed[96];
+        snprintf(fixed, sizeof fixed,
+                 "layout(local_size_x = %d, local_size_y = 1) in;", SPH_LON);
+        const char *at = strstr(SPHERE_GEOM_KERNEL, a);
+        if (!at) { ame_log(AME_LOG_ERROR, "solar_gpu: sphere kernel prologue"); rp_shutdown(); free_sources(); return 1; }
+        size_t pre = (size_t)(at - SPHERE_GEOM_KERNEL);
+        snprintf(sph, sizeof sph, "%.*s%s%s", (int)pre, SPHERE_GEOM_KERNEL,
+                 fixed, at + strlen(a));
+    }
+    g_src_ring = assemble(RING_GEOM_KERNEL);
+    g_src_sphere = assemble(sph);
+    if (!g_src_sim || !g_src_mesh || !g_src_tex || !g_src_ring || !g_src_sphere) {
         ame_log(AME_LOG_ERROR, "solar_gpu: out of memory assembling kernels");
         rp_shutdown();
+        free_sources();
         return 1;
     }
     if (!gpu_build_state() || !gpu_build_geom()) {
         ame_log(AME_LOG_ERROR, "solar_gpu: GPU init failed: %s", ame_last_error());
         rp_shutdown();
+        free_sources();
         return 1;
     }
     for (int i = 0; i < NBODY; i++) {
@@ -614,6 +664,7 @@ int app_init(void) {
             ame_log(AME_LOG_ERROR, "solar_gpu: body %d texture: %s",
                     i, ame_last_error());
             rp_shutdown();
+            free_sources();
             return 1;
         }
     }
@@ -621,6 +672,7 @@ int app_init(void) {
         .dir = { 0.45f, -0.75f, -0.5f }, .col = { 1.0f, 0.97f, 0.92f },
         .amb = { 0.22f, 0.24f, 0.32f } });
 
+    atomic_init(&g_pause_pending, 0);
     sim_frame_snap_init(&g_sim_snap);
     const char *dump = getenv("AME_SOLAR_DUMP");
     if (dump && *dump) {
@@ -629,6 +681,10 @@ int app_init(void) {
         g_dump_every = every && atoi(every) > 0 ? atoi(every) : 60;
     }
     return 0;
+}
+
+void app_quit(void) {
+    free_sources();
 }
 
 /* ---- the loop -------------------------------------------------------------
@@ -642,7 +698,8 @@ int app_init(void) {
 int app_fixed(float dt) {
     (void)dt;   /* fixed-rate loop: ticks advance by the step, never wall time */
     int32_t f = 0;
-    if (in_pressed(AME_ACT_PAUSE)) f |= 1;   /* edge, latched here */
+    if (in_pressed(AME_ACT_PAUSE))   /* edge accumulated across 1 kHz steps */
+        atomic_fetch_xor_explicit(&g_pause_pending, 1, memory_order_relaxed);
     if (in_held(AME_ACT_LEFT))      f |= 2;
     if (in_held(AME_ACT_RIGHT))     f |= 4;
     if (in_held(AME_ACT_UP))        f |= 8;
@@ -660,8 +717,11 @@ static int sim_step(void) {
      * never settled. The FRAME still draws last frame's geometry, so nothing
      * flickers. */
     if (sim_frame_latest_copy(&g_sim_snap, &fr)) {
+        int32_t flags = fr.flags & ~F_PAUSED;
+        if (atomic_exchange_explicit(&g_pause_pending, 0, memory_order_acq_rel))
+            flags |= F_PAUSED;
         ame_error_code rc = rp_compute_run(&(ame_rp_compute_desc){
-            .count = 1, .uniforms = { fr.flags, fr.frame }, .uniform_count = 2
+            .count = 1, .uniforms = { flags, fr.frame }, .uniform_count = 2
         }, g_src_sim, g_state_buf);
         if (rc != AME_ERR_OK) {
             ame_log(AME_LOG_ERROR, "solar_gpu: sim kernel: %s", ame_last_error());
@@ -670,14 +730,27 @@ static int sim_step(void) {
     }
     /* GEOMETRY: state at binding 0, packed quads at binding 2. The CPU builds
      * no vertex, and nothing is read back. */
+    /* RINGS: a flat run of one quad per segment, so 1-D is the honest shape. */
     ame_error_code rc = rp_compute_run(&(ame_rp_compute_desc){
-        .count = g_total_quads,
-        .out_buf = g_geom_buf,
-        .uniforms = { RING_SEGS, NBODY, g_ring_quads, g_body_quads },
-        .uniform_count = 4
-    }, g_src_geom, g_state_buf);
+        .count = g_ring_quads, .out_buf = g_geom_buf,
+        .uniforms = { RING_SEGS, 0, 0 }, .uniform_count = 3
+    }, g_src_ring, g_state_buf);
     if (rc != AME_ERR_OK) {
-        ame_log(AME_LOG_ERROR, "solar_gpu: geometry kernel: %s", ame_last_error());
+        ame_log(AME_LOG_ERROR, "solar_gpu: ring kernel: %s", ame_last_error());
+        return -1;
+    }
+    /* SPHERES: genuinely two-dimensional - one invocation per (longitude,
+     * latitude) cell per body - so the dispatch is a real 2-D grid and each
+     * invocation reads its cell from gl_GlobalInvocationID.xy instead of
+     * unpacking an index. This is what the 2-D dispatch is for. */
+    rc = rp_compute_run(&(ame_rp_compute_desc){
+        .count = g_body_quads, .block_x = SPH_LON, .block_y = 1,
+        .group_count = 1, .group_count_y = NBODY * SPH_LAT,
+        .out_buf = g_geom_buf,
+        .uniforms = { SPH_LON, SPH_LAT, g_ring_quads }, .uniform_count = 3
+    }, g_src_sphere, g_state_buf);
+    if (rc != AME_ERR_OK) {
+        ame_log(AME_LOG_ERROR, "solar_gpu: sphere geometry: %s", ame_last_error());
         return -1;
     }
     return 0;

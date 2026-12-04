@@ -4,14 +4,13 @@
  * AME_INPUT_ASYNCINPUT. The engine calls in_asyncinput_init() from app
  * setup; asyncinput runs its OWN reader thread and invokes our callback,
  * which ONLY writes the shared input atomics (never gameplay, pools, sim).
- * Key ids are CANONICAL SDL scancodes engine-wide; evdev KEY_* codes are
+ * Key ids are canonical AME_KEY_* scancodes engine-wide; evdev KEY_* codes are
  * mapped here so the action/binding layer is backend-agnostic.
  */
 #if defined(AME_INPUT_ASYNCINPUT)
 
 #include <ame/input.h>
 
-#include <SDL3/SDL.h>
 #include <asyncinput.h>
 
 #include <stdatomic.h>
@@ -20,57 +19,57 @@ static bool g_available;
 
 bool in_asyncinput_available(void) { return g_available; }
 
-/* evdev KEY_* -> SDL scancode (canonical engine key id). Common set. */
-static int ni_to_sdl(int code) {
+/* evdev KEY_* -> AME_KEY_* (canonical engine key id). Common set. */
+static int ni_to_ame_key(int code) {
     switch (code) {
-    case KEY_Q: return SDL_SCANCODE_Q;
-    case KEY_W: return SDL_SCANCODE_W;
-    case KEY_E: return SDL_SCANCODE_E;
-    case KEY_R: return SDL_SCANCODE_R;
-    case KEY_T: return SDL_SCANCODE_T;
-    case KEY_Y: return SDL_SCANCODE_Y;
-    case KEY_U: return SDL_SCANCODE_U;
-    case KEY_I: return SDL_SCANCODE_I;
-    case KEY_O: return SDL_SCANCODE_O;
-    case KEY_P: return SDL_SCANCODE_P;
-    case KEY_A: return SDL_SCANCODE_A;
-    case KEY_S: return SDL_SCANCODE_S;
-    case KEY_D: return SDL_SCANCODE_D;
-    case KEY_F: return SDL_SCANCODE_F;
-    case KEY_G: return SDL_SCANCODE_G;
-    case KEY_H: return SDL_SCANCODE_H;
-    case KEY_J: return SDL_SCANCODE_J;
-    case KEY_K: return SDL_SCANCODE_K;
-    case KEY_L: return SDL_SCANCODE_L;
-    case KEY_Z: return SDL_SCANCODE_Z;
-    case KEY_X: return SDL_SCANCODE_X;
-    case KEY_C: return SDL_SCANCODE_C;
-    case KEY_V: return SDL_SCANCODE_V;
-    case KEY_B: return SDL_SCANCODE_B;
-    case KEY_N: return SDL_SCANCODE_N;
-    case KEY_M: return SDL_SCANCODE_M;
-    case KEY_1: return SDL_SCANCODE_1;
-    case KEY_2: return SDL_SCANCODE_2;
-    case KEY_3: return SDL_SCANCODE_3;
-    case KEY_4: return SDL_SCANCODE_4;
-    case KEY_5: return SDL_SCANCODE_5;
-    case KEY_6: return SDL_SCANCODE_6;
-    case KEY_7: return SDL_SCANCODE_7;
-    case KEY_8: return SDL_SCANCODE_8;
-    case KEY_9: return SDL_SCANCODE_9;
-    case KEY_0: return SDL_SCANCODE_0;
-    case KEY_SPACE:     return SDL_SCANCODE_SPACE;
-    case KEY_ENTER:     return SDL_SCANCODE_RETURN;
-    case KEY_ESC:       return SDL_SCANCODE_ESCAPE;
-    case KEY_BACKSPACE: return SDL_SCANCODE_BACKSPACE;
-    case KEY_TAB:       return SDL_SCANCODE_TAB;
-    case KEY_LEFTCTRL:  return SDL_SCANCODE_LCTRL;
-    case KEY_LEFTSHIFT: return SDL_SCANCODE_LSHIFT;
-    case KEY_LEFTALT:   return SDL_SCANCODE_LALT;
-    case KEY_UP:    return SDL_SCANCODE_UP;
-    case KEY_DOWN:  return SDL_SCANCODE_DOWN;
-    case KEY_LEFT:  return SDL_SCANCODE_LEFT;
-    case KEY_RIGHT: return SDL_SCANCODE_RIGHT;
+    case KEY_Q: return AME_KEY_Q;
+    case KEY_W: return AME_KEY_W;
+    case KEY_E: return AME_KEY_E;
+    case KEY_R: return AME_KEY_R;
+    case KEY_T: return AME_KEY_T;
+    case KEY_Y: return AME_KEY_Y;
+    case KEY_U: return AME_KEY_U;
+    case KEY_I: return AME_KEY_I;
+    case KEY_O: return AME_KEY_O;
+    case KEY_P: return AME_KEY_P;
+    case KEY_A: return AME_KEY_A;
+    case KEY_S: return AME_KEY_S;
+    case KEY_D: return AME_KEY_D;
+    case KEY_F: return AME_KEY_F;
+    case KEY_G: return AME_KEY_G;
+    case KEY_H: return AME_KEY_H;
+    case KEY_J: return AME_KEY_J;
+    case KEY_K: return AME_KEY_K;
+    case KEY_L: return AME_KEY_L;
+    case KEY_Z: return AME_KEY_Z;
+    case KEY_X: return AME_KEY_X;
+    case KEY_C: return AME_KEY_C;
+    case KEY_V: return AME_KEY_V;
+    case KEY_B: return AME_KEY_B;
+    case KEY_N: return AME_KEY_N;
+    case KEY_M: return AME_KEY_M;
+    case KEY_1: return AME_KEY_1;
+    case KEY_2: return AME_KEY_2;
+    case KEY_3: return AME_KEY_3;
+    case KEY_4: return AME_KEY_4;
+    case KEY_5: return AME_KEY_5;
+    case KEY_6: return AME_KEY_6;
+    case KEY_7: return AME_KEY_7;
+    case KEY_8: return AME_KEY_8;
+    case KEY_9: return AME_KEY_9;
+    case KEY_0: return AME_KEY_0;
+    case KEY_SPACE:     return AME_KEY_SPACE;
+    case KEY_ENTER:     return AME_KEY_RETURN;
+    case KEY_ESC:       return AME_KEY_ESCAPE;
+    case KEY_BACKSPACE: return AME_KEY_BACKSPACE;
+    case KEY_TAB:       return AME_KEY_TAB;
+    case KEY_LEFTCTRL:  return AME_KEY_LCTRL;
+    case KEY_LEFTSHIFT: return AME_KEY_LSHIFT;
+    case KEY_LEFTALT:   return AME_KEY_LALT;
+    case KEY_UP:    return AME_KEY_UP;
+    case KEY_DOWN:  return AME_KEY_DOWN;
+    case KEY_LEFT:  return AME_KEY_LEFT;
+    case KEY_RIGHT: return AME_KEY_RIGHT;
     default: return -1;
     }
 }
@@ -90,7 +89,7 @@ static void on_raw_input(const struct ni_event *ev, void *ud) {
                 in_on_mouse_button(btn, ev->value != 0);
             return;
         }
-        int sc = ni_to_sdl(ev->code);
+        int sc = ni_to_ame_key(ev->code);
         if (sc >= 0)
             in_on_key(sc, ev->value != 0);
         return;
