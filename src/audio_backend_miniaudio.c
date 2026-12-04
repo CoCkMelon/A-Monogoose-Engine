@@ -21,6 +21,56 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
+
+#if defined(__linux__)
+static void au_alsa_quiet(const char *file, int line, const char *function,
+                          int err, const char *fmt, ...) {
+    (void)file; (void)line; (void)function; (void)err; (void)fmt;
+}
+
+static void au_jack_quiet(const char *msg) { (void)msg; }
+
+static void au_silence_probe_chatter(void) {
+    /* Vendor probe chatter, measured on a device-less host: 2201 stderr
+     * lines in one test run - 1925 libasound "cannot find card" + 275
+     * libjack "server is not running" - from miniaudio probing backends
+     * at create(). Both libraries offer quiet handlers; install them
+     * once and leave them (the engine reports its own errors through
+     * ame_set_error*, vendor chatter is noise on every headless run).
+     * dlopen, so no link-time dependency appears - miniaudio itself
+     * dlopens these libraries too. Handles are kept: dlclose could
+     * unmap under a live user. */
+    static _Atomic int done;
+    if (atomic_exchange_explicit(&done, 1, memory_order_relaxed))
+        return;
+    void *asound = dlopen("libasound.so.2", RTLD_NOW | RTLD_GLOBAL);
+    if (asound) {
+        void *sym = dlsym(asound, "snd_lib_error_set_handler");
+        void (*set_handler)(void (*)(const char *, int, const char *, int,
+                                     const char *, ...));
+        memcpy(&set_handler, &sym, sizeof set_handler); /* dlsym -> fn
+                                                           ptr idiom */
+        if (set_handler)
+            set_handler(au_alsa_quiet);
+    }
+    void *jack = dlopen("libjack.so.0", RTLD_NOW | RTLD_GLOBAL);
+    if (jack) {
+        void (*set_err)(void (*)(const char *));
+        void (*set_info)(void (*)(const char *));
+        void *e = dlsym(jack, "jack_set_error_function");
+        void *i = dlsym(jack, "jack_set_info_function");
+        memcpy(&set_err, &e, sizeof set_err);
+        memcpy(&set_info, &i, sizeof set_info);
+        if (set_err)
+            set_err(au_jack_quiet);
+        if (set_info)
+            set_info(au_jack_quiet);
+    }
+}
+#endif
 
 typedef struct {
     ame_audio_backend base;  /* MUST be first: ops cast back through it */
@@ -154,6 +204,9 @@ ame_audio_backend *ame_audio_backend_miniaudio_create(int sample_rate,
     cfg.pUserData = be;
 
     const ma_backend null_only[] = { ma_backend_null };
+#if defined(__linux__)
+    au_silence_probe_chatter();
+#endif
     const char *force_null = getenv("AME_AUDIO_MINIAUDIO_NULL");
     if (force_null && force_null[0] && force_null[0] != '0') {
         if (ma_device_init_ex(null_only, 1, NULL, &cfg, &be->device)

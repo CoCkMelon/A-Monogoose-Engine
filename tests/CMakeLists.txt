@@ -194,6 +194,11 @@ if(_ok_audio)
 endif()
 if(_ok_audio_backend)
     add_test(NAME audio_backend COMMAND test_audio_backend)
+# contract item 1 (#134 review): pin miniaudio's null device so the ring
+# path runs deterministically on every runner instead of depending on what
+# the audio stack does - and so libasound probing stays out of the logs
+set_tests_properties(audio_backend PROPERTIES
+    ENVIRONMENT "AME_AUDIO_MINIAUDIO_NULL=1")
 endif()
 
 # memory game sim (deterministic golden replay)
