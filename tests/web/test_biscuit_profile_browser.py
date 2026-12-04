@@ -95,6 +95,36 @@ with tempfile.TemporaryDirectory() as directory:
         req(base + '/url', {'url': app})
         start()
         assert 'true' in download()
+        # Browser download errors are visible instead of a stale success.
+        js('window.savedCreateObjectURL=URL.createObjectURL;'
+           'URL.createObjectURL=function(){throw new Error("injected download error")};')
+        status_clear()
+        click('[data-profile-export]')
+        wait('download failure', lambda s: 'could not start profile download' in s['profile'].lower())
+        js('URL.createObjectURL=window.savedCreateObjectURL')
+        assert 'true' in download()
+        js('let m=document.querySelector("[data-factory=AmeBiscuit]")._mod;'
+           'window.savedProfileExport=m.ameProfileExportBytes;'
+           'm.ameProfileExportBytes=function(){throw new Error("injected wasm export error")};')
+        status_clear()
+        click('[data-profile-export]')
+        wait('export failure', lambda s: 'could not start profile download' in s['profile'].lower())
+        js('document.querySelector("[data-factory=AmeBiscuit]")._mod.ameProfileExportBytes=window.savedProfileExport')
+        # An older file read failing late must not replace a newer success notice.
+        js('window.originalProfileRead=File.prototype.arrayBuffer;'
+           'window.slowProfileRejected=false;'
+           'File.prototype.arrayBuffer=function(){if(this.name!=="slow.toml")'
+           'return window.originalProfileRead.call(this);'
+           'return new Promise(function(resolve,reject){setTimeout(function(){'
+           'window.slowProfileRejected=true;reject(new Error("injected read error"));},2000);});};')
+        import_bytes('slow.toml', b'[settings]\n"debug.watch"=false\n', 'reading profile')
+        import_bytes('newer.toml', b'[settings]\n"debug.watch"=true\n', 'profile applied in memory')
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not js('return window.slowProfileRejected'):
+            time.sleep(.1)
+        assert js('return window.slowProfileRejected'), 'injected file read did not reject'
+        wait('newer import notice retained', lambda s: 'profile applied in memory' in s['profile'].lower())
+        js('File.prototype.arrayBuffer=window.originalProfileRead')
         # A second picker must not overwrite the queued import buffer. While
         # paused, exporting is also refused until the first import is processed.
         js('document.querySelector("[data-factory=AmeBiscuit]")._mod._ame_set_running(0)')

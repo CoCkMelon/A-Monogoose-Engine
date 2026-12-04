@@ -102,17 +102,27 @@ document.querySelectorAll(".game").forEach((card) => {
           return;
         }
         profileStatus.textContent = "Profile queued; wait for the game to process it.";
-      } catch (e) { profileStatus.textContent = "Could not read profile."; }
+      } catch (e) {
+        if (selection === profileSelection && card._mod === module)
+          profileStatus.textContent = "Could not read profile.";
+      }
     });
     exportButton.addEventListener("click", () => {
-      const bytes = card._mod && card._mod.ameProfileExportBytes();
-      if (!bytes) { profileStatus.textContent = "Could not export profile; wait for any pending import."; return; }
-      const url = URL.createObjectURL(new Blob([bytes], {type: "application/toml"}));
-      const link = document.createElement("a");
-      link.href = url; link.download = "biscuit-settings-profile.toml";
-      document.body.appendChild(link); link.click(); link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      profileStatus.textContent = "Profile download requested. It contains applied settings only.";
+      let url = null;
+      try {
+        const bytes = card._mod && card._mod.ameProfileExportBytes();
+        if (!bytes) { profileStatus.textContent = "Could not export profile; wait for any pending import."; return; }
+        url = URL.createObjectURL(new Blob([bytes], {type: "application/toml"}));
+        const link = document.createElement("a");
+        link.href = url; link.download = "biscuit-settings-profile.toml";
+        document.body.appendChild(link);
+        try { link.click(); } finally { link.remove(); }
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+        profileStatus.textContent = "Profile download requested. It contains applied settings only.";
+      } catch (e) {
+        if (url) URL.revokeObjectURL(url);
+        profileStatus.textContent = "Could not start profile download.";
+      }
     });
   }
   ameWatch(card);
