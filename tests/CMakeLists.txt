@@ -89,6 +89,8 @@ if(_ok_settings)
     add_executable(test_biscuit_settings test_biscuit_settings.c
         ${CMAKE_SOURCE_DIR}/examples/biscuit/watch_settings.c)
     target_include_directories(test_biscuit_settings PRIVATE ${CMAKE_SOURCE_DIR}/examples/biscuit)
+    target_compile_definitions(test_biscuit_settings PRIVATE
+        BF_CATALOG_PATH="${CMAKE_SOURCE_DIR}/examples/biscuit/settings_catalog.toml")
     target_link_libraries(test_biscuit_settings PRIVATE ame::settings_2d)
     target_compile_options(test_biscuit_settings PRIVATE -Wall -Wextra -Werror)
     file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/biscuit_settings_work")

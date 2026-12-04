@@ -46,7 +46,7 @@ if(TARGET ame_comp_save_2d AND NOT EMSCRIPTEN AND NOT ANDROID)
 endif()
 # One native desktop settings binding; no browser IDBFS lifecycle here.
 if(TARGET ame_comp_settings_2d AND NOT EMSCRIPTEN AND NOT ANDROID)
-    target_sources(biscuit PRIVATE watch_settings.c)
+    target_sources(biscuit PRIVATE watch_settings.c settings_screen.c)
     target_compile_definitions(biscuit PRIVATE BF_WITH_SETTINGS=1)
 endif()
 # dev path: the level OBJ straight from the source tree, so editing the

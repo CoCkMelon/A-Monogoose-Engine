@@ -61,7 +61,17 @@ try:
  req(base+'/url',{'url':app+'/index.html?failPopulate=1'});js('let c=document.querySelector("[data-factory=AmeBiscuit]");c.scrollIntoView();c.querySelector("button").click()');wait('population failure refused',lambda v:'could not load browser storage' in v['status'].lower() and not v['ready'] and v['disabled'])
  req(base+'/url',{'url':app+'/index.html'});js('Object.defineProperty(navigator,"locks",{value:undefined});let c=document.querySelector("[data-factory=AmeBiscuit]");c.scrollIntoView();c.querySelector("button").click()');wait('missing lock refused',lambda v:'web locks api' in v['status'].lower() and not v['ready'] and v['disabled'])
  req(base+'/url',{'url':app+'/index.html'});start();assert read(pp)==bad
- print('PASS full app reload, sync failure/retry, busy serialization, tab lock, preload and unknown-file protection',flush=True)
+ # Settings screen (settings.txt): F10 modal over the data-driven catalog.
+ def key(code):
+  for t in ('keydown','keyup'):
+   js('let c=document.querySelector("canvas")||document;let e=new KeyboardEvent(arguments[1],{key:arguments[0],code:arguments[0],bubbles:true});c.dispatchEvent(e)', [code, t])
+   time.sleep(.12)
+ req(base+'/se/log',{'type':'browser'}); key('F10'); wait_log('settings screen open')
+ key('ArrowDown'); key('ArrowRight'); key('Enter'); wait_log('settings applied')
+ n=count(); key('F8'); wait('settings screen save synced', lambda v: v['syncs']>n and 'Saved to browser storage' in v['status'] and not v['dirty'])
+ saved=read(wp); assert '"audio.master_volume" = 85' in saved, saved
+ key('F10'); wait_log('settings screen closed')
+ print('PASS full app reload, sync failure/retry, busy serialization, tab lock, preload and unknown-file protection, and the data-driven settings screen',flush=True)
 finally:
  print('BROWSER LOG',json.dumps(req(base+'/se/log',{'type':'browser'})),flush=True)
  req(base,None,'DELETE')

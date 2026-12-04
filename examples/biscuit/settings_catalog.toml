@@ -1,0 +1,85 @@
+# Biscuit settings catalog (docs/settings.txt: definitions schema).
+# This file is the canonical catalog. It is embedded as the boot fallback in
+# watch_settings.c; a file named biscuit-settings-defs.toml found through the
+# normal ame_fs read resolution (cwd, pref, packaged asset) overrides it
+# without a rebuild. tests/biscuit_settings.c asserts the file and the
+# embedded copy stay identical.
+
+[[category]]
+name = 'debug'
+label = 'Debug'
+
+  [[category.setting]]
+  id = 'debug.watch'
+  label = 'Debug Watch'
+  type = 'bool'
+  default = true
+  support = 'supported'
+  live = true
+  help = 'Shows the live debug overlay. Read every frame; no apply step.'
+
+  [[category.setting]]
+  id = 'debug.hidden_demo'
+  label = 'Hidden Demo Row'
+  type = 'bool'
+  default = false
+  support = 'hidden'
+  help = 'Excluded from the settings screen filter.'
+
+[[category]]
+name = 'audio'
+label = 'Audio'
+
+  [[category.setting]]
+  id = 'audio.master_volume'
+  label = 'Master Volume'
+  type = 'int'
+  min = 0
+  max = 100
+  step = 5
+  unit = '%'
+  default = 80
+  support = 'supported'
+  live = false
+  help = 'Overall output gain. Applied on commit through audio_master().'
+
+[[category]]
+name = 'ui'
+label = 'Interface'
+
+  [[category.setting]]
+  id = 'ui.text_scale'
+  label = 'UI Text Scale'
+  type = 'int'
+  min = 50
+  max = 200
+  step = 10
+  unit = '%'
+  default = 100
+  support = 'supported'
+  live = true
+  help = 'Scales HUD and settings text. Read every frame by the UI.'
+
+[[category]]
+name = 'video'
+label = 'Video'
+
+  [[category.setting]]
+  id = 'video.vsync'
+  label = 'VSync'
+  type = 'bool'
+  default = true
+  support = 'not_implemented'
+  help = 'Listed but not wired yet: the engine owns the swap interval today.'
+
+[[category]]
+name = 'input'
+label = 'Input'
+
+  [[category.setting]]
+  id = 'input.mouse.raw'
+  label = 'Raw Input (Low Latency)'
+  type = 'bool'
+  default = true
+  support = 'unsupported_build'
+  help = 'Needs the asyncinput backend (docs/input.txt); SDL/web builds mark it unavailable.'

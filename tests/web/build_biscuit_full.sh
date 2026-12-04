@@ -34,7 +34,7 @@ emcc -std=gnu23 -O3 -ffp-contract=off -Wall -Wextra -Werror \
     examples/biscuit/dialogue_manager.c examples/biscuit/gameplay.c examples/biscuit/input.c \
     examples/biscuit/level_gen.c examples/biscuit/phys_geo.c examples/biscuit/physics.c \
     examples/biscuit/triggers.c examples/biscuit/ui.c examples/biscuit/save_game.c \
-    examples/biscuit/watch_settings.c examples/biscuit/web_persist.c \
+    examples/biscuit/watch_settings.c examples/biscuit/settings_screen.c examples/biscuit/web_persist.c \
     examples/biscuit/entities/car.c examples/biscuit/entities/human.c \
     examples/biscuit/render/pipeline.c src/app_web.c -o "$OUT/games/biscuit.js"
 node --check "$OUT/games/biscuit.js"

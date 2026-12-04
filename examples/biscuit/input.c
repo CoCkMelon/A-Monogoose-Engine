@@ -36,6 +36,15 @@ void game_input_bindings(void)
     in_bind_key(BF_ACT_WATCH_SAVE, AME_KEY_F8);
     in_bind_key(BF_ACT_WATCH_RESET, AME_KEY_F9);
 #endif
+#ifdef BF_WITH_SETTINGS
+    /* settings screen (settings.txt): F10 modal; BKSP reverts pending;
+     * 1/2/3 apply built-in preset value sets. */
+    in_bind_key(BF_ACT_SETTINGS, AME_KEY_F10);
+    in_bind_key(BF_ACT_UI_REVERT, AME_KEY_BACKSPACE);
+    in_bind_key(BF_ACT_PRESET_LOW, AME_KEY_1);
+    in_bind_key(BF_ACT_PRESET_MED, AME_KEY_2);
+    in_bind_key(BF_ACT_PRESET_HIGH, AME_KEY_3);
+#endif
     /* gamepad parity (docs/input.txt CHECK): stick lean + dpad steer,
      * right trigger boosts, face buttons for the kb-only extras.
      * QUIT stays keyboard-only so a pad never exits the game by
