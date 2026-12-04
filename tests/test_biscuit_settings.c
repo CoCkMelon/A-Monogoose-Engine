@@ -87,6 +87,8 @@ int main(void) {
     const char bad_profile[] = "[settings]\n\"debug.watch\"=false\nfuture=1\n";
     CHECK(bf_watch_import_profile(&a, bad_profile, sizeof bad_profile - 1) == 1);
     CHECK(bf_watch_visible(&a));
+    ame_setting_value pending;
+    CHECK(ame_settings_pending(a.settings, "debug.watch", &pending) && pending.as.b);
     const char off_profile[] = "[settings]\n\"debug.watch\"=false\n";
     CHECK(bf_watch_import_profile(&a, off_profile, sizeof off_profile - 1) == 0);
     CHECK(!bf_watch_visible(&a));

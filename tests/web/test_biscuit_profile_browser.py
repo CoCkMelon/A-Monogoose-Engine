@@ -25,7 +25,8 @@ with tempfile.TemporaryDirectory() as directory:
             '--enable-unsafe-swiftshader', '--window-size=1280,900'],
             'prefs': {'download.default_directory': str(folder),
                       'download.prompt_for_download': False,
-                      'profile.default_content_setting_values.automatic_downloads': 1}}}}})
+                      'profile.default_content_setting_values.automatic_downloads': 1}},
+        'goog:loggingPrefs': {'browser': 'ALL'}}}})
     base = '/session/' + session['sessionId']
     def js(script, args=None):
         return req(base + '/execute/sync', {'script': script, 'args': args or []})
@@ -41,6 +42,17 @@ with tempfile.TemporaryDirectory() as directory:
                 return state
             time.sleep(.1)
         raise RuntimeError((message, state))
+    def wait_log(text):
+        deadline = time.monotonic() + 35
+        while time.monotonic() < deadline:
+            entries = req(base + '/se/log', {'type': 'browser'})
+            if text in json.dumps(entries): return
+            time.sleep(.1)
+        raise RuntimeError('missing browser log: ' + text)
+    def toggle(expected):
+        req(base + '/se/log', {'type': 'browser'})
+        click('[data-action="_biscuit_request_watch_toggle"]')
+        wait_log('debug watch ' + expected)
     def start():
         js('let c=document.querySelector("[data-factory=AmeBiscuit]");'
            'c.scrollIntoView();c.querySelector("button").click()')
@@ -108,6 +120,12 @@ with tempfile.TemporaryDirectory() as directory:
         assert 'false' in download() and 'false' in read_file()
         import_bytes('unknown.toml', b'[settings]\n"debug.watch"=true\nunknown=2\n', 'profile rejected')
         assert 'false' in download(), 'strict failure must not partially apply'
+        # Strict rejection must not leave a latent pending edit. Toggle starts
+        # from the rejected snapshot's original false, not the rejected true.
+        toggle('on')
+        assert 'true' in download(), 'rejected profile must not alter pending state'
+        toggle('off')
+        assert 'false' in download()
         import_bytes('broken.toml', b'[settings]\n"debug.watch"=[', 'profile rejected')
         assert 'false' in download()
         import_bytes('invalid-utf8.toml', b'[settings]\n"debug.watch"=false\n#\xff', 'profile rejected')
