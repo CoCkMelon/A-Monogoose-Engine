@@ -97,6 +97,16 @@ static void audio_pump_backend(void) {
  * only feeds the platform-neutral core (in_on_*); no gameplay here. */
 static SDL_Gamepad *g_gp[AME_GAMEPAD_MAX];
 static SDL_Sensor  *g_sens[AME_SENSOR_COUNT];
+
+static void gp_close_slot(int slot) {
+    if (slot < 0 || !g_gp[slot])
+        return;
+    SDL_CloseGamepad(g_gp[slot]);
+    g_gp[slot] = NULL;
+    in_on_device_remove(AME_DEV_GAMEPAD, slot);
+}
+
+#if defined(AME_INPUT_SDL) || !defined(AME_INPUT_ASYNCINPUT)
 static bool         g_touch_dev_registered;
 
 static int gp_slot_of_instance(SDL_JoystickID inst) {
@@ -119,14 +129,6 @@ static void gp_open(SDL_JoystickID inst) {
         return;
     g_gp[slot] = g;
     in_on_device_add(AME_DEV_GAMEPAD, slot, SDL_GetGamepadName(g));
-}
-
-static void gp_close_slot(int slot) {
-    if (slot < 0 || !g_gp[slot])
-        return;
-    SDL_CloseGamepad(g_gp[slot]);
-    g_gp[slot] = NULL;
-    in_on_device_remove(AME_DEV_GAMEPAD, slot);
 }
 
 static int gp_map_button(SDL_GamepadButton b) {
@@ -158,6 +160,7 @@ static int gp_map_axis(SDL_GamepadAxis a) {
     default:                            return -1;
     }
 }
+#endif
 
 static bool sdl_sensor_enable(int sensor) {
     if (g_sens[sensor])
