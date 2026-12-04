@@ -149,6 +149,11 @@ static input_state S;
 
 void in_reset(void) {
     memset(&S, 0, sizeof S);
+    /* The IME is part of the input state: a context loss drops the
+     * composition and any pending committed text with it. It is a
+     * SEPARATE module (src/app_ime.c) with its own state, so it needs its
+     * own reset - the memset above cannot reach it. */
+    in_ime_reset();
     /* The memset above already zeroes each seqlock gate (version 0 = "not
      * mid-publish"), but initializing through the macro is what both other
      * AME_SNAP_DEFINE users do (tests/test_snap.c, tests/test_math.c), and it

@@ -1,0 +1,284 @@
+ime.txt — Text input, IME composition, and the producer-unit contract
+====================================================================
+
+WHAT THIS IS
+  The adapter between an OS input method and the engine's text layer. It
+  does three things and nothing else:
+
+    1. It converts the producer's OWN cursor units into the engine's
+       canonical unit: a UTF-8 BYTE OFFSET.
+    2. It validates the preedit strictly, and REJECTS a malformed one
+       without touching the last valid one.
+    3. It hands the composition to the logic thread through one atomic
+       word, so a producer can never tear what the logic thread reads.
+
+  The module is src/app_ime.c. The public API is in include/ame/input.h.
+  The component is ame::app_ime_2d / ame::app_ime_3d.
+
+WHY A SEPARATE MODULE
+  The platform layer receives OS IME events whose cursor is expressed in
+  the PRODUCER's units, and the six SDL 3.4.16 producers do not agree on
+  what those units are. Keeping the translation in one place means it
+  exists once, is headless-testable without SDL, a window or an IME, and
+  is checkable against the SDL source rather than against a live desktop.
+
+THE PRODUCER TABLE (the whole point of the module)
+  Verified against libsdl-org/SDL release-3.4.16, the revision this repo
+  pins in .github/workflows/ci.yml:
+
+  | producer        | SDL source                              | unit              |
+  |-----------------|-----------------------------------------|-------------------|
+  | WAYLAND         | src/video/wayland/SDL_waylandevents.c   | codepoint index   |
+  | X11_XIM         | src/video/x11/SDL_x11keyboard.c         | codepoint index   |
+  | COCOA           | src/video/cocoa/SDL_cocoakeyboard.m     | codepoint index   |
+  | IBUS            | src/core/linux/SDL_ibus.c               | codepoint count   |
+  | FCITX           | src/core/linux/SDL_fcitx.c              | codepoint count   |
+  | WINDOWS         | src/video/windows/SDL_windowskeyboard.c | UTF-16 code units |
+
+  Per producer, in the sources:
+
+  - WAYLAND. The text-input protocol's own units are BYTES
+    (text-input-unstable-v3.xml: "indices and lengths are in bytes"), and
+    SDL converts them with SDL_utf8strnlen, which counts CODEPOINTS
+    (SDL_waylandevents.c:3069-3093). -> codepoint index.
+
+  - X11_XIM. The XIM caret is in characters and SDL_utf8strlen computes
+    the length (SDL_x11keyboard.c:557-585). -> codepoint index.
+
+  - COCOA. NSRange is UTF-16; SDL converts to a UTF-32 code-unit count
+    (SDL_cocoakeyboard.m:139-144). -> codepoint index.
+
+  - IBUS. The D-Bus cursor is a position in CHARACTERS
+    (ibusinputcontext.h:460: "Current cursor position in characters in
+    @text"), and SDL passes it through unchanged (SDL_ibus.c:252-261).
+    -> codepoint count. SDL's own comment calls the attribute indices
+    "utf8-char" (SDL_ibus.c:160-161).
+
+  - FCITX. The cursor is accumulated with SDL_utf8strlen and the byte
+    cursor is converted with SDL_utf8strnlen (SDL_fcitx.c:149-195).
+    -> codepoint count.
+
+  - WINDOWS. GCS_CURSORPOS is a WCHAR index and indexes the WIDE
+    composition buffer, while the delivered text is UTF-8
+    (SDL_windowskeyboard.c:811, :900-935). -> UTF-16 CODE UNIT index.
+
+  WHY WINDOWS IS THE ODD ONE OUT. One codepoint is one UTF-16 code unit
+  below U+10000 and TWO above it. So for BMP text the two conventions
+  agree and the bug is invisible; for text containing a non-BMP character
+  (an emoji, a rare CJK ideograph) a codepoint-indexed translation puts
+  the caret one character early. The suite pins this with U+1F600.
+
+  THE DISPATCHER IS PASS-THROUGH. src/events/SDL_keyboard.c only
+  forwards what a backend produced; it adds no convention of its own.
+
+  THERE IS NO SDLOP BRANCH. SDLop is a third-party project this
+  repository does not use: no file in the tree mentions it, and
+  app_sdlop.c does not exist. A branch for it would be dead code. If it is
+  ever adopted, its Wayland path already reports byte offsets and its
+  Windows path converts the Imm32 caret to UTF-8 byte offsets, so it
+  would need its own producer entry rather than a reinterpretation of an
+  existing one.
+
+THE CANONICAL UNIT IS A UTF-8 BYTE OFFSET
+  Byte offsets are what the engine already uses for "where is this
+  character in the input string": ame_txt_el.src_byte is documented as
+  the exact byte<->element bridge (include/ame/text.h:74). Normalising
+  the IME cursor to byte offsets reuses that bridge instead of
+  inventing a second one, and a caret drawn at byte offset N lands on the
+  same character the text layer lays out at element N.
+
+  Offsets in and out are BYTE offsets. -1 means "not set": a -1 cursor is
+  "no cursor", a -1 selection length is "cursor, no selection".
+
+THE SENTINELS ARE PASSED THROUGH, NOT CONVERTED
+  SDL_EVENT_TEXT_EDITING's start and length are -1 when unset. The
+  reachable shapes are:
+
+    (text, pos, -1)   a cursor, no selection   - IBus, Wayland
+    (text, -1, -1)    no cursor at all         - IBus, Wayland
+    (text, pos, len)  a cursor and a selection - every producer
+    ("", 0, 0)        the composition cleared  - IBus, Fcitx
+
+  A -1 must NOT be run through the offset maths: it would become a
+  nonsense offset, and -1 -> 0 would turn "no cursor" into "a cursor at
+  the start of the text". The suite pins all three shapes.
+
+MALFORMED INPUT IS REJECTED, NOT REPAIRED
+  SDL's own decoder is TOLERANT, not validating: SDL_StepUTF8
+  (src/stdlib/SDL_string.c:207-256) substitutes U+FFFD for a bad byte
+  and advances one byte, so its character count and a strict count
+  disagree from the first malformed byte onwards - and the disagreement
+  is BEFORE the cursor, so the cursor index itself is wrong.
+
+  The engine's src/text.c:328 utf8_next() is permissive in a DIFFERENT
+  way (it accepts overlong C0/C1 and E0 80 80, surrogates ED A0 80 and
+  anything above U+10FFFF, and on a truncated sequence consumes only the
+  lead byte) and it drives TEXT LAYOUT, so it is NOT touched here. The
+  module carries its own strict decoder, scoped to validation.
+
+  Strict means RFC 3629: no overlong forms, no surrogate halves, nothing
+  above U+10FFFF, no truncated tail.
+
+  THE POLICY IS REJECT AND PRESERVE. A malformed preedit is DROPPED and
+  the last valid preedit buffer is preserved unchanged - same text, same
+  cursor, same selection. The malformed update is not sanitised, and the
+  cursor is not recomputed: sanitising would change the byte boundaries
+  the producer precomputed for the cursor, so it would have to re-derive
+  the cursor against text the producer never saw. The malformed event is
+  counted (in_ime_rejected) and the next valid one is published normally.
+
+THE TEXT IS COPIED DURING EVENT HANDLING
+  SDL_SendEditingText stores the string with SDL_CreateTemporaryString
+  -> SDL_FreeLater (src/events/SDL_events.c:366), and it is released at
+  the top of the next SDL_PumpEventsInternal (src/events/SDL_events.c:
+  1497-1503). So the event's text pointer is only valid INSIDE the event
+  callback. The platform layer therefore passes the pointer in and gets a
+  COPY out, and the copy completes before the slot is published - which
+  is also what the atomic protocol needs.
+
+THE ATOMIC HANDOVER
+  One producer (the platform thread) writes; one consumer (the logic
+  thread) reads. The handover is a THREE-SLOT permutation exchange
+  driven by ONE atomic word, so the producer can never write into the
+  slot the consumer holds:
+
+    bits 0..1  ready     - the slot the producer published most recently
+    bits 2..3  consumed  - the slot the consumer holds a lease on
+    bit  2     has_new   - a publish newer than the consumer has taken
+    bit  3     published - something has ever been published
+
+  The THIRD role - the producer's write slot - is deliberately NOT in the
+  shared word. It lives in a plain producer-private variable.
+
+  WHY. The first version of this module kept all three roles in the
+  atomic word and had the producer read its write target out of it.
+  ThreadSanitizer found that as a DATA RACE: the producer's load of the
+  word can return a STALE value, and a stale write target can be the
+  slot the consumer is reading - so the producer would memcpy over the
+  buffer the consumer was copying, tearing the preedit. Keeping the
+  write slot private removes the stale read entirely: the producer's
+  target can never be stale, and the consumer never learns it.
+
+  {ready, consumed, write} is always a permutation of {0,1,2}: a publish
+  swaps ready with write, an acquire swaps ready with consumed. A swap
+  cannot break a permutation, so write != consumed ALWAYS, and the
+  producer's write target is never the leased slot. There is no window
+  between "deciding to read slot A" and "slot A being marked leased",
+  which is the window a seqlock or a two-slot handshake would leave
+  open.
+
+  The consumer KEEPS its lease between polls, so a repeated poll with no
+  new publish returns the SAME preedit and reports updated == false.
+  Each published slot also carries a monotonic uint64_t seq, so a caller
+  can tell "same preedit" from "same bytes, new composition" without
+  comparing the text.
+
+FOCUS LOSS
+  A focus loss ends the composition: the OS drops the composing text, so
+  the preedit goes with it. in_on_ime_focus_lost() publishes an empty
+  preedit and asks for the pending committed text to be drained.
+
+  IT DOES NOT WRITE THE CONSUMER'S READ INDEX. The consumer owns the
+  queue's tail; a producer-side clear that wrote it would race the
+  consumer's own advance, and the consumer would overwrite the write
+  with its stale local value - silently losing the clear. Instead the
+  producer publishes a WATERMARK (the head value to drain to) and bumps a
+  generation, and the consumer advances its own tail on its next poll.
+  This is the same idiom the repository already uses for the click and
+  tap queues (src/input.c:200-230).
+
+  The watermark is clamped to the head at the time of the clear, so text
+  committed AFTER the focus loss is not swallowed.
+
+COMMITTED TEXT
+  Committed (final) text goes into a bounded ring of chunks, not into the
+  preedit slot: a preedit is replaced wholesale and never queued, but
+  committed text accumulates. The ring is bounded (AME_TEXT_CHUNKS) and
+  the overflow is counted (in_ime_text_dropped) rather than silently
+  discarded - a multi-megabyte paste must not become unbounded
+  allocation.
+
+  in_text_poll copies whole codepoints into the caller's buffer, one
+  byte reserved for the NUL, and returns the byte count written. A
+  codepoint is never split across two polls.
+
+OUTPUT TRUNCATION
+  Every output is truncated at a CODPOINT boundary, not at a raw byte
+  count: a byte count would leave a half-emitted UTF-8 sequence at the
+  end of the buffer, and the caller's decoder would then see a malformed
+  string that the module itself would have rejected on the way in. The
+  NUL is reserved. The cursor and selection are clamped into the text
+  that was actually emitted - and the -1 SENTINELS STAY -1, because
+  clamping them would turn an absent caret into a caret at offset 0.
+
+THE PUBLIC API (include/ame/input.h)
+  Platform side, called from inside the event callback:
+
+    in_on_ime_preedit(text, start, length, backend)
+        A composition update. `backend` names the SDL producer, which
+        decides how start and length are read.
+    in_on_ime_commit(text)
+        The IME finished and produced final text.
+    in_on_ime_focus_lost()
+        The composition is cancelled.
+
+  Logic side:
+
+    in_text_input_enable(enable) / in_text_input_enabled()
+        Ask for text input; the platform thread starts and stops the OS
+        IME.
+    in_text_poll(out, cap)
+        Drain committed text. Returns the bytes written, excluding the
+        NUL; 0 means nothing was pending.
+    in_ime_composition(out, cap, cursor, sel_len)
+        The current preedit. cursor and sel_len receive UTF-8 byte
+        offsets into out (-1 for "not set"). Returns true when the
+        preedit CHANGED since the previous call.
+    in_ime_seq()
+        The monotonic publication counter.
+    in_ime_rejected() / in_ime_text_dropped()
+        Diagnostics: events dropped as malformed, bytes lost to a full
+        queue.
+
+  The platform layer's ONLY job is to say which producer it is talking
+  to. It does not do any arithmetic on the cursor: the unit conversion
+  exists once, in the adapter.
+
+RESET
+  in_reset() (include/ame/input.h) resets the IME as well: a context loss
+  drops the composition and any pending committed text with it. The IME
+  state lives in its own module, so it needs its own reset - the input
+  module's memset cannot reach it.
+
+THE TEST SUITE (tests/test_ime.c)
+  Headless by construction. It covers:
+
+    - the producer matrix: all six producers named, the five that share
+      a convention producing identical results, and Windows needing a
+      DIFFERENT number for the same visual caret;
+    - the owner's multi-byte example, "日本語" with the cursor after
+      character 2, which is byte offset 6 and not codepoint offset 2;
+    - a UTF-16 cursor that lands INSIDE a surrogate pair, which names no
+      character and snaps to that character's start;
+    - all three sentinel shapes, including that a valid cursor with a -1
+      length keeps BOTH facts apart;
+    - malformed input: five invalid sequences each rejected with the
+      last valid preedit preserved byte for byte, and a malformed commit
+      rejected without advancing the publication counter;
+    - truncation at EVERY output capacity across 2-, 3- and 4-byte
+      characters, and committed text never split mid-codepoint;
+    - the permutation invariant, asserted directly rather than inferred;
+    - DETERMINISTIC INTERLEAVINGS, driven through named hook points
+      rather than a soak: the consumer stopped inside the acquire while
+      the producer publishes twice, a publish landing between the
+      consumer's load and its claim, and a clear landing mid-poll;
+    - a concurrent producer that never tears the consumer's buffer.
+
+  A clean stress run proves only the absence of an observed failure, so
+  the interleaving tests stop a thread at a chosen step and assert what
+  the other thread sees.
+
+CENSUS
+  Intended consumers: src/app_sdl.c (the SDL bootstrap, which names the
+  producer and forwards the three events), src/input.c (in_reset), and
+  tests/test_ime.c.

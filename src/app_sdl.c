@@ -617,6 +617,48 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     return SDL_APP_CONTINUE;
 }
 
+/* WHICH SDL PRODUCER IS TALKING, AND THEREFORE WHAT ITS UNITS ARE.
+ *
+ * SDL does NOT expose the active text-input backend, so this is derived
+ * from what the platform actually implies, verified against SDL 3.4.16:
+ *
+ *   Windows   SDL_windowskeyboard.c:811, :900-935 - the IMM32 path. The
+ *             cursor is GCS_CURSORPOS, a WCHAR index, and the text is
+ *             delivered as UTF-8. -> UTF-16 CODE UNIT index. The ONLY
+ *             producer in the whole set that disagrees with the others.
+ *   macOS     SDL_cocoakeyboard.m:139-144 - NSRange is UTF-16 and SDL
+ *             converts to a UTF-32 code-unit count. -> CODEPOINT index.
+ *   Linux     Three producers can be in play - the Wayland text-input
+ *             protocol, X11/XIM, IBus and Fcitx (SDL_ime.c:57-81 picks
+ *             between IBus and Fcitx; both are driven from the Wayland
+ *             backend when the protocol is absent) - and all four report
+ *             a CODEPOINT index.
+ *
+ * So the UNIT CONVENTION is decided by the OS family: Windows is UTF-16,
+ * every other platform is codepoint. Within the Linux family SDL's
+ * public API cannot say which of the four is active, and it does not
+ * matter, because all four share one convention - naming one of them
+ * here is a label for diagnostics, not a behavioural choice.
+ *
+ * The enum still names all six producers, so a platform whose convention
+ * differs can be selected without changing the adapter. */
+static ame_ime_backend sdl_ime_backend(void) {
+#if defined(_WIN32)
+    return AME_IME_BACKEND_WINDOWS;
+#elif defined(__APPLE__)
+    return AME_IME_BACKEND_COCOA;
+#else
+    /* Linux and the BSDs: Wayland, X11/XIM, IBus or Fcitx. They all report
+     * a codepoint index, so the label is informational. The video driver
+     * is the only thing SDL will tell us here, and it narrows the choice
+     * to the Wayland family or the X11 family. */
+    const char *drv = SDL_GetCurrentVideoDriver();
+    if (drv && SDL_strcasecmp(drv, "x11") == 0)
+        return AME_IME_BACKEND_X11_XIM;
+    return AME_IME_BACKEND_WAYLAND;
+#endif
+}
+
 static void present_frame(void);
 
 SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event) {
@@ -681,6 +723,9 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event) {
         /* Alt-Tab / minimize / hide drops key-up / button-up events from the
          * OS, so clear all down state instead of leaving stuck movement (#29). */
         in_clear_down();
+        /* Focus loss also ends the IME composition: the OS drops the
+         * composing text, so the preedit must go with it. */
+        in_on_ime_focus_lost();
         return SDL_APP_CONTINUE;
     default:
         break;
@@ -709,6 +754,29 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event) {
     }
     case SDL_EVENT_MOUSE_WHEEL:
         in_on_wheel(event->wheel.y);
+        break;
+    case SDL_EVENT_TEXT_EDITING:
+        /* The preedit (the composing text) and its cursor. SDL does NOT
+         * state the units of edit.start / edit.length in the header, and the
+         * six SDL producers disagree: five report a CODEPOINT index and
+         * Windows reports a UTF-16 CODE UNIT index. The adapter converts;
+         * the platform layer only says which producer it is talking to.
+         *
+         * The event's text pointer is SDL's temporary string, released at
+         * the top of the next SDL_PumpEventsInternal, so the adapter COPIES
+         * it during this callback - that is the whole reason the copy is
+         * taken here and not at poll time. */
+        in_on_ime_preedit(event->edit.text ? event->edit.text : "",
+                          (int)event->edit.start,
+                          (int)event->edit.length,
+                          sdl_ime_backend());
+        break;
+    case SDL_EVENT_TEXT_INPUT:
+        /* Committed (final) text. SDL limits this event to 32 bytes for
+         * SDL2 compatibility, so a paste arrives in several events - which
+         * is exactly why the adapter queues committed text instead of
+         * replacing it. */
+        in_on_ime_commit(event->edit.text ? event->edit.text : "");
         break;
     case SDL_EVENT_FINGER_DOWN:
     case SDL_EVENT_FINGER_UP:
