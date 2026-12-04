@@ -25,7 +25,9 @@ CONTRACT (include/ame/audio_backend.h)
    backend must meet, so it belongs in writing rather than in the two
    implementations that happen to get it right today.
 3. Kinds: sdl3 (callback-pull, the legacy path moved verbatim - chunking
-   and command timing are pinned by test_audio's golden hash), miniaudio
+   and command timing are part of the BYTES, attested by test_audio's
+   two-render equality check (h1 == h2 per binary; not a pinned hex)),
+   miniaudio
    (push-fed, vendored external/miniaudio, see AME-VENDOR.txt), dummy
    (accept and discard; compiled into every build as the CI fallback).
 4. Absence, not stubs: a kind whose TU is not compiled reports

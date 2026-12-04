@@ -1,23 +1,15 @@
 /* ame-next — miniaudio audio backend (#134 Phase 1).
  *
  * Threading (principles THREADING, same shape as the audio command ring):
- *   - producer: the thread calling ame_audio_backend_submit() (app pump /
- *     tests). Writes samples, then release-stores tail.
- *   - consumer: miniaudio's device data callback thread. Acquire-loads tail,
- *     reads samples, release-stores head. NO MUTEX, NO ALLOCATION, NO CALLS
- *     into the engine - criterion 7, and the reason the ring exists at all
- *     instead of the callback mixing directly (audio.txt: the callback only
- *     pulls samples).
+ * producer = whoever calls submit() (release-stores tail); consumer =
+ * miniaudio's device data callback (acquire-loads tail, release-stores
+ * head). NO MUTEX, NO ALLOCATION, NO CALLS into the engine - criterion 7,
+ * and the reason the ring exists instead of the callback mixing directly.
  *
- * The ring is SPSC and its length is FIXED for its lifetime (the audio.h
- * command-ring ruling applies verbatim: the two ends index with `counter &
- * (cap-1)`, so a length that changed under them would send them to different
- * slots). Capacity is chosen in create(); only create/destroy allocate.
- *
- * Underrun (callback finds the ring empty): the missing tail of the period is
- * zeroed - silence, never a stall. Overflow (submit finds the ring full):
- * drop-NEWEST, the whole chunk, counted by returning false (audio.txt overflow
- * policy: a late command is worth nothing, so dropping it is the honest answer).
+ * The ring's length is FIXED for its lifetime (the audio.h ruling verbatim).
+ * Underrun: the missing tail of the period is zeroed (silence, never a
+ * stall). Overflow: drop-NEWEST, whole chunk, submit() returns false (the
+ * audio.txt overflow policy). Only create/destroy allocate.
  */
 #include <ame/audio.h>
 #include <ame/error.h>
@@ -29,6 +21,56 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
+
+#if defined(__linux__)
+static void au_alsa_quiet(const char *file, int line, const char *function,
+                          int err, const char *fmt, ...) {
+    (void)file; (void)line; (void)function; (void)err; (void)fmt;
+}
+
+static void au_jack_quiet(const char *msg) { (void)msg; }
+
+static void au_silence_probe_chatter(void) {
+    /* Vendor probe chatter, measured on a device-less host: 2201 stderr
+     * lines in one test run - 1925 libasound "cannot find card" + 275
+     * libjack "server is not running" - from miniaudio probing backends
+     * at create(). Both libraries offer quiet handlers; install them
+     * once and leave them (the engine reports its own errors through
+     * ame_set_error*, vendor chatter is noise on every headless run).
+     * dlopen, so no link-time dependency appears - miniaudio itself
+     * dlopens these libraries too. Handles are kept: dlclose could
+     * unmap under a live user. */
+    static _Atomic int done;
+    if (atomic_exchange_explicit(&done, 1, memory_order_relaxed))
+        return;
+    void *asound = dlopen("libasound.so.2", RTLD_NOW | RTLD_GLOBAL);
+    if (asound) {
+        void *sym = dlsym(asound, "snd_lib_error_set_handler");
+        void (*set_handler)(void (*)(const char *, int, const char *, int,
+                                     const char *, ...));
+        memcpy(&set_handler, &sym, sizeof set_handler); /* dlsym -> fn
+                                                           ptr idiom */
+        if (set_handler)
+            set_handler(au_alsa_quiet);
+    }
+    void *jack = dlopen("libjack.so.0", RTLD_NOW | RTLD_GLOBAL);
+    if (jack) {
+        void (*set_err)(void (*)(const char *));
+        void (*set_info)(void (*)(const char *));
+        void *e = dlsym(jack, "jack_set_error_function");
+        void *i = dlsym(jack, "jack_set_info_function");
+        memcpy(&set_err, &e, sizeof set_err);
+        memcpy(&set_info, &i, sizeof set_info);
+        if (set_err)
+            set_err(au_jack_quiet);
+        if (set_info)
+            set_info(au_jack_quiet);
+    }
+}
+#endif
 
 typedef struct {
     ame_audio_backend base;  /* MUST be first: ops cast back through it */
@@ -44,10 +86,11 @@ typedef struct {
 } miniaudio_backend;
 
 static uint32_t ma_pow2_at_least(uint32_t v) {
-    if (v > 0x80000000u)
-        return 0x80000000u;
+    /* saturate at 2^31: past it p <<= 1 wraps to 0 and this loop would spin
+     * forever (#134 audit). The loop bound makes the check local, so every
+     * caller is safe - not just create(), which also bounds its request. */
     uint32_t p = 1;
-    while (p < v)
+    while (p < v && p < 0x80000000u)
         p <<= 1;
     return p;
 }
@@ -82,6 +125,9 @@ static bool miniaudio_submit(ame_audio_backend *base, const float *pcm,
         return true; /* no device: accept and discard (CI silent path) */
     if (frames <= 0)
         return true;
+    if ((uint32_t)frames >= be->cap_samples)
+        return false; /* can never fit: refuse before the multiply below,
+                       * which a wrapped count could sneak past (#134) */
     const uint32_t n = (uint32_t)frames * (uint32_t)be->channels;
     const uint32_t head = atomic_load_explicit(&be->head, memory_order_acquire);
     const uint32_t tail = atomic_load_explicit(&be->tail, memory_order_relaxed);
@@ -124,12 +170,18 @@ ame_audio_backend *ame_audio_backend_miniaudio_create(int sample_rate,
     be->base.name = "miniaudio";
     be->channels = channels;
 
-    /* ring: >= 4 periods of slack so a jittery producer pump cannot starve
-     * the device, floored at 4096 frames (~85 ms at 48 kHz) */
-    uint32_t period = buffer_frames > 0 ? (uint32_t)buffer_frames : 1024u;
-    if (period > 65536u)
-        period = 65536u;
-    uint32_t cap_frames = ma_pow2_at_least(period * 4u);
+    /* Ring depth is decoupled from the device period (#134 research: a
+     * 65536-frame request used to mean a 65536-frame PERIOD - 1.36 s of
+     * latency - and destroy() waited that join out). buffer_frames now
+     * sizes the BUFFERING: ring >= 4x the request, floor 4096 frames; the
+     * period is clamped to 4096 frames. Deep buffering must not mean huge
+     * periods or slow teardown. */
+    uint32_t request = buffer_frames > 0 ? (uint32_t)buffer_frames : 1024u;
+    if (request > 65536u)
+        request = 65536u; /* #202: bounds the period below and the 4x ring
+                           * request before either can overflow uint32 */
+    uint32_t period = request > 4096u ? 4096u : request;
+    uint32_t cap_frames = ma_pow2_at_least(request * 4u);
     if (cap_frames < 4096u)
         cap_frames = 4096u;
     be->cap_samples = cap_frames * (uint32_t)channels;
@@ -150,11 +202,14 @@ ame_audio_backend *ame_audio_backend_miniaudio_create(int sample_rate,
      * rate negotiation" - the ring carries mixer-rate PCM regardless) */
     cfg.sampleRate = (ma_uint32)sample_rate;
     if (buffer_frames > 0)
-        cfg.periodSizeInFrames = (ma_uint32)period; /* a hint (capped above) */
+        cfg.periodSizeInFrames = period; /* a hint; clamped, see above */
     cfg.dataCallback = miniaudio_data_callback;
     cfg.pUserData = be;
 
     const ma_backend null_only[] = { ma_backend_null };
+#if defined(__linux__)
+    au_silence_probe_chatter();
+#endif
     const char *force_null = getenv("AME_AUDIO_MINIAUDIO_NULL");
     if (force_null && force_null[0] && force_null[0] != '0') {
         if (ma_device_init_ex(null_only, 1, NULL, &cfg, &be->device)
@@ -163,7 +218,9 @@ ame_audio_backend *ame_audio_backend_miniaudio_create(int sample_rate,
     } else if (ma_device_init(NULL, &cfg, &be->device) != MA_SUCCESS) {
         /* CI has no audio hardware: fall back to miniaudio's null device so
          * the ring path still RUNS (and gets ASan coverage), then to a silent
-         * handle if even that is unavailable */
+         * handle if even that is unavailable. The fallback reuses be->device
+         * after the failed init - safe only because miniaudio's init cleans
+         * up on failure; re-verify on a version bump. */
         if (ma_device_init_ex(null_only, 1, NULL, &cfg, &be->device)
             != MA_SUCCESS)
             return &be->base; /* keep running silent (CI dummy audio) */
@@ -173,5 +230,7 @@ ame_audio_backend *ame_audio_backend_miniaudio_create(int sample_rate,
         return &be->base; /* silent handle, same contract as a failed open */
     }
     be->device_live = true;
+    be->base.live = true; /* device started (or the null fallback: it
+                          * consumes the ring on schedule - counts as live) */
     return &be->base;
 }

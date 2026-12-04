@@ -168,6 +168,18 @@ DEVICE BACKENDS (#134 PHASE 1): THE DEVICE IS A SINK
   path pays one never-taken branch per frame in the app pump because its
   callback still pulls directly.
 
+  LATENCY AND STALLS (the honest delta between the drive models): sdl3
+  renders ON DEMAND from the device thread - a command is audible after the
+  current device period (~5-20 ms), and a 500 ms main-loop stall plays
+  through untouched. The push backends render at the PUMP's cadence: a
+  command waits up to one pump quantum (~17 ms at 60 fps) plus one ring
+  occupancy (~one quantum), and a stall longer than the ring (~85 ms) goes
+  SILENT - the 8192-frame catch-up cap (~170 ms) discards the backlog
+  rather than bursting it ("lose time, never correctness").
+  present_frame() pumps across WM resize/expose stalls; a blocked event
+  loop does not. This is the price of keeping the sdl3 bytes identical;
+  a dedicated pump thread is the Phase 2 mitigation.
+
   ORDERING: create the backend after audio_init[_cap] and destroy it before
   audio_shutdown - the device must be OFF before the command ring changes or
   is freed (the init_cap ruling above). app_sdl.c feeds push-mode backends

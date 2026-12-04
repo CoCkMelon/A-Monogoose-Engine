@@ -177,15 +177,115 @@ int main(void) {
         }
     }
 
-    UT_CASE("miniaudio: huge buffer_frames hint is bounded without overflow (#202)");
+    UT_CASE("miniaudio: destroy() during active drain (quiescence stress)");
     {
+        /* Contract item 2, black-box form (#134 discussion): fill the ring
+         * while the device callback drains it, then destroy() IMMEDIATELY.
+         * If ma_device_uninit() ever stops waiting for the in-flight
+         * callback (ma_thread_wait today), the callback's memcpy into the
+         * freed ring trips ASan/TSan in the CI sanitizer jobs. This proves
+         * nothing about absence of the race on its own - it turns the
+         * vendor's quiescence contract into a regression trap without
+         * shipping test hooks inside the data callback. */
+        /* No env forcing here: on runners without audio hardware the
+         * backend falls back to miniaudio's null device by itself (the
+         * reason the fallback exists), and on a machine WITH hardware the
+         * real device drains - both exercise the same path. Setting
+         * AME_AUDIO_MINIAUDIO_NULL from C would need a per-platform env
+         * shim (SDL3 dropped SDL_setenv); the env var stays an operator
+         * knob (env.txt), not test plumbing. */
+        for (int round = 0; round < 50; round++) {
+            ame_audio_backend *be = ame_audio_backend_create(
+                AME_AUDIO_BACKEND_MINIAUDIO, RATE, CH, 256); /* short
+                    period: the callback wakes often around the destroy */
+            if (!be) {
+                fprintf(stderr, "  miniaudio not compiled in - skipped\n");
+                break;
+            }
+            static float buf[512 * CH];
+            fill_pattern(buf, 512, round);
+            for (int i = 0; i < 64; i++)
+                (void)ame_audio_backend_submit(be, buf, 512);
+            ame_audio_backend_destroy(be);
+        }
+    }
+
+    UT_CASE("miniaudio: buffer_frames sizes the RING, not the period");
+    {
+        ame_audio_backend *be = ame_audio_backend_create(
+            AME_AUDIO_BACKEND_MINIAUDIO, RATE, CH, 65536);
+        if (!be) {
+            fprintf(stderr, "  miniaudio not compiled in - skipped\n");
+        } else {
+            /* the decoupling (#134 research): a 65536-frame request gives
+             * DEEP BUFFERING (ring ~262144 frames) while the device period
+             * stays clamped. The deep-accept count is deterministic; the
+             * teardown time is PRINTED, not asserted - timing bounds cannot
+             * span native and valgrind CI - but before the fix this destroy
+             * waited a 1.36 s device period out. */
+            static float buf[1024 * CH];
+            fill_pattern(buf, 1024, 9);
+            int accepted = 0;
+            for (int i = 0; i < 200; i++) /* 204800 frames: only a ring
+                                              sized from the request fits */
+                accepted += ame_audio_backend_submit(be, buf, 1024) ? 1 : 0;
+            UT_ASSERTF(accepted == 200,
+                       "deep request accepted only %d/200 chunks", accepted);
+            Uint64 t0 = SDL_GetPerformanceCounter();
+            ame_audio_backend_destroy(be);
+            fprintf(stderr, "  deep teardown: %.1f ms (period clamped)\n",
+                    (double)(SDL_GetPerformanceCounter() - t0)
+                        / (double)SDL_GetPerformanceFrequency() * 1e3);
+        }
+    }
+
+    UT_CASE("live() distinguishes devices from discards");
+    {
+        /* the silent-handle contract's query (#134 review): false for the
+         * dummy kind and NULL (deterministic), true only when submit()
+         * reaches a running device. The device kinds print their status -
+         * whether a runner has working audio is not the test's to assert. */
+        UT_ASSERT(!ame_audio_backend_live(NULL));
+        ame_audio_backend *d =
+            ame_audio_backend_create(AME_AUDIO_BACKEND_DUMMY, RATE, CH, 0);
+        UT_ASSERT(d != NULL && !ame_audio_backend_live(d));
+        ame_audio_backend_destroy(d);
+        for (int k = 0; k < 2; k++) {
+            ame_audio_backend *be =
+                ame_audio_backend_create(KINDS[k], RATE, CH, 1024);
+            if (!be)
+                continue;
+            fprintf(stderr, "  %-8s live=%s\n", KIND_NAMES[k],
+                    ame_audio_backend_live(be) ? "yes" : "no (silent)");
+            if (strcmp(KIND_NAMES[k], "miniaudio") == 0)
+                UT_ASSERTF(ame_audio_backend_live(be),
+                           "miniaudio found no device at all - even the "
+                           "null fallback is unavailable?");
+            ame_audio_backend_destroy(be);
+        }
+    }
+
+    UT_CASE("a huge buffer_frames request is REFUSED, not overflowed (#202)");
+    {
+        /* Two layers answer this, and both are correct:
+         *  - the dispatcher bounds the request to 0..65536 frames, so a
+         *    nonsensical one fails with INVALID_ARGUMENT before any backend
+         *    multiplies it by 4 or opens a device;
+         *  - a build WITHOUT miniaudio answers UNSUPPORTED instead.
+         * Either way nothing is silently clamped into a giant allocation, and
+         * nothing overflows uint32 in period * 4. The old form asserted
+         * UNSUPPORTED only - which passed on trunk by coincidence, because
+         * miniaudio happened not to be compiled into that build. */
         ame_audio_backend *be =
             ame_audio_backend_create(AME_AUDIO_BACKEND_MINIAUDIO, RATE, CH, INT_MAX);
-        if (!be) {
-            UT_ASSERT(ame_last_error_code() == AME_ERR_UNSUPPORTED);
-        } else {
+        if (be) {
+            /* compiled in AND accepted: the ring must still be sane */
             UT_ASSERT(submit_pattern(be));
             ame_audio_backend_destroy(be);
+        } else {
+            const ame_error_code e = ame_last_error_code();
+            UT_ASSERTF(e == AME_ERR_INVALID_ARGUMENT || e == AME_ERR_UNSUPPORTED,
+                       "huge request failed with an unhelpful code %d", (int)e);
         }
     }
 

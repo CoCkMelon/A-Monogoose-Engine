@@ -20,6 +20,7 @@ struct ame_audio_backend {
     const ame_audio_backend_ops *ops; /* static, one per backend kind */
     ame_audio_backend_kind kind;
     const char *name;                 /* static string */
+    bool live;                        /* submit() reaches a running device */
 };
 
 /* one constructor per backend TU. buffer_frames: 0 = backend default. */

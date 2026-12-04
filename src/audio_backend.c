@@ -18,10 +18,13 @@ ame_audio_backend *ame_audio_backend_create(ame_audio_backend_kind kind,
                        "device request", sample_rate, channels);
         return NULL;
     }
-    if (buffer_frames < 0) {
+    /* 65536 frames ~1.4 s at 48 kHz: past it the request is a bug and the
+     * ring sized from it absurd (#134 audit). Refused like audio_init_cap
+     * refuses absurd rings. */
+    if (buffer_frames < 0 || buffer_frames > 65536) {
         ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
-                       "ame_audio_backend_create: %d buffer frames is negative",
-                       buffer_frames);
+                       "ame_audio_backend_create: %d buffer frames is not in "
+                       "0..65536", buffer_frames);
         return NULL;
     }
     /* if/else, not switch: the cases are #ifdef'd and an unhandled-enum
@@ -53,15 +56,24 @@ void ame_audio_backend_destroy(ame_audio_backend *backend) {
 
 bool ame_audio_backend_submit(ame_audio_backend *backend, const float *pcm,
                                int frames) {
-    if (!backend || !pcm || frames < 0)
+    /* frames is bounded at 2^28: past it, frames * channels overflows the
+     * 32-bit sample counts the backends multiply in (#134 research - a
+     * wrapped count would pass the ring's check as a small chunk). */
+    if (!backend || !pcm || frames < 0 || frames > (1 << 28))
         return false;
     return backend->ops->submit(backend, pcm, frames);
 }
 
 ame_audio_backend_kind ame_audio_backend_active(const ame_audio_backend *backend) {
+    /* NULL = no device can be active: report the discard kind (#134 audit:
+     * every entry point tolerates NULL the same way, none dereferences) */
     return backend ? backend->kind : AME_AUDIO_BACKEND_DUMMY;
 }
 
 const char *ame_audio_backend_name(const ame_audio_backend *backend) {
     return backend ? backend->name : "none";
+}
+
+bool ame_audio_backend_live(const ame_audio_backend *backend) {
+    return backend ? backend->live : false;
 }

@@ -94,5 +94,6 @@ ame_audio_backend *ame_audio_backend_sdl3_create(int sample_rate, int channels,
     if (!be->stream)
         return &be->base; /* keep running silent (CI dummy audio) */
     SDL_ResumeAudioStreamDevice(be->stream);
+    be->base.live = true; /* stream open: the callback drains audio_render */
     return &be->base;
 }

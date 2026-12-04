@@ -29,7 +29,10 @@ typedef struct ame_audio_backend ame_audio_backend;
 
 /* Backend lifecycle. sample_rate/channels describe the PCM submit() will
  * deliver (they must match what audio_render() was init'd with);
- * buffer_frames is the device period hint (0 = backend default). Returns
+ * buffer_frames is the buffering request: miniaudio sizes its ring from it
+ * and clamps the device period to 4096 frames (deep buffering must not
+ * mean huge latency or slow teardown, #134 research); SDL3 negotiates its
+ * own period; dummy ignores it. 0 = backend default. Returns
  * NULL on failure (error set): a missing audio device is NOT an error for
  * the dummy kind, and an SDL3/miniaudio open failure keeps the app running
  * silent (CI has no device) with submit() accepting and discarding PCM. */
@@ -47,6 +50,12 @@ bool ame_audio_backend_submit(ame_audio_backend *backend,
 /* Query */
 ame_audio_backend_kind ame_audio_backend_active(const ame_audio_backend *backend);
 const char *ame_audio_backend_name(const ame_audio_backend *backend);
+/* True when submit() reaches a running device - the query the silent-handle
+ * contract needs (#134 review): false for the dummy kind (discard by
+ * design) and for silent handles (a device that would not open); a miniaudio
+ * null-device fallback counts as live (it consumes the ring on schedule).
+ * NULL is not live. */
+bool ame_audio_backend_live(const ame_audio_backend *backend);
 
 #ifdef __cplusplus
 }

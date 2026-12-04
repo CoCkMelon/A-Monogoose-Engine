@@ -62,10 +62,11 @@ static SDL_Window *g_window = NULL;
 static ame_audio_backend *g_audio_be = NULL;
 static bool   g_audio_pull = false; /* sdl3: callback pulls, pump is idle */
 static Uint64 g_audio_clock = 0;    /* perf counter of the next frame due */
+static int    g_audio_rate = 48000; /* mixer rate at backend creation */
 static float  g_audio_buf[1024 * 2];
 
 static void audio_pump_backend(void) {
-    if (g_audio_pull)
+    if (g_audio_pull || !g_audio_be)
         return;
     const double freq = (double)SDL_GetPerformanceFrequency();
     Uint64 now = SDL_GetPerformanceCounter();
@@ -73,7 +74,7 @@ static void audio_pump_backend(void) {
         g_audio_clock = now;
         return;
     }
-    double due = (double)(now - g_audio_clock) / freq * 48000.0;
+    double due = (double)(now - g_audio_clock) / freq * (double)g_audio_rate;
     if (due < 1.0)
         return;
     int want;
@@ -82,7 +83,7 @@ static void audio_pump_backend(void) {
         g_audio_clock = now; /* catch up the backlog into the device ring */
     } else {
         want = (int)due;
-        g_audio_clock += (Uint64)((double)want * freq / 48000.0);
+        g_audio_clock += (Uint64)((double)want * freq / (double)g_audio_rate);
     }
     for (int left = want; left > 0;) {
         int n = left > 1024 ? 1024 : left;
@@ -492,7 +493,7 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
         ame_log(AME_LOG_WARN, "asyncinput unavailable (device permissions?) - "
                 "no raw keyboard/mouse; SDL does windowing only");
 #endif
-    audio_init(48000, 2);
+    audio_init(48000, 2); /* default mixer format; app_init() may re-init */
 
     if (app_init() != 0) {
         if (ame_last_error_code() == AME_ERR_OK)
@@ -501,16 +502,26 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
         return SDL_APP_FAILURE;
     }
 
-    /* #134: create the device backend AFTER app_init() so apps that call
-     * audio_init[_cap]() in app_init() do not reset the mixer concurrently
-     * with a live sdl3 pull callback. AME_AUDIO_BACKEND=sdl3|miniaudio|dummy
-     * picks the device path (unset = first compiled kind, sdl3 first). */
+    /* #134: create the device backend AFTER app_init(), on purpose. Two
+     * reasons, both fatal if ignored:
+     *  - apps call audio_init[_cap]() in app_init(), and init_cap() memsets
+     *    the mixer state; a device callback already running would race it.
+     *  - the device must open against the mixer's ACTUAL format: an app that
+     *    calls audio_init(44100, 2) must get a 44100 Hz device and pump, not
+     *    a hardcoded 48000.
+     * AME_AUDIO_BACKEND=sdl3|miniaudio|dummy picks the device path (unset =
+     * first compiled kind, sdl3 first - the CMake default). An EXPLICIT choice
+     * this build does not compile fails loudly (the dispatcher's
+     * AME_ERR_UNSUPPORTED names AME_WITH_AUDIO_BACKEND). */
     {
         const char *ab = SDL_getenv("AME_AUDIO_BACKEND");
         const ame_audio_backend_kind chain[3] = {
             AME_AUDIO_BACKEND_SDL3, AME_AUDIO_BACKEND_MINIAUDIO,
             AME_AUDIO_BACKEND_DUMMY,
         };
+        const int rate = audio_sample_rate();
+        const int ch = audio_channel_count();
+        g_audio_rate = rate;
         if (ab && ab[0]) {
             ame_audio_backend_kind want = AME_AUDIO_BACKEND_SDL3;
             if (SDL_strcasecmp(ab, "sdl3") == 0)
@@ -526,10 +537,10 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
                 ame_log_last_error();
                 return SDL_APP_FAILURE;
             }
-            g_audio_be = ame_audio_backend_create(want, 48000, 2, 0);
+            g_audio_be = ame_audio_backend_create(want, rate, ch, 0);
         } else {
             for (int i = 0; i < 3 && !g_audio_be; i++)
-                g_audio_be = ame_audio_backend_create(chain[i], 48000, 2, 0);
+                g_audio_be = ame_audio_backend_create(chain[i], rate, ch, 0);
         }
     }
     if (!g_audio_be) {
