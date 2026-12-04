@@ -279,8 +279,10 @@ void mem_net_encode_state(const mem_game *g, uint8_t *out, uint16_t *len) {
     out[5] = (uint8_t)g->score[0];
     out[6] = (uint8_t)g->score[1];
     out[7] = (uint8_t)(mem_over(g) ? mem_winner(g) : -2);
+    out[8] = (uint8_t)(int8_t)g->first;
+    out[9] = (uint8_t)(int8_t)g->second;
     for (int i = 0; i < g->count && i < MEM_MAX_CARDS; i++) {
-        uint8_t *p = out + 8 + i * 7;
+        uint8_t *p = out + 10 + i * 7;
         /* anti-peep: face-down cards keep their pair secret; open /
          * matched / closing cards are public (a flip showed them) */
         p[0] = g->card[i].state == MEM_CARD_DOWN
@@ -290,41 +292,67 @@ void mem_net_encode_state(const mem_game *g, uint8_t *out, uint16_t *len) {
         p[2] = g->card[i].matched;
         put_f32_le(p + 3, g->card[i].angle);
     }
-    *len = (uint16_t)(8 + g->count * 7);
+    *len = (uint16_t)(10 + g->count * 7);
 }
 
 static void decode_state(mem_game *g, const uint8_t *in, uint16_t len) {
+    if (len < 10)
+        return;
     int count = in[2];
-    if (count < 0 || count > MEM_MAX_CARDS || (uint16_t)(8 + count * 7) != len)
+    if (count < 0 || count > MEM_MAX_CARDS || (uint16_t)(10 + count * 7) != len)
         return; /* refuse malformed */
     if (in[3] > MEM_PHASE_OVER)
         return; /* audit fix: refuse undefined phase (hostile server) */
+    int first = (int)(int8_t)in[8];
+    int second = (int)(int8_t)in[9];
+    if (first < -1 || first >= count || second < -1 || second >= count)
+        return;
+    int pair_max = count / 2;
+    for (int i = 0; i < count; i++) {
+        const uint8_t *p = in + 10 + i * 7;
+        if (p[0] != MEM_PAIR_HIDDEN && p[0] >= pair_max)
+            return; /* audit fix: pair id out of range -> garbage frame */
+        if (p[1] > MEM_CARD_CLOSING)
+            return; /* audit fix: refuse undefined card state */
+    }
     mem_reset(g, in[0] > 0 ? in[0] : 4, in[1] > 0 ? in[1] : 4, 1);
+    g->net_mirror = true;
     g->count = count;
     g->phase = (mem_phase)in[3];
     g->turn = in[4] < 2 ? in[4] : 0;
     g->score[0] = in[5];
     g->score[1] = in[6];
-    g->first = g->second = -1;
+    g->first = first;
+    g->second = second;
     g->resolved = (g->phase == MEM_PHASE_RESOLVE);
     for (int i = 0; i < count; i++) {
-        const uint8_t *p = in + 8 + i * 7;
-        int pair_max = count / 2;
-        if (p[0] != MEM_PAIR_HIDDEN && p[0] >= pair_max)
-            return; /* audit fix: pair id out of range -> garbage frame */
-        if (p[1] > MEM_CARD_CLOSING)
-            return; /* audit fix: refuse undefined card state */
+        const uint8_t *p = in + 10 + i * 7;
         g->card[i].pair = p[0];
         g->card[i].state = (mem_card_state)p[1];
         g->card[i].matched = p[2] ? 1 : 0;
         g->card[i].angle = get_f32_le(p + 3);
     }
+    g->was_match = (g->resolved && first >= 0 && second >= 0
+                    && g->card[first].matched && g->card[second].matched);
 }
 
 void mem_client_init(mem_client *c) {
     memset(c, 0, sizeof *c);
     c->you = -1;
     c->opp_left = -1;
+    c->g.net_mirror = true;
+}
+
+static void snap_mirror_cards(mem_game *g) {
+    for (int i = 0; i < g->count; i++) {
+        if (g->card[i].matched) {
+            g->card[i].state = MEM_CARD_UP;
+            g->card[i].angle = 180.0f;
+        } else {
+            g->card[i].state = MEM_CARD_DOWN;
+            g->card[i].angle = 0.0f;
+        }
+    }
 }
 
 void mem_client_on(mem_client *c, const mem_msgv *m) {
@@ -341,9 +369,81 @@ void mem_client_on(mem_client *c, const mem_msgv *m) {
         /* authoritative pick echo: replays the flip animation and
          * reveals the card's pair (anti-peep: only now knowable) */
         if (m->b < c->g.count) {
+            if (m->a < 2)
+                c->g.turn = m->a;
+            if (c->g.phase == MEM_PHASE_REVEAL1) {
+                if (c->g.first >= 0 && c->g.first < c->g.count) {
+                    c->g.card[c->g.first].state = MEM_CARD_UP;
+                    c->g.card[c->g.first].angle = 180.0f;
+                }
+                c->g.phase = MEM_PHASE_PICK2;
+            }
             (void)mem_pick(&c->g, m->b);
             c->g.card[m->b].pair = m->c;
         }
+        break;
+    case MEM_MSG_MATCH:
+        if (m->b < c->g.count && m->c < c->g.count) {
+            c->g.first = m->b;
+            c->g.second = m->c;
+            if (c->g.phase == MEM_PHASE_REVEAL2)
+                c->g.phase = MEM_PHASE_RESOLVE;
+            c->g.card[m->b].matched = 1;
+            c->g.card[m->c].matched = 1;
+            c->g.card[m->b].state = MEM_CARD_UP;
+            c->g.card[m->c].state = MEM_CARD_UP;
+            c->g.card[m->b].angle = 180.0f;
+            c->g.card[m->c].angle = 180.0f;
+            if (!c->g.resolved) {
+                c->g.resolved = true;
+                c->g.was_match = true;
+                c->g.card[m->b].matched_at = c->g.t;
+                c->g.card[m->c].matched_at = c->g.t;
+                if (m->a < 2)
+                    c->g.score[m->a]++;
+            }
+        }
+        break;
+    case MEM_MSG_NOMATCH:
+        if (m->b < c->g.count && m->c < c->g.count) {
+            c->g.first = m->b;
+            c->g.second = m->c;
+            if (c->g.phase == MEM_PHASE_REVEAL2)
+                c->g.phase = MEM_PHASE_RESOLVE;
+            if (!c->g.resolved) {
+                c->g.resolved = true;
+                c->g.was_match = false;
+                c->g.card[m->b].state = MEM_CARD_CLOSING;
+                c->g.card[m->c].state = MEM_CARD_CLOSING;
+            }
+        }
+        break;
+    case MEM_MSG_TURN: {
+        int next_turn = m->a < 2 ? m->a : 0;
+        if (c->g.phase == MEM_PHASE_OVER)
+            break;
+        /* send_state_to() follows a mid-turn STATE with TURN for the same
+         * turn; preserve PICK2/REVEAL1 and `first` when turn didn't change */
+        if ((c->g.phase == MEM_PHASE_PICK2 || c->g.phase == MEM_PHASE_REVEAL1)
+            && c->g.turn == next_turn)
+            break;
+        snap_mirror_cards(&c->g);
+        c->g.turn = next_turn;
+        c->g.first = c->g.second = -1;
+        c->g.resolved = false;
+        c->g.phase = MEM_PHASE_PICK1;
+        c->g.phase_t = 0.0f;
+        break;
+    }
+    case MEM_MSG_WIN:
+        c->g.score[0] = m->b;
+        c->g.score[1] = m->c;
+        snap_mirror_cards(&c->g);
+        c->g.first = c->g.second = -1;
+        c->g.resolved = false;
+        c->g.phase = MEM_PHASE_OVER;
+        if (c->g.over_t <= 0.0f)
+            c->g.over_t = c->g.t;
         break;
     case MEM_MSG_LEFT:
         c->opp_left = m->a;
@@ -352,6 +452,6 @@ void mem_client_on(mem_client *c, const mem_msgv *m) {
         c->bye = 1;
         break;
     default:
-        break; /* TURN/MATCH/NOMATCH/WIN: mirror derives these itself */
+        break;
     }
 }
