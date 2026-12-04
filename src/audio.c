@@ -7,9 +7,9 @@
  *     audio->logic via per-voice atomic snapshot (audio_beat_amplitude).
  */
 #include <ame/audio.h>
+#include <ame/audio_backend.h>
 #include "ame/fs.h"
 
-#include <SDL3/SDL.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -61,8 +61,9 @@ typedef struct {
      * selection uses this mirror + the atomic env publication only. */
     uint8_t used_logic[AME_AUDIO_VOICES];
     uint8_t steal_rr;
-    /* SDL device */
-    SDL_AudioStream *stream;
+    /* device backend (#134): the SDL3 device path lives in
+     * audio_backend_sdl3.c; this is the engine-side handle */
+    ame_audio_backend *be;
     bool attached;
 } au_state;
 
@@ -156,24 +157,12 @@ void audio_shutdown(void) {
     memset(&S, 0, sizeof S);
 }
 
-/* --- SDL device attach ---------------------------------------------------- */
-
-static void au_sdl_callback(void *userdata, SDL_AudioStream *stream,
-                            int additional_amount, int total_amount) {
-    (void)userdata; (void)total_amount;
-    if (additional_amount <= 0)
-        return;
-    int frames = additional_amount / (int)(sizeof(float) * (size_t)S.channels);
-    if (frames <= 0)
-        return;
-    static float buf[4096]; /* mix in chunks; callback never allocates */
-    while (frames > 0) {
-        int n = frames > 1024 ? 1024 : frames;
-        audio_render(buf, n);
-        SDL_PutAudioStreamData(stream, buf, (int)(sizeof(float) * (size_t)n * (size_t)S.channels));
-        frames -= n;
-    }
-}
+/* --- SDL device attach (thin wrapper over the backend, #134) ---------------
+ *
+ * The wrapper keeps the attach-before-init diagnostic (it reads the mixer's
+ * rate/channels, which live here) and then hands the device to the backend.
+ * The four SDL3 calls and the legacy pull callback are all in
+ * audio_backend_sdl3.c; nothing else in this file knows SDL exists. */
 
 void audio_attach_sdl(void) {
     if (S.attached)
@@ -188,21 +177,14 @@ void audio_attach_sdl(void) {
                       "rate or channel count yet");
         return;
     }
-    SDL_AudioSpec spec = { .format = SDL_AUDIO_F32, .channels = (int)S.channels,
-                           .freq = S.rate };
-    S.stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
-                                         &spec, au_sdl_callback, NULL);
-    if (!S.stream)
-        return; /* keep running silent (CI dummy audio) */
-    SDL_ResumeAudioStreamDevice(S.stream);
-    S.attached = true;
+    S.be = ame_audio_backend_create(AME_AUDIO_BACKEND_SDL3, S.rate, S.channels,
+                                     0);
+    S.attached = S.be != NULL;
 }
 
 void audio_detach_sdl(void) {
-    if (S.stream) {
-        SDL_DestroyAudioStream(S.stream);
-        S.stream = NULL;
-    }
+    ame_audio_backend_destroy(S.be); /* NULL-safe */
+    S.be = NULL;
     S.attached = false;
 }
 
@@ -283,6 +265,10 @@ int audio_new_synth(const ame_synth_cfg *cfg) {
 }
 
 void audio_set(int id, const ame_synth_cfg *cfg) {
+    if (!cfg) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT, "audio_set: NULL cfg");
+        return;
+    }
     if (id < 0 || id >= AME_AUDIO_VOICES)
         return;
     /* the FULL patch travels as one command (wave/attack/hold/release/
@@ -407,6 +393,8 @@ static void au_apply_cmd(ame_aucmd c) {
 }
 
 void audio_render(float *out, int frames) {
+    if (!out || frames <= 0 || S.rate <= 0 || S.channels <= 0)
+        return;
     /* pull all pending commands first (ordered) */
     ame_aucmd c;
     while (au_pop(&c))
@@ -574,6 +562,10 @@ float *audio_load_wav(const char *path, int *frames_out) {
     }
     size_t samples = data_bytes / 2; /* total 16-bit samples */
     int frames = (int)(samples / channels);
+    if (frames <= 0) {
+        fclose(f);
+        return NULL;
+    }
     int16_t *raw = malloc(data_bytes);
     if (!raw) {
         fclose(f);
@@ -648,6 +640,10 @@ static float *au_opus_decode(OggOpusFile *of, int *frames_out) {
     size_t out_frames = in_frames;
     if (S.rate > 0 && S.rate != 48000) {
         out_frames = in_frames * (size_t)S.rate / 48000u;
+        if (out_frames == 0) {
+            free(buf);
+            return NULL;
+        }
         out = (float *)malloc(out_frames * 2 * sizeof(float));
         if (!out) {
             free(buf);

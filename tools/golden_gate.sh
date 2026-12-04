@@ -56,7 +56,11 @@
 set -u
 
 BUILD=${1:-build}
-REF_BISCUIT=9e27c0f1bc0bb79f679adefec10efb16
+# Updated from 9e27c0f1bc0bb79f679adefec10efb16 after fixing #150 (an OOB read
+# of S.btns[AME_KEY_RETURN] in src/input.c:any_transition() was phantom-pressing
+# BF_ACT_ADVANCE and dismissing the opening dialogue before frame 40).
+# Verified byte-for-byte in CI job 144435617227 and local clean builds.
+REF_BISCUIT=4189d2cdd5e33ad3d75c090950244cc7
 REF_BISCUIT_SIZE=1555215
 REF_GAME=ee291510d3294bccd2f426233cf2a58d
 REF_GAME_SIZE=158842
@@ -72,7 +76,26 @@ REF_RENDER=3b3a6c3c2981b22f8b3fedb6f517067b
 # dependent, so a reference for it would go red on schedule and teach people to
 # ignore this gate. It is captured and its hash printed; gating it needs the
 # non-determinism fixed first, which is a separate job.
-REF_LINE_DRAW=76cfd78a64c90a93fa2bef85ac7f05b8
+# REF_LINE_DRAW REPLACED. The old reference 76cfd78a... was a BLANK FRAME -
+# one colour (0x14171f, the clear colour) across all 57 600 pixels - because
+# line_draw draws only where the mouse has been held and headless there is no
+# mouse. It was pinned, compared, and reported ok for months while being
+# incapable of regressing: any renderer, correct or not, produced the identical
+# picture. The app now draws a deterministic order-sensitive demo scene when
+# AME_LINE_DEMO=1 (a staircase of overlapping translucent quads, distinct tints,
+# ONE bucket), and THAT is what is pinned below.
+#
+# Evidence for the new reference, taken at the CI geometry (320x180, 8 frames,
+# AME_LINE_DEMO=1): reproduced twice back to back, identical (b2ee0e36...), and
+# mutation-tested - reversing arrival order in the scatters changes the capture
+# (check: 20 distinct colours, 36000 non-clear pixels, so the frame is a real
+# scene and not a nearly-blank one either). See the AME_LINE_DEMO comment block
+# in examples/line_draw/line_app.c.
+#
+# THE GEOMETRY IS PART OF THE REFERENCE. The first attempt pinned the 800x600
+# capture (8a44a39d...) while CI captures at 320x180, and the gate failed on the
+# size - correctly. A reference is (recipe, hash), never just a hash.
+REF_LINE_DRAW=b2ee0e36282bb4530306f9b4336b54d0
 REF_TEXT_PAD=0c10f8bf70faedec6255869f311b7189
 
 fails=0

@@ -26,10 +26,15 @@ mkdir -p "$UNIT/lib"
 cp "$BUILD/examples/memory_game/memory_game" "$UNIT/memory_game"
 strip "$UNIT/memory_game" 2>/dev/null || true
 
-base_lib() { # base-system whitelist: loader, libc family (never bundle)
+base_lib() { # base-system + GPU/display ABI whitelist (never bundle)
     case "$1" in
     ld-linux*|libc.so*|libm.so*|libgcc_s*|libpthread*|libdl*|librt*|\
-    libstdc++*|linux-vdso*) return 0 ;;
+    libstdc++*|linux-vdso*|\
+    libGL.so*|libEGL.so*|libGLX.so*|libGLdispatch.so*|libOpenGL.so*|\
+    libGLESv2.so*|libgbm.so*|libdrm*.so*|libvulkan.so*|\
+    libwayland-*.so*|libX11*.so*|libXext.so*|libXfixes.so*|libXrandr.so*|\
+    libXrender.so*|libXcursor.so*|libXi.so*|libXinerama.so*|libXss.so*|\
+    libXxf86vm.so*|libxcb*.so*|libxkbcommon*.so*) return 0 ;;
     esac
     return 1
 }
@@ -64,7 +69,10 @@ echo "   pass 1 closure: $(ls "$UNIT/lib" 2>/dev/null | wc -l) lib(s)"
 # those $ORIGIN paths, so resolve them at the ORIGINAL location and
 # bundle what is missing; repeat to a fixpoint.
 while :; do
-    origs=$(ldd "$UNIT"/lib/*.so* 2>/dev/null | awk '
+    set --
+    for f in "$UNIT"/lib/*.so*; do [ -e "$f" ] && set -- "$@" "$f"; done
+    [ "$#" -eq 0 ] && break
+    origs=$(ldd "$@" 2>/dev/null | awk '
         /:$/ { next }                  # ldd per-file headers
         /=> \// { print $3 ; next }
         $1 ~ /^\// { print $1 }' | sort -u)

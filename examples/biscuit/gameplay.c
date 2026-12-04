@@ -80,11 +80,11 @@ static const SceneMarkerId *ids_find(const char *name)
         return (ame_handle){ .idx = 1, .gen = 1 };                            \
     }
 
-MK_BUILDER(mk_fuel, triggers_add_fuel(p[0], p[1], tun))
-MK_BUILDER(mk_jump, triggers_add_jump_cookie(p[0], p[1], tun))
+MK_BUILDER(mk_fuel, triggers_add_fuel(p[0], p[1], tun, n))
+MK_BUILDER(mk_jump, triggers_add_jump_cookie(p[0], p[1], tun, n))
 MK_BUILDER(mk_mine, triggers_add_mine(p[0], p[1]))
 MK_BUILDER(mk_saw, triggers_add_saw(p[0], p[1], tun > 0.1f ? tun : 0.55f))
-MK_BUILDER(mk_spawn, (triggers_add_spawn(p[0], p[1]),
+MK_BUILDER(mk_spawn, (triggers_add_spawn(p[0], p[1], n),
                       G.n_spawn == 1 ? (G.spawn_x = p[0], G.spawn_y = p[1])
                                      : 0))
 MK_BUILDER(mk_goal, (G.goal_x = p[0], G.goal_y = p[1],
@@ -166,12 +166,13 @@ static void build_course(void)
     /* cook path: the baked marker table */
     for (int i = 0; i < level_n_marker; i++) {
         const LevelMarker *m = &level_markers[i];
+        const char *id = m->id; /* emitted from the author's stable marker ID */
         switch (m->kind) {
         case LEVEL_MK_FUEL:
-            triggers_add_fuel(m->x, m->y, m->a);
+            triggers_add_fuel(m->x, m->y, m->a, id);
             break;
         case LEVEL_MK_JUMP:
-            triggers_add_jump_cookie(m->x, m->y, m->a);
+            triggers_add_jump_cookie(m->x, m->y, m->a, id);
             break;
         case LEVEL_MK_MINE:
             triggers_add_mine(m->x, m->y);
@@ -184,7 +185,7 @@ static void build_course(void)
                 G.spawn_x = m->x;
                 G.spawn_y = m->y;
             }
-            triggers_add_spawn(m->x, m->y);
+            triggers_add_spawn(m->x, m->y, id);
             break;
         case LEVEL_MK_GOAL:
             G.goal_x = m->x;

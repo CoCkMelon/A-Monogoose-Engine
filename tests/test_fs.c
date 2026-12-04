@@ -14,6 +14,42 @@ static int g_fail;
         }                                                                      \
     } while (0)
 
+static int content_is(const char *path, const char *expect)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    char buf[128] = { 0 };
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    int ok = !ferror(f) && n == strlen(expect) && memcmp(buf, expect, n) == 0;
+    fclose(f);
+    return ok;
+}
+
+static int file_exists(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
+}
+
+static int write_content(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f) return 0;
+    size_t n = strlen(text);
+    int ok = fwrite(text, 1, n, f) == n;
+    return fclose(f) == 0 && ok;
+}
+
+#ifndef __EMSCRIPTEN__
+static void sync_seen(int ok, void *user)
+{
+    int *called = user;
+    *called = ok ? 1 : -1;
+}
+#endif
+
 static const char *fake_pref(void)
 {
     return "/tmp/ame_fs_test_pref/";
@@ -93,6 +129,59 @@ int main(void)
     CHECK(ame_fs_read_path("virtual.txt", buf, sizeof(buf)) == buf);
     CHECK(strstr(buf, "/tmp/ame_fs_test_pref/assets/") == buf);
     remove(buf);
+
+    /* A complete sibling temp file replaces a destination under pref, even
+     * when cwd contains a tempting same-name file: both names use WRITE path
+     * resolution, never the cwd-first read/packaged-asset resolver. */
+    {
+        char tmp[1024], dst[1024], missing[1024];
+        CHECK(ame_fs_write_path("ame_replace_candidate.tmp", tmp, sizeof tmp) != NULL);
+        CHECK(ame_fs_write_path("ame_replace_value.toml", dst, sizeof dst) != NULL);
+        CHECK(ame_fs_write_path("ame_replace_missing.tmp", missing, sizeof missing) != NULL);
+        remove(missing);
+        CHECK(write_content(dst, "old"));
+        CHECK(write_content(tmp, "new"));
+        CHECK(write_content("ame_replace_candidate.tmp", "cwd sentinel"));
+        CHECK(ame_fs_replace_file("ame_replace_candidate.tmp", "ame_replace_value.toml") == 0);
+        CHECK(content_is(dst, "new"));
+        CHECK(!file_exists(tmp));
+        CHECK(content_is("ame_replace_candidate.tmp", "cwd sentinel"));
+        CHECK(ame_fs_replace_file("ame_replace_missing.tmp", "ame_replace_value.toml") < 0);
+        CHECK(content_is(dst, "new"));
+        CHECK(ame_fs_replace_file(NULL, "ame_replace_value.toml") < 0);
+        CHECK(ame_fs_replace_file("", "ame_replace_value.toml") < 0);
+        CHECK(ame_fs_replace_file("ame_replace_value.toml", "ame_replace_value.toml") < 0);
+        CHECK(ame_fs_replace_file("ame_replace_value.toml", "") < 0);
+        CHECK(content_is(dst, "new"));
+        CHECK(write_content(tmp, "must survive failure"));
+        CHECK(ame_fs_replace_file(tmp, ame_fs_pref_path()) < 0);
+        CHECK(content_is(tmp, "must survive failure"));
+        CHECK(content_is(dst, "new"));
+        CHECK(write_content(tmp, "absolute replacement"));
+        CHECK(ame_fs_replace_file(tmp, dst) == 0);
+        CHECK(content_is(dst, "absolute replacement"));
+        CHECK(!file_exists(tmp));
+        remove(dst);
+        CHECK(write_content(tmp, "new destination"));
+        CHECK(ame_fs_replace_file(tmp, dst) == 0);
+        CHECK(content_is(dst, "new destination"));
+        CHECK(!file_exists(tmp));
+        char too_long[1200];
+        memset(too_long, 'x', sizeof too_long - 1);
+        too_long[sizeof too_long - 1] = '\0';
+        CHECK(ame_fs_replace_file(too_long, dst) < 0);
+        CHECK(content_is(dst, "new destination"));
+        remove(dst);
+        remove("ame_replace_candidate.tmp");
+    }
+
+#ifndef __EMSCRIPTEN__
+    /* Native has no browser sync; completion is immediate but is not fsync. */
+    int sync_status = 0;
+    ame_fs_sync(sync_seen, &sync_status);
+    CHECK(sync_status == 1);
+    ame_fs_sync(NULL, NULL);
+#endif
 
     /* NULL ops restore the builtin provider */
     ame_fs_set_ops(NULL);

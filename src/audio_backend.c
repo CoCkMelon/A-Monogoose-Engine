@@ -1,0 +1,67 @@
+/* ame-next — audio backend dispatcher (#134 Phase 1).
+ *
+ * One place that answers "which backends exist in THIS build". The TUs are
+ * selected at build time (AME_WITH_AUDIO_BACKEND: sdl3 | miniaudio | dummy);
+ * a kind whose TU is absent fails creation with AME_ERR_UNSUPPORTED and a
+ * message naming the build option - never a silent stub. */
+#include <ame/audio_backend.h>
+#include <ame/error.h>
+
+#include "internal/audio_backend_impl.h"
+
+ame_audio_backend *ame_audio_backend_create(ame_audio_backend_kind kind,
+                                             int sample_rate, int channels,
+                                             int buffer_frames) {
+    if (sample_rate <= 0 || (channels != 1 && channels != 2)) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "ame_audio_backend_create: %d Hz / %d channels is not a "
+                       "device request", sample_rate, channels);
+        return NULL;
+    }
+    if (buffer_frames < 0) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "ame_audio_backend_create: %d buffer frames is negative",
+                       buffer_frames);
+        return NULL;
+    }
+    /* if/else, not switch: the cases are #ifdef'd and an unhandled-enum
+     * warning per build variant is noise, not signal */
+#ifdef AME_AUDIO_HAVE_SDL3
+    if (kind == AME_AUDIO_BACKEND_SDL3)
+        return ame_audio_backend_sdl3_create(sample_rate, channels,
+                                             buffer_frames);
+#endif
+#ifdef AME_AUDIO_HAVE_MINIAUDIO
+    if (kind == AME_AUDIO_BACKEND_MINIAUDIO)
+        return ame_audio_backend_miniaudio_create(sample_rate, channels,
+                                                  buffer_frames);
+#endif
+    if (kind == AME_AUDIO_BACKEND_DUMMY)
+        return ame_audio_backend_dummy_create(sample_rate, channels,
+                                              buffer_frames);
+    ame_set_errorf(AME_ERR_UNSUPPORTED,
+                   "ame_audio_backend_create: backend %d is not compiled into "
+                   "this build (AME_WITH_AUDIO_BACKEND selects sdl3, miniaudio "
+                   "or dummy)", (int)kind);
+    return NULL;
+}
+
+void ame_audio_backend_destroy(ame_audio_backend *backend) {
+    if (backend)
+        backend->ops->destroy(backend); /* free(NULL) is fine inside */
+}
+
+bool ame_audio_backend_submit(ame_audio_backend *backend, const float *pcm,
+                               int frames) {
+    if (!backend || !pcm || frames < 0)
+        return false;
+    return backend->ops->submit(backend, pcm, frames);
+}
+
+ame_audio_backend_kind ame_audio_backend_active(const ame_audio_backend *backend) {
+    return backend->kind;
+}
+
+const char *ame_audio_backend_name(const ame_audio_backend *backend) {
+    return backend->name;
+}

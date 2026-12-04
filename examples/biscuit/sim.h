@@ -13,6 +13,7 @@
 #include "pools.h"
 
 #include <ame/ame.h>
+#include <ame/mesh.h>
 
 /* A spinlock, not a pthread mutex and not an SDL one:
  *  - pthread_mutex_t does not exist on Windows (this broke the native Windows
@@ -55,12 +56,15 @@ typedef struct BfSim {
     float cam_x, cam_y;
     float spawn_x, spawn_y;
     float spawn_pt_x[BF_MAX_SPAWN], spawn_pt_y[BF_MAX_SPAWN];
+    char spawn_id[BF_MAX_SPAWN][AME_MESH_NAME_MAX];
     int n_spawn, spawn_i;
     PhysWorld world;
     bf_fuel_slots fuel_pool; /* trunk pool template slots (pools.h) */
     bf_mine_slots mine_pool;
     ame_handle fuel_h[BF_MAX_FUEL], mine_h[BF_MAX_MINE];
     float fuel_x[BF_MAX_FUEL], fuel_y[BF_MAX_FUEL], fuel_amt[BF_MAX_FUEL];
+    char fuel_id[BF_MAX_FUEL][AME_MESH_NAME_MAX];
+    uint8_t fuel_present[BF_MAX_FUEL]; /* marker existed even after pickup */
     uint8_t fuel_kind[BF_MAX_FUEL]; /* 0 biscuit, 1 jump cookie */
     float mine_x[BF_MAX_MINE], mine_y[BF_MAX_MINE];
     float saw_x[BF_MAX_SAW], saw_y[BF_MAX_SAW], saw_r[BF_MAX_SAW], saw_a[BF_MAX_SAW];

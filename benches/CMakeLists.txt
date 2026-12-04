@@ -40,3 +40,39 @@ if(NOT "text" IN_LIST AME_ABSENT_COMPONENTS)
     list(APPEND _bench_tests bench_core)
 endif()
 set_tests_properties(${_bench_tests} PROPERTIES LABELS "bench")
+
+# Dependency cost only; no fs, settings validation, application or I/O work.
+# Configure Release to optimize the linked parser as well as the bench.
+add_executable(bench_toml bench_toml.c)
+target_link_libraries(bench_toml PRIVATE ame_toml_private)
+target_compile_options(bench_toml PRIVATE -O3 -Wall -Wextra -Werror)
+add_test(NAME bench_toml COMMAND bench_toml)
+set_tests_properties(bench_toml PROPERTIES LABELS "bench")
+
+# App-owned persistence paths; skip if any used engine component is absent.
+# Release is needed for the linked engine and Biscuit sources, too.
+set(_bench_biscuit_available TRUE)
+foreach(_dep settings save audio mesh obj prefab)
+    if(_dep IN_LIST AME_ABSENT_COMPONENTS)
+        set(_bench_biscuit_available FALSE)
+    endif()
+endforeach()
+if(_bench_biscuit_available AND NOT EMSCRIPTEN)
+    find_package(Threads REQUIRED)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    set(_bf ${CMAKE_SOURCE_DIR}/examples/biscuit)
+    add_executable(bench_biscuit_persistence bench_biscuit_persistence.c
+        ${_bf}/save_game.c ${_bf}/watch_settings.c ${_bf}/abilities.c ${_bf}/bf_audio.c
+        ${_bf}/dialogue_manager.c ${_bf}/gameplay.c ${_bf}/level_gen.c ${_bf}/phys_geo.c
+        ${_bf}/physics.c ${_bf}/triggers.c ${_bf}/entities/car.c ${_bf}/entities/human.c)
+    target_include_directories(bench_biscuit_persistence PRIVATE ${_bf} ${_bf}/render)
+    target_link_libraries(bench_biscuit_persistence PRIVATE ame::2d Threads::Threads)
+    target_compile_definitions(bench_biscuit_persistence PRIVATE AME_2D=1
+        BF_LEVEL_OBJ="${CMAKE_SOURCE_DIR}/assets/level/biscuit.obj")
+    target_compile_options(bench_biscuit_persistence PRIVATE -O3 -ffp-contract=off -Wall -Wextra -Werror)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME bench_biscuit_persistence COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/run_biscuit_persistence.py $<TARGET_FILE:bench_biscuit_persistence>)
+        set_tests_properties(bench_biscuit_persistence PROPERTIES LABELS "bench")
+    endif()
+endif()

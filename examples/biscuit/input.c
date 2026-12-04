@@ -1,6 +1,10 @@
 #include "input.h"
 
 #include "gameplay.h"
+#include "config.h"
+#ifdef BF_WEB_PERSIST
+#include "web_persist.h"
+#endif
 
 #include <ame/app.h>
 #include <ame/input.h>
@@ -24,6 +28,14 @@ void game_input_bindings(void)
     in_bind_key(BF_ACT_QUIT, AME_KEY_ESCAPE);
     in_bind_key(BF_ACT_QUIT, AME_KEY_Q);
     in_bind_key(BF_ACT_RELOAD, AME_KEY_F5);
+#ifdef BF_WITH_SAVE
+    in_bind_key(BF_ACT_SAVE, AME_KEY_F6);
+#endif
+#if defined(BF_WITH_SETTINGS) && APP_DEBUG_DRAW
+    in_bind_key(BF_ACT_WATCH_TOGGLE, AME_KEY_F7);
+    in_bind_key(BF_ACT_WATCH_SAVE, AME_KEY_F8);
+    in_bind_key(BF_ACT_WATCH_RESET, AME_KEY_F9);
+#endif
     /* gamepad parity (docs/input.txt CHECK): stick lean + dpad steer,
      * right trigger boosts, face buttons for the kb-only extras.
      * QUIT stays keyboard-only so a pad never exits the game by
@@ -63,8 +75,12 @@ void game_input_poll(void)
     bf_hold_boost(in_held(BF_ACT_BOOST));
 
     /* discrete decisions: exactly one fixed step sees each press */
-    if (in_pressed(BF_ACT_QUIT))
-        ame_request_quit();
+    if (in_pressed(BF_ACT_QUIT)) {
+#ifdef BF_WEB_PERSIST
+        if (bf_web_persist_can_quit())
+#endif
+            ame_request_quit();
+    }
     if (in_pressed(BF_ACT_SWITCH))
         bf_request_switch();
     if (in_pressed(BF_ACT_RESTART))
