@@ -2,7 +2,7 @@
 # input handling all live in compute shaders.
 # name what the SOURCE uses so the app is skipped with a reason when a
 # component is AME_WITH_*=OFF
-set(AME_APP_NEEDS_COMPONENTS render text)
+set(AME_APP_NEEDS_COMPONENTS render text audio)
 ame_add_app(solar_gpu solar_app.c ${AME_BOOTSTRAP_SRC})
 if(AME_ADD_APP_SKIPPED)
     return()
