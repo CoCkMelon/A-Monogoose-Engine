@@ -101,11 +101,15 @@ player storage. From the repository root:
   python3 tests/web/run_biscuit_full_browser.py /tmp/ame-biscuit-web
 
 The runner starts local HTTP and ChromeDriver servers on ephemeral ports,
-creates a fresh headless browser session, and cleans them up. It exits nonzero
-on failure. It checks synchronized reload, injected sync failure and retry,
-beforeunload dirty warning, serialization while sync is pending, Web Locks
-rejection in another tab, startup failure, and rejection without overwriting
-of an unknown save field. This probe runs in the web CI job. A production
-build excludes --instrument and the test hooks. The normal site build remains
-web/build.sh. Browsers may evict storage and do not guarantee power-loss
-durability; export/backups and storage permissions remain user responsibilities.
+creates a fresh headless browser session for each probe, and cleans them up.
+It exits nonzero on failure. The full persistence probe checks synchronized
+reload, injected sync failure and retry, beforeunload dirty warning,
+serialization, Web Locks, failed population and unknown-file protection.
+The reset probe checks that an unsaved reset does not persist, explicit save
+does persist, and an unknown field disables saving without altering the file.
+Both probes run in the web CI job. The runner also has a negative-control
+check (`python3 tests/web/test_biscuit_runner.py`) ensuring a timeout after an
+earlier passing probe fails the run. A production build excludes --instrument
+and the test hooks; the normal site build remains web/build.sh. Browsers may
+evict storage and do not guarantee power-loss durability; export/backups and
+storage permissions remain user responsibilities.

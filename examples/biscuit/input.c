@@ -34,6 +34,7 @@ void game_input_bindings(void)
 #if defined(BF_WITH_SETTINGS) && APP_DEBUG_DRAW
     in_bind_key(BF_ACT_WATCH_TOGGLE, AME_KEY_F7);
     in_bind_key(BF_ACT_WATCH_SAVE, AME_KEY_F8);
+    in_bind_key(BF_ACT_WATCH_RESET, AME_KEY_F9);
 #endif
     /* gamepad parity (docs/input.txt CHECK): stick lean + dpad steer,
      * right trigger boosts, face buttons for the kb-only extras.

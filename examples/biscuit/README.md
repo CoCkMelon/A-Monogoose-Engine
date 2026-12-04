@@ -73,8 +73,8 @@ build enables it; see Browser storage below.
 ## One settings binding
 
 When the native desktop build has `AME_WITH_SETTINGS` and `APP_DEBUG_DRAW`
-enabled, **F7** toggles the debug-watch text panel live and **F8** explicitly
-saves the applied value to `biscuit-settings.toml` under the same pref path.
+enabled, **F7** toggles the debug-watch text panel live, **F9** resets it to
+its declared default, and **F8** explicitly saves the applied value to `biscuit-settings.toml` under the same pref path.
 The setting is `debug.watch`, a single supported live boolean with an embedded
 TOML definition and a true default. It controls the watch panel, not the
 separate debug geometry, HUD, audio, renderer depth, or any other feature.
@@ -82,7 +82,7 @@ separate debug geometry, HUD, audio, renderer depth, or any other feature.
 Startup explicitly initializes the renderer's default, binds the live row,
 loads user values, applies them, then publishes a boolean to the render thread.
 The settings object is used by the logic thread after startup; the renderer
-reads only an atomic boolean. There is no automatic write on F7 or quit. If a
+reads only an atomic boolean. There is no automatic write on F7, F9 or quit. If a
 whole file is unreadable or any field is skipped (unknown or invalid), valid
 values may still be used, but F8 is disabled for the run so a rewrite cannot
 prune the original data. The setting can still be toggled temporarily.
@@ -98,7 +98,7 @@ broader settings UI and additional rows remain separate work.
 ## Browser storage
 
 `web/build.sh` builds Biscuit with the save and debug-watch settings enabled.
-Use F6/F7/F8 or the matching buttons beneath the canvas. Startup acquires an
+Use F6/F7/F8/F9 or the matching buttons beneath the canvas. Startup acquires an
 exclusive Web Lock and populates an app-owned IDBFS mount before reading;
 a secure context and Web Locks are required. Another Biscuit tab is refused
 rather than racing the first writer. Browser storage is local to this origin

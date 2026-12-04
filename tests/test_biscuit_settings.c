@@ -87,7 +87,11 @@ int main(void) {
     bf_watch_settings_shutdown(&a);
     BfWatchSettings b;
     CHECK(bf_watch_settings_init(&b, file) == 0 && !bf_watch_visible(&b));
-    CHECK(bf_watch_toggle(&b) && bf_watch_visible(&b));
+    CHECK(bf_watch_reset(&b) && bf_watch_visible(&b));
+    /* Reset is live but does not write until explicitly saved. */
+    BfWatchSettings before_save;
+    CHECK(bf_watch_settings_init(&before_save, file) == 0 && !bf_watch_visible(&before_save));
+    bf_watch_settings_shutdown(&before_save);
     CHECK(write_text("watch.toml.tmp", "stale temp"));
     CHECK(bf_watch_save(&b, file));
     CHECK(same("./biscuit_watch_test/watch.toml.tmp", "stale temp"));
@@ -100,7 +104,7 @@ int main(void) {
     CHECK(write_text(file, unknown));
     BfWatchSettings d;
     CHECK(bf_watch_settings_init(&d, file) == 1 && !bf_watch_visible(&d) && !d.writable);
-    CHECK(bf_watch_toggle(&d) && bf_watch_visible(&d));
+    CHECK(bf_watch_reset(&d) && bf_watch_visible(&d));
     CHECK(!bf_watch_save(&d, file));
     CHECK(same("./biscuit_watch_test/watch.toml", unknown));
     bf_watch_settings_shutdown(&d);

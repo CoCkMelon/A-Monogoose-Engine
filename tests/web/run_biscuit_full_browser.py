@@ -64,9 +64,13 @@ def main():
                 if time.monotonic() >= deadline:
                     raise RuntimeError('ChromeDriver startup timed out')
                 time.sleep(.1)
-            script = pathlib.Path(__file__).with_name('test_biscuit_full_browser.py')
-            result = subprocess.run([sys.executable, str(script)], env=env, timeout=180, check=False).returncode
+            for name in ('test_biscuit_full_browser.py', 'test_biscuit_reset_browser.py'):
+                script = pathlib.Path(__file__).with_name(name)
+                result = subprocess.run([sys.executable, str(script)], env=env, timeout=180, check=False).returncode
+                if result:
+                    break
         except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            result = 1  # a timeout after an earlier pass must still fail the run
             print(f'browser test runner: {exc}', file=sys.stderr)
         finally:
             if process is not None:

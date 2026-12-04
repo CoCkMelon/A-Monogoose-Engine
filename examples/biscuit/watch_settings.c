@@ -70,6 +70,14 @@ bool bf_watch_toggle(BfWatchSettings *w) {
         return false;
     return publish(w);
 }
+bool bf_watch_reset(BfWatchSettings *w) {
+    if (!w || !w->settings) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED, "Biscuit watch settings");
+        return false;
+    }
+    return ame_settings_reset(w->settings, "debug") && ame_settings_apply(w->settings) == 0 &&
+           publish(w);
+}
 bool bf_watch_save(BfWatchSettings *w, const char *path) {
     if (!w || !w->settings || !w->writable) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT,

@@ -20,6 +20,7 @@ enum {
     BF_ACT_SAVE,   /* optional native save, bound only when adapter is built */
     BF_ACT_WATCH_TOGGLE, /* optional native settings example */
     BF_ACT_WATCH_SAVE,
+    BF_ACT_WATCH_RESET,
     BF_ACT_COUNT
 };
 
