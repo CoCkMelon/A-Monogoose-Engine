@@ -71,6 +71,15 @@ THE PRODUCER TABLE (the whole point of the module)
   THE DISPATCHER IS PASS-THROUGH. src/events/SDL_keyboard.c only
   forwards what a backend produced; it adds no convention of its own.
 
+  PLATFORMS THAT PRODUCE NO EDITING TEXT AT ALL. Scanning SDL 3.4.16's
+  backends for SDL_SendEditingText finds the six above and nothing
+  else: the ANDROID backend (src/video/android/SDL_androidkeyboard.c),
+  the EMSCRIPTEN backend and the UIKIT backend never call it. Those
+  platforms therefore have no preedit to convert - Android and the web
+  deliver committed text only. This is why the adapter has no producer
+  for them: a branch that can never run is dead code, and a branch that
+  guesses a convention would be wrong.
+
   THERE IS NO SDLOP BRANCH. SDLop is a third-party project this
   repository does not use: no file in the tree mentions it, and
   app_sdlop.c does not exist. A branch for it would be dead code. If it is

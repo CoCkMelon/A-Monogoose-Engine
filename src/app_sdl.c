@@ -634,6 +634,13 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
  *             backend when the protocol is absent) - and all four report
  *             a CODEPOINT index.
  *
+ *   Android   SDL_androidkeyboard.c NEVER calls SDL_SendEditingText.
+ *             SDL 3.4.16's Android backend produces NO editing text at
+ *             all - and the same is true of the Emscripten and UIKit
+ *             backends. So the label the branch below returns is a
+ *             PLACEHOLDER there: the event it labels never arrives.
+ *             It is not a claim that Android runs the Wayland protocol.
+ *
  * So the UNIT CONVENTION is decided by the OS family: Windows is UTF-16,
  * every other platform is codepoint. Within the Linux family SDL's
  * public API cannot say which of the four is active, and it does not
