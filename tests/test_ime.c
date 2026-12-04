@@ -18,7 +18,10 @@
 #include <ame/ame.h>
 #include <ame/input.h>
 
-#include <pthread.h>
+/* SDL's thread API, not pthreads: the repo's other concurrency
+ * tests (tests/test_error.c, tests/test_input.c) use SDL_CreateThread,
+ * and native Windows clang has no <pthread.h> at all. */
+#include <SDL3/SDL_thread.h>
 #include <stdatomic.h>
 #include <string.h>
 
@@ -547,11 +550,11 @@ struct helper {
     int updated;
 };
 
-static void *consumer_thread(void *ud) {
+static int consumer_thread(void *ud) {
     struct helper *hh = (struct helper *)ud;
     hh->updated = in_ime_composition(hh->buf, sizeof hh->buf,
                                      &hh->cur, &hh->sel) ? 1 : 0;
-    return NULL;
+    return 0;
 }
 
 /* The consumer thread for the text-queue poll. */
@@ -560,10 +563,10 @@ struct helper_poll {
     int got;
 };
 
-static void *poll_thread(void *ud) {
+static int poll_thread(void *ud) {
     struct helper_poll *hp = (struct helper_poll *)ud;
     hp->got = in_text_poll(hp->buf, sizeof hp->buf);
-    return NULL;
+    return 0;
 }
 
 static int test_interleavings(void) {
@@ -584,8 +587,8 @@ static int test_interleavings(void) {
 
         struct helper h;
         memset(&h, 0, sizeof h);
-        pthread_t th;
-        UT_ASSERT(pthread_create(&th, NULL, consumer_thread, &h) == 0);
+        SDL_Thread *th = SDL_CreateThread(consumer_thread, "ime-consumer", &h);
+        UT_ASSERT(th != NULL);
         /* Wait for the consumer to stop at the hook, holding its slot. */
         while (!atomic_load_explicit(&g.arrived, memory_order_acquire))
             ;
@@ -601,7 +604,8 @@ static int test_interleavings(void) {
         UT_ASSERT(r != c && r != w && c != w);
 
         gate_release(&g);
-        pthread_join(th, NULL);
+        int tstatus = 0;
+        SDL_WaitThread(th, &tstatus);
         gate_disarm();
 
         /* The consumer resumes and its copy is intact - and it is the
@@ -626,15 +630,16 @@ static int test_interleavings(void) {
         struct helper h;
         memset(&h, 0, sizeof h);
 
-        pthread_t th;
-        UT_ASSERT(pthread_create(&th, NULL, consumer_thread, &h) == 0);
+        SDL_Thread *th = SDL_CreateThread(consumer_thread, "ime-consumer", &h);
+        UT_ASSERT(th != NULL);
         /* Wait for the consumer to stop at the hook. */
         while (!atomic_load_explicit(&g.arrived, memory_order_acquire))
             ;
         /* Publish while the consumer is frozen between load and CAS. */
         in_on_ime_preedit("second", 0, -1, AME_IME_BACKEND_WAYLAND);
         gate_release(&g);
-        pthread_join(th, NULL);
+        int tstatus = 0;
+        SDL_WaitThread(th, &tstatus);
         gate_disarm();
 
         UT_ASSERT(h.updated);
@@ -669,14 +674,15 @@ static int test_interleavings(void) {
         };
         struct helper_poll hp;
         memset(&hp, 0, sizeof hp);
-        pthread_t th;
-        UT_ASSERT(pthread_create(&th, NULL, poll_thread, &hp) == 0);
+        SDL_Thread *th = SDL_CreateThread(poll_thread, "ime-poll", &hp);
+        UT_ASSERT(th != NULL);
         while (!atomic_load_explicit(&g.arrived, memory_order_acquire))
             ;
         /* The clear lands while the consumer is frozen with a stale tail. */
         in_on_ime_focus_lost();
         gate_release(&g);
-        pthread_join(th, NULL);
+        int tstatus = 0;
+        SDL_WaitThread(th, &tstatus);
         gate_disarm();
 
         /* The clear was NOT lost: the pending text is gone. */
@@ -710,7 +716,7 @@ static _Atomic bool g_producer_done;
  * consumer ever sees a buffer that mixes the two, it read a slot while the
  * producer was writing it - which is exactly the hazard the three-slot
  * permutation exists to prevent. */
-static void *tear_producer(void *arg) {
+static int tear_producer(void *arg) {
     (void)arg;
     char payload[TEAR_LEN + 1];
     for (int i = 0; i < 200000; i++) {
@@ -719,7 +725,7 @@ static void *tear_producer(void *arg) {
         in_on_ime_preedit(payload, 0, -1, AME_IME_BACKEND_WAYLAND);
     }
     atomic_store_explicit(&g_producer_done, true, memory_order_release);
-    return NULL;
+    return 0;
 }
 
 static int test_threaded_handover(void) {
@@ -727,8 +733,8 @@ static int test_threaded_handover(void) {
     {
         in_ime_reset();
         atomic_store_explicit(&g_producer_done, false, memory_order_relaxed);
-        pthread_t th;
-        UT_ASSERT(pthread_create(&th, NULL, tear_producer, NULL) == 0);
+        SDL_Thread *th = SDL_CreateThread(tear_producer, "ime-tear", NULL);
+        UT_ASSERT(th != NULL);
         char buf[256];
         int cur = 0, sel = 0;
         int polls = 0;
@@ -743,7 +749,8 @@ static int test_threaded_handover(void) {
             }
             polls++;
         }
-        pthread_join(th, NULL);
+        int tstatus = 0;
+        SDL_WaitThread(th, &tstatus);
         UT_ASSERT(polls > 0);
     }
     return 0;
