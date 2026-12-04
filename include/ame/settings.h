@@ -69,7 +69,7 @@ bool ame_settings_category_at(const ame_settings *settings, size_t index,
                               ame_setting_category *out);
 /* All strings in categories, info, options, keywords and returned values are borrowed from settings,
  * invalidated by destroy; value strings can also be invalidated by edits,
- * apply or revert. No call allocates when merely reading. */
+ * apply, revert, reset, load or staging. No call allocates when merely reading. */
 bool ame_settings_info_at(const ame_settings *settings, size_t index, ame_setting_info *out);
 const char *ame_settings_option_at(const ame_settings *settings, const char *id, size_t index);
 /* Optional keywords are ordered strings; zero is returned both for no keywords
@@ -104,6 +104,11 @@ bool ame_settings_revert(ame_settings *settings);
  * live values take effect immediately, while non-live values need apply().
  * Dirty flags compare the staged defaults against applied values. */
 bool ame_settings_reset(ame_settings *settings, const char *category);
+/* Stage defaults for exactly one ordered category, selected by the same index
+ * as category_at. Other categories are untouched, even with the same name.
+ * An empty category succeeds; invalid index, reentry and allocation failure
+ * leave every row unchanged. Other reset semantics are identical to reset(). */
+bool ame_settings_reset_category_at(ame_settings *settings, size_t index);
 
 /* Explicit file operations: apply/revert never perform I/O. A zero max_bytes
  * selects the 1 MiB default; otherwise it must fit in an int. Definition files

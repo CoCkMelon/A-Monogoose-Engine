@@ -547,6 +547,51 @@ bool ame_settings_revert(ame_settings *s) {
     return true;
 }
 
+/* Stage the selected rows before replacing any pending values. A NULL name
+ * selects the whole range; otherwise only rows with that name are selected. */
+static bool reset_range(ame_settings *s, size_t first, size_t count, const char *category) {
+    size_t selected = 0;
+    for (size_t j = 0; j < count; ++j) {
+        entry *e = &s->entries[first + j];
+        if (support(e) == AME_SETTING_IMPLEMENTED &&
+            (!category || !strcmp(e->category, category)))
+            ++selected;
+    }
+    if (!selected)
+        return true;
+    typedef struct reset_value {
+        ame_setting_value value;
+        bool selected;
+    } reset_value;
+    reset_value *next = calloc(count, sizeof *next);
+    if (!next)
+        return oom();
+    size_t j = 0;
+    for (; j < count; ++j) {
+        entry *e = &s->entries[first + j];
+        next[j].selected = support(e) == AME_SETTING_IMPLEMENTED &&
+                           (!category || !strcmp(e->category, category));
+        if (next[j].selected && !copy_value(&next[j].value, &e->def))
+            break;
+    }
+    if (j != count) {
+        for (size_t k = 0; k < j; ++k)
+            release_value(&next[k].value);
+        free(next);
+        return false;
+    }
+    /* Do not consult category after releasing values: it can itself be a
+     * borrowed pending string from this object. */
+    for (j = 0; j < count; ++j) {
+        entry *e = &s->entries[first + j];
+        if (next[j].selected) {
+            release_value(&e->pending);
+            e->pending = next[j].value;
+        }
+    }
+    free(next);
+    return true;
+}
 bool ame_settings_reset(ame_settings *s, const char *category) {
     if (!s || s->applying)
         return fail(NULL, "invalid object or mutation during apply");
@@ -565,41 +610,15 @@ bool ame_settings_reset(ame_settings *s, const char *category) {
         if (!found)
             return fail(category, "unknown category");
     }
-    size_t selected = 0;
-    for (size_t i = 0; i < s->count; ++i) {
-        entry *e = &s->entries[i];
-        if (support(e) == AME_SETTING_IMPLEMENTED &&
-            (!category || !strcmp(e->category, category)))
-            ++selected;
-    }
-    if (!selected)
-        return true;
-    ame_setting_value *next = calloc(s->count, sizeof *next);
-    if (!next)
-        return oom();
-    size_t i = 0;
-    for (; i < s->count; ++i) {
-        entry *e = &s->entries[i];
-        if (support(e) == AME_SETTING_IMPLEMENTED &&
-            (!category || !strcmp(e->category, category)) && !copy_value(&next[i], &e->def))
-            break;
-    }
-    if (i != s->count) {
-        for (size_t j = 0; j < i; ++j)
-            release_value(&next[j]);
-        free(next);
+    return reset_range(s, 0, s->count, category);
+}
+bool ame_settings_reset_category_at(ame_settings *s, size_t index) {
+    if (!s || s->applying)
+        return fail(NULL, "invalid object or mutation during apply");
+    ame_setting_category category;
+    if (!ame_settings_category_at(s, index, &category))
         return false;
-    }
-    for (i = 0; i < s->count; ++i) {
-        entry *e = &s->entries[i];
-        if (support(e) == AME_SETTING_IMPLEMENTED &&
-            (!category || !strcmp(e->category, category))) {
-            release_value(&e->pending);
-            e->pending = next[i];
-        }
-    }
-    free(next);
-    return true;
+    return reset_range(s, category.first, category.count, NULL);
 }
 
 /* Read an already opened file completely, up to the caller's bound. */

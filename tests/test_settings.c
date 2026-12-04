@@ -33,6 +33,7 @@ static int reentrant(const char *id, const ame_setting_value *v, void *u) {
     CHECK(!ame_settings_set(reentrant_object, id, v));
     CHECK(!ame_settings_revert(reentrant_object));
     CHECK(!ame_settings_reset(reentrant_object, NULL));
+    CHECK(!ame_settings_reset_category_at(reentrant_object, 0));
     CHECK(ame_settings_apply(reentrant_object) == -1);
     ame_settings_destroy(reentrant_object); /* refused; object remains alive */
     return 0;
@@ -87,7 +88,20 @@ static void test_ui_metadata(void) {
     v = (ame_setting_value){.type=AME_SETTING_BOOL, .as.b=false};
     CHECK(ame_settings_set(s, "other", &v));
     CHECK(ame_settings_apply(s) == 0);
-    CHECK(ame_settings_reset(s, "display"));
+    CHECK(!ame_settings_reset_category_at(NULL, 0));
+    CHECK(!ame_settings_reset_category_at(s, SIZE_MAX));
+    CHECK(!ame_settings_reset_category_at(s, 3));
+    CHECK(ame_settings_reset_category_at(s, 1)); /* empty */
+    CHECK(ame_settings_pending(s, "scale", &out) && out.as.i == 4);
+    CHECK(ame_settings_pending(s, "other", &out) && !out.as.b);
+    CHECK(ame_settings_reset_category_at(s, 0));
+    CHECK(ame_settings_pending(s, "scale", &out) && out.as.i == 1);
+    CHECK(ame_settings_effective(s, "scale", &out) && out.as.i == 1);
+    CHECK(ame_settings_pending(s, "other", &out) && !out.as.b);
+    CHECK(ame_settings_reset_category_at(s, 2));
+    CHECK(ame_settings_pending(s, "other", &out) && out.as.b);
+    CHECK(ame_settings_revert(s));
+    CHECK(ame_settings_reset(s, "display")); /* both sections */
     CHECK(ame_settings_pending(s, "scale", &out) && out.as.i == 1);
     CHECK(ame_settings_pending(s, "other", &out) && out.as.b);
     CHECK(!strcmp(saved_label, "More display") && !strcmp(saved_keyword, "zoom"));
@@ -127,6 +141,26 @@ static void test_ui_metadata(void) {
            "[[category.setting]]\nid='first'\nlabel='First'\ntype='string'\ndefault='allocated'\n"
            "[[category.setting]]\nid='second'\nlabel='Second'\ntype='bool'\ndefault=false\nkeywords=[true]\n");
 }
+static void test_reset_borrowed_name(void) {
+    const char *doc = "[[category]]\nname='display'\n"
+        "[[category.setting]]\nid='a'\nlabel='A'\ntype='string'\ndefault='initial'\nsupport='supported'\nlive=true\n"
+        "[[category.setting]]\nid='b'\nlabel='B'\ntype='string'\ndefault='original'\nsupport='supported'\nlive=true\n";
+    ame_settings *s = ame_settings_create(doc, strlen(doc));
+    CHECK(s != NULL);
+    if (!s) return;
+    CHECK(ame_settings_bind(s, "a", NULL, NULL));
+    CHECK(ame_settings_bind(s, "b", NULL, NULL));
+    ame_setting_value v = vs(AME_SETTING_STRING, "display"), a, b;
+    CHECK(ame_settings_set(s, "a", &v));
+    v = vs(AME_SETTING_STRING, "changed");
+    CHECK(ame_settings_set(s, "b", &v));
+    CHECK(ame_settings_pending(s, "a", &a));
+    /* The name aliases a pending value that reset will free. */
+    CHECK(ame_settings_reset(s, a.as.s));
+    CHECK(ame_settings_pending(s, "a", &a) && !strcmp(a.as.s, "initial"));
+    CHECK(ame_settings_pending(s, "b", &b) && !strcmp(b.as.s, "original"));
+    ame_settings_destroy(s);
+}
 static void test_reset(void) {
     const char *doc = "[[category]]\nname='display'\n"
         "[[category.setting]]\nid='i'\nlabel='I'\ntype='int'\ndefault=1\nsupport='supported'\n"
@@ -155,6 +189,14 @@ static void test_reset(void) {
     v = vs(AME_SETTING_ENUM, "b"); CHECK(ame_settings_set(s, "e", &v));
     CHECK(ame_settings_apply(s) == 0);
     int calls_before = calls_good;
+    CHECK(ame_settings_reset_category_at(s, 0));
+    CHECK(calls_good == calls_before);
+    CHECK(ame_settings_pending(s, "i", &out) && out.as.i == 1);
+    CHECK(ame_settings_effective(s, "i", &out) && out.as.i == 9);
+    CHECK(ame_settings_effective(s, "b", &out) && out.as.b);
+    CHECK(ame_settings_pending(s, "s", &out) && !strcmp(out.as.s, "changed"));
+    CHECK(ame_settings_pending(s, "u", &out) && out.as.i == 2);
+    CHECK(ame_settings_revert(s));
     CHECK(!ame_settings_reset(NULL, NULL));
     CHECK(!ame_settings_reset(s, ""));
     CHECK(!ame_settings_reset(s, "missing"));
@@ -189,6 +231,7 @@ static void test_reset(void) {
 }
 int main(void) {
     test_ui_metadata();
+    test_reset_borrowed_name();
     const char *doc = "[[category]]\nname='display'\n"
                       "[[category.setting]]\nid='video.scale'\nlabel='Scale'\ntype='int'\ndefault="
                       "50\nmin=0\nmax=100\nstep=5\nlive=false\nsupport='supported'\n"
