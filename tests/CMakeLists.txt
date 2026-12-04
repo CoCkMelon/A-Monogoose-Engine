@@ -129,12 +129,18 @@ add_executable(test_fs     test_fs.c)
 target_link_libraries(test_fs   PRIVATE ame)
 add_executable(test_pool   test_pool.c)
 target_link_libraries(test_pool PRIVATE ame)
-add_executable(test_audio_ray test_audio_ray.c)
-target_link_libraries(test_audio_ray PRIVATE ame::2d)
-target_compile_definitions(test_audio_ray PRIVATE AME_2D=1)
-add_executable(test_audio_ray_3d test_audio_ray.c)
-target_link_libraries(test_audio_ray_3d PRIVATE ame::3d)
-target_compile_definitions(test_audio_ray_3d PRIVATE AME_3D=1)
+# These call the audio API directly, so they must be ABSENT with the component -
+# unlike their neighbours below, they never used the gate, and -DAME_WITH_AUDIO=OFF
+# built them against a component that does not exist.
+ame_test_needs(_ok_audio_ray audio audio_ray)
+if(_ok_audio_ray)
+    add_executable(test_audio_ray test_audio_ray.c)
+    target_link_libraries(test_audio_ray PRIVATE ame::2d)
+    target_compile_definitions(test_audio_ray PRIVATE AME_2D=1)
+    add_executable(test_audio_ray_3d test_audio_ray.c)
+    target_link_libraries(test_audio_ray_3d PRIVATE ame::3d)
+    target_compile_definitions(test_audio_ray_3d PRIVATE AME_3D=1)
+endif()
 ame_test_needs(_ok_particles particles)
 if(_ok_particles)
     add_executable(test_particles test_particles.c)
@@ -160,8 +166,10 @@ add_test(NAME fs     COMMAND test_fs)
 if(_ok_particles)
     add_test(NAME particles COMMAND test_particles)
 endif()
-add_test(NAME audio_ray COMMAND test_audio_ray)
-add_test(NAME audio_ray_3d COMMAND test_audio_ray_3d)
+if(_ok_audio_ray)
+    add_test(NAME audio_ray COMMAND test_audio_ray)
+    add_test(NAME audio_ray_3d COMMAND test_audio_ray_3d)
+endif()
 add_test(NAME geo2d  COMMAND test_geometry_2d)
 add_test(NAME geo3d  COMMAND test_geometry_3d)
 
@@ -169,14 +177,24 @@ add_executable(test_input test_input.c)
 target_link_libraries(test_input PRIVATE ame::3d)
 add_executable(test_error test_error.c)
 target_link_libraries(test_error PRIVATE ame::3d)
-add_executable(test_audio test_audio.c)
-target_link_libraries(test_audio PRIVATE ame::3d)
-add_executable(test_audio_backend test_audio_backend.c)
-target_link_libraries(test_audio_backend PRIVATE ame::3d)
+ame_test_needs(_ok_audio audio)
+if(_ok_audio)
+    add_executable(test_audio test_audio.c)
+    target_link_libraries(test_audio PRIVATE ame::3d)
+endif()
+ame_test_needs(_ok_audio_backend audio)
+if(_ok_audio_backend)
+    add_executable(test_audio_backend test_audio_backend.c)
+    target_link_libraries(test_audio_backend PRIVATE ame::3d)
+endif()
 add_test(NAME input COMMAND test_input)
 add_test(NAME error COMMAND test_error)
-add_test(NAME audio COMMAND test_audio)
-add_test(NAME audio_backend COMMAND test_audio_backend)
+if(_ok_audio)
+    add_test(NAME audio COMMAND test_audio)
+endif()
+if(_ok_audio_backend)
+    add_test(NAME audio_backend COMMAND test_audio_backend)
+endif()
 
 # memory game sim (deterministic golden replay)
 add_executable(test_mem_sim test_mem_sim.c
@@ -230,9 +248,11 @@ if(WIN32)
     add_test(NAME mem_net COMMAND ${CMAKE_COMMAND} -E echo
         "mem_net skipped: forks a POSIX server process")
     set_tests_properties(mem_net PROPERTIES DISABLED TRUE)
-elseif("render" IN_LIST AME_ABSENT_COMPONENTS AND NOT AME_MEM_SERVER_INTERNAL)
+elseif(("render" IN_LIST AME_ABSENT_COMPONENTS OR "audio" IN_LIST AME_ABSENT_COMPONENTS)
+       AND NOT AME_MEM_SERVER_INTERNAL)
     message(STATUS "tests: skipping 'mem_net' - it plays the memory_game "
-                   "server, which is absent because render is OFF")
+                   "server, which is absent because a component it needs "
+                   "(render/audio) is OFF")
 else()
     add_test(NAME mem_net COMMAND test_mem_net $<TARGET_FILE:mem_server>)
     set_tests_properties(mem_net PROPERTIES TIMEOUT 180)
@@ -299,6 +319,10 @@ endif()
 # prefab, drive, burn fuel, win. The render half is the headless
 # screenshot smoke; this is the playable-loop bar in ctest.
 set(BF ${CMAKE_SOURCE_DIR}/examples/biscuit)
+# these compile Biscuit's bf_audio.c, so they need the audio component too -
+# `ame::2d` alone stopped carrying it the moment AME_WITH_AUDIO=OFF was real.
+ame_test_needs(_ok_biscuit_sim audio)
+if(_ok_biscuit_sim)
 add_executable(test_biscuit_sim test_biscuit_sim.c
     ${BF}/abilities.c
     ${BF}/bf_audio.c
@@ -317,12 +341,13 @@ target_compile_definitions(test_biscuit_sim PRIVATE
 target_compile_options(test_biscuit_sim PRIVATE
     -Wall -Wextra -Werror -ffp-contract=off)
 add_test(NAME biscuit_sim COMMAND test_biscuit_sim)
+endif()  # _ok_biscuit_sim
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
     add_test(NAME biscuit_marker_ids COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_level_marker_ids.py)
 endif()
 
-if(_ok_save)
+if(_ok_save AND _ok_biscuit_sim)
     add_executable(test_biscuit_save test_biscuit_save.c
         ${BF}/save_game.c ${BF}/abilities.c ${BF}/bf_audio.c ${BF}/dialogue_manager.c
         ${BF}/gameplay.c ${BF}/level_gen.c ${BF}/phys_geo.c ${BF}/physics.c
@@ -457,7 +482,12 @@ if(UNIX AND NOT APPLE)
             ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1")
 
         # S1: optional weak app_event/app_quit/app_resize + loud missing-resize
-        # diagnostic when a camera is installed
+        # diagnostic when a camera is installed.
+        # app_sdl.c brings up the audio backend (#134), so these need audio:
+        # with AME_WITH_AUDIO=OFF they failed at link on audio_init rather than
+        # being skipped, which is what the absence gate is for.
+        ame_test_needs(_ok_app_probe audio)
+        if(_ok_app_probe)
         add_executable(app_probe_optional app_probe_optional.c
             ${CMAKE_SOURCE_DIR}/src/app_sdl.c)
         target_link_libraries(app_probe_optional PRIVATE ame::2d)
@@ -473,7 +503,10 @@ if(UNIX AND NOT APPLE)
             AME_2D=1 AME_INPUT_SDL=1)
         target_compile_options(app_probe_missing_resize PRIVATE
             -Wall -Wextra -Werror -ffp-contract=off)
+        endif()  # _ok_app_probe
 
+        # app_hooks drives both probes, so it only exists when they do.
+        if(_ok_app_probe)
         add_executable(test_app_hooks test_app_hooks.c)
         target_compile_options(test_app_hooks PRIVATE
             -Wall -Wextra -Werror -ffp-contract=off)
@@ -481,6 +514,7 @@ if(UNIX AND NOT APPLE)
             $<TARGET_FILE:app_probe_optional>
             $<TARGET_FILE:app_probe_missing_resize>)
         set_tests_properties(app_hooks PROPERTIES TIMEOUT 30)
+        endif()  # _ok_app_probe
     else()
         message(STATUS "tests: EGL render tests skipped (need EGL headers and library)")
     endif()
