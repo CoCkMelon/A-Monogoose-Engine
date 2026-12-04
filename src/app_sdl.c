@@ -41,6 +41,7 @@ static FILE *ame_shot_fopen(const char *path, const char *mode) {
 
 #include <ame/app.h>
 #include <ame/audio.h>
+#include <ame/audio_backend.h>
 #include <ame/camera.h>
 #include <ame/input.h>
 #include <ame/render.h>
@@ -50,6 +51,47 @@ static FILE *ame_shot_fopen(const char *path, const char *mode) {
 #include <stdatomic.h>
 
 static SDL_Window *g_window = NULL;
+
+/* --- audio device pump (#134). The sdl3 backend is CALLBACK-DRIVEN: the
+ * device pulls audio_render from its own thread, byte-identical to the old
+ * path, and pays NOTHING here - the pump is one never-taken branch per
+ * frame. Push-mode backends (miniaudio, dummy) have no pulling callback, so
+ * the frame loop feeds them from a wall-clock accumulator. Cost audit: the
+ * sample loop has zero abstraction (audio_render is untouched); the only
+ * dispatch is one indirect call per <=1024-frame chunk through the backend
+ * ops table, i.e. once per ~21 ms of audio, not per sample. */
+static ame_audio_backend *g_audio_be = NULL;
+static bool   g_audio_pull = false; /* sdl3: callback pulls, pump is idle */
+static Uint64 g_audio_clock = 0;    /* perf counter of the next frame due */
+static float  g_audio_buf[1024 * 2];
+
+static void audio_pump_backend(void) {
+    if (g_audio_pull)
+        return;
+    const double freq = (double)SDL_GetPerformanceFrequency();
+    Uint64 now = SDL_GetPerformanceCounter();
+    if (!g_audio_clock) {
+        g_audio_clock = now;
+        return;
+    }
+    double due = (double)(now - g_audio_clock) / freq * 48000.0;
+    if (due < 1.0)
+        return;
+    int want;
+    if (due > 8192.0) {
+        want = 8192;        /* a stalled frame loses TIME, never tries to */
+        g_audio_clock = now; /* catch up the backlog into the device ring */
+    } else {
+        want = (int)due;
+        g_audio_clock += (Uint64)((double)want * freq / 48000.0);
+    }
+    for (int left = want; left > 0;) {
+        int n = left > 1024 ? 1024 : left;
+        audio_render(g_audio_buf, n);
+        (void)ame_audio_backend_submit(g_audio_be, g_audio_buf, n);
+        left -= n;
+    }
+}
 
 /* --- device abstraction backend (input.h): gamepads + motion sensors.
  * Touch rides the SDL finger events in the input switch below. All of it
@@ -441,7 +483,45 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
                 "no raw keyboard/mouse; SDL does windowing only");
 #endif
     audio_init(48000, 2);
-    audio_attach_sdl();
+    /* #134: AME_AUDIO_BACKEND=sdl3|miniaudio|dummy picks the device path.
+     * Unset: the first compiled kind, sdl3 first - the CMake default. An
+     * EXPLICIT choice this build does not compile fails loudly (the
+     * dispatcher's AME_ERR_UNSUPPORTED names AME_WITH_AUDIO_BACKEND). */
+    {
+        const char *ab = SDL_getenv("AME_AUDIO_BACKEND");
+        const ame_audio_backend_kind chain[3] = {
+            AME_AUDIO_BACKEND_SDL3, AME_AUDIO_BACKEND_MINIAUDIO,
+            AME_AUDIO_BACKEND_DUMMY,
+        };
+        if (ab && ab[0]) {
+            ame_audio_backend_kind want = AME_AUDIO_BACKEND_SDL3;
+            if (SDL_strcasecmp(ab, "sdl3") == 0)
+                want = AME_AUDIO_BACKEND_SDL3;
+            else if (SDL_strcasecmp(ab, "miniaudio") == 0)
+                want = AME_AUDIO_BACKEND_MINIAUDIO;
+            else if (SDL_strcasecmp(ab, "dummy") == 0)
+                want = AME_AUDIO_BACKEND_DUMMY;
+            else {
+                ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                               "AME_AUDIO_BACKEND=%s: expected sdl3, "
+                               "miniaudio or dummy", ab);
+                ame_log_last_error();
+                return SDL_APP_FAILURE;
+            }
+            g_audio_be = ame_audio_backend_create(want, 48000, 2, 0);
+        } else {
+            for (int i = 0; i < 3 && !g_audio_be; i++)
+                g_audio_be = ame_audio_backend_create(chain[i], 48000, 2, 0);
+        }
+    }
+    if (!g_audio_be) {
+        ame_log_last_error();
+        return SDL_APP_FAILURE;
+    }
+    g_audio_pull =
+        ame_audio_backend_active(g_audio_be) == AME_AUDIO_BACKEND_SDL3;
+    ame_log(AME_LOG_INFO, "audio backend: %s",
+            ame_audio_backend_name(g_audio_be));
 
     if (app_init() != 0) {
         if (ame_last_error_code() == AME_ERR_OK)
@@ -690,6 +770,7 @@ static char g_shot_path[256];
  * stale bottom-left-anchored buffer while dragging (resize glitch:
  * "content moves with the drag / doesn't update when enlarged"). */
 static void present_frame(void) {
+    audio_pump_backend(); /* keep the device fed across WM resize/expose */
     if (app_render() == 0)
         SDL_GL_SwapWindow(g_window);
 }
@@ -698,6 +779,7 @@ SDL_AppResult SDL_AppIterate(void *appstate) {
     (void)appstate;
     if (!atomic_load_explicit(&g_run, memory_order_relaxed))
         return SDL_APP_SUCCESS;
+    audio_pump_backend();
     if (g_shot_left < 0) {
         /* SDL_getenv, not getenv: this file already reads every other AME_*
          * variable through SDL_getenv (the loop policy, log path, window
@@ -800,6 +882,10 @@ void SDL_AppQuit(void *appstate, SDL_AppResult result) {
             (unsigned long long)g_time.dropped, g_time.time,
             g_time.unscaled_time);
     app_quit();
+    /* #134: the device stops BEFORE the mixer's rings go away - a live
+     * callback may be inside au_pop() holding the command ring (audio.h) */
+    ame_audio_backend_destroy(g_audio_be);
+    g_audio_be = NULL;
     audio_shutdown();
 #if defined(AME_INPUT_ASYNCINPUT)
     in_asyncinput_shutdown();

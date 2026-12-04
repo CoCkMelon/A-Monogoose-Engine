@@ -238,6 +238,62 @@ endwhile()
 message(STATUS "ame: components ABSENT from this build: "
                "[${AME_ABSENT_COMPONENTS}]")
 
+# ---------------------------------------------------------------------------
+# AME_WITH_AUDIO_BACKEND: WHICH DEVICE PATH THE AUDIO COMPONENT SHIPS (#134).
+#
+#   -DAME_WITH_AUDIO_BACKEND=sdl3      (default) the legacy SDL3 device path;
+#                                      miniaudio + dummy compile too, so the
+#                                      test can drive every backend
+#   -DAME_WITH_AUDIO_BACKEND=miniaudio miniaudio + dummy; the audio component
+#                                      includes NO SDL3 header
+#   -DAME_WITH_AUDIO_BACKEND=dummy     silent backend only (headless CI)
+#
+# The dummy backend is in EVERY build: it is the CI fallback and must never be
+# absent. A backend TU that is not selected is not compiled at all - the
+# dispatcher reports AME_ERR_UNSUPPORTED for its kind (absence, not a stub).
+set(AME_WITH_AUDIO_BACKEND "sdl3" CACHE STRING
+    "audio device backend: sdl3 (default) | miniaudio | dummy")
+set_property(CACHE AME_WITH_AUDIO_BACKEND PROPERTY STRINGS sdl3 miniaudio dummy)
+string(TOLOWER "${AME_WITH_AUDIO_BACKEND}" AME_AUDIO_BACKEND_CHOICE)
+if(NOT AME_AUDIO_BACKEND_CHOICE MATCHES "^(sdl3|miniaudio|dummy)$")
+    message(FATAL_ERROR "ame: AME_WITH_AUDIO_BACKEND=${AME_WITH_AUDIO_BACKEND} "
+                        "- expected sdl3, miniaudio or dummy")
+endif()
+set(AME_AUDIO_BACKEND_SDL3 FALSE)
+set(AME_AUDIO_BACKEND_MINIAUDIO FALSE)
+if(AME_AUDIO_BACKEND_CHOICE STREQUAL "sdl3")
+    set(AME_AUDIO_BACKEND_SDL3 TRUE)
+    set(AME_AUDIO_BACKEND_MINIAUDIO TRUE)
+elseif(AME_AUDIO_BACKEND_CHOICE STREQUAL "miniaudio")
+    set(AME_AUDIO_BACKEND_MINIAUDIO TRUE)
+endif()
+message(STATUS "ame: audio backend '${AME_AUDIO_BACKEND_CHOICE}' "
+               "(sdl3=${AME_AUDIO_BACKEND_SDL3} "
+               "miniaudio=${AME_AUDIO_BACKEND_MINIAUDIO} dummy=always)")
+
+# miniaudio vendor lib (external/miniaudio, see AME-VENDOR.txt): ONE static
+# library with stock flags - vendored code is not held to the engine's
+# warning set - shared by both dimension builds (it is dimension-agnostic C,
+# so the per-dimension component rule costs nothing here).
+if(AME_AUDIO_BACKEND_MINIAUDIO)
+    add_library(ame_miniaudio STATIC external/miniaudio/miniaudio.c)
+    target_include_directories(ame_miniaudio PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/external/miniaudio)
+    if(APPLE)
+        target_link_libraries(ame_miniaudio PUBLIC
+            "-framework CoreAudio" "-framework AudioToolbox")
+    elseif(UNIX)
+        find_package(Threads REQUIRED)
+        target_link_libraries(ame_miniaudio PUBLIC
+            Threads::Threads ${CMAKE_DL_LIBS})
+    endif()
+    if(AME_ENABLE_ASAN)
+        target_compile_options(ame_miniaudio PUBLIC
+            -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(ame_miniaudio PUBLIC -fsanitize=address,undefined)
+    endif()
+endif()
+
 # dialogue needs libfyaml (dialogue.txt; system package OK). Without it
 # the engine still builds - dialogue.c drops out and the test skips.
 
@@ -300,7 +356,12 @@ function(ame_component name dim)
         $<INSTALL_INTERFACE:include>)
     target_compile_options(${tgt} PRIVATE ${AME_WARN_FLAGS} ${AME_FP_FLAGS})
     target_compile_definitions(${tgt} PUBLIC AME_${dim}D=1)
-    target_link_libraries(${tgt} PUBLIC ${AME_SDL3_LINK})
+    # SDL3 is the app shell's dependency, not a component's (#134): the audio
+    # component keeps it only when the sdl3 backend is in the build. A
+    # miniaudio/dummy build then compiles NO SDL3 header from audio at all.
+    if(NOT ("${name}" STREQUAL "audio" AND NOT AME_AUDIO_BACKEND_SDL3))
+        target_link_libraries(${tgt} PUBLIC ${AME_SDL3_LINK})
+    endif()
     if(UNIX AND NOT APPLE)
         target_link_libraries(${tgt} PUBLIC m)
     endif()
@@ -381,6 +442,26 @@ function(ame_components_for dim)
     ame_component(audio ${dim})
     if(TARGET ame_comp_audio_${dim}d)
         target_link_libraries(ame_comp_audio_${dim}d PUBLIC ame_core_${dim}d)
+        # audio backends (#134): the dispatcher and the dummy (CI fallback)
+        # are in EVERY build; the sdl3/miniaudio TUs follow
+        # AME_WITH_AUDIO_BACKEND. A TU that is not selected is not compiled:
+        # create() reports AME_ERR_UNSUPPORTED for its kind, never a stub.
+        target_sources(ame_comp_audio_${dim}d PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/audio_backend.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/audio_backend_dummy.c)
+        if(AME_AUDIO_BACKEND_SDL3)
+            target_sources(ame_comp_audio_${dim}d PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/audio_backend_sdl3.c)
+            target_compile_definitions(ame_comp_audio_${dim}d PRIVATE
+                AME_AUDIO_HAVE_SDL3=1)
+        endif()
+        if(AME_AUDIO_BACKEND_MINIAUDIO)
+            target_sources(ame_comp_audio_${dim}d PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/audio_backend_miniaudio.c)
+            target_compile_definitions(ame_comp_audio_${dim}d PRIVATE
+                AME_AUDIO_HAVE_MINIAUDIO=1)
+            target_link_libraries(ame_comp_audio_${dim}d PRIVATE ame_miniaudio)
+        endif()
     endif()
     if(TARGET ame_comp_audio_${dim}d AND OPUSFILE_FOUND)
         target_compile_definitions(ame_comp_audio_${dim}d PRIVATE AME_HAVE_OPUSFILE=1)
