@@ -28,6 +28,51 @@ ame_loop_desc app_loop(void) {
     return ame_loop_defaults();
 }
 
+/* A DETERMINISTIC STROKE FOR HEADLESS CAPTURES (AME_LINE_DEMO=1).
+ *
+ * WHY THIS EXISTS - it is a golden-gate correctness issue, not a convenience.
+ * This app draws only where the mouse has been HELD (see app_fixed below), and
+ * headless there is no mouse at all. So every headless capture of this app was a
+ * BLANK FRAME: measured, app_line_draw.ppm contained exactly ONE colour -
+ * 0x14171f, the clear colour - across all 57600 pixels.
+ *
+ * That made two checks meaningless while both reported success:
+ *   - the pinned golden could not regress: a renderer that drew nothing, or
+ *     nothing correctly, produced the identical picture;
+ *   - "the CPU sort and the pipeline sort produce the same pixels" compared two
+ *     EMPTY images, which are equal for any sort, including a broken one.
+ * The pixel-equality test was sound in construction and vacuous in fact.
+ *
+ * The stroke is a deterministic function of the frame index - no clock, no RNG,
+ * no input - so two runs of the SAME build are byte-identical and a difference
+ * can only come from a rendering change. It deliberately crosses itself and
+ * sweeps many keys, so the ORDER of overlapping segments matters: a sort that
+ * disagrees with the reference changes the picture instead of hiding in it.
+ *
+ * Off by default: an ordinary run is unchanged, and the demo never touches a
+ * real pointer. */
+/* A DIFFERENT COLOUR PER SEGMENT, AND THIS IS LOAD-BEARING. */
+static const float *line_demo_tint(int i) {
+    static const float hue[6][3] = {
+        { 0.90f, 0.30f, 0.25f }, { 0.95f, 0.70f, 0.20f },
+        { 0.35f, 0.80f, 0.35f }, { 0.25f, 0.60f, 0.90f },
+        { 0.65f, 0.40f, 0.90f }, { 0.95f, 0.50f, 0.75f },
+    };
+    return hue[i % 6];
+}
+
+static int g_demo_mode;   /* latched at init, read by app_render */
+
+/* Turn the demo scene on. There is nothing to pre-build: app_render draws it
+ * from constants, so this only latches the mode - and it runs at INIT because
+ * the capture harness renders frame 1 and writes the file BEFORE the first
+ * app_fixed() call (measured: "RENDER frame.n=0" appears four times, then
+ * "FIXED ... n=1"), so anything seeded per step never reaches the picture. */
+static void line_demo_seed(void) {
+    const char *demo = getenv("AME_LINE_DEMO");
+    g_demo_mode = (demo && demo[0] && strcmp(demo, "0") != 0) ? 1 : 0;
+}
+
 int app_init(void) {
     if (!in_bind_button(AME_ACT_CONFIRM, AME_BTN_LEFT)
         || !in_bind_button(AME_ACT_CANCEL, AME_BTN_RIGHT))
@@ -82,6 +127,7 @@ ame_rp_desc d = {
     memset(&g_logic, 0, sizeof g_logic);
     line_state_snap_init(&g_snap);
     line_state_publish(&g_snap, &g_logic);
+    line_demo_seed();
     return 0;
 }
 
@@ -128,6 +174,48 @@ void app_resize(int w, int h) {
 int app_render(void) {
     static line_state frame;
     (void)line_state_latest_copy(&g_snap, &frame);
+
+    if (g_demo_mode) {
+        /* THE DEMO SCENE, and its shape is the whole point.
+         *
+         * WHY NOT THE STROKE. The polyline this app draws is built from segments
+         * that BARELY OVERLAP, and a mutation test showed the consequence: a
+         * deliberately unstable scatter (reversing arrival order within a
+         * bucket) produced a BYTE-IDENTICAL capture. The picture was non-blank
+         * and still blind to the bug it was supposed to expose - overlap area is
+         * what makes draw order visible, and thin segments meeting end to end
+         * have almost none.
+         *
+         * So the demo draws a STAIRCASE of heavily overlapping translucent quads:
+         *   - every quad is in ONE bucket (same pass, same texture, same layer),
+         *     so the scatter's arrival order is the only thing deciding the
+         *     order they are drawn in;
+         *   - each quad has a DIFFERENT tint, because compositing a single colour
+         *     is commutative and hides any permutation;
+         *   - each overlaps its neighbour by most of its width, so a swap
+         *     changes thousands of blended pixels, not a sliver.
+         * That is the same shape tests/test_sort_switch builds, which is the
+         * shape that DOES fail under the unstable-scatter mutation.
+         *
+         * It reads no clock, no RNG and no input, so the capture is a pure
+         * function of the build. */
+        int tex = rp_white_texture();
+        rp_begin_frame();
+        for (int i = 0; i < 24; i++) {
+            float x = 20.0f + 14.0f * (float)i;
+            const float *c = line_demo_tint(i);
+            rp_push_quad(&(ame_rp_quad){
+                .tex = tex,
+                .p0 = { x, 30.0f, 0 }, .p1 = { x + 120.0f, 30.0f, 0 },
+                .p2 = { x + 120.0f, 150.0f, 0 }, .p3 = { x, 150.0f, 0 },
+                .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                .tint = { c[0], c[1], c[2], 0.45f },
+                .layer = 7.0f });
+        }
+        rp_end_frame();
+        return 0;
+    }
+
     rp_begin_frame();
     for (int i = 1; i < frame.n; i++) {
         float dx = frame.px[i] - frame.px[i - 1];
