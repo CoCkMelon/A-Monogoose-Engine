@@ -359,7 +359,53 @@ int main(void) {
             UT_OK("both refusals name what to do about them");
     }
 
-    rp_sort_batch_release();
+    /* ---- case 5: negative count and bit-31 keys are refused --------------- */
+    UT_CASE("negative count and high-bit keys are refused");
+    {
+        uint32_t starts[8] = { 0 };
+        uint32_t keys_ok[4] = { 0u, 1u, 2u, 3u };
+        ame_error_code rc = rp_sort_batch_count(keys_ok, -1, starts, 8);
+        UT_ASSERTF(rc == AME_ERR_INVALID_ARGUMENT,
+                   "negative count -1 returned %d", (int)rc);
+
+        uint32_t keys_hi[4] = { 0u, 0x80000000u, 1u, 0xFFFFFFFFu };
+        rc = rp_sort_batch_count(keys_hi, 4, starts, 8);
+        UT_ASSERTF(rc == AME_ERR_INVALID_ARGUMENT,
+                   "high-bit key 0x80000000u returned %d", (int)rc);
+        if (rc == AME_ERR_INVALID_ARGUMENT)
+            UT_OK("negative count and high-bit keys refused cleanly");
+    }
+
+    /* ---- case 6: rp_shutdown releases g_sort and pre-init prepare upgrades - */
+    UT_CASE("rp_shutdown releases sort workspace and re-init upgrades");
+    {
+        rp_shutdown();
+        ame_rp_sort_caps after = rp_sort_batch_caps();
+        UT_ASSERTF(after.workspace_bytes == 0 && !after.count_on_gpu,
+                   "workspace still alive after rp_shutdown (bytes=%d gpu=%d)",
+                   after.workspace_bytes, (int)after.count_on_gpu);
+
+        /* Prepare before rp_init (no compute yet), then rp_init + prepare
+         * with <= sizes must upgrade to GPU when compute is available. */
+        UT_ASSERT(rp_sort_batch_prepare(64, 8) == AME_ERR_OK);
+        rp_set_gl_loader(egl_proc);
+        UT_ASSERT(rp_init(&(ame_rp_desc){
+            .width = 64, .height = 64, .max_quads = 64, .cam = cam,
+            .depth_test = false, .blend = false, .clear = { 0, 0, 0, 1 }
+        }) == AME_ERR_OK);
+        UT_ASSERT(rp_sort_batch_prepare(64, 8) == AME_ERR_OK);
+        ame_rp_sort_caps upgraded = rp_sort_batch_caps();
+        UT_ASSERTF(upgraded.count_on_gpu == gpu,
+                   "re-prepare after rp_init did not match compute=%d (got %d)",
+                   (int)gpu, (int)upgraded.count_on_gpu);
+
+        uint32_t k[4] = { 2u, 5u, 2u, 7u };
+        uint32_t s[8] = { 0 };
+        UT_ASSERT(rp_sort_batch_count(k, 4, s, 8) == AME_ERR_OK);
+        UT_ASSERT(s[2] == 2u && s[5] == 1u && s[7] == 1u && s[0] == 0u);
+        UT_OK("shutdown freed sort state and re-init upgraded cleanly");
+    }
+
     rp_shutdown();
     printf(g_fail ? "\n=== test_sort_pipeline: %d FAILURE(S) ===\n"
                   : "\n=== test_sort_pipeline: all checks passed ===\n", g_fail);
