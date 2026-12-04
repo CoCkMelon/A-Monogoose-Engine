@@ -184,9 +184,13 @@ int main(void) {
          * nothing about absence of the race on its own - it turns the
          * vendor's quiescence contract into a regression trap without
          * shipping test hooks inside the data callback. */
-        SDL_setenv("AME_AUDIO_MINIAUDIO_NULL", "1", 1); /* pin the null
-            device so the drain path runs on every machine, not only
-            where real audio hardware is missing (env.txt) */
+        /* No env forcing here: on runners without audio hardware the
+         * backend falls back to miniaudio's null device by itself (the
+         * reason the fallback exists), and on a machine WITH hardware the
+         * real device drains - both exercise the same path. Setting
+         * AME_AUDIO_MINIAUDIO_NULL from C would need a per-platform env
+         * shim (SDL3 dropped SDL_setenv); the env var stays an operator
+         * knob (env.txt), not test plumbing. */
         for (int round = 0; round < 50; round++) {
             ame_audio_backend *be = ame_audio_backend_create(
                 AME_AUDIO_BACKEND_MINIAUDIO, RATE, CH, 256); /* short
