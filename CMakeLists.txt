@@ -998,6 +998,8 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/external/tomlc17/LICENSE"
 if(AME_MINIAUDIO_TARGET)
     install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/external/miniaudio/miniaudio.h"
             DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ame/miniaudio")
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/external/miniaudio/LICENSE"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/ame/licenses" RENAME "miniaudio-LICENSE")
 endif()
 install(EXPORT ameTargets
     FILE ameTargets.cmake
