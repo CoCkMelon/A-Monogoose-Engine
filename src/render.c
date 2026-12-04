@@ -228,6 +228,10 @@ static RP_MAYBE_UNUSED rp_get_buffer_sub_data_fn glGetBufferSubData_;
 /* defined below load_gl(); declared here because load_gl() calls it */
 #ifndef AME_GL_DIRECT
 static void load_buffer_storage_gl(void);
+static void gl_drain_errors(const char *who);
+static RP_MAYBE_UNUSED PFNGLFENCESYNCPROC      glFenceSync_;
+static RP_MAYBE_UNUSED PFNGLCLIENTWAITSYNCPROC glClientWaitSync_;
+static RP_MAYBE_UNUSED PFNGLDELETESYNCPROC     glDeleteSync_;
 #endif
 static RP_MAYBE_UNUSED rp_buffer_storage_fn    glBufferStorage_;
 static RP_MAYBE_UNUSED void *(*glMapBufferRange_)(unsigned, long long, long long,
@@ -340,6 +344,9 @@ static void load_buffer_storage_gl(void) {
         g_getproc("glMapBufferRange");
     glFlushMappedBufferRange_ = (rp_flush_mapped_fn)
         g_getproc("glFlushMappedBufferRange");
+    glFenceSync_ = (PFNGLFENCESYNCPROC)g_getproc("glFenceSync");
+    glClientWaitSync_ = (PFNGLCLIENTWAITSYNCPROC)g_getproc("glClientWaitSync");
+    glDeleteSync_ = (PFNGLDELETESYNCPROC)g_getproc("glDeleteSync");
 }
 #endif
 
@@ -680,6 +687,7 @@ typedef struct {
     void  *vbo_mapped;
     int    vbo_mapped_bytes;
     bool   vbo_coherent;
+    void  *vbo_fence;
     /* WHICH SORT THE BATCH USES THIS SESSION (ame_rp_desc.sort_mode). Latched
      * at init and never re-read: the sort a frame runs must not depend on when
      * the frame happens to start, or the draw order becomes a timing artifact.
@@ -1987,13 +1995,21 @@ static void vbo_storage_init(size_t need) {
     S.vbo_mapped_bytes = 0;
     S.vbo_coherent = false;
 
-    if (!glBufferStorage_ || !glMapBufferRange_) {
+#ifdef AME_GL_DIRECT
+    ame_log(AME_LOG_INFO,
+            "vbo: direct-bind GL target -> mode 0 (glBufferSubData)");
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)need, NULL, GL_DYNAMIC_DRAW);
+    return;
+#else
+    if (!glBufferStorage_ || !glMapBufferRange_
+        || !glFenceSync_ || !glClientWaitSync_ || !glDeleteSync_) {
         ame_log(AME_LOG_INFO,
-                "vbo: no glBufferStorage/glMapBufferRange on this context "
-                "-> mode 0 (glBufferSubData)");
+                "vbo: missing glBufferStorage/glMapBufferRange/sync on this "
+                "context -> mode 0 (glBufferSubData)");
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)need, NULL, GL_DYNAMIC_DRAW);
         return;
     }
+    gl_drain_errors("vbo_storage_init");
 
     /* STORAGE FLAGS AND MAP FLAGS ARE NOT THE SAME SET, and conflating them was
      * a real bug caught by running this: GL_DYNAMIC_STORAGE_BIT is legal only
@@ -2015,6 +2031,13 @@ static void vbo_storage_init(size_t need) {
     glBufferStorage_(GL_ARRAY_BUFFER, (long long)need, NULL, storage_flags);
     GLenum e = glGetError();
     if (e != GL_NO_ERROR) {
+        if (!glFlushMappedBufferRange_) {
+            ame_log(AME_LOG_INFO, "vbo: coherent storage refused 0x%04x and "
+                    "glFlushMappedBufferRange missing -> mode 0", (unsigned)e);
+            glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)need, NULL,
+                         GL_DYNAMIC_DRAW);
+            return;
+        }
         /* Coherent storage was refused outright - the buffer does NOT exist
          * yet, so a second glBufferStorage with fewer bits is legal here. */
         ame_log(AME_LOG_INFO, "vbo: coherent storage refused 0x%04x, retrying "
@@ -2030,7 +2053,8 @@ static void vbo_storage_init(size_t need) {
                          GL_DYNAMIC_DRAW);
             return;
         }
-        map_coherent = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT;
+        map_coherent = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT
+                     | GL_MAP_FLUSH_EXPLICIT_BIT;
     }
 
     /* MAP FLAGS ARE THE SUBSET OF THE STORAGE FLAGS THAT MAY BE REQUESTED AT
@@ -2049,6 +2073,7 @@ static void vbo_storage_init(size_t need) {
     S.vbo_mapped = p;
     S.vbo_mapped_bytes = (int)need;
     S.vbo_coherent = (map_coherent & GL_MAP_COHERENT_BIT) != 0;
+#endif
 }
 
 /* Write vertex bytes at `offset`. The ONE place that knows how the VBO is
@@ -2461,6 +2486,12 @@ static void rp_shutdown_resources(void) {
             glDeleteTextures(1, &S.tex[i]);
     if (S.unit1_dummy)
         glDeleteTextures(1, &S.unit1_dummy);
+#ifndef AME_GL_DIRECT
+    if (S.vbo_fence && glDeleteSync_) {
+        glDeleteSync_((GLsync)S.vbo_fence);
+        S.vbo_fence = NULL;
+    }
+#endif
     if (S.vbo) glDeleteBuffers(1, &S.vbo);
     if (S.ibo) glDeleteBuffers(1, &S.ibo);
     if (S.vao) glDeleteVertexArrays(1, &S.vao);
@@ -3722,6 +3753,17 @@ order_ready:
 
     /* 1. vertices: contiguous runs of dirty, non-GPU slots */
     if (S.batch.dirty_count > 0) {
+#ifndef AME_GL_DIRECT
+        if (S.vbo_mapped && S.vbo_fence) {
+            GLsync sync = (GLsync)S.vbo_fence;
+            GLenum wr = GL_TIMEOUT_EXPIRED;
+            while (wr == GL_TIMEOUT_EXPIRED)
+                wr = glClientWaitSync_(sync, GL_SYNC_FLUSH_COMMANDS_BIT,
+                                       1000000000ULL);
+            glDeleteSync_(sync);
+            S.vbo_fence = NULL;
+        }
+#endif
         sort_u32(S.batch.dirty, S.batch.dirty_count);
         int i = 0;
         while (i < S.batch.dirty_count) {
@@ -3867,6 +3909,13 @@ order_ready:
         pass_state_restore(h);
     }
     S.quads = n;
+#ifndef AME_GL_DIRECT
+    if (S.vbo_mapped && n > 0 && glFenceSync_) {
+        if (S.vbo_fence)
+            glDeleteSync_((GLsync)S.vbo_fence);
+        S.vbo_fence = (void *)glFenceSync_(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    }
+#endif
     /* every pass has drawn: put the frame's own target back, whatever the
      * last pass chose. Without this, a frame whose final pass drew into an
      * app target would leave THAT bound, and rp_end_frame's compose (or the
@@ -4294,8 +4343,8 @@ void rp_sort_batch_release(void) {
     if (g_sort.keys_buf > 0) rp_compute_buffer_free(g_sort.keys_buf);
     if (g_sort.hist_buf > 0) rp_compute_buffer_free(g_sort.hist_buf);
     if (g_sort.elem_buf > 0) rp_compute_buffer_free(g_sort.elem_buf);
-    free(g_sort.count_src);
-    free(g_sort.scan_src[0]); free(g_sort.scan_src[1]); free(g_sort.scan_src[2]);
+    /* count_src / scan_src point into static invariant buffers so
+     * C.prog_cache[8] pointer-identity keys stay stable across re-prepares. */
     if (g_sort.scan_block_sums_buf > 0)
         rp_compute_buffer_free(g_sort.scan_block_sums_buf);
     if (g_sort.scan_buf > 0)
@@ -4338,12 +4387,17 @@ static bool sort_build_count_src(void) {
         "    atomicCompSwap(o[key], 0u, 1u);\n"
         "    atomicAdd(o[key], 1u);\n"
         "}\n";
-    size_t need = strlen(body) + 32u;
-    char *src = malloc(need);
-    if (!src) { ame_set_error(AME_ERR_OUT_OF_MEMORY, "sort: kernel source"); return false; }
-    snprintf(src, need, body, RP_SORT_BLOCK);
-    free(g_sort.count_src);
-    g_sort.count_src = src;
+    static char buf[1024];
+    static bool built;
+    if (!built) {
+        int n = snprintf(buf, sizeof buf, body, RP_SORT_BLOCK);
+        if (n <= 0 || (size_t)n >= sizeof buf) {
+            ame_set_error(AME_ERR_OUT_OF_MEMORY, "sort: kernel source");
+            return false;
+        }
+        built = true;
+    }
+    g_sort.count_src = buf;
     return true;
 }
 
@@ -4428,36 +4482,40 @@ static bool sort_build_scan_src(void) {
      * built here rather than at file scope - a `static` initialiser needs
      * constant expressions and a string literal is one, but the local array of
      * pointers above is not. */
-    const char *tmpls[3];
-    tmpls[0] = a_src; tmpls[1] = b_src; tmpls[2] = c_src;
-    char *built[3] = { NULL, NULL, NULL };
-    for (int k = 0; k < 3; k++) {
-        /* BLK is substituted so the source and the dispatch width cannot
-         * disagree; the block COUNT is a uniform, because templating it would
-         * make the source depend on the workspace size */
-        size_t need = strlen(tmpls[k]) + 64u;
-        char *out = malloc(need);
-        if (!out) {
-            for (int j = 0; j < 3; j++) free(built[j]);
-            ame_set_error(AME_ERR_OUT_OF_MEMORY, "sort: scan kernel source");
-            return false;
-        }
-        /* substitute every BLK token */
-        const char *in = tmpls[k];
-        size_t o = 0;
-        for (size_t r = 0; in[r] && o + 16 < need; ) {
-            if (strncmp(in + r, "BLK", 3) == 0) {
-                o += (size_t)snprintf(out + o, need - o, "%d", RP_SCAN_BLOCK);
-                r += 3;
-            } else {
-                out[o++] = in[r++];
+    static char bufs[3][1536];
+    static bool built;
+    if (!built) {
+        const char *tmpls[3];
+        tmpls[0] = a_src; tmpls[1] = b_src; tmpls[2] = c_src;
+        for (int k = 0; k < 3; k++) {
+            char *out = bufs[k];
+            size_t cap = sizeof bufs[k];
+            const char *in = tmpls[k];
+            size_t o = 0;
+            for (size_t r = 0; in[r]; ) {
+                if (strncmp(in + r, "BLK", 3) == 0) {
+                    int w = snprintf(out + o, cap - o, "%d", RP_SCAN_BLOCK);
+                    if (w <= 0 || (size_t)w >= cap - o) {
+                        ame_set_error(AME_ERR_OUT_OF_MEMORY,
+                                      "sort: scan kernel source");
+                        return false;
+                    }
+                    o += (size_t)w;
+                    r += 3;
+                } else {
+                    if (o + 2 > cap) {
+                        ame_set_error(AME_ERR_OUT_OF_MEMORY,
+                                      "sort: scan kernel source");
+                        return false;
+                    }
+                    out[o++] = in[r++];
+                }
             }
+            out[o] = '\0';
         }
-        out[o] = '\0';
-        built[k] = out;
+        built = true;
     }
-    free(g_sort.scan_src[0]); free(g_sort.scan_src[1]); free(g_sort.scan_src[2]);
-    for (int k = 0; k < 3; k++) g_sort.scan_src[k] = built[k];
+    for (int k = 0; k < 3; k++) g_sort.scan_src[k] = bufs[k];
     return true;
 }
 
@@ -4669,6 +4727,9 @@ ame_error_code rp_sort_batch_scan(uint32_t *starts, int bucket_count) {
          * counts go up, offsets come down. */
         uint32_t *stage = g_sort.hist_stage;
         memcpy(stage, starts, (size_t)bucket_count * sizeof(uint32_t));
+        if (bucket_count < g_sort.buckets)
+            memset(stage + bucket_count, 0,
+                   (size_t)(g_sort.buckets - bucket_count) * sizeof(uint32_t));
         if (!rp_compute_write(g_sort.scan_buf, stage,
                               (size_t)g_sort.buckets * sizeof(uint32_t)))
             return AME_ERR_OUT_OF_MEMORY;
