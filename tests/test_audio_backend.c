@@ -236,6 +236,32 @@ int main(void) {
         }
     }
 
+    UT_CASE("live() distinguishes devices from discards");
+    {
+        /* the silent-handle contract's query (#134 review): false for the
+         * dummy kind and NULL (deterministic), true only when submit()
+         * reaches a running device. The device kinds print their status -
+         * whether a runner has working audio is not the test's to assert. */
+        UT_ASSERT(!ame_audio_backend_live(NULL));
+        ame_audio_backend *d =
+            ame_audio_backend_create(AME_AUDIO_BACKEND_DUMMY, RATE, CH, 0);
+        UT_ASSERT(d != NULL && !ame_audio_backend_live(d));
+        ame_audio_backend_destroy(d);
+        for (int k = 0; k < 2; k++) {
+            ame_audio_backend *be =
+                ame_audio_backend_create(KINDS[k], RATE, CH, 1024);
+            if (!be)
+                continue;
+            fprintf(stderr, "  %-8s live=%s\n", KIND_NAMES[k],
+                    ame_audio_backend_live(be) ? "yes" : "no (silent)");
+            if (strcmp(KIND_NAMES[k], "miniaudio") == 0)
+                UT_ASSERTF(ame_audio_backend_live(be),
+                           "miniaudio found no device at all - even the "
+                           "null fallback is unavailable?");
+            ame_audio_backend_destroy(be);
+        }
+    }
+
     UT_OK();
     return ut_done("test_audio_backend");
 }

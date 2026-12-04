@@ -73,3 +73,7 @@ ame_audio_backend_kind ame_audio_backend_active(const ame_audio_backend *backend
 const char *ame_audio_backend_name(const ame_audio_backend *backend) {
     return backend ? backend->name : "none";
 }
+
+bool ame_audio_backend_live(const ame_audio_backend *backend) {
+    return backend ? backend->live : false;
+}

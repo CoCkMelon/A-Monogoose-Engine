@@ -50,6 +50,12 @@ bool ame_audio_backend_submit(ame_audio_backend *backend,
 /* Query */
 ame_audio_backend_kind ame_audio_backend_active(const ame_audio_backend *backend);
 const char *ame_audio_backend_name(const ame_audio_backend *backend);
+/* True when submit() reaches a running device - the query the silent-handle
+ * contract needs (#134 review): false for the dummy kind (discard by
+ * design) and for silent handles (a device that would not open); a miniaudio
+ * null-device fallback counts as live (it consumes the ring on schedule).
+ * NULL is not live. */
+bool ame_audio_backend_live(const ame_audio_backend *backend);
 
 #ifdef __cplusplus
 }

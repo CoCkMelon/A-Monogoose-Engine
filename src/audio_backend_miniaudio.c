@@ -227,5 +227,7 @@ ame_audio_backend *ame_audio_backend_miniaudio_create(int sample_rate,
         return &be->base; /* silent handle, same contract as a failed open */
     }
     be->device_live = true;
+    be->base.live = true; /* device started (or the null fallback: it
+                          * consumes the ring on schedule - counts as live) */
     return &be->base;
 }

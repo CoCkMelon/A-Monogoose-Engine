@@ -40,5 +40,6 @@ ame_audio_backend *ame_audio_backend_dummy_create(int sample_rate, int channels,
     be->base.ops = &DUMMY_OPS;
     be->base.kind = AME_AUDIO_BACKEND_DUMMY;
     be->base.name = "dummy";
+    be->base.live = false; /* discard by design: nothing reaches a device */
     return &be->base;
 }
