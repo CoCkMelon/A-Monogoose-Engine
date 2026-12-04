@@ -576,7 +576,21 @@ jobs:
           ctest --test-dir build --show-only=json-v1 > /tmp/tests.json
           export LIBGL_ALWAYS_SOFTWARE=1 SDL_VIDEODRIVER=offscreen \
                  SDL_AUDIO_DRIVER=dummy
+          # --num-callers=40: valgrind's default 12-frame stack capture is
+          # too shallow for llvmpipe's shader-compile call chain. The driver
+          # suppression below matches on obj:*/libgallium*.so* frames, and on
+          # a default capture that gallium frame falls BELOW the cutoff, so
+          # the suppression silently stops matching and the LLVM-JIT frames
+          # above it surface as engine-visible errors (this is what turned
+          # the compute/sort suites red with zero engine frames in the
+          # report). Deeper capture keeps the driver suppressions honest -
+          # they match by the same obj: rules, just with the whole stack
+          # visible - and improves every future report. Measured on
+          # 2026-12-04: compute_transform/geometry/sim, sort_pipeline/
+          # switch all report 0 errors with the gallium frame captured
+          # (2/6/2/1/4 contexts suppressed), and fail without it.
           VG="valgrind --track-origins=yes --error-exitcode=99 \
+              --num-callers=40 \
               --errors-for-leak-kinds=none --leak-check=no \
               --suppressions=$GITHUB_WORKSPACE/tools/valgrind_suppressions.txt"
           total=0; bad=0
@@ -1003,7 +1017,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # PINNED: 7.0.1 is the toolchain that byte-reproduces the committed
+      # docs/games bundles. "latest" (7.0.2) fails before reading our code
+      # with "unexpected binaryen version: 134 (expected 133)
+      # [-Wversion-check] [-Werror]" - an upstream emsdk packaging mismatch.
+      # See pages.yml for the full measurement; bump deliberately, with a
+      # bundle rebuild + verification.
       - uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: 7.0.1
       - name: compile bundles
         run: sh web/build.sh
       - name: verify JavaScript bundles

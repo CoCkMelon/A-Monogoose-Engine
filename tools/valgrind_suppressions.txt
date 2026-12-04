@@ -36,3 +36,32 @@
    ...
    obj:*/libEGL*.so*
 }
+{
+   llvm_jit_uninit_in_llvmpipe_shader_compile
+   Memcheck:Cond
+   ...
+   obj:*/libLLVM*.so*
+}
+# llvm_jit_uninit_in_llvmpipe_shader_compile hides NO engine bug - measured
+# 2026-12-04 before adding it:
+#   * the error stack is llvm::coro::buildCoroutineFrame <- CoroSplitPass::run
+#     inside libLLVM.so.19.1 - ZERO engine frames; the value is LLVM's own
+#     stack allocation ("Uninitialised value was created by a stack
+#     allocation ... CoroSplitPass::run");
+#   * reached only through llvmpipe's GLSL JIT on a COLD shader compile:
+#     with ~/.cache/mesa_shader_cache cleared the same binary reports the
+#     error, with the cache warm it reports 0 errors - the compile (and the
+#     LLVM pass) only runs cold;
+#   * test_compute_transform's binary is BIT-IDENTICAL (md5 fd42dbf7...)
+#     across the trunk commits where CI flipped green->red, so no engine
+#     change is involved;
+#   * the suites' own checks pass either way - GPU results match the CPU
+#     reference byte for byte - only valgrind's exit code trips;
+#   * with --num-callers=40 the existing obj:*/libgallium*.so* entries above
+#     already match this context (2/6/2/1/4 suppressed across
+#     compute_transform/geometry/sim, sort_pipeline/switch). This entry is
+#     the DEPTH-INDEPENDENT form of the same coverage: the gallium frame sits
+#     below valgrind's default 12-frame capture, so at default depth the
+#     driver suppression cannot see it and the LLVM frames surface alone.
+# The engine never loads libLLVM itself; only llvmpipe's driver JIT does, so
+# this stays inside the "DRIVER frames only" policy above.
