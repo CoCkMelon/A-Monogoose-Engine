@@ -229,6 +229,88 @@ static void test_reset(void) {
     CHECK(ame_settings_info_at(s, 0, &info) && !info.dirty);
     ame_settings_destroy(s);
 }
+/* #129 regression: named sections already holding persisted and mirrored
+ * values, then save, save-to-another-path, and the combined
+ * import/reset/save flow, reporting what the settings index selects. */
+static void test_combined_import_reset_save(void) {
+    const char *doc =
+        "[[category]]\nname='progress'\n"
+        "[[category.setting]]\nid='progress.stage'\nlabel='Stage'\ntype='int'\ndefault=1\nsupport='supported'\nlive=true\n"
+        "[[category]]\nname='repeat'\n"
+        "[[category.setting]]\nid='repeat.a'\nlabel='A'\ntype='int'\ndefault=2\nsupport='supported'\nlive=true\n"
+        "[[category.setting]]\nid='repeat.b'\nlabel='B'\ntype='int'\ndefault=3\nsupport='supported'\nlive=true\n"
+        "[[category]]\nname='repeat'\n"
+        "[[category.setting]]\nid='repeat.c'\nlabel='C'\ntype='int'\ndefault=4\nsupport='supported'\nlive=true\n"
+        "[[category]]\nname='empty'\n";
+    ame_settings *s = ame_settings_create(doc, strlen(doc));
+    CHECK(s != NULL);
+    if (!s) return;
+    CHECK(ame_settings_bind(s, "progress.stage", NULL, NULL));
+    CHECK(ame_settings_bind(s, "repeat.a", NULL, NULL));
+    CHECK(ame_settings_bind(s, "repeat.b", NULL, NULL));
+    CHECK(ame_settings_bind(s, "repeat.c", NULL, NULL));
+    ame_setting_value v = vi(21), out;
+    CHECK(ame_settings_set(s, "progress.stage", &v));
+    v = vi(22); CHECK(ame_settings_set(s, "repeat.b", &v));
+    CHECK(ame_settings_apply(s) == 0);
+    v = vi(99); CHECK(ame_settings_set(s, "repeat.a", &v)); /* mirrored pending */
+    /* save: the applied state persists; the mirrored value does not. */
+    CHECK(ame_settings_save_file(s, "settings-combined-main.toml"));
+    /* save_to: the same applied state saved to an explicit second path. */
+    CHECK(ame_settings_save_file(s, "settings-combined-copy.toml"));
+    /* what the settings index selects (category_at order -> first,count). */
+    ame_setting_category c;
+    CHECK(ame_settings_category_count(s) == 4);
+    CHECK(ame_settings_category_at(s, 0, &c) && !strcmp(c.name, "progress") && c.first == 0 && c.count == 1);
+    CHECK(ame_settings_category_at(s, 1, &c) && !strcmp(c.name, "repeat") && c.first == 1 && c.count == 2);
+    CHECK(ame_settings_category_at(s, 2, &c) && !strcmp(c.name, "repeat") && c.first == 3 && c.count == 1);
+    CHECK(ame_settings_category_at(s, 3, &c) && !strcmp(c.name, "empty") && c.first == 4 && c.count == 0);
+    CHECK(!ame_settings_category_at(s, 4, &c));
+    /* combined import/reset/save flow. */
+    const char *profile = "[settings]\n'progress.stage' = 7\n'repeat.c' = 8\n";
+    CHECK(ame_settings_stage_toml(s, profile, strlen(profile), true, NULL, NULL) == 0);
+    CHECK(ame_settings_pending(s, "progress.stage", &out) && out.as.i == 7);
+    CHECK(ame_settings_pending(s, "repeat.c", &out) && out.as.i == 8);
+    /* reset of a repeated-name category is selected by index, not name. */
+    CHECK(ame_settings_reset_category_at(s, 2));
+    CHECK(ame_settings_pending(s, "repeat.c", &out) && out.as.i == 4);
+    CHECK(ame_settings_pending(s, "repeat.a", &out) && out.as.i == 99);
+    CHECK(ame_settings_reset(s, "progress"));
+    CHECK(ame_settings_pending(s, "progress.stage", &out) && out.as.i == 1);
+    CHECK(ame_settings_apply(s) == 0);
+    CHECK(ame_settings_save_file(s, "settings-combined-main.toml"));
+    ame_settings_destroy(s);
+    /* reload both paths and report the selections the saved rows encode. */
+    s = ame_settings_create(doc, strlen(doc));
+    CHECK(s != NULL);
+    if (!s) return;
+    CHECK(ame_settings_bind(s, "progress.stage", NULL, NULL));
+    CHECK(ame_settings_bind(s, "repeat.a", NULL, NULL));
+    CHECK(ame_settings_bind(s, "repeat.b", NULL, NULL));
+    CHECK(ame_settings_bind(s, "repeat.c", NULL, NULL));
+    CHECK(ame_settings_load_file(s, "settings-combined-copy.toml", 0, NULL, NULL) == 0);
+    CHECK(ame_settings_apply(s) == 0);
+    CHECK(ame_settings_effective(s, "progress.stage", &out) && out.as.i == 21);
+    CHECK(ame_settings_effective(s, "repeat.b", &out) && out.as.i == 22);
+    CHECK(ame_settings_effective(s, "repeat.a", &out) && out.as.i == 2);
+    ame_settings_destroy(s);
+    s = ame_settings_create(doc, strlen(doc));
+    CHECK(s != NULL);
+    if (!s) return;
+    CHECK(ame_settings_bind(s, "progress.stage", NULL, NULL));
+    CHECK(ame_settings_bind(s, "repeat.a", NULL, NULL));
+    CHECK(ame_settings_bind(s, "repeat.b", NULL, NULL));
+    CHECK(ame_settings_bind(s, "repeat.c", NULL, NULL));
+    CHECK(ame_settings_load_file(s, "settings-combined-main.toml", 0, NULL, NULL) == 0);
+    CHECK(ame_settings_pending(s, "progress.stage", &out) && out.as.i == 1);
+    CHECK(ame_settings_pending(s, "repeat.c", &out) && out.as.i == 4);
+    CHECK(ame_settings_pending(s, "repeat.b", &out) && out.as.i == 22);
+    /* the mirror reached persistence only through the explicit apply of the
+     * combined flow; the earlier save_to copy reports it back at default. */
+    CHECK(ame_settings_pending(s, "repeat.a", &out) && out.as.i == 99);
+    CHECK(ame_settings_category_at(s, 2, &c) && !strcmp(c.name, "repeat") && c.first == 3 && c.count == 1);
+    ame_settings_destroy(s);
+}
 int main(void) {
     test_ui_metadata();
     test_reset_borrowed_name();
@@ -350,6 +432,7 @@ int main(void) {
     CHECK(!ame_settings_revert(NULL));
     CHECK(ame_settings_apply(NULL) == -1);
     test_reset();
+    test_combined_import_reset_save();
     printf("settings data: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }
