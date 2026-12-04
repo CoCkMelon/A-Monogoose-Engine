@@ -30,8 +30,11 @@ void ame_audio_backend_set_test_gate(ame_audio_backend *be,
                                       void (*gate)(void *user), void *user) {
     if (!be)
         return;
-    be->test_gate = gate;
-    be->test_gate_user = user;
+    /* user FIRST, then the gate: the device thread reads the gate and only
+     * dereferences user through it, so publishing user afterwards could hand
+     * the callback a stale pointer. */
+    atomic_store_explicit(&be->test_gate_user, user, memory_order_relaxed);
+    atomic_store_explicit(&be->test_gate, gate, memory_order_release);
 }
 
 ame_audio_backend *ame_audio_backend_create(ame_audio_backend_kind kind,
