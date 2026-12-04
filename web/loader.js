@@ -37,13 +37,19 @@ async function amePlay(card) {
     const create = window[factory];
     if (!create) throw new Error("factory " + factory + " missing after load");
     status.textContent = "starting…";
+    const profileStatus = card.querySelector("[data-profile-status]");
     moduleOptions = { canvas, noExitRuntime: true,
-      ameBiscuitStatus: (message) => { status.textContent = message; } };
+      ameBiscuitStatus: (message) => { status.textContent = message; },
+      ameBiscuitProfileStatus: (message) => { if (profileStatus) profileStatus.textContent = message; } };
     const mod = await create(moduleOptions);
     if (mod.ameBiscuitStorageError) throw new Error(mod.ameBiscuitStorageError);
     if (mod.ameBiscuitStartupError) throw new Error(mod.ameBiscuitStartupError);
     card._mod = mod;
     card.querySelectorAll("[data-action]").forEach((control) => { control.disabled = false; });
+    if (typeof mod.ameProfileImportBytes === "function" && typeof mod.ameProfileExportBytes === "function" &&
+        typeof mod._biscuit_profile_buffer === "function" && typeof mod._biscuit_profile_import === "function" &&
+        typeof mod._biscuit_profile_export === "function")
+      card.querySelectorAll("[data-profile-import], [data-profile-export]").forEach((control) => { control.disabled = false; });
     if (mod._ame_audio_resume) mod._ame_audio_resume();
     btn.style.display = "none";
     if (factory !== "AmeBiscuit") status.textContent = "";
@@ -74,6 +80,41 @@ document.querySelectorAll(".game").forEach((card) => {
       card.querySelector("canvas").focus();
     });
   });
+  const importButton = card.querySelector("[data-profile-import]");
+  const exportButton = card.querySelector("[data-profile-export]");
+  const input = card.querySelector("[data-profile-file]");
+  const profileStatus = card.querySelector("[data-profile-status]");
+  let profileSelection = 0;
+  if (importButton && exportButton && input && profileStatus) {
+    importButton.addEventListener("click", () => input.click());
+    input.addEventListener("change", async () => {
+      const file = input.files && input.files[0], module = card._mod;
+      const selection = ++profileSelection;
+      input.value = ""; // choosing the same file twice must trigger change
+      if (!file || !module) return;
+      if (file.size > 1048576) { profileStatus.textContent = "Profile is larger than 1 MiB."; return; }
+      profileStatus.textContent = "Reading profile…";
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (selection !== profileSelection || card._mod !== module) return;
+        if (bytes.length > 1048576 || !module.ameProfileImportBytes(bytes)) {
+          profileStatus.textContent = "Could not queue profile; wait for the previous import.";
+          return;
+        }
+        profileStatus.textContent = "Profile queued; wait for the game to process it.";
+      } catch (e) { profileStatus.textContent = "Could not read profile."; }
+    });
+    exportButton.addEventListener("click", () => {
+      const bytes = card._mod && card._mod.ameProfileExportBytes();
+      if (!bytes) { profileStatus.textContent = "Could not export profile; wait for any pending import."; return; }
+      const url = URL.createObjectURL(new Blob([bytes], {type: "application/toml"}));
+      const link = document.createElement("a");
+      link.href = url; link.download = "biscuit-settings-profile.toml";
+      document.body.appendChild(link); link.click(); link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      profileStatus.textContent = "Profile download requested. It contains applied settings only.";
+    });
+  }
   ameWatch(card);
 });
 

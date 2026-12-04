@@ -49,3 +49,22 @@ Module.preRun.push(function () {
       }).catch(function (error) { finish('Could not acquire browser storage lock: ' + error); });
   } catch (e) { finish('Could not acquire browser storage lock: ' + e); }
 });
+
+/* Profile byte exchange stays within the WASM module: no filesystem or
+ * persistence operation occurs. The C side limits the buffer and serializes
+ * imports on the app's fixed step. Never retain HEAPU8 across memory growth. */
+Module.ameProfileImportBytes = function (bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length > 1048576) return false;
+  var p = Module._biscuit_profile_buffer && Module._biscuit_profile_buffer();
+  if (!p || typeof Module._biscuit_profile_import !== 'function') return false;
+  HEAPU8.set(bytes, p);
+  return Module._biscuit_profile_import(bytes.length) === 1;
+};
+Module.ameProfileExportBytes = function () {
+  if (typeof Module._biscuit_profile_export !== 'function' ||
+      typeof Module._biscuit_profile_buffer !== 'function') return null;
+  var n = Module._biscuit_profile_export();
+  var p = Module._biscuit_profile_buffer();
+  if (n < 0 || n > 1048576 || !p) return null;
+  return HEAPU8.slice(p, p + n);
+};

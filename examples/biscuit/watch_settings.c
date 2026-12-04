@@ -78,6 +78,26 @@ bool bf_watch_reset(BfWatchSettings *w) {
     return ame_settings_reset(w->settings, "debug") && ame_settings_apply(w->settings) == 0 &&
            publish(w);
 }
+int bf_watch_import_profile(BfWatchSettings *w, const char *toml, size_t len) {
+    if (!w || !w->settings) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED, "Biscuit watch settings");
+        return -1;
+    }
+    int result = ame_settings_stage_toml(w->settings, toml, len, true, diagnostic, NULL);
+    if (result != 0)
+        return result;
+    if (ame_settings_apply(w->settings) != 0 || !publish(w))
+        return -1;
+    return 0;
+}
+bool bf_watch_export_profile(const BfWatchSettings *w, char *buffer, size_t capacity,
+                             size_t *length) {
+    if (!w || !w->settings) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED, "Biscuit watch settings");
+        return false;
+    }
+    return ame_settings_export_toml(w->settings, buffer, capacity, length);
+}
 bool bf_watch_save(BfWatchSettings *w, const char *path) {
     if (!w || !w->settings || !w->writable) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT,

@@ -46,6 +46,36 @@ static double T0;
 #if defined(BF_WITH_SETTINGS) && APP_DEBUG_DRAW
 static BfWatchSettings WATCH_SETTINGS;
 static const char *const SETTINGS_PATH = "biscuit-settings.toml";
+#ifdef BF_WEB_PERSIST
+/* Browser builds are single-threaded. The loader copies bounded file bytes
+ * into this buffer and queues them; only app_fixed edits WATCH_SETTINGS. */
+#define BF_PROFILE_MAX 1048576
+static unsigned char web_profile_buffer[BF_PROFILE_MAX + 1];
+static int web_profile_pending; /* byte count + 1; zero means idle */
+EMSCRIPTEN_KEEPALIVE unsigned char *biscuit_profile_buffer(void) {
+    return web_profile_pending ? NULL : web_profile_buffer;
+}
+EMSCRIPTEN_KEEPALIVE int biscuit_profile_import(int len) {
+    if (web_profile_pending || len < 0 || len > BF_PROFILE_MAX)
+        return 0;
+    web_profile_pending = len + 1;
+    return 1;
+}
+/* Browser calls this synchronously from a click; the web app has no pthreads. */
+EMSCRIPTEN_KEEPALIVE int biscuit_profile_export(void) {
+    if (web_profile_pending)
+        return -1;
+    size_t len = 0;
+    if (!bf_watch_export_profile(&WATCH_SETTINGS, (char *)web_profile_buffer,
+                                 sizeof web_profile_buffer, &len) || len > BF_PROFILE_MAX)
+        return -1;
+    return (int)len;
+}
+EM_JS(void, profile_notice, (const char *message), {
+    if (typeof Module.ameBiscuitProfileStatus === 'function')
+        Module.ameBiscuitProfileStatus(UTF8ToString(message));
+});
+#endif
 #endif
 #ifdef BF_WITH_SAVE
 static const char *const PROGRESS_PATH = "biscuit-progress.toml";
@@ -179,6 +209,23 @@ int app_fixed(float dt)
 #define web_reset 0
 #endif
 #if defined(BF_WITH_SETTINGS) && APP_DEBUG_DRAW
+#ifdef BF_WEB_PERSIST
+    if (web_profile_pending) {
+        int len = web_profile_pending - 1;
+        int result = bf_watch_import_profile(&WATCH_SETTINGS, (const char *)web_profile_buffer,
+                                             (size_t)len);
+        web_profile_pending = 0;
+        if (result != 0) {
+            profile_notice("Profile rejected: invalid or unsupported settings; nothing changed.");
+            ame_log(AME_LOG_WARN, "Biscuit: imported settings profile rejected (%d)", result);
+        } else {
+            profile_notice(WATCH_SETTINGS.writable
+                ? "Profile applied in memory. Save setting to keep it."
+                : "Profile applied in memory; settings save disabled to protect the file.");
+            ame_log(AME_LOG_INFO, "Biscuit: settings profile applied in memory");
+        }
+    }
+#endif
     if (in_pressed(BF_ACT_WATCH_TOGGLE) || web_toggle) {
         if (!bf_watch_toggle(&WATCH_SETTINGS))
             ame_log_last_error();

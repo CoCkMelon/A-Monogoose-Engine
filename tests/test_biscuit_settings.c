@@ -78,6 +78,25 @@ int main(void) {
     }
     BfWatchSettings a;
     CHECK(bf_watch_settings_init(&a, file) == -2 && bf_watch_visible(&a) && a.writable);
+    /* Export and strict import are explicit in-memory actions. */
+    size_t profile_len = 0;
+    CHECK(bf_watch_export_profile(&a, NULL, 0, &profile_len) && profile_len > 0);
+    char profile[128] = {0};
+    CHECK(bf_watch_export_profile(&a, profile, sizeof profile, &profile_len));
+    CHECK(strstr(profile, "\"debug.watch\" = true"));
+    const char bad_profile[] = "[settings]\n\"debug.watch\"=false\nfuture=1\n";
+    CHECK(bf_watch_import_profile(&a, bad_profile, sizeof bad_profile - 1) == 1);
+    CHECK(bf_watch_visible(&a));
+    const char off_profile[] = "[settings]\n\"debug.watch\"=false\n";
+    CHECK(bf_watch_import_profile(&a, off_profile, sizeof off_profile - 1) == 0);
+    CHECK(!bf_watch_visible(&a));
+    BfWatchSettings still_default;
+    CHECK(bf_watch_settings_init(&still_default, file) == -2 && bf_watch_visible(&still_default));
+    bf_watch_settings_shutdown(&still_default);
+    CHECK(bf_watch_import_profile(&a, profile, profile_len) == 0 && bf_watch_visible(&a));
+    const char broken[] = "[settings]\n\"debug.watch\"=[";
+    CHECK(bf_watch_import_profile(&a, broken, sizeof broken - 1) == -1);
+    CHECK(bf_watch_visible(&a));
     test_render_thread(&a);
     CHECK(bf_watch_visible(&a));
     CHECK(bf_watch_toggle(&a) && !bf_watch_visible(&a));
@@ -105,6 +124,8 @@ int main(void) {
     BfWatchSettings d;
     CHECK(bf_watch_settings_init(&d, file) == 1 && !bf_watch_visible(&d) && !d.writable);
     CHECK(bf_watch_reset(&d) && bf_watch_visible(&d));
+    CHECK(bf_watch_import_profile(&d, off_profile, sizeof off_profile - 1) == 0);
+    CHECK(!bf_watch_visible(&d) && !d.writable);
     CHECK(!bf_watch_save(&d, file));
     CHECK(same("./biscuit_watch_test/watch.toml", unknown));
     bf_watch_settings_shutdown(&d);

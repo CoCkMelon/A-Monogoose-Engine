@@ -95,6 +95,20 @@ Native sync is not fsync.
 `APP_DEBUG_DRAW=0` the watch setting is not exposed. Android app wiring,
 broader settings UI and additional rows remain separate work.
 
+## Browser settings profile
+
+The Biscuit card offers **Export profile** and **Import profile** for the one
+`debug.watch` setting. Export requests a TOML download of applied settings;
+browser download permissions and the user's chosen destination still apply.
+Import accepts a local file up to 1 MiB and rejects malformed, unknown, invalid
+or unavailable fields as a whole. A valid profile changes the live watch in
+memory; it does not write or sync storage. Use **Save setting** / F8 explicitly
+to keep it. If the existing settings file was protected after a load failure,
+import still affects the current session but cannot re-enable saving. Profile
+messages are separate from browser-sync warnings. Imports queue for the game
+loop and wait while the game is paused or off-screen. This is not a named
+profile manager or a general settings screen.
+
 ## Browser storage
 
 `web/build.sh` builds Biscuit with the save and debug-watch settings enabled.
@@ -110,6 +124,6 @@ writes and in-app quit are blocked; use Retry storage sync and wait for success.
 The page requests a browser warning on navigation while data is unsynchronized,
 but browsers may suppress such warnings or terminate without warning. An
 unreadable or incompatible file disables the corresponding save for that run
-rather than intentionally replacing it. No backup/export UI or power-loss
-persistence guarantee is provided. Adapter and full-app browser probes are
+rather than intentionally replacing it. There is no progress-save backup/export
+UI or power-loss persistence guarantee. Adapter and full-app browser probes are
 described in `tests/web/README.txt`.
