@@ -177,6 +177,39 @@ int main(void) {
             glm_quat_mat4(cq, cdest);
             UT_ASSERTF(mat4_close(qm, cdest, 1e-4f),
                        "quat_mat4 mismatch iter %d", iter);
+
+            ame_quat fq = ame_quat_from_m4(qm);
+            versor cfq;
+            glm_mat4_quat(cdest, cfq);
+            float fs = (fq.x * cfq[0] + fq.y * cfq[1] + fq.z * cfq[2]
+                        + fq.w * cfq[3] < 0.0f) ? -1.0f : 1.0f;
+            UT_ASSERTF(fabsf(fq.x * fs - cfq[0]) < 1e-4f
+                           && fabsf(fq.y * fs - cfq[1]) < 1e-4f
+                           && fabsf(fq.z * fs - cfq[2]) < 1e-4f
+                           && fabsf(fq.w * fs - cfq[3]) < 1e-4f,
+                       "quat_from_m4 mismatch iter %d", iter);
+        }
+        /* explicit tr <= 0 branches (x, y, z dominant) */
+        const ame_quat pi_axes[3] = {
+            ame_quat_(0.8f, 0.0f, 0.6f, 0.0f),
+            ame_quat_(0.0f, 0.8f, 0.6f, 0.0f),
+            ame_quat_(0.6f, 0.0f, 0.8f, 0.0f),
+        };
+        for (int bi = 0; bi < 3; bi++) {
+            ame_m4 m = ame_quat_mat4(pi_axes[bi]);
+            mat4 cm;
+            for (int k = 0; k < 16; k++)
+                cm[k / 4][k % 4] = m.m[k];
+            ame_quat fq = ame_quat_from_m4(m);
+            versor cfq;
+            glm_mat4_quat(cm, cfq);
+            float fs = (fq.x * cfq[0] + fq.y * cfq[1] + fq.z * cfq[2]
+                        + fq.w * cfq[3] < 0.0f) ? -1.0f : 1.0f;
+            UT_ASSERTF(fabsf(fq.x * fs - cfq[0]) < 1e-4f
+                           && fabsf(fq.y * fs - cfq[1]) < 1e-4f
+                           && fabsf(fq.z * fs - cfq[2]) < 1e-4f
+                           && fabsf(fq.w * fs - cfq[3]) < 1e-4f,
+                       "quat_from_m4 branch %d mismatch", bi);
         }
     }
 
