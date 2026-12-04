@@ -5024,6 +5024,11 @@ static void compute_release(void) {
         if (C.prog_cache[i])
             glDeleteProgram(C.prog_cache[i]);
         C.prog_cache[i] = 0;
+        /* prog_src is an OWNED copy (compute_program malloc's it for the cache
+         * key). This branch's rewrite of this function set the pointer to NULL
+         * without freeing it, which LeakSanitizer caught as a 283+227 byte leak
+         * in test_compute_transform. Trunk's version freed it. */
+        free(C.prog_src[i]);
         C.prog_src[i] = NULL;
     }
     C.prog_count = 0;
