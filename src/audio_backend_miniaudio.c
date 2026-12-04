@@ -84,6 +84,9 @@ static bool miniaudio_submit(ame_audio_backend *base, const float *pcm,
         return true; /* no device: accept and discard (CI silent path) */
     if (frames <= 0)
         return true;
+    if ((uint32_t)frames >= be->cap_samples)
+        return false; /* can never fit: refuse before the multiply below,
+                       * which a wrapped count could sneak past (#134) */
     const uint32_t n = (uint32_t)frames * (uint32_t)be->channels;
     const uint32_t head = atomic_load_explicit(&be->head, memory_order_acquire);
     const uint32_t tail = atomic_load_explicit(&be->tail, memory_order_relaxed);

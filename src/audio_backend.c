@@ -57,7 +57,12 @@ void ame_audio_backend_destroy(ame_audio_backend *backend) {
 
 bool ame_audio_backend_submit(ame_audio_backend *backend, const float *pcm,
                                int frames) {
-    if (!backend || !pcm || frames < 0)
+    /* frames is bounded at 2^28: past it, frames * channels overflows the
+     * 32-bit sample counts the backends multiply in (#134 research - a
+     * wrapped count would pass the ring's free-space check and be treated
+     * as a small chunk). No device ring is that deep (create() caps the
+     * request at 65536 frames), so a larger chunk is a caller bug. */
+    if (!backend || !pcm || frames < 0 || frames > (1 << 28))
         return false;
     return backend->ops->submit(backend, pcm, frames);
 }
