@@ -64,6 +64,9 @@ static inline uint8_t in_consume_atomic(_Atomic uint8_t *slot) {
  * float so the quantisation of ordinary values is bit-for-bit what it
  * was before the guard. */
 static inline int32_t in_f32_i32(float v, float scale) {
+    /* isnan() is checked before the multiply: NaN * scale is NaN, so the
+     * range tests below would never reject it. The early return is a
+     * clarity guard, not a numerical necessity. */
     if (isnan(v))
         return 0;                     /* NaN: no value, and no sign */
     float s = v * scale;
