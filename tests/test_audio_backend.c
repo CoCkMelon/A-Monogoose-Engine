@@ -13,6 +13,7 @@
 #include <ame/audio.h>
 #include <ame/audio_backend.h>
 #include <SDL3/SDL.h>
+#include <limits.h>
 #include <string.h>
 
 #define RATE 48000
@@ -91,6 +92,8 @@ int main(void) {
         UT_ASSERT(m != NULL);
         ame_audio_backend_destroy(m);
         ame_audio_backend_destroy(NULL); /* NULL-safe, like free() */
+        UT_ASSERT(ame_audio_backend_active(NULL) == AME_AUDIO_BACKEND_DUMMY);
+        UT_ASSERT(strcmp(ame_audio_backend_name(NULL), "none") == 0);
     }
 
     UT_CASE("dummy discards, sdl3/miniaudio accept without error");
@@ -170,6 +173,18 @@ int main(void) {
             /* the first chunk cannot fail: the ring starts empty */
             UT_ASSERTF(args.accepted >= 1, "producer got %d accepted",
                        args.accepted);
+            ame_audio_backend_destroy(be);
+        }
+    }
+
+    UT_CASE("miniaudio: huge buffer_frames hint is bounded without overflow (#202)");
+    {
+        ame_audio_backend *be =
+            ame_audio_backend_create(AME_AUDIO_BACKEND_MINIAUDIO, RATE, CH, INT_MAX);
+        if (!be) {
+            UT_ASSERT(ame_last_error_code() == AME_ERR_UNSUPPORTED);
+        } else {
+            UT_ASSERT(submit_pattern(be));
             ame_audio_backend_destroy(be);
         }
     }

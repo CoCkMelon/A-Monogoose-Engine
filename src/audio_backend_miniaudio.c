@@ -44,6 +44,8 @@ typedef struct {
 } miniaudio_backend;
 
 static uint32_t ma_pow2_at_least(uint32_t v) {
+    if (v > 0x80000000u)
+        return 0x80000000u;
     uint32_t p = 1;
     while (p < v)
         p <<= 1;
@@ -125,6 +127,8 @@ ame_audio_backend *ame_audio_backend_miniaudio_create(int sample_rate,
     /* ring: >= 4 periods of slack so a jittery producer pump cannot starve
      * the device, floored at 4096 frames (~85 ms at 48 kHz) */
     uint32_t period = buffer_frames > 0 ? (uint32_t)buffer_frames : 1024u;
+    if (period > 65536u)
+        period = 65536u;
     uint32_t cap_frames = ma_pow2_at_least(period * 4u);
     if (cap_frames < 4096u)
         cap_frames = 4096u;
@@ -146,7 +150,7 @@ ame_audio_backend *ame_audio_backend_miniaudio_create(int sample_rate,
      * rate negotiation" - the ring carries mixer-rate PCM regardless) */
     cfg.sampleRate = (ma_uint32)sample_rate;
     if (buffer_frames > 0)
-        cfg.periodSizeInFrames = (ma_uint32)buffer_frames; /* a hint */
+        cfg.periodSizeInFrames = (ma_uint32)period; /* a hint (capped above) */
     cfg.dataCallback = miniaudio_data_callback;
     cfg.pUserData = be;
 

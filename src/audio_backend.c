@@ -59,9 +59,9 @@ bool ame_audio_backend_submit(ame_audio_backend *backend, const float *pcm,
 }
 
 ame_audio_backend_kind ame_audio_backend_active(const ame_audio_backend *backend) {
-    return backend->kind;
+    return backend ? backend->kind : AME_AUDIO_BACKEND_DUMMY;
 }
 
 const char *ame_audio_backend_name(const ame_audio_backend *backend) {
-    return backend->name;
+    return backend ? backend->name : "none";
 }
