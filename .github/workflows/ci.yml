@@ -1017,7 +1017,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # PINNED: 7.0.1 is the toolchain that byte-reproduces the committed
+      # docs/games bundles. "latest" (7.0.2) fails before reading our code
+      # with "unexpected binaryen version: 134 (expected 133)
+      # [-Wversion-check] [-Werror]" - an upstream emsdk packaging mismatch.
+      # See pages.yml for the full measurement; bump deliberately, with a
+      # bundle rebuild + verification.
       - uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: 7.0.1
       - name: compile bundles
         run: sh web/build.sh
       - name: verify JavaScript bundles
