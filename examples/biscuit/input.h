@@ -21,6 +21,11 @@ enum {
     BF_ACT_WATCH_TOGGLE, /* optional native settings example */
     BF_ACT_WATCH_SAVE,
     BF_ACT_WATCH_RESET,
+    BF_ACT_SETTINGS,   /* F10: modal settings screen (settings.txt) */
+    BF_ACT_UI_REVERT,  /* BKSP on the settings screen: discard pending */
+    BF_ACT_PRESET_LOW, /* 1/2/3: built-in value-set presets (stage + apply) */
+    BF_ACT_PRESET_MED,
+    BF_ACT_PRESET_HIGH,
     BF_ACT_COUNT
 };
 

@@ -1,12 +1,108 @@
+static const char definitions[] =
+    "# Biscuit settings catalog (docs/settings.txt: definitions schema).\n"
+    "# This file is the canonical catalog. It is embedded as the boot fallback in\n"
+    "# watch_settings.c; a file named biscuit-settings-defs.toml found through the\n"
+    "# normal ame_fs read resolution (cwd, pref, packaged asset) overrides it\n"
+    "# without a rebuild. tests/biscuit_settings.c asserts the file and the\n"
+    "# embedded copy stay identical.\n"
+    "\n"
+    "[[category]]\n"
+    "name = 'debug'\n"
+    "label = 'Debug'\n"
+    "\n"
+    "  [[category.setting]]\n"
+    "  id = 'debug.watch'\n"
+    "  label = 'Debug Watch'\n"
+    "  type = 'bool'\n"
+    "  default = true\n"
+    "  support = 'supported'\n"
+    "  live = true\n"
+    "  help = 'Shows the live debug overlay. Read every frame; no apply step.'\n"
+    "\n"
+    "  [[category.setting]]\n"
+    "  id = 'debug.hidden_demo'\n"
+    "  label = 'Hidden Demo Row'\n"
+    "  type = 'bool'\n"
+    "  default = false\n"
+    "  support = 'hidden'\n"
+    "  help = 'Excluded from the settings screen filter.'\n"
+    "\n"
+    "[[category]]\n"
+    "name = 'audio'\n"
+    "label = 'Audio'\n"
+    "\n"
+    "  [[category.setting]]\n"
+    "  id = 'audio.master_volume'\n"
+    "  label = 'Master Volume'\n"
+    "  type = 'int'\n"
+    "  min = 0\n"
+    "  max = 100\n"
+    "  step = 5\n"
+    "  unit = '%'\n"
+    "  default = 80\n"
+    "  support = 'supported'\n"
+    "  live = false\n"
+    "  help = 'Overall output gain. Applied on commit through audio_master().'\n"
+    "\n"
+    "[[category]]\n"
+    "name = 'ui'\n"
+    "label = 'Interface'\n"
+    "\n"
+    "  [[category.setting]]\n"
+    "  id = 'ui.text_scale'\n"
+    "  label = 'UI Text Scale'\n"
+    "  type = 'int'\n"
+    "  min = 50\n"
+    "  max = 200\n"
+    "  step = 10\n"
+    "  unit = '%'\n"
+    "  default = 100\n"
+    "  support = 'supported'\n"
+    "  live = true\n"
+    "  help = 'Scales HUD and settings text. Read every frame by the UI.'\n"
+    "\n"
+    "[[category]]\n"
+    "name = 'video'\n"
+    "label = 'Video'\n"
+    "\n"
+    "  [[category.setting]]\n"
+    "  id = 'video.vsync'\n"
+    "  label = 'VSync'\n"
+    "  type = 'bool'\n"
+    "  default = true\n"
+    "  support = 'not_implemented'\n"
+    "  help = 'Listed but not wired yet: the engine owns the swap interval today.'\n"
+    "\n"
+    "[[category]]\n"
+    "name = 'input'\n"
+    "label = 'Input'\n"
+    "\n"
+    "  [[category.setting]]\n"
+    "  id = 'input.mouse.raw'\n"
+    "  label = 'Raw Input (Low Latency)'\n"
+    "  type = 'bool'\n"
+    "  default = true\n"
+    "  support = 'unsupported_build'\n"
+    "  help = 'Needs the asyncinput backend (docs/input.txt); SDL/web builds mark it unavailable.'\n";
+
 #include "watch_settings.h"
 #include <ame/error.h>
 #include <string.h>
 
-/* The sole row is genuinely backed by app_render's debug watch. The embedded
- * definition is deliberately small; this is not a settings-screen catalog. */
-static const char definitions[] = "[[category]]\nname='debug'\n"
-                                  "[[category.setting]]\nid='debug.watch'\nlabel='Debug watch'\n"
-                                  "type='bool'\ndefault=true\nsupport='supported'\nlive=true\n";
+/* The embedded catalog is generated from examples/biscuit/settings_catalog.toml
+ * (tests/biscuit_settings.c asserts file and embed stay identical). A file
+ * named biscuit-settings-defs.toml found through the normal ame_fs read
+ * resolution (cwd, pref, packaged asset) overrides it without a rebuild. */
+#define BF_CATALOG_FILE "biscuit-settings-defs.toml"
+#define BF_CATALOG_LIMIT ((size_t)65536)
+
+const char *bf_watch_settings_embedded_defs(size_t *len)
+{
+    if (len)
+        *len = sizeof definitions - 1;
+    return definitions;
+}
+
 static const char *const WATCH_ID = "debug.watch";
 static void diagnostic(const char *id, const char *reason, void *user) {
     (void)user;
@@ -19,7 +115,8 @@ static bool publish(BfWatchSettings *w) {
     atomic_store_explicit(&w->visible, v.as.b, memory_order_relaxed);
     return true;
 }
-int bf_watch_settings_init(BfWatchSettings *w, const char *path) {
+int bf_watch_settings_init(BfWatchSettings *w, const char *path,
+                           BfWatchBind bind, void *bind_user) {
     if (!w || !path || !*path) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT, "Biscuit watch settings: invalid init");
         return -1;
@@ -27,7 +124,13 @@ int bf_watch_settings_init(BfWatchSettings *w, const char *path) {
     w->settings = NULL;
     w->writable = false;
     atomic_init(&w->visible, true); /* safe renderer fallback even if parsing fails */
-    w->settings = ame_settings_create(definitions, sizeof definitions - 1);
+    /* file-first catalog: editable without a rebuild; embedded copy is the
+     * boot fallback so a missing/malformed override never blocks startup. */
+    w->settings = ame_settings_create_file(BF_CATALOG_FILE, BF_CATALOG_LIMIT);
+    if (!w->settings) {
+        ame_clear_error();
+        w->settings = ame_settings_create(definitions, sizeof definitions - 1);
+    }
     if (!w->settings)
         return -1;
     /* bind/apply on a clean default do not invoke a callback; initialise the
@@ -40,6 +143,11 @@ int bf_watch_settings_init(BfWatchSettings *w, const char *path) {
         return -1;
     }
     atomic_store_explicit(&w->visible, def.as.b, memory_order_relaxed);
+    /* live rows the app polls directly; NULL applier per the bind contract. */
+    ame_settings_bind(w->settings, "ui.text_scale", NULL, NULL);
+    /* app-specific appliers must bind BEFORE the load prunes unbound rows */
+    if (bind)
+        bind(w->settings, bind_user);
     int status = ame_settings_load_file(w->settings, path, 0, diagnostic, NULL);
     if (status == -2) {
         ame_clear_error();
@@ -111,5 +219,4 @@ void bf_watch_settings_shutdown(BfWatchSettings *w) {
         return;
     ame_settings_destroy(w->settings);
     w->settings = NULL;
-    w->writable = false;
 }

@@ -71,7 +71,7 @@ int main(int argc, char **argv) {
   if (!freq)
     return fail("clock frequency");
   BfWatchSettings watch;
-  if (bf_watch_settings_init(&watch, WATCH) != -2 ||
+  if (bf_watch_settings_init(&watch, WATCH, NULL, NULL) != -2 ||
       !bf_watch_visible(&watch) || !bf_watch_toggle(&watch) ||
       bf_watch_visible(&watch) || !bf_watch_save(&watch, WATCH))
     return fail("initial watch save");
@@ -137,7 +137,7 @@ int main(int argc, char **argv) {
       return fail("watch save");
     Uint64 t4 = SDL_GetPerformanceCounter();
     BfWatchSettings loaded;
-    if (bf_watch_settings_init(&loaded, WATCH) != 0 ||
+    if (bf_watch_settings_init(&loaded, WATCH, NULL, NULL) != 0 ||
         bf_watch_visible(&loaded))
       return fail("watch load verification");
     bf_watch_settings_shutdown(&loaded);
