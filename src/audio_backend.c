@@ -26,6 +26,14 @@ bool ame_audio_backend_puller_live(void) {
     return atomic_load_explicit(&g_pullers, memory_order_relaxed) > 0;
 }
 
+void ame_audio_backend_set_test_gate(ame_audio_backend *be,
+                                      void (*gate)(void *user), void *user) {
+    if (!be)
+        return;
+    be->test_gate = gate;
+    be->test_gate_user = user;
+}
+
 ame_audio_backend *ame_audio_backend_create(ame_audio_backend_kind kind,
                                              int sample_rate, int channels,
                                              int buffer_frames) {

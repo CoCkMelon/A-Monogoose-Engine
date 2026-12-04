@@ -99,6 +99,9 @@ static void miniaudio_data_callback(ma_device *device, void *output,
                                     const void *input, ma_uint32 frame_count) {
     (void)input;
     miniaudio_backend *be = device->pUserData;
+    if (be->base.test_gate) /* TEST-ONLY hook (impl.h): never set in
+                             * production - one not-taken branch per period */
+        be->base.test_gate(be->base.test_gate_user);
     float *out = output;
     const uint32_t want = (uint32_t)frame_count * (uint32_t)be->channels;
     uint32_t head = atomic_load_explicit(&be->head, memory_order_relaxed);
