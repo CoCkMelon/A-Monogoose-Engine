@@ -209,23 +209,29 @@ ame_audio_backend *ame_audio_backend_miniaudio_create(int sample_rate,
     cfg.dataCallback = miniaudio_data_callback;
     cfg.pUserData = be;
 
-    const ma_backend null_only[] = { ma_backend_null };
+    /* 0.12: backend selection rides the device config's contextConfig -
+     * a backend is identified by its vtable. null-only = the CI path. */
+    const ma_device_backend_config null_only[] = {
+        { ma_device_backend_null, NULL },
+    };
 #if defined(__linux__)
     au_silence_probe_chatter();
 #endif
     const char *force_null = getenv("AME_AUDIO_MINIAUDIO_NULL");
     if (force_null && force_null[0] && force_null[0] != '0') {
-        if (ma_device_init_ex(null_only, 1, NULL, &cfg, &be->device)
-            != MA_SUCCESS)
+        cfg.contextConfig.pBackends = null_only;
+        cfg.contextConfig.backendCount = 1;
+        if (ma_device_init(&cfg, &be->device) != MA_SUCCESS)
             return &be->base; /* keep running silent (CI dummy audio) */
-    } else if (ma_device_init(NULL, &cfg, &be->device) != MA_SUCCESS) {
+    } else if (ma_device_init(&cfg, &be->device) != MA_SUCCESS) {
         /* CI has no audio hardware: fall back to miniaudio's null device so
          * the ring path still RUNS (and gets ASan coverage), then to a silent
          * handle if even that is unavailable. The fallback reuses be->device
          * after the failed init - safe only because miniaudio's init cleans
          * up on failure; re-verify on a version bump. */
-        if (ma_device_init_ex(null_only, 1, NULL, &cfg, &be->device)
-            != MA_SUCCESS)
+        cfg.contextConfig.pBackends = null_only;
+        cfg.contextConfig.backendCount = 1;
+        if (ma_device_init(&cfg, &be->device) != MA_SUCCESS)
             return &be->base; /* keep running silent (CI dummy audio) */
     }
     if (ma_device_start(&be->device) != MA_SUCCESS) {
