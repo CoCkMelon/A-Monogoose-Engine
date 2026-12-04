@@ -7,9 +7,8 @@
 # cross-compile: plain emcc invocations, one single-file JS+WASM per game.
 #
 # Outputs: docs/index.html docs/games/loader.js docs/games/{memory_game,
-# raymarch,line_draw}.js   (loader.js is the ONLY hand-written JS: ~60
-# lines that probe WebGL2, lazy-load one game bundle, and boot it on a
-# canvas. Everything else is compiled from C.)
+# raymarch,line_draw,biscuit}.js. The loader boots each canvas; Biscuit also
+# has a small pre-run script for its browser storage lifecycle.
 #
 # Requires: emcc on PATH (CI: emsdk setup step in pages.yml).
 set -eu
@@ -39,7 +38,12 @@ fi
 #   dialogue.c         needs libfyaml, unavailable under emcc - the same rule
 #                      as a desktop build without the dev package
 # Generated font atlases are committed, so no host bake step is needed.
-WEB_EXCLUDE="app_sdl.c app_web.c input_asyncinput.c dialogue.c"
+# audio_backend_miniaudio.c needs the miniaudio vendor lib and a device
+# thread: it is a desktop-only TU. The sdl3 backend stays compiled so
+# audio_attach_sdl() keeps attaching the SDL3 device through the #134
+# dispatcher (without AME_AUDIO_HAVE_SDL3 the dispatcher returns
+# AME_ERR_UNSUPPORTED and web audio would die silently).
+WEB_EXCLUDE="app_sdl.c app_web.c input_asyncinput.c dialogue.c audio_backend_miniaudio.c"
 ENGINE=""
 for _f in src/*.c; do
     _b=${_f#src/}
@@ -50,6 +54,8 @@ for _f in src/*.c; do
     if [ "$_skip" -eq 1 ]; then continue; fi
     ENGINE="$ENGINE $_f"
 done
+# settings.c uses the namespaced vendored parser in src/internal/.
+ENGINE="$ENGINE src/internal/toml_private.c"
 ENGINE="$ENGINE generated/font_atlas.c generated/font_atlas_dsdf.c
     generated/font_atlas_hires.c generated/shaders_gen.c"
 
@@ -75,7 +81,7 @@ build_game() { # name dim title w h factory -- sources...
     echo "web: $name ($dim, ${w}x${h})"
     # shellcheck disable=SC2086
     emcc $CFLAGS $INCLUDES \
-        -DAME_"$dim"=1 -DAME_INPUT_SDL=1 \
+        -DAME_"$dim"=1 -DAME_INPUT_SDL=1 -DAME_AUDIO_HAVE_SDL3=1 \
         "-DAME_WEB_TITLE=\"$title\"" -DAME_WEB_W="$w" -DAME_WEB_H="$h" \
         $EMFLAGS "-sEXPORT_NAME=$factory" \
         "$@" -o "$OUT/$name.js"
@@ -93,6 +99,20 @@ build_game raymarch 2D "Raymarch Arcade — ame-next" 1280 720 AmeRm \
     $ENGINE examples/raymarch_arcade/rm_app.c src/app_web.c
 build_game line_draw 2D "Line Draw — ame-next" 800 600 AmeLine \
     $ENGINE examples/line_draw/line_app.c src/app_web.c
+
+# Biscuit uses a dedicated IDBFS mount + cross-tab lock. Only this bundle
+# enables persistence; the other games retain their existing lifecycle.
+build_game biscuit 2D "Biscuit Fuel — ame-next" 1280 720 AmeBiscuit \
+    -DBF_WITH_SAVE=1 -DBF_WITH_SETTINGS=1 -DBF_WEB_PERSIST=1 \
+    -Iexamples/biscuit -Iexamples/biscuit/render \
+    --pre-js web/biscuit_pre.js -lidbfs.js \
+    $ENGINE examples/biscuit/abilities.c examples/biscuit/app.c \
+    examples/biscuit/bf_audio.c examples/biscuit/dialogue_manager.c \
+    examples/biscuit/gameplay.c examples/biscuit/input.c examples/biscuit/level_gen.c \
+    examples/biscuit/phys_geo.c examples/biscuit/physics.c examples/biscuit/triggers.c \
+    examples/biscuit/ui.c examples/biscuit/save_game.c examples/biscuit/watch_settings.c \
+    examples/biscuit/web_persist.c examples/biscuit/entities/car.c \
+    examples/biscuit/entities/human.c examples/biscuit/render/pipeline.c src/app_web.c
 
 # Static page sources (hand-maintained, no build step of their own).
 cp "$ROOT/web/index.html" "$ROOT/docs/index.html"

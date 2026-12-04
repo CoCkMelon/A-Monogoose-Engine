@@ -272,6 +272,66 @@ int main(void) {
         UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
     }
 
+    UT_CASE("audio_load_wav rejects sub-frame data chunks");
+    {
+        /* 2-byte stereo 16-bit PCM WAV -> 1 sample / 2 channels == 0 frames */
+        const uint8_t wav_2b_stereo[46] = {
+            'R','I','F','F', 38,0,0,0, 'W','A','V','E',
+            'f','m','t',' ', 16,0,0,0,
+            1,0, 2,0, 0x80,0xbb,0,0, 0x00,0xee,2,0, 4,0, 16,0,
+            'd','a','t','a', 2,0,0,0, 0x34,0x12
+        };
+        const uint8_t wav_1b_mono[45] = {
+            'R','I','F','F', 37,0,0,0, 'W','A','V','E',
+            'f','m','t',' ', 16,0,0,0,
+            1,0, 1,0, 0x80,0xbb,0,0, 0x00,0x77,1,0, 2,0, 16,0,
+            'd','a','t','a', 1,0,0,0, 0x7f
+        };
+        const uint8_t wav_4b_stereo[48] = {
+            'R','I','F','F', 40,0,0,0, 'W','A','V','E',
+            'f','m','t',' ', 16,0,0,0,
+            1,0, 2,0, 0x80,0xbb,0,0, 0x00,0xee,2,0, 4,0, 16,0,
+            'd','a','t','a', 4,0,0,0, 0,0, 0,0x40
+        };
+        const char *tmp = "tmp_wav_zero_frame_test.wav";
+        FILE *fp = fopen(tmp, "wb");
+        UT_ASSERT(fp != NULL);
+        if (fp) {
+            fwrite(wav_2b_stereo, 1, sizeof wav_2b_stereo, fp);
+            fclose(fp);
+            int f = 99;
+            float *p = audio_load_wav(tmp, &f);
+            UT_ASSERT(p == NULL);
+            UT_ASSERT(f == 0);
+            free(p);
+
+            fp = fopen(tmp, "wb");
+            UT_ASSERT(fp != NULL);
+            if (fp) {
+                fwrite(wav_1b_mono, 1, sizeof wav_1b_mono, fp);
+                fclose(fp);
+                f = 99;
+                p = audio_load_wav(tmp, &f);
+                UT_ASSERT(p == NULL);
+                UT_ASSERT(f == 0);
+                free(p);
+            }
+
+            fp = fopen(tmp, "wb");
+            UT_ASSERT(fp != NULL);
+            if (fp) {
+                fwrite(wav_4b_stereo, 1, sizeof wav_4b_stereo, fp);
+                fclose(fp);
+                f = 0;
+                p = audio_load_wav(tmp, &f);
+                UT_ASSERT(p != NULL);
+                UT_ASSERT(f == 1);
+                free(p);
+            }
+            remove(tmp);
+        }
+    }
+
     UT_OK();
     return ut_done("test_audio");
 }

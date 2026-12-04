@@ -80,6 +80,7 @@ typedef struct {
 
     /* SPSC click queue: platform/main thread produces, logic consumes. */
     _Atomic uint32_t click_head, click_tail;
+    _Atomic uint32_t click_clear_to;
     _Atomic int32_t click_x[IN_CLICK_CAP], click_y[IN_CLICK_CAP];
     _Atomic uint32_t click_dropped;
 
@@ -91,6 +92,8 @@ typedef struct {
     int32_t last_wheel_read;
     float   wheel_step;
     float   mx, my;
+    uint32_t logic_click_clear_gen;
+    uint32_t logic_tap_clear_gen;
 
     /* bindings: action -> keys and buttons */
     int key_binds[AME_ACTION_MAX][AME_BIND_PER_ACTION];
@@ -120,6 +123,8 @@ typedef struct {
     _Atomic int32_t  t_x[AME_TOUCH_MAX], t_y[AME_TOUCH_MAX]; /* norm *4096 */
     _Atomic uint8_t  t_down[AME_TOUCH_MAX];
     _Atomic uint32_t tap_head, tap_tail;
+    _Atomic uint32_t tap_clear_to;
+    _Atomic uint32_t clear_gen;
     _Atomic int32_t  tap_x[IN_CLICK_CAP], tap_y[IN_CLICK_CAP];
     _Atomic uint32_t tap_dropped;
 
@@ -162,13 +167,35 @@ void in_reset(void) {
     atomic_store_explicit(&S.wheel_accum, 0, memory_order_relaxed);
     atomic_store_explicit(&S.click_head, 0, memory_order_relaxed);
     atomic_store_explicit(&S.click_tail, 0, memory_order_relaxed);
+    atomic_store_explicit(&S.click_clear_to, 0, memory_order_relaxed);
     atomic_store_explicit(&S.click_dropped, 0, memory_order_relaxed);
     atomic_store_explicit(&S.tap_head, 0, memory_order_relaxed);
     atomic_store_explicit(&S.tap_tail, 0, memory_order_relaxed);
+    atomic_store_explicit(&S.tap_clear_to, 0, memory_order_relaxed);
+    atomic_store_explicit(&S.clear_gen, 0, memory_order_relaxed);
     atomic_store_explicit(&S.tap_dropped, 0, memory_order_relaxed);
     /* the two always-there devices head the registry */
     registry_add(AME_DEV_KEYBOARD, 0, "keyboard");
     registry_add(AME_DEV_MOUSE, 0, "mouse");
+}
+
+static inline uint32_t sync_clear_tail(_Atomic uint32_t *tail_slot,
+                                       const _Atomic uint32_t *head_slot,
+                                       const _Atomic uint32_t *clear_slot,
+                                       uint32_t *logic_gen) {
+    uint32_t tail = atomic_load_explicit(tail_slot, memory_order_relaxed);
+    uint32_t g = atomic_load_explicit(&S.clear_gen, memory_order_acquire);
+    if (g != *logic_gen) {
+        *logic_gen = g;
+        uint32_t head = atomic_load_explicit(head_slot, memory_order_acquire);
+        uint32_t clear_to = atomic_load_explicit(clear_slot, memory_order_acquire);
+        if (clear_to != tail
+            && (uint32_t)(clear_to - tail) <= (uint32_t)(head - tail)) {
+            tail = clear_to;
+            atomic_store_explicit(tail_slot, tail, memory_order_release);
+        }
+    }
+    return tail;
 }
 
 void in_clear_down(void) {
@@ -176,24 +203,31 @@ void in_clear_down(void) {
         atomic_store_explicit(&S.key_down[i], 0, memory_order_release);
     for (int i = 0; i < AME_BUTTON_MAX; i++)
         atomic_store_explicit(&S.btn_down[i], 0, memory_order_release);
-    atomic_store_explicit(&S.click_tail,
+    /* Never write SPSC consumer tails (click_tail / tap_tail) from the main
+     * thread: the logic thread owns those tails. Publish watermarks so the
+     * logic thread discards pre-clear items on its next consume or step. */
+    atomic_store_explicit(&S.click_clear_to,
                           atomic_load_explicit(&S.click_head,
                                                memory_order_acquire),
                           memory_order_release);
-    /* the contract is ALL down state: gamepad buttons, touch points and
+    /* the contract is ALL down state: gamepad buttons, axes, touch points and
      * queued taps included, or a restart on a touch/pad device keeps
      * ghosts (bug found in the 2026-11-14 hunt) */
-    for (int g = 0; g < AME_GAMEPAD_MAX; g++)
+    for (int g = 0; g < AME_GAMEPAD_MAX; g++) {
         for (int b = 0; b < AME_GP_BTN_COUNT; b++)
             atomic_store_explicit(&S.gp_btn[g][b], 0, memory_order_release);
+        for (int a = 0; a < AME_GP_AXIS_COUNT; a++)
+            atomic_store_explicit(&S.gp_axis[g][a], 0, memory_order_release);
+    }
     for (int i = 0; i < AME_TOUCH_MAX; i++) {
         atomic_store_explicit(&S.t_down[i], 0, memory_order_release);
         atomic_store_explicit(&S.t_id[i], -1, memory_order_release);
     }
-    atomic_store_explicit(&S.tap_tail,
+    atomic_store_explicit(&S.tap_clear_to,
                           atomic_load_explicit(&S.tap_head,
                                                memory_order_acquire),
                           memory_order_release);
+    atomic_fetch_add_explicit(&S.clear_gen, 1u, memory_order_release);
 }
 
 bool in_bind_key(int action, int key) {
@@ -315,7 +349,9 @@ void in_on_wheel(float dy) {
 }
 
 bool in_click_consumed(float *x, float *y) {
-    uint32_t tail = atomic_load_explicit(&S.click_tail, memory_order_relaxed);
+    uint32_t tail = sync_clear_tail(&S.click_tail, &S.click_head,
+                                    &S.click_clear_to,
+                                    &S.logic_click_clear_gen);
     uint32_t head = atomic_load_explicit(&S.click_head, memory_order_acquire);
     if (tail == head)
         return false;
@@ -352,6 +388,10 @@ bool in_mouse_button_raw(int button) {
 }
 
 void in_begin_step(void) {
+    (void)sync_clear_tail(&S.click_tail, &S.click_head, &S.click_clear_to,
+                          &S.logic_click_clear_gen);
+    (void)sync_clear_tail(&S.tap_tail, &S.tap_head, &S.tap_clear_to,
+                          &S.logic_tap_clear_gen);
     for (int i = 0; i < S.bound_count; i++) {
         int k = S.bound_keys[i];
         S.prev_keys[k] = S.keys[k];
@@ -397,26 +437,15 @@ static bool any_button_down(int action, const uint8_t *table) {
     return false;
 }
 
-static bool any_transition(int action, const uint8_t *now,
-                           const uint8_t *prev, bool wanted) {
-    if (action < 0 || action >= AME_ACTION_MAX)
-        return false;
+static bool any_bind_transition(const int *binds, int count, const uint8_t *now,
+                                const uint8_t *prev, bool wanted) {
     uint8_t edge_bit = wanted ? IN_BIT_PRESSED : IN_BIT_RELEASED;
-    for (int i = 0; i < S.key_bind_count[action]; i++) {
-        int k = S.key_binds[action][i];
-        if (now[k] & edge_bit)
+    for (int i = 0; i < count; i++) {
+        int id = binds[i];
+        if (now[id] & edge_bit)
             return true;
-        bool n = (now[k] & IN_BIT_DOWN) != 0;
-        bool p = (prev[k] & IN_BIT_DOWN) != 0;
-        if (n == wanted && p != wanted)
-            return true;
-    }
-    for (int i = 0; i < S.button_bind_count[action]; i++) {
-        int b = S.button_binds[action][i];
-        if (now[b] & edge_bit)
-            return true;
-        bool n = (now[b] & IN_BIT_DOWN) != 0;
-        bool p = (prev[b] & IN_BIT_DOWN) != 0;
+        bool n = (now[id] & IN_BIT_DOWN) != 0;
+        bool p = (prev[id] & IN_BIT_DOWN) != 0;
         if (n == wanted && p != wanted)
             return true;
     }
@@ -473,13 +502,21 @@ bool in_btn_held(int button) {
         && (S.btns[button] & IN_BIT_DOWN) != 0;
 }
 bool in_pressed(int action) {
-    return any_transition(action, S.keys, S.prev_keys, true)
-        || any_transition(action, S.btns, S.prev_btn, true)
+    if (action < 0 || action >= AME_ACTION_MAX)
+        return false;
+    return any_bind_transition(S.key_binds[action], S.key_bind_count[action],
+                               S.keys, S.prev_keys, true)
+        || any_bind_transition(S.button_binds[action], S.button_bind_count[action],
+                               S.btns, S.prev_btn, true)
         || any_gp_transition(action, true);
 }
 bool in_released(int action) {
-    return any_transition(action, S.keys, S.prev_keys, false)
-        || any_transition(action, S.btns, S.prev_btn, false)
+    if (action < 0 || action >= AME_ACTION_MAX)
+        return false;
+    return any_bind_transition(S.key_binds[action], S.key_bind_count[action],
+                               S.keys, S.prev_keys, false)
+        || any_bind_transition(S.button_binds[action], S.button_bind_count[action],
+                               S.btns, S.prev_btn, false)
         || any_gp_transition(action, false);
 }
 
@@ -677,7 +714,9 @@ unsigned in_tap_dropped(void) {
 }
 
 bool in_tap_consumed(float *x, float *y) {
-    uint32_t tail = atomic_load_explicit(&S.tap_tail, memory_order_relaxed);
+    uint32_t tail = sync_clear_tail(&S.tap_tail, &S.tap_head,
+                                    &S.tap_clear_to,
+                                    &S.logic_tap_clear_gen);
     uint32_t head = atomic_load_explicit(&S.tap_head, memory_order_acquire);
     if (tail == head)
         return false;

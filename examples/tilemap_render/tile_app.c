@@ -2,6 +2,7 @@
  * Loads the same sample.tmj (Tiled parity subset), draws it through
  * ame_tilemap_draw into the ONE batch (stable flat tints per gid -
  * no atlas needed), arrow keys scroll. */
+#include <ame/ame.h>
 #include <ame/app.h>
 #include <ame/camera.h>
 #include <ame/input.h>
@@ -9,10 +10,14 @@
 #include <ame/tilemap.h>
 #include <stdio.h>
 
+typedef struct { float ox, oy; } tile_pos_snap;
+AME_SNAP_DEFINE(tile_pos_snap)
+
 static ame_camera CAM;
 static ame_cam_desc CAM_desc;
 static ame_tilemap TM;
-static float g_ox, g_oy;
+static float g_ox, g_oy; /* owned by app_init / app_fixed */
+static tile_pos_snap_snap g_pos_snap;
 
 /* loop declaration (app.h, loop.txt): this app is stepped at a fixed rate,
  * so dt is exactly 1/hz every call and replays stay frame-rate independent.
@@ -61,6 +66,8 @@ ame_rp_desc d = {
      * the view centre. */
     g_ox = 400 - TM.width * TM.tile_width * 0.5f;
     g_oy = 300 + TM.height * TM.tile_height * 0.5f;
+    tile_pos_snap_snap_init(&g_pos_snap);
+    tile_pos_snap_publish(&g_pos_snap, &(tile_pos_snap){ g_ox, g_oy });
     return 0;
 }
 
@@ -74,6 +81,7 @@ int app_fixed(float dt) {
         g_oy += spd;   /* +y is UP (world_y_up) */
     if (in_held(AME_ACT_DOWN))
         g_oy -= spd;
+    tile_pos_snap_publish(&g_pos_snap, &(tile_pos_snap){ g_ox, g_oy });
     return 0;
 }
 void app_resize(int w, int h) {
@@ -86,8 +94,10 @@ void app_resize(int w, int h) {
 }
 
 int app_render(void) {
+    static tile_pos_snap pos;
+    (void)tile_pos_snap_latest_copy(&g_pos_snap, &pos);
     rp_begin_frame();
-    ame_tilemap_draw(&TM, rp_white_texture(), g_ox, g_oy, 0);
+    ame_tilemap_draw(&TM, rp_white_texture(), pos.ox, pos.oy, 0);
     rp_end_frame();
     return 0;
 }

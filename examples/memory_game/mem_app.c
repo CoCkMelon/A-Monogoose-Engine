@@ -446,6 +446,7 @@ static void try_pick(void) {
 }
 
 int app_fixed(float dt) {
+    int prev_phase = (int)SIM->phase;
     online_pump();
     try_pick();
 
@@ -514,7 +515,6 @@ int app_fixed(float dt) {
             g_lift[i] = 0.0f;
     }
 
-    int prev_phase = (int)SIM->phase;
     mem_step(SIM, dt); /* dt = the caller's fixed step (loop.txt: the
                         * logic thread passes 1 ms; the fixed-frame QA
                         * mode passes one render frame) */

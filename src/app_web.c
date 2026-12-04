@@ -124,17 +124,18 @@ static SDL_GLContext g_gl;
 static float g_mouse_scale = 1.0f;
 static int g_running = 1;
 static int g_quit_called;
+static bool g_in_frame;
 static double g_last_time;
 static int g_argc;
 static char **g_argv;
 
+static void web_shutdown(void);
+
 void ame_request_quit(void) {
     g_running = 0;
     emscripten_cancel_main_loop();
-    if (!g_quit_called) {
-        g_quit_called = 1;
-        app_quit();
-    }
+    if (!g_in_frame)
+        web_shutdown();
 }
 
 int ame_argc(void) {
@@ -311,8 +312,11 @@ static void on_event(SDL_Event *e) {
     case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
         int slot = web_gp_slot(e->gaxis.which);
         int axis = web_gp_axis(e->gaxis.axis);
-        if (slot >= 0 && axis >= 0)
-            in_on_gamepad_axis(slot, axis, (float)e->gaxis.value / 32767.0f);
+        if (slot >= 0 && axis >= 0) {
+            Sint16 v = e->gaxis.value;
+            float norm = v < 0 ? (float)v / 32768.0f : (float)v / 32767.0f;
+            in_on_gamepad_axis(slot, axis, norm);
+        }
         break;
     }
     case SDL_EVENT_KEY_DOWN:
@@ -346,14 +350,38 @@ static void on_event(SDL_Event *e) {
     }
 }
 
+static void web_shutdown(void) {
+    if (g_quit_called)
+        return;
+    g_quit_called = 1;
+    app_quit();
+    audio_shutdown();
+    for (int g = 0; g < AME_GAMEPAD_MAX; g++)
+        web_gp_close(g);
+    rp_shutdown();
+    if (g_gl) {
+        SDL_GL_DestroyContext(g_gl);
+        g_gl = NULL;
+    }
+    if (g_window) {
+        SDL_DestroyWindow(g_window);
+        g_window = NULL;
+    }
+    SDL_Quit();
+}
+
 static void frame(void) {
     if (!g_running)
         return;
+    g_in_frame = true;
     SDL_Event e;
     while (SDL_PollEvent(&e))
         on_event(&e);
-    if (!g_running)
+    if (!g_running) {
+        g_in_frame = false;
+        web_shutdown();
         return;
+    }
 
     double now = ame_time_seconds();
     double dt = g_last_time > 0.0 ? now - g_last_time : 0.0;
@@ -365,16 +393,21 @@ static void frame(void) {
         in_begin_step();
         if (g_step_hook((float)g_time.delta) != 0) {
             ame_request_quit();
+            g_in_frame = false;
+            web_shutdown();
             return;
         }
         ame_time_commit(&g_time);
     }
 
-    if (app_render() != 0) {
+    if (app_render() != 0 || !g_running) {
         ame_request_quit();
+        g_in_frame = false;
+        web_shutdown();
         return;
     }
     SDL_GL_SwapWindow(g_window);
+    g_in_frame = false;
 }
 
 int main(int argc, char **argv) {
@@ -385,6 +418,8 @@ int main(int argc, char **argv) {
         ame_log_last_error();
         return 1;
     }
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD))
+        ame_log(AME_LOG_WARN, "SDL_INIT_GAMEPAD failed: %s", SDL_GetError());
     /* WebGL2 context = GLES3 */
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
@@ -435,6 +470,13 @@ int main(int argc, char **argv) {
         if (ame_last_error_code() == AME_ERR_OK)
             ame_set_error(AME_ERR_PLATFORM, "app_init returned failure");
         ame_log_last_error();
+        rp_shutdown();
+        audio_shutdown();
+        if (g_gl)
+            SDL_GL_DestroyContext(g_gl);
+        if (g_window)
+            SDL_DestroyWindow(g_window);
+        SDL_Quit();
         return 1;
     }
 #if !defined(__ELF__) && !defined(__EMSCRIPTEN__)

@@ -4,10 +4,61 @@
  */
 #include "ame/fs.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+typedef struct {
+    void (*callback)(int, void *);
+    void *user;
+} ame_fs_sync_request;
+
+/* Kept in the WASM export table so the JS callback can hand ownership of the
+ * request back to C. Release it before invoking user code, including when a
+ * callback starts the next sync. */
+EMSCRIPTEN_KEEPALIVE void ame_fs_web_complete(void *opaque, int ok)
+{
+    ame_fs_sync_request *req = opaque;
+    void (*callback)(int, void *) = req->callback;
+    void *user = req->user;
+    free(req);
+    if (callback)
+        callback(ok, user);
+}
+
+/* IDBFS must have been mounted and populated by the app before first use.
+ * A successful sync of MEMFS would be a false promise of browser persistence,
+ * so check the actual pref-path mount before calling the global FS sync. */
+EM_JS(void, ame_fs_web_sync, (const char *pref, void *request), {
+    var completed = false;
+    function done(ok) {
+        if (completed) return;
+        completed = true;
+        _ame_fs_web_complete(request, ok);
+    }
+    if (Module.ameFsSyncBusy) { done(0); return; }
+    try {
+        var node = FS.lookupPath(UTF8ToString(pref)).node;
+        if (typeof IDBFS === 'undefined' || !node.mount || node.mount.type !== IDBFS) {
+            done(0);
+            return;
+        }
+        Module.ameFsSyncBusy = true;
+        FS.syncfs(false, function(err) {
+            Module.ameFsSyncBusy = false;
+            done(err ? 0 : 1);
+        });
+    } catch (e) {
+        Module.ameFsSyncBusy = false;
+        done(0);
+    }
+});
+#endif
+
 #ifdef _WIN32
+#include <windows.h>
 #include <direct.h>
 #include <sys/stat.h>
 #define AME_MKDIR(p) _mkdir(p)
@@ -275,4 +326,49 @@ FILE *ame_fs_fopen(const char *rel, const char *mode)
     if (!p)
         return NULL;
     return AME_FOPEN(p, mode);
+}
+
+int ame_fs_replace_file(const char *tmp_path, const char *dst_path)
+{
+    char tmp[1024], dst[1024];
+    if (!tmp_path || !tmp_path[0] || !dst_path || !dst_path[0]) {
+        errno = EINVAL;
+        return -1;
+    }
+    /* Resolve BOTH like writes: reads prefer cwd and may extract APK assets. */
+    if (!ame_fs_write_path(tmp_path, tmp, sizeof tmp)
+        || !ame_fs_write_path(dst_path, dst, sizeof dst)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    if (strcmp(tmp, dst) == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+#ifdef _WIN32
+    if (!MoveFileExA(tmp, dst, MOVEFILE_REPLACE_EXISTING)) {
+        errno = EIO; /* callers need success/failure, not a fabricated Win32 errno */
+        return -1;
+    }
+    return 0;
+#else
+    return rename(tmp, dst) == 0 ? 0 : -1;
+#endif
+}
+
+void ame_fs_sync(void (*callback)(int ok, void *user), void *user)
+{
+#ifdef __EMSCRIPTEN__
+    ame_fs_sync_request *req = malloc(sizeof *req);
+    if (!req) {
+        if (callback) callback(0, user);
+        return;
+    }
+    req->callback = callback;
+    req->user = user;
+    ame_fs_web_sync(ame_fs_pref_path(), req);
+#else
+    if (callback)
+        callback(1, user); /* native has no browser-backed sync; not fsync */
+#endif
 }

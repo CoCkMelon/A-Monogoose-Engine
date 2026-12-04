@@ -1,0 +1,179 @@
+/* tests — audio backend abstraction (#134 Phase 1).
+ *
+ * Every backend this build compiles must create, take a known PCM pattern,
+ * and destroy cleanly. A kind this build does NOT compile must fail with
+ * AME_ERR_UNSUPPORTED (absence, never a stub) - so the suite is green on
+ * sdl3, miniaudio AND dummy builds alike.
+ *
+ * The concurrency case drives the miniaudio SPSC ring from a producer thread
+ * while the device callback drains it: its real assertions are ASan/TSan
+ * cleanliness (acceptance criteria 5 and 7) plus the boring accounting. */
+#include "utest.h"
+#include <ame/ame.h>
+#include <ame/audio.h>
+#include <ame/audio_backend.h>
+#include <SDL3/SDL.h>
+#include <string.h>
+
+#define RATE 48000
+#define CH 2
+
+static const ame_audio_backend_kind KINDS[3] = {
+    AME_AUDIO_BACKEND_SDL3, AME_AUDIO_BACKEND_MINIAUDIO, AME_AUDIO_BACKEND_DUMMY,
+};
+static const char *KIND_NAMES[3] = { "sdl3", "miniaudio", "dummy" };
+
+static void fill_pattern(float *buf, int frames, int gen) {
+    for (int f = 0; f < frames; f++)
+        for (int c = 0; c < CH; c++)
+            buf[f * CH + c] = (float)((f * 7 + gen) % 251) / 251.0f;
+}
+
+/* known pattern, three chunk sizes: what every backend must accept */
+static bool submit_pattern(ame_audio_backend *be) {
+    static float buf[1024 * CH];
+    fill_pattern(buf, 1024, 1);
+    return ame_audio_backend_submit(be, buf, 1024)
+        && ame_audio_backend_submit(be, buf, 1)
+        && ame_audio_backend_submit(be, buf, 0); /* 0 frames: a no-op, not an error */
+}
+
+typedef struct {
+    ame_audio_backend *be;
+    int calls, accepted;
+} producer_args;
+
+static int SDLCALL producer(void *ud) {
+    producer_args *a = ud;
+    static float buf[256 * CH];
+    fill_pattern(buf, 256, 5);
+    for (int i = 0; i < 4000; i++) {
+        a->calls++;
+        if (ame_audio_backend_submit(a->be, buf, 256))
+            a->accepted++;
+    }
+    return 0;
+}
+
+int main(void) {
+    printf("=== test_audio_backend ===\n");
+
+    UT_CASE("every compiled backend creates, names itself, takes PCM, destroys");
+    {
+        for (int k = 0; k < 3; k++) {
+            ame_audio_backend *be =
+                ame_audio_backend_create(KINDS[k], RATE, CH, 1024);
+            if (!be) {
+                /* not compiled into this build: absence must SAY so */
+                UT_ASSERTF(ame_last_error_code() == AME_ERR_UNSUPPORTED,
+                           "create(%s) failed for another reason: %s",
+                           KIND_NAMES[k], ame_last_error());
+                fprintf(stderr, "  %-8s not compiled in - skipped\n",
+                        KIND_NAMES[k]);
+                continue;
+            }
+            UT_ASSERTF(ame_audio_backend_active(be) == KINDS[k],
+                       "create(%s) reports kind %d", KIND_NAMES[k],
+                       (int)ame_audio_backend_active(be));
+            UT_ASSERTF(ame_audio_backend_name(be)
+                       && strcmp(ame_audio_backend_name(be), KIND_NAMES[k]) == 0,
+                       "name is '%s', not '%s'",
+                       ame_audio_backend_name(be) ? ame_audio_backend_name(be)
+                                                  : "(null)",
+                       KIND_NAMES[k]);
+            UT_ASSERTF(submit_pattern(be),
+                       "%s rejected a known PCM pattern", KIND_NAMES[k]);
+            ame_audio_backend_destroy(be);
+        }
+        /* mono matters as much as stereo */
+        ame_audio_backend *m = ame_audio_backend_create(AME_AUDIO_BACKEND_DUMMY,
+                                                        RATE, 1, 0);
+        UT_ASSERT(m != NULL);
+        ame_audio_backend_destroy(m);
+        ame_audio_backend_destroy(NULL); /* NULL-safe, like free() */
+    }
+
+    UT_CASE("dummy discards, sdl3/miniaudio accept without error");
+    {
+        for (int k = 0; k < 3; k++) {
+            ame_audio_backend *be =
+                ame_audio_backend_create(KINDS[k], RATE, CH, 1024);
+            if (!be)
+                continue; /* absent build: covered above */
+            /* the CI case: a device that failed to open still ACCEPTS and
+             * discards (silent handle) - "accept without error" holds with
+             * or without audio hardware */
+            static float buf[512 * CH];
+            fill_pattern(buf, 512, 2);
+            int took = 0;
+            for (int i = 0; i < 1000; i++)
+                if (ame_audio_backend_submit(be, buf, 512))
+                    took++;
+            UT_ASSERTF(took > 0, "%s accepted nothing at all", KIND_NAMES[k]);
+            ame_audio_backend_destroy(be);
+        }
+    }
+
+    UT_CASE("bad arguments fail loudly");
+    {
+        static float buf[64 * CH];
+        UT_ASSERT(ame_audio_backend_create(AME_AUDIO_BACKEND_DUMMY, 0, CH, 0)
+                  == NULL);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        UT_ASSERT(ame_audio_backend_create(AME_AUDIO_BACKEND_DUMMY, RATE, 3, 0)
+                  == NULL);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        UT_ASSERT(ame_audio_backend_create(AME_AUDIO_BACKEND_DUMMY, RATE, CH, -1)
+                  == NULL);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        ame_audio_backend *be =
+            ame_audio_backend_create(AME_AUDIO_BACKEND_DUMMY, RATE, CH, 0);
+        UT_ASSERT(be != NULL);
+        UT_ASSERT(!ame_audio_backend_submit(NULL, buf, 64));
+        UT_ASSERT(!ame_audio_backend_submit(be, NULL, 64));
+        UT_ASSERT(!ame_audio_backend_submit(be, buf, -1));
+        ame_audio_backend_destroy(be);
+    }
+
+    UT_CASE("miniaudio: a chunk larger than the ring is dropped, not overflowed");
+    {
+        ame_audio_backend *be =
+            ame_audio_backend_create(AME_AUDIO_BACKEND_MINIAUDIO, RATE, CH, 1024);
+        if (!be) {
+            fprintf(stderr, "  miniaudio not compiled in - skipped\n");
+        } else {
+            /* one chunk bigger than ANY ring the constructor sizes (>= 4096
+             * frames) must be refused wholesale - drop-NEWEST, and the ring
+             * pointer never advances past its bound */
+            const int huge = 200000; /* frames: 400k samples > any cap */
+            static float big[200000 * CH];
+            fill_pattern(big, 4096, 3);
+            UT_ASSERT(!ame_audio_backend_submit(be, big, huge));
+            /* and the backend still works afterwards */
+            UT_ASSERT(submit_pattern(be));
+            ame_audio_backend_destroy(be);
+        }
+    }
+
+    UT_CASE("miniaudio: SPSC ring survives a producer thread (ASan/TSan case)");
+    {
+        ame_audio_backend *be =
+            ame_audio_backend_create(AME_AUDIO_BACKEND_MINIAUDIO, RATE, CH, 1024);
+        if (!be) {
+            fprintf(stderr, "  miniaudio not compiled in - skipped\n");
+        } else {
+            producer_args args = { be, 0, 0 };
+            SDL_Thread *t = SDL_CreateThread(producer, "au_be_producer", &args);
+            UT_ASSERT(t != NULL);
+            SDL_WaitThread(t, NULL);
+            UT_ASSERTF(args.calls == 4000, "producer made %d calls", args.calls);
+            /* the first chunk cannot fail: the ring starts empty */
+            UT_ASSERTF(args.accepted >= 1, "producer got %d accepted",
+                       args.accepted);
+            ame_audio_backend_destroy(be);
+        }
+    }
+
+    UT_OK();
+    return ut_done("test_audio_backend");
+}

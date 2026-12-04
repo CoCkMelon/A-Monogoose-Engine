@@ -7,6 +7,7 @@
  */
 #include "config.h"
 #include "gameplay.h"
+#include "physics.h"
 
 #include <stdio.h>
 
@@ -85,6 +86,26 @@ int main(void)
         bf_snapshot(&s);
         UT_ASSERT(s.won == 0);
         UT_ASSERT(s.fuel > 0.0f);
+        UT_OK();
+    }
+
+    UT_CASE("physics broadphase includes long segment spanning a shorter one");
+    {
+        static PhysWorld w;
+        phys_world_clear(&w);
+        /* Long flat floor [0, 100] at y = 0, plus a short segment [10, 15]
+         * between its start and the query at x = 25. */
+        phys_add_seg(&w, 0.0f, 0.0f, 100.0f, 0.0f, 0.0f, 1.0f);
+        phys_add_seg(&w, 10.0f, -5.0f, 15.0f, -5.0f, 0.0f, 1.0f);
+        phys_world_prepare(&w);
+        float x = 25.0f, y = 0.2f, vx = 0.0f, vy = -1.0f;
+        int grounded = 0;
+        float nx = 0.0f, ny = 0.0f;
+        int hit = phys_circle_segs(&w, &x, &y, &vx, &vy, 0.5f,
+                                   &grounded, &nx, &ny);
+        UT_ASSERTF(hit && grounded,
+                   "circle at x=25 missed spanning segment [0,100]");
+        UT_ASSERTF(y >= 0.49f, "circle was not pushed out (y=%f)", y);
         UT_OK();
     }
 

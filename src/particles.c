@@ -1,10 +1,12 @@
 /* ame-next — particles: batched camera-facing quads, one single pass */
 #include "ame/particles.h"
 
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "ame/error.h"
 #include "ame/math.h"
 #include "ame/render.h"
 
@@ -332,21 +334,53 @@ void pt_step(ame_particles *p, float dt,
 
 int pt_draw(const ame_particles *p, const ame_camera *cam,
             int tex, float layer) {
-    /* billboard basis from the camera (right/up in world space).
-     * audit fix: looking straight down/up makes f PARALLEL to up ->
-     * cross = 0 -> every billboard degenerates to a point (particles
-     * silently vanish). Fall back to a world axis. */
-    ame_v3 f = ame_v3_norm(ame_v3_sub(cam->look, cam->pos));
-    ame_v3 cr = ame_v3_cross(f, cam->up);
-    if (cr.x * cr.x + cr.y * cr.y + cr.z * cr.z < 1e-8f)
-        cr = ame_v3_(1, 0, 0);
-    ame_v3 r = ame_v3_norm(cr);
-    ame_v3 u = ame_v3_cross(r, f);
+    if (!p || !cam
+        || (cam->kind != AME_CAM_ORTHO2D && cam->kind != AME_CAM_PERSP3D)) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "pt_draw: NULL pool or invalid camera");
+        return 0;
+    }
+    if (p->count < 0 || p->count > pt_cap(p)) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "pt_draw: pool count %d outside 0..%d",
+                       p->count, pt_cap(p));
+        return 0;
+    }
+    if (p->count == 0)
+        return 0;
+
+    /* Billboard basis from the camera (right/up in world space).
+     * ORTHO2D always faces -Z in XY; look/up are unused by 2D cameras.
+     * PERSP3D mirrors ame_m4_look_at(): when cam->up is zero or parallel
+     * to forward (including along +/-X), pick an orthogonal fallback up
+     * axis before computing right/up so billboards never collapse. */
+    ame_v3 r, u;
+    if (cam->kind == AME_CAM_ORTHO2D) {
+        r = ame_v3_(1, 0, 0);
+        u = ame_v3_(0, 1, 0);
+    } else {
+        ame_v3 diff = ame_v3_sub(cam->look, cam->pos);
+        if (ame_v3_len(diff) <= 1e-12f) {
+            ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                          "pt_draw: perspective camera requires look != pos");
+            return 0;
+        }
+        ame_v3 f = ame_v3_norm(diff);
+        ame_v3 up = cam->up;
+        ame_v3 cr = ame_v3_cross(f, up);
+        if (cr.x * cr.x + cr.y * cr.y + cr.z * cr.z < 1e-8f) {
+            up = fabsf(f.z) < 0.9f ? ame_v3_(0, 0, 1) : ame_v3_(0, 1, 0);
+            cr = ame_v3_cross(f, up);
+        }
+        r = ame_v3_norm(cr);
+        u = ame_v3_cross(r, f);
+    }
+
     pt_view v;
     pt_layout(p, &v);
     int drawn = 0;
     for (int i = 0; i < p->count; i++) {
-        float age = 1.0f - v.life[i] / v.ttl[i]; /* 0 spawn .. 1 death */
+        float age = v.ttl[i] > 0.0f ? (1.0f - v.life[i] / v.ttl[i]) : 1.0f;
         if (age < 0.0f)
             age = 0.0f;
         float size = v.size0[i] + (v.size1[i] - v.size0[i]) * age;
@@ -372,7 +406,10 @@ int pt_draw(const ame_particles *p, const ame_camera *cam,
         q.tint[0] = tint[0]; q.tint[1] = tint[1];
         q.tint[2] = tint[2]; q.tint[3] = tint[3];
         q.layer = layer;
+        ame_clear_error();
         rp_push_quad(&q);
+        if (ame_last_error_code() != AME_ERR_OK)
+            break;
         drawn++;
     }
     return drawn;

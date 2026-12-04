@@ -53,6 +53,14 @@ CENSUS (S1, tests-only surface)
   S15B GPU skinning (ame_v4_*), S17 character controller (ame_v2_*,
   ame_v3_*), S18 camera & culling (ame_frustum_*, ame_m4_*).
 
+AME_QUAT_FROM_M4 (issue #122)
+  Extracts a unit quaternion from the upper-left 3x3 rotation block of a
+  column-major ame_m4 across all four trace/diagonal branches (tr > 0,
+  m[0] dominant, m[5] dominant, m[10] dominant). In the m[0]-dominant
+  branch (4*x*z = m[8] + m[2]), q.z reads (m[8] + m[2]) / s. Verified
+  across all four branches in tests/test_math.c and against cglm's
+  glm_mat4_quat() in tests/test_math_cglm.c.
+
 AME_RAND_RANGE (include/ame/ame.h)
   ame_rand_range(state, lo, hi) samples uniformly over [lo, hi]
   inclusive using unsigned span arithmetic (handling the full 32-bit

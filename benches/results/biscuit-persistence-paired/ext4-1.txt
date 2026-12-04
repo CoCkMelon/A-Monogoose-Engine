@@ -1,0 +1,12 @@
+Biscuit native adapter; warmup=20 samples=200; save=463 B (5 pickups, 4 spawns), watch=33 B (one bool)
+progress save            p50    171.20  p95    252.93  max    286.48 us
+course reset             p50   2613.31  p95   4885.39  max   8034.52 us
+progress restore         p50     27.84  p95     61.71  max    104.22 us
+reset + restore          p50   2641.06  p95   4949.89  max   8114.10 us
+save + reset + restore   p50   2810.14  p95   5168.81  max   8215.04 us
+save + restore no reset  p50    199.44  p95    310.86  max    373.83 us
+watch save               p50     96.09  p95    181.13  max   1430.20 us
+watch init + load        p50     14.04  p95     86.89  max    130.12 us
+watch save + init/load   p50    112.35  p95    213.57  max   1470.21 us
+same save parse + free   p50      7.38  p95     77.72  max    120.59 us
+Wall time; warm filesystem cache; no fsync, browser sync, render, UI or simulation scheduling.

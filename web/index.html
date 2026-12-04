@@ -33,8 +33,7 @@
 <h1>ame-next — the C engine, in your browser</h1>
 <p class="sub">Each game below is <code>web/build.sh</code> output: the same C23 sources as
 desktop, compiled with Emscripten to a single <code>.js</code> (WASM inlined). The only
-hand-written JS on this page is <code>games/loader.js</code> (~70 lines). Click Play —
-bundles lazy-load per game.</p>
+page loader starts each bundle on demand. Click Play — bundles lazy-load per game.</p>
 
 <div class="game" data-js="memory_game.js" data-factory="AmeMemory">
   <h2>Memory — competitive pairs (3D)</h2>
@@ -55,6 +54,24 @@ bundles lazy-load per game.</p>
   <p>Freehand sketch: hold the mouse to draw. C clears.</p>
   <div class="wrap"><canvas id="game-line" style="aspect-ratio:4/3" width="800" height="600" tabindex="0"></canvas></div>
   <button>Play</button><span class="st"></span>
+</div>
+
+<div class="game" data-js="biscuit.js" data-factory="AmeBiscuit">
+  <h2>Biscuit Fuel</h2>
+  <p>Drive with W/S and A/D. Browser storage needs a secure context and one open Biscuit tab.</p>
+  <div class="wrap"><canvas id="game-biscuit" style="aspect-ratio:16/9" width="1280" height="720" tabindex="0"></canvas></div>
+  <button>Play</button><span class="st" role="status" aria-live="polite"></span>
+  <div class="biscuit-controls">
+    <button type="button" data-action="_biscuit_request_save" disabled>Save progress</button>
+    <button type="button" data-action="_biscuit_request_watch_toggle" disabled>Toggle debug watch</button>
+    <button type="button" data-action="_biscuit_request_watch_reset" disabled>Reset setting</button>
+    <button type="button" data-action="_biscuit_request_watch_save" disabled>Save setting</button>
+    <button type="button" data-action="_biscuit_request_sync_retry" disabled>Retry storage sync</button>
+    <button type="button" data-profile-import disabled>Import profile</button>
+    <input type="file" data-profile-file accept=".toml,text/plain" hidden>
+    <button type="button" data-profile-export disabled>Export profile</button>
+    <span class="st" data-profile-status role="status" aria-live="polite"></span>
+  </div>
 </div>
 
 <footer>Source: <a href="https://github.com/CoCkMelon/A-Monogoose-Engine">A-Monogoose-Engine</a>

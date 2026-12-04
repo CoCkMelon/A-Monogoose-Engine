@@ -20,7 +20,9 @@
 #define CAR_HOP_IMPULSE 9.5f
 
 /* Unity-like Debug.DrawLine overlay (track segs, wheel circles). */
+#ifndef APP_DEBUG_DRAW
 #define APP_DEBUG_DRAW 1
+#endif
 
 /* Dev-path level OBJ (levels.txt TWO PATHS): the runtime reader loads
    this for iteration/hot reload; the baked level_gen arrays are the cook
