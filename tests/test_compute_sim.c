@@ -544,6 +544,10 @@ int main(void) {
     }
 
     rp_compute_buffer_free(buf);
+    /* build_kernel_src mallocs; LSan only sees this on machines where compute
+     * is available (CI headless SKIPs before allocating). Assert-failure
+     * paths still leak it, but those exits are red already. */
+    free(src);
     rp_shutdown();
     printf(g_fail ? "\n=== test_compute_sim: %d FAILURE(S) ===\n"
                   : "\n=== test_compute_sim: all checks passed ===\n", g_fail);

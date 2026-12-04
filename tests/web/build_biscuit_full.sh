@@ -13,7 +13,7 @@ OUT=$(CDPATH= cd -- "$1" && pwd)
 cd "$ROOT"
 ENGINE=''
 for f in src/*.c; do
-    case "${f#src/}" in app_sdl.c|app_web.c|input_asyncinput.c|dialogue.c) ;;
+    case "${f#src/}" in app_sdl.c|app_web.c|input_asyncinput.c|dialogue.c|audio_backend_miniaudio.c) ;;
         *) ENGINE="$ENGINE $f";; esac
 done
 ENGINE="$ENGINE src/internal/toml_private.c generated/font_atlas.c generated/font_atlas_dsdf.c generated/font_atlas_hires.c generated/shaders_gen.c"
@@ -23,7 +23,8 @@ if [ "${2:-}" = --instrument ]; then INJECT='--pre-js tests/web/biscuit_full_inj
 # shellcheck disable=SC2086
 emcc -std=gnu23 -O3 -ffp-contract=off -Wall -Wextra -Werror \
     -Iinclude -Igenerated -Iexternal/stb -Iexamples/biscuit -Iexamples/biscuit/render \
-    -DAME_2D=1 -DAME_INPUT_SDL=1 -DBF_WITH_SAVE=1 -DBF_WITH_SETTINGS=1 -DBF_WEB_PERSIST=1 \
+    -DAME_2D=1 -DAME_INPUT_SDL=1 -DAME_AUDIO_HAVE_SDL3=1 \
+    -DBF_WITH_SAVE=1 -DBF_WITH_SETTINGS=1 -DBF_WEB_PERSIST=1 \
     -DAME_WEB_W=1280 -DAME_WEB_H=720 -sUSE_SDL=3 -Wno-experimental \
     -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sMODULARIZE=1 -sSINGLE_FILE=1 \
     -sALLOW_MEMORY_GROWTH=1 -sENVIRONMENT=web \
