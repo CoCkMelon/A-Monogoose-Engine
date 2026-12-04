@@ -40,7 +40,12 @@ async function amePlay(card) {
     const profileStatus = card.querySelector("[data-profile-status]");
     moduleOptions = { canvas, noExitRuntime: true,
       ameBiscuitStatus: (message) => { status.textContent = message; },
-      ameBiscuitProfileStatus: (message) => { if (profileStatus) profileStatus.textContent = message; } };
+      ameBiscuitProfileStatus: (message) => {
+        if (!profileStatus) return;
+        const earlier = card._profileQueuedSelection && card._profileQueuedSelection !== card._profileSelection;
+        profileStatus.textContent = earlier ? "Earlier queued profile: " + message : message;
+        card._profileQueuedSelection = 0;
+      } };
     const mod = await create(moduleOptions);
     if (mod.ameBiscuitStorageError) throw new Error(mod.ameBiscuitStorageError);
     if (mod.ameBiscuitStartupError) throw new Error(mod.ameBiscuitStartupError);
@@ -90,6 +95,7 @@ document.querySelectorAll(".game").forEach((card) => {
     input.addEventListener("change", async () => {
       const file = input.files && input.files[0], module = card._mod;
       const selection = ++profileSelection;
+      card._profileSelection = selection;
       input.value = ""; // choosing the same file twice must trigger change
       if (!file || !module) return;
       if (file.size > 1048576) { profileStatus.textContent = "Profile is larger than 1 MiB."; return; }
@@ -101,6 +107,7 @@ document.querySelectorAll(".game").forEach((card) => {
           profileStatus.textContent = "Could not queue profile; wait for the previous import.";
           return;
         }
+        card._profileQueuedSelection = selection;
         profileStatus.textContent = "Profile queued; wait for the game to process it.";
       } catch (e) {
         if (selection === profileSelection && card._mod === module)

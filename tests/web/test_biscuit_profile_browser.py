@@ -134,7 +134,8 @@ with tempfile.TemporaryDirectory() as directory:
         click('[data-profile-export]')
         wait('pending export refused', lambda s: 'could not export profile' in s['profile'].lower())
         js('document.querySelector("[data-factory=AmeBiscuit]")._mod._ame_set_running(1)')
-        wait('queued import processed', lambda s: 'profile applied in memory' in s['profile'].lower())
+        wait('queued import identified as earlier', lambda s: 'earlier queued profile:' in s['profile'].lower()
+             and 'profile applied in memory' in s['profile'].lower())
         assert 'false' in download(), 'second queued file must not replace the first'
         import_bytes('on.toml', b'[settings]\n"debug.watch"=true\n', 'profile applied in memory')
         save()
