@@ -9,6 +9,7 @@
 #include <ame/audio.h>
 #include <ame/audio_backend.h>
 #include "ame/fs.h"
+#include "internal/audio_backend_impl.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -127,6 +128,20 @@ bool audio_init_cap(int sample_rate, int channels, int n) {
      * the only ordering that cannot free memory a live callback is reading. */
     bool was_attached = S.attached;
     audio_detach_sdl();
+    /* THE DEVICE MUST BE OFF BEFORE THE RING CHANGES (the ruling below):
+     * the wrapper's own backend is already detached above - anything still
+     * pulling is the APP's (#134 edge), and its callback may be inside
+     * au_pop() holding this very ring. Refuse and restore rather than
+     * free memory a live callback is reading. */
+    if (ame_audio_backend_puller_live()) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "audio_init_cap: an app-created sdl3 audio backend is "
+                      "still attached - destroy it before resizing the "
+                      "command ring (audio.h ruling)");
+        if (was_attached)
+            audio_attach_sdl();
+        return false;
+    }
 
     ame_aucmd *fresh = NULL;
     if (want > AME_AUDIO_CMD_CAP) {

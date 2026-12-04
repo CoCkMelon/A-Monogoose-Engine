@@ -11,6 +11,13 @@
  * stall). Overflow: drop-NEWEST, whole chunk, submit() returns false (the
  * audio.txt overflow policy). Only create/destroy allocate.
  */
+/* setenv() is POSIX, and this file is compiled with strict C23 where the
+ * declaration is hidden unless the feature macro is set. Must precede all
+ * includes. */
+#if defined(__linux__)
+#define _DEFAULT_SOURCE 1
+#endif
+
 #include <ame/audio.h>
 #include <ame/error.h>
 
@@ -32,6 +39,36 @@ static void au_alsa_quiet(const char *file, int line, const char *function,
 }
 
 static void au_jack_quiet(const char *msg) { (void)msg; }
+
+/* miniaudio's OWN log (0.12: ma_context_get_log + ma_log_register_callback).
+ * The first-class way to silence the vendor, and the only one that covers
+ * backends that do not expose a process-global error hook.
+ *
+ * WHY THIS EXISTS: the file already silenced libasound and libjack, but the
+ * 0.12 vendor swap exists to add native PIPEWIRE - and PipeWire reports
+ * through miniaudio's log, not through those libraries. Measured on a
+ * device-less host after the swap: 114 PipeWire lines per test run
+ * ("can't load config client.conf"), i.e. exactly the class of noise the
+ * probe-chatter commit set out to remove, reintroduced by the backend the
+ * commit was for. Engine errors go through ame_set_error*; vendor chatter is
+ * noise. */
+/* PipeWire's OWN logger, not miniaudio's.
+ *
+ * Measured on a device-less host: the 0.12 vendor swap exists to add native
+ * PipeWire, and PipeWire then writes its config diagnostics straight to
+ * stderr - 114 lines per test run ("can't load config client.conf").
+ * miniaudio's documented log API does NOT help: it carries miniaudio's
+ * messages, not libpipewire's, and registering a quiet callback left all 114
+ * lines in place. The library's own switch does work - PIPEWIRE_DEBUG=0
+ * drops them to zero - and this is the same "silence the vendor's probe
+ * chatter" job the libasound/libjack handlers below do for their libraries.
+ *
+ * setenv+setdefault, not overwrite: an operator debugging PipeWire sets
+ * PIPEWIRE_DEBUG themselves and must keep it. Only the default is ours. */
+static void au_silence_pipewire_chatter(void) {
+    if (!getenv("PIPEWIRE_DEBUG"))
+        setenv("PIPEWIRE_DEBUG", "0", 0);
+}
 
 static void au_silence_probe_chatter(void) {
     /* Vendor probe chatter, measured on a device-less host: 2201 stderr
@@ -99,6 +136,15 @@ static void miniaudio_data_callback(ma_device *device, void *output,
                                     const void *input, ma_uint32 frame_count) {
     (void)input;
     miniaudio_backend *be = device->pUserData;
+    /* TEST-ONLY hook (impl.h): never set in production - one not-taken
+     * branch per period. Acquire pairs with the setter's release, so a gate
+     * installed after the device started is visible here with its user
+     * pointer already published. */
+    void (*gate)(void *) =
+        atomic_load_explicit(&be->base.test_gate, memory_order_acquire);
+    if (gate)
+        gate(atomic_load_explicit(&be->base.test_gate_user,
+                                  memory_order_relaxed));
     float *out = output;
     const uint32_t want = (uint32_t)frame_count * (uint32_t)be->channels;
     uint32_t head = atomic_load_explicit(&be->head, memory_order_relaxed);
@@ -206,23 +252,30 @@ ame_audio_backend *ame_audio_backend_miniaudio_create(int sample_rate,
     cfg.dataCallback = miniaudio_data_callback;
     cfg.pUserData = be;
 
-    const ma_backend null_only[] = { ma_backend_null };
+    /* 0.12: backend selection rides the device config's contextConfig -
+     * a backend is identified by its vtable. null-only = the CI path. */
+    const ma_device_backend_config null_only[] = {
+        { ma_device_backend_null, NULL },
+    };
 #if defined(__linux__)
+    au_silence_pipewire_chatter();
     au_silence_probe_chatter();
 #endif
     const char *force_null = getenv("AME_AUDIO_MINIAUDIO_NULL");
     if (force_null && force_null[0] && force_null[0] != '0') {
-        if (ma_device_init_ex(null_only, 1, NULL, &cfg, &be->device)
-            != MA_SUCCESS)
+        cfg.contextConfig.pBackends = null_only;
+        cfg.contextConfig.backendCount = 1;
+        if (ma_device_init(&cfg, &be->device) != MA_SUCCESS)
             return &be->base; /* keep running silent (CI dummy audio) */
-    } else if (ma_device_init(NULL, &cfg, &be->device) != MA_SUCCESS) {
+    } else if (ma_device_init(&cfg, &be->device) != MA_SUCCESS) {
         /* CI has no audio hardware: fall back to miniaudio's null device so
          * the ring path still RUNS (and gets ASan coverage), then to a silent
          * handle if even that is unavailable. The fallback reuses be->device
          * after the failed init - safe only because miniaudio's init cleans
          * up on failure; re-verify on a version bump. */
-        if (ma_device_init_ex(null_only, 1, NULL, &cfg, &be->device)
-            != MA_SUCCESS)
+        cfg.contextConfig.pBackends = null_only;
+        cfg.contextConfig.backendCount = 1;
+        if (ma_device_init(&cfg, &be->device) != MA_SUCCESS)
             return &be->base; /* keep running silent (CI dummy audio) */
     }
     if (ma_device_start(&be->device) != MA_SUCCESS) {

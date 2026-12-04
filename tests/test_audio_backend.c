@@ -14,7 +14,10 @@
 #include <ame/audio_backend.h>
 #include <SDL3/SDL.h>
 #include <limits.h>
+#include <stdatomic.h>
 #include <string.h>
+/* the test-only gate lives in the backend's internal contract */
+#include "../src/internal/audio_backend_impl.h"
 
 #define RATE 48000
 #define CH 2
@@ -43,6 +46,34 @@ typedef struct {
     ame_audio_backend *be;
     int calls, accepted;
 } producer_args;
+
+/* the strict quiescence gate: 0 idle, 1 armed, 2 blocked inside the
+ * callback, 3 released */
+typedef struct {
+    _Atomic int state;
+} quiesce_gate;
+
+static void quiesce_gate_fn(void *user) {
+    quiesce_gate *g = user;
+    if (atomic_load_explicit(&g->state, memory_order_relaxed) != 1)
+        return;
+    atomic_store_explicit(&g->state, 2, memory_order_release);
+    while (atomic_load_explicit(&g->state, memory_order_acquire) == 2) {
+        /* spin: the callback is deliberately held INSIDE itself */
+    }
+}
+
+typedef struct {
+    ame_audio_backend *be;
+    _Atomic int done;
+} destroy_args;
+
+static int SDLCALL run_destroy(void *ud) {
+    destroy_args *a = ud;
+    ame_audio_backend_destroy(a->be);
+    atomic_store_explicit(&a->done, 1, memory_order_release);
+    return 0;
+}
 
 static int SDLCALL producer(void *ud) {
     producer_args *a = ud;
@@ -286,6 +317,80 @@ int main(void) {
             const ame_error_code e = ame_last_error_code();
             UT_ASSERTF(e == AME_ERR_INVALID_ARGUMENT || e == AME_ERR_UNSUPPORTED,
                        "huge request failed with an unhelpful code %d", (int)e);
+        }
+    }
+
+    UT_CASE("audio_init_cap refuses to swap the ring under a live puller");
+    {
+        /* the #134 edge, now enforced: an APP-created sdl3 backend's
+         * callback pulls audio_render (it may hold the command ring), so
+         * audio_init_cap must refuse while one is live - and work again
+         * after it is destroyed. SDL_AUDIO_DRIVER=dummy makes the open
+         * succeed on runners; without a device the refusal path cannot be
+         * exercised and the case degrades to a note. */
+        SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
+        audio_init(RATE, 2);
+        ame_audio_backend *be =
+            ame_audio_backend_create(AME_AUDIO_BACKEND_SDL3, RATE, CH, 0);
+        if (!be) {
+            fprintf(stderr, "  sdl3 not compiled in - skipped\n");
+        } else if (!ame_audio_backend_live(be)) {
+            fprintf(stderr, "  sdl3 device unavailable - refusal path "
+                            "not exercised\n");
+            ame_audio_backend_destroy(be);
+        } else {
+            UT_ASSERTF(!audio_init_cap(RATE, 2, 256),
+                       "init_cap swapped the ring under a live puller");
+            UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+            UT_ASSERTF(audio_cmd_capacity() == AME_AUDIO_CMD_CAP,
+                       "a refused init_cap must leave the ring as it was");
+            ame_audio_backend_destroy(be);
+            UT_ASSERTF(audio_init_cap(RATE, 2, 256),
+                       "init_cap must work once the puller is gone: %s",
+                       ame_last_error());
+            UT_ASSERT(audio_cmd_capacity() == 256);
+        }
+    }
+
+    UT_CASE("miniaudio: destroy() JOINS an in-flight callback (strict)");
+    {
+        /* Contract item 2, STRICT form: the gate holds the device data
+         * callback inside itself; destroy() on another thread must not
+         * return until the gate releases. If ma_device_uninit() ever
+         * stopped joining the callback, destroy would complete early and
+         * the assertion fires - the proof the black-box stress could only
+         * approximate. */
+        ame_audio_backend *be =
+            ame_audio_backend_create(AME_AUDIO_BACKEND_MINIAUDIO, RATE, CH, 256);
+        if (!be) {
+            fprintf(stderr, "  miniaudio not compiled in - skipped\n");
+        } else if (!ame_audio_backend_live(be)) {
+            fprintf(stderr, "  no device - strict proof skipped\n");
+            ame_audio_backend_destroy(be);
+        } else {
+            static quiesce_gate g;
+            destroy_args a = { be, 0 };
+            atomic_store(&g.state, 0);
+            ame_audio_backend_set_test_gate(be, quiesce_gate_fn, &g);
+            atomic_store(&g.state, 1); /* arm: the next period blocks */
+            for (int i = 0; i < 2000 && atomic_load(&g.state) != 2; i++)
+                SDL_Delay(1); /* bounded: ~2 s for the callback to arrive */
+            if (atomic_load(&g.state) != 2) {
+                fprintf(stderr, "  callback never reached the gate "
+                                "(device idle?) - skipped\n");
+                atomic_store(&g.state, 3);
+                ame_audio_backend_destroy(be);
+            } else {
+                SDL_Thread *t = SDL_CreateThread(run_destroy, "au_destroy", &a);
+                UT_ASSERT(t != NULL);
+                SDL_Delay(100);
+                UT_ASSERTF(!atomic_load(&a.done),
+                           "destroy() returned while the callback was still "
+                           "inside - ma_device_uninit() did not join");
+                atomic_store(&g.state, 3); /* release the callback */
+                SDL_WaitThread(t, NULL);
+                UT_ASSERT(atomic_load(&a.done) == 1);
+            }
         }
     }
 

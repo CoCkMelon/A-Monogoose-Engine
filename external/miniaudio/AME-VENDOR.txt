@@ -1,26 +1,45 @@
-miniaudio 0.11.26, MIT-0 / public domain (Unlicense), Copyright (c) 2020 David Reid.
-Source: https://github.com/mackron/miniaudio
-Pinned commit: 877ea4a7c2601c7b0f2a44e83dfac42e6470fea6
-Files copied: miniaudio.h, LICENSE.
+miniaudio 0.12 development line (dev-0.12; version macros still read
+0.11.26 - upstream has not bumped them), MIT-0 / public domain (Unlicense),
+Copyright (c) 2020 David Reid.
+Source: https://github.com/mackron/miniaudio (branch dev-0.12)
+Pinned commit: c2fe41bd21d9909e28a6dc6e9a136ca95dc68d4c
+Files copied: miniaudio.h, miniaudio.c, LICENSE.
 
-miniaudio.c is LOCAL scaffolding, not upstream: it defines
-MINIAUDIO_IMPLEMENTATION and includes miniaudio.h, so the engine has exactly
-one implementation TU. No configuration macros are defined anywhere in the
-engine - the header is stock, "no local changes" is meant literally, and an
-upstream bump must keep it true (any needed MA_* define belongs in this file
-next to MINIAUDIO_IMPLEMENTATION, and in this note).
+WHY THE DEV LINE AND NOT 0.11.26: native PipeWire support
+(ma_device_backend_pipewire). The 0.11.x releases have no PipeWire
+backend at all - their 5 "PipeWire" mentions are PulseAudio/ALSA bug
+workarounds for pipewire's compat layers - so a 0.11 build on PipeWire
+runs through pipewire-pulse. dev-0.12 is the line where the native
+backend landed. It is UNRELEASED: this pin is deliberate and a version
+bump must re-verify the items below.
 
-Used only by the audio backend abstraction (#134 Phase 1):
-src/audio_backend_miniaudio.c calls the device API (ma_device_init,
-ma_device_start, the data callback). Playback only - decoders/encoders/node
-graph stay in the single header unused; trimming them via MA_NO_* would be a
-local behavioral change and is deliberately not done.
+miniaudio.c is upstream's own split implementation (exactly
+#define MINIAUDIO_IMPLEMENTATION + #include "miniaudio.h" - the 0.12
+split layout), so "no local changes" is meant literally and the file
+diffs against upstream stay empty.
 
-Threading: miniaudio owns its device thread(s). Platform link libraries
-(pthread/dl on Linux, CoreAudio/AudioToolbox on macOS, WASAPI on Windows) are
-declared by CMake next to the audio backend selection (AME_WITH_AUDIO_BACKEND),
-not here.
+0.11 -> 0.12 API migration applied in src/audio_backend_miniaudio.c:
+  - backends are identified by vtable pointers (ma_device_backend_null,
+    ma_device_backend_pipewire, ...) and selected through
+    ma_device_config.contextConfig.pBackends / .backendCount;
+  - ma_device_init() takes (config, device) - the context lives on the
+    config, and ma_device_init_ex() is gone (our null-device fallback
+    and the AME_AUDIO_MINIAUDIO_NULL path now set the backend list);
+  - ma_device_start / ma_device_uninit / the data callback and the
+    config fields we use (format, channels, sampleRate, period hint)
+    are unchanged.
 
-License choice: the upstream LICENSE offers public domain (Unlicense) OR MIT-0
-("Alternative 2"); the engine treats it as the usual permissive dual-license
-vendor, consistent with tomlc17/stb. The full text is in LICENSE.
+Re-verify on any bump: miniaudio's init still cleans up after itself on
+failure (the null-fallback re-inits into the same ma_device storage);
+ma_device_uninit() still joins the device thread synchronously (the
+quiescence test proves this BY BEHAVIOR every ctest run).
+
+Used only by the audio backend abstraction (#134): the device API
+(ma_device_init, ma_device_start, the data callback). Threading:
+miniaudio owns its device thread(s); platform link libraries
+(pthread/dl on Linux, CoreAudio/AudioToolbox on macOS) are declared by
+CMake next to the backend selection (AME_WITH_AUDIO_BACKEND), not here.
+
+License choice: the upstream LICENSE offers public domain (Unlicense)
+OR MIT-0 ("Alternative 2"); treated as the usual permissive dual-license
+vendor, consistent with tomlc17/stb. Full text in LICENSE.

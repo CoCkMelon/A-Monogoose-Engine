@@ -9,6 +9,34 @@
 
 #include "internal/audio_backend_impl.h"
 
+#include <stdatomic.h>
+
+/* live sdl3 backends whose callback pulls audio_render (see impl.h) */
+static _Atomic int g_pullers;
+
+void ame_audio_backend_puller_enter(void) {
+    atomic_fetch_add_explicit(&g_pullers, 1, memory_order_relaxed);
+}
+
+void ame_audio_backend_puller_leave(void) {
+    atomic_fetch_sub_explicit(&g_pullers, 1, memory_order_relaxed);
+}
+
+bool ame_audio_backend_puller_live(void) {
+    return atomic_load_explicit(&g_pullers, memory_order_relaxed) > 0;
+}
+
+void ame_audio_backend_set_test_gate(ame_audio_backend *be,
+                                      void (*gate)(void *user), void *user) {
+    if (!be)
+        return;
+    /* user FIRST, then the gate: the device thread reads the gate and only
+     * dereferences user through it, so publishing user afterwards could hand
+     * the callback a stale pointer. */
+    atomic_store_explicit(&be->test_gate_user, user, memory_order_relaxed);
+    atomic_store_explicit(&be->test_gate, gate, memory_order_release);
+}
+
 ame_audio_backend *ame_audio_backend_create(ame_audio_backend_kind kind,
                                              int sample_rate, int channels,
                                              int buffer_frames) {

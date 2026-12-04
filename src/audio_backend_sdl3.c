@@ -63,8 +63,10 @@ static bool sdl3_submit(ame_audio_backend *base, const float *pcm, int frames) {
 
 static void sdl3_destroy(ame_audio_backend *base) {
     sdl3_backend *be = (sdl3_backend *)base;
-    if (be->stream)
+    if (be->stream) {
         SDL_DestroyAudioStream(be->stream);
+        ame_audio_backend_puller_leave(); /* its callback pulled audio_render */
+    }
     free(be);
 }
 
@@ -95,5 +97,6 @@ ame_audio_backend *ame_audio_backend_sdl3_create(int sample_rate, int channels,
         return &be->base; /* keep running silent (CI dummy audio) */
     SDL_ResumeAudioStreamDevice(be->stream);
     be->base.live = true; /* stream open: the callback drains audio_render */
+    ame_audio_backend_puller_enter();
     return &be->base;
 }
