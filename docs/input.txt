@@ -255,3 +255,13 @@ CENSUS (S1, tests-only surface)
   in_mouse_button_raw, in_tap_dropped): platform bootstraps
   (src/app_sdl.c, src/app_web.c), S18 third-person camera look/deadzone,
   and S26/S28 multi-target mobile/gamepad input.
+
+TEXT INPUT AND THE IME
+  input.h also carries the TEXT INPUT surface: the in_ime_* / in_text_*
+  functions and the in_on_ime_* entry points the platform layer calls
+  from inside its event callback. The module is src/app_ime.c and its
+  full contract - the six SDL producer unit conventions, the -1
+  sentinels, the reject-and-preserve policy for malformed UTF-8, and
+  the atomic handover - is specified in docs/ime.txt. in_reset() resets
+  the IME too: a context loss drops the composition and any pending
+  committed text with it.
