@@ -63,7 +63,7 @@ ENGINE="$ENGINE generated/font_atlas.c generated/font_atlas_dsdf.c
 # (per-binary determinism, same as desktop).
 # gnu23, not c23: EM_ASM (canvas selector lookup in app_web.c) needs it;
 # the SOURCES stay strictly-conforming C23, same files as desktop.
-CFLAGS="-std=gnu23 -O3 -ffp-contract=off -Wall -Wextra -Werror"
+CFLAGS="-std=gnu23 -O3 -ffp-contract=off -Wall -Wextra -Werror -DAME_AUDIO_HAVE_SDL3=1"
 INCLUDES="-Iinclude -Igenerated -Iexternal/stb"
 # -sUSE_SDL=3: the Emscripten SDL3 port (window/events/audio/WebGL2).
 # SINGLE_FILE: one .js per game (wasm inlined) so the static host needs
