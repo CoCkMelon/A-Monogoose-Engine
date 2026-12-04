@@ -374,6 +374,26 @@ jobs:
           fi
           echo "audio dep-files are SDL3-free in the ${{ matrix.backend }} build"
 
+      - name: "examples that use audio run with this backend (headless)"
+        run: |
+          # spec Testing section: memory_game and raymarch_arcade must WORK
+          # under each device path. Same headless recipe as the linux job's
+          # smoke, with the backend explicitly selected: the miniaudio case
+          # exercises the frame pump + SPSC ring in a real app loop, the
+          # dummy case the discard path. AME_SHOT_PPM is the engine-level
+          # Stage-0 capture, so a successful write proves the app booted,
+          # stepped and shut down cleanly - not just that it linked.
+          cd build
+          for e in memory_game raymarch_arcade; do
+            SDL_VIDEODRIVER=offscreen SDL_AUDIO_DRIVER=dummy \
+            AME_FIXED_FRAME_DT=0.0166667 AME_SEED=1 \
+            AME_AUDIO_BACKEND=${{ matrix.backend }} \
+            AME_SHOT_PPM=app_${e}_${{ matrix.backend }}.ppm AME_SHOT_FRAMES=5 \
+              timeout 60 ./examples/$e/$e
+            test -s app_${e}_${{ matrix.backend }}.ppm \
+              || { echo "NO CAPTURE for $e under ${{ matrix.backend }}"; exit 1; }
+          done
+
   android-cross:
     name: android (NDK cross, build-only coverage)
     runs-on: ubuntu-latest

@@ -54,15 +54,12 @@ if(AME_BUILD_ASYNCINPUT_GAME)
         mem_net.c
         mem_config.c
         mem_app.c
-        ${CMAKE_SOURCE_DIR}/src/input_asyncinput.c
         ${AME_BOOTSTRAP_SRC})
     target_link_libraries(memory_game_asyncinput PRIVATE
-        ame::3d ame_comp_geometry_3d ame_font asyncinput_static)
-    # screenshot path uses stb_image_write, same as the SDL variant;
-    # the asyncinput backend needs the vendored header
+        ame::3d ame_comp_geometry_3d ame_font)
+    # screenshot path uses stb_image_write, same as the SDL variant
     target_include_directories(memory_game_asyncinput PRIVATE
-        ${CMAKE_SOURCE_DIR}/external/stb
-        ${CMAKE_SOURCE_DIR}/external/asyncinput/include)
+        ${CMAKE_SOURCE_DIR}/external/stb)
     target_compile_definitions(memory_game_asyncinput PRIVATE AME_INPUT_ASYNCINPUT=1)
     target_compile_options(memory_game_asyncinput PRIVATE
         -Wall -Wextra -Werror -ffp-contract=off)
