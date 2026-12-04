@@ -7,6 +7,7 @@
  * composed with #include at init. */
 #include <ame/render.h>
 #include <ame/fs.h>
+#include <stdint.h>
 
 /* AME_GL_DIRECT: targets where the GLES3 entry points LINK directly and
  * no runtime loader table exists - web (WebGL2) and Android (bionic
@@ -226,9 +227,9 @@ typedef void (*rp_bind_image_texture_fn)(unsigned, unsigned, int, unsigned,
 #define RP_MAYBE_UNUSED __attribute__((unused))
 static RP_MAYBE_UNUSED rp_get_buffer_sub_data_fn glGetBufferSubData_;
 /* defined below load_gl(); declared here because load_gl() calls it */
+static void gl_drain_errors(const char *who);
 #ifndef AME_GL_DIRECT
 static void load_buffer_storage_gl(void);
-static void gl_drain_errors(const char *who);
 static RP_MAYBE_UNUSED PFNGLFENCESYNCPROC      glFenceSync_;
 static RP_MAYBE_UNUSED PFNGLCLIENTWAITSYNCPROC glClientWaitSync_;
 static RP_MAYBE_UNUSED PFNGLDELETESYNCPROC     glDeleteSync_;
@@ -426,6 +427,10 @@ static char *shader_compose(const char *src) {
     size_t len = 0, cap = 0;
     if (!compose_into(src, &buf, &len, &cap, 0)) {
         free(buf);
+        return NULL;
+    }
+    if (!buf) {
+        ame_set_error(AME_ERR_SHADER_SOURCE, "empty shader source");
         return NULL;
     }
     return buf;
@@ -2826,12 +2831,20 @@ int rp_white_texture(void) { return 0; }
 /* --- batch push -------------------------------------------------------------- */
 
 static uint8_t col_byte(float c) {
-    return (uint8_t)(c < 0 ? 0 : c > 1 ? 255 : c * 255.0f);
+    if (!(c > 0.0f))
+        return 0;
+    if (c >= 1.0f)
+        return 255;
+    return (uint8_t)(c * 255.0f);
 }
 
 static uint8_t layer_clamp(float layer) {
     int max_l = S.layer_cap > 0 ? S.layer_cap - 1 : 0;
-    return (uint8_t)(layer < 0 ? 0 : layer > max_l ? max_l : layer);
+    if (!(layer > 0.0f))
+        return 0;
+    if (layer >= (float)max_l)
+        return (uint8_t)max_l;
+    return (uint8_t)layer;
 }
 
 static bool push_quad_common(int tex,
@@ -4855,9 +4868,10 @@ int rp_compute_buffer(size_t bytes) {
                       "context (check rp_caps()->compute_available)");
         return -1;
     }
-    if (bytes == 0) {
+    if (bytes == 0 || bytes > (size_t)PTRDIFF_MAX) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT,
-                      "rp_compute_buffer: zero bytes");
+                      bytes == 0 ? "rp_compute_buffer: zero bytes"
+                                 : "rp_compute_buffer: size exceeds GLsizeiptr");
         return -1;
     }
     for (int i = 0; i < RP_COMPUTE_BUFFERS; i++) {
@@ -4870,10 +4884,19 @@ int rp_compute_buffer(size_t bytes) {
                           "rp_compute_buffer: glGenBuffers returned 0");
             return -1;
         }
+        gl_drain_errors("rp_compute_buffer");
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, id);
         glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)bytes, NULL,
                      GL_DYNAMIC_DRAW);
+        GLenum ge = glGetError();
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+        if (ge != GL_NO_ERROR) {
+            glDeleteBuffers(1, &id);
+            ame_set_errorf(AME_ERR_OUT_OF_MEMORY,
+                           "rp_compute_buffer: glBufferData(%zu) failed (GL 0x%04x)",
+                           bytes, (unsigned)ge);
+            return -1;
+        }
         C.buf[i].id = id;
         C.buf[i].bytes = bytes;
         return i + 1;
@@ -5141,6 +5164,11 @@ static GLuint compute_geometry_program(void) {
     snprintf(head, sizeof head, "#version %d%d0 core\n",
              g_compute_major, g_compute_minor);
     GLuint sh = glCreateShader(GL_COMPUTE_SHADER);
+    if (!sh) {
+        ame_set_error(AME_ERR_OUT_OF_MEMORY,
+                      "compute_geometry_program: glCreateShader returned 0");
+        return 0;
+    }
     const char *parts[2] = { head, src };
     glShaderSource(sh, 2, parts, NULL);
     glCompileShader(sh);

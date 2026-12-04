@@ -914,5 +914,22 @@ int main(void) {
     if (t_small_world_request()) return 1;
     if (t_mesh_proxy_refusal()) return 1;
     if (t_hit_buffer()) return 1;
+    UT_CASE("mesh proxies reject non-finite vertices (#203)");
+    {
+        UT_ASSERT(ame_geo_init(16));
+        float bad_verts[2][AME_DIM];
+        memset(bad_verts, 0, sizeof bad_verts);
+        bad_verts[1][0] = NAN;
+        ame_clear_error();
+        UT_ASSERT(ame_geo_add_mesh_proxies(&bad_verts[0][0], 2,
+                                           sizeof bad_verts[0], 4) == 0);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        bad_verts[1][0] = INFINITY;
+        ame_clear_error();
+        UT_ASSERT(ame_geo_add_mesh_proxies(&bad_verts[0][0], 2,
+                                           sizeof bad_verts[0], 4) == 0);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+        ame_geo_shutdown();
+    }
     return ut_done("test_geometry");
 }

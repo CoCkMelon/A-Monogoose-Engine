@@ -279,7 +279,7 @@ bool pt_spawn(ame_particles *p, float x, float y, float z,
     }
     /* the cap is the pool's, not the header's: pt_cap() answers inline-vs-heap
      * in one place, so the two storage layouts cannot disagree about full */
-    if (p->count >= pt_cap(p) || ttl <= 0.0f)
+    if (p->count >= pt_cap(p) || !(ttl > 0.0f) || !isfinite(ttl))
         return false; /* drop: visible, never a silent overflow */
     int i = p->count++;
     pt_view v;
@@ -297,7 +297,7 @@ bool pt_spawn(ame_particles *p, float x, float y, float z,
 
 void pt_step(ame_particles *p, float dt,
              float gx, float gy, float gz, float drag) {
-    if (dt <= 0.0f)
+    if (!p || !(dt > 0.0f) || !isfinite(dt))
         return;
     float keep = 1.0f - drag * dt;
     if (keep < 0.0f)

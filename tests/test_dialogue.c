@@ -147,6 +147,14 @@ int main(void) {
         }
     }
 
+    UT_CASE("ame_dlg_take_events on unstarted runtime returns 0 safely (#203)");
+    {
+        ame_dialogue_rt zero_rt = { 0 };
+        char ev[4][AME_DLG_NAME];
+        UT_ASSERT(ame_dlg_take_events(&zero_rt, ev, 4) == 0);
+        UT_ASSERT(ame_dlg_take_events(NULL, ev, 4) == 0);
+    }
+
     UT_OK();
     return ut_done("test_dialogue");
 }

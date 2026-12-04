@@ -601,6 +601,35 @@ int main(void) {
         free(l);
     }
 
+    UT_CASE("invalid pause tags and non-positive/non-finite layout args (#203)");
+    {
+        ame_text_layout l = { 0 };
+        int cp = text_layout("{p=-1}{p=nan}{p=inf}{p=}ok", 0,
+                             AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &l);
+        UT_ASSERT(cp > 0 && l.npause == 0);
+
+        UT_ASSERT(text_layout("abc", 0, AME_TEXT_ALIGN_L, 0.0f, AME_FONT_PIXEL, &l) == 0);
+        UT_ASSERT(l.count == 0);
+        UT_ASSERT(text_layout("abc", 0, AME_TEXT_ALIGN_L, -1.0f, AME_FONT_PIXEL, &l) == 0);
+        UT_ASSERT(l.count == 0);
+        UT_ASSERT(text_layout("abc", 0, AME_TEXT_ALIGN_L, NAN, AME_FONT_PIXEL, &l) == 0);
+        UT_ASSERT(l.count == 0);
+        UT_ASSERT(text_layout("abc", 0, AME_TEXT_ALIGN_L, INFINITY, AME_FONT_PIXEL, &l) == 0);
+        UT_ASSERT(l.count == 0);
+
+        UT_ASSERT(text_layout("wrap", NAN, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &l) == 4);
+        UT_ASSERT(isfinite(l.w) && isfinite(l.h) && l.count == 4);
+
+        /* Many empty lines beyond AME_TXT_MAX_GLYPHS must cap out->h at stored content */
+        char many_lines[2401];
+        for (int i = 0; i < 2400; i++)
+            many_lines[i] = (i % 2 == 0) ? 'a' : '\n';
+        many_lines[2400] = 0;
+        text_layout(many_lines, 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &l);
+        UT_ASSERT(l.count == AME_TXT_MAX_GLYPHS);
+        UT_ASSERT(l.h <= (float)(AME_TXT_MAX_GLYPHS + 1) * text_line_h(AME_FONT_PIXEL));
+    }
+
     UT_OK();
     return ut_done("test_text");
 }
