@@ -1,0 +1,26 @@
+miniaudio 0.11.26, MIT-0 / public domain (Unlicense), Copyright (c) 2020 David Reid.
+Source: https://github.com/mackron/miniaudio
+Pinned commit: 877ea4a7c2601c7b0f2a44e83dfac42e6470fea6
+Files copied: miniaudio.h, LICENSE.
+
+miniaudio.c is LOCAL scaffolding, not upstream: it defines
+MINIAUDIO_IMPLEMENTATION and includes miniaudio.h, so the engine has exactly
+one implementation TU. No configuration macros are defined anywhere in the
+engine - the header is stock, "no local changes" is meant literally, and an
+upstream bump must keep it true (any needed MA_* define belongs in this file
+next to MINIAUDIO_IMPLEMENTATION, and in this note).
+
+Used only by the audio backend abstraction (#134 Phase 1):
+src/audio_backend_miniaudio.c calls the device API (ma_device_init,
+ma_device_start, the data callback). Playback only - decoders/encoders/node
+graph stay in the single header unused; trimming them via MA_NO_* would be a
+local behavioral change and is deliberately not done.
+
+Threading: miniaudio owns its device thread(s). Platform link libraries
+(pthread/dl on Linux, CoreAudio/AudioToolbox on macOS, WASAPI on Windows) are
+declared by CMake next to the audio backend selection (AME_WITH_AUDIO_BACKEND),
+not here.
+
+License choice: the upstream LICENSE offers public domain (Unlicense) OR MIT-0
+("Alternative 2"); the engine treats it as the usual permissive dual-license
+vendor, consistent with tomlc17/stb. The full text is in LICENSE.

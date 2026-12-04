@@ -171,9 +171,12 @@ add_executable(test_error test_error.c)
 target_link_libraries(test_error PRIVATE ame::3d)
 add_executable(test_audio test_audio.c)
 target_link_libraries(test_audio PRIVATE ame::3d)
+add_executable(test_audio_backend test_audio_backend.c)
+target_link_libraries(test_audio_backend PRIVATE ame::3d)
 add_test(NAME input COMMAND test_input)
 add_test(NAME error COMMAND test_error)
 add_test(NAME audio COMMAND test_audio)
+add_test(NAME audio_backend COMMAND test_audio_backend)
 
 # memory game sim (deterministic golden replay)
 add_executable(test_mem_sim test_mem_sim.c
