@@ -311,7 +311,14 @@ DATA LAYER (settings.h / settings.c)
   help/unit are optional strings; live is an optional bool (false default).
   Missing support defaults to not_implemented. Recognized support strings:
   supported / implemented, unsupported_build, not_implemented, hidden.
-  Other definition fields are currently ignored and not exposed.
+  Optional category label defaults to name. Category enumeration preserves
+  definition order, including empty and repeated names, and exposes each
+  category's contiguous row range. Repeated names remain distinct in this
+  enumeration; reset by name addresses all of them. Optional keywords are an
+  array of strings, exposed in order for app-side search. Wrong types or NULs
+  in these fields reject the catalog. Other definition fields are currently
+  ignored and not exposed. These metadata accessors do not render a UI or
+  implement search.
 
   A declared supported row remains effectively not_implemented until the
   app binds it. Binding a non-live row requires an applier; binding a live

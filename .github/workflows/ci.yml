@@ -935,12 +935,16 @@ jobs:
         run: |
           for f in docs/games/*.js; do node --check "$f"; done
           test -s docs/index.html
-      - name: run settings profile export in WebAssembly
+      - name: run settings data and profile export in WebAssembly
         run: |
           emcc -std=c23 -Wall -Wextra -Werror -Iinclude src/fs.c src/error.c \
             src/settings.c src/internal/toml_private.c tests/test_settings_export.c \
             -sENVIRONMENT=node -sSINGLE_FILE=1 -o "$RUNNER_TEMP/settings-export.js"
           node "$RUNNER_TEMP/settings-export.js"
+          emcc -std=c23 -Wall -Wextra -Werror -Iinclude src/fs.c src/error.c \
+            src/settings.c src/internal/toml_private.c tests/test_settings.c \
+            -sENVIRONMENT=node -sSINGLE_FILE=1 -o "$RUNNER_TEMP/settings-data.js"
+          node "$RUNNER_TEMP/settings-data.js"
       - name: test browser runner failure propagation
         run: python3 tests/web/test_biscuit_runner.py
       - name: build instrumented Biscuit browser test

@@ -56,11 +56,27 @@ typedef struct ame_setting_info {
 ame_settings *ame_settings_create(const char *toml, size_t len);
 void ame_settings_destroy(ame_settings *settings);
 size_t ame_settings_count(const ame_settings *settings);
-/* All strings in info, options and returned values are borrowed from settings,
+/* Categories are in definition order, including empty categories. first/count
+ * identify a contiguous range in info_at; duplicate category names remain
+ * distinct here (reset by name affects every matching category). label falls
+ * back to name when omitted. NULL count input returns zero. */
+typedef struct ame_setting_category {
+    const char *name, *label;
+    size_t first, count;
+} ame_setting_category;
+size_t ame_settings_category_count(const ame_settings *settings);
+bool ame_settings_category_at(const ame_settings *settings, size_t index,
+                              ame_setting_category *out);
+/* All strings in categories, info, options, keywords and returned values are borrowed from settings,
  * invalidated by destroy; value strings can also be invalidated by edits,
  * apply or revert. No call allocates when merely reading. */
 bool ame_settings_info_at(const ame_settings *settings, size_t index, ame_setting_info *out);
 const char *ame_settings_option_at(const ame_settings *settings, const char *id, size_t index);
+/* Optional keywords are ordered strings; zero is returned both for no keywords
+ * and on an invalid object/id (which also sets the error). Out-of-range access
+ * returns NULL and sets the error. These accessors do not implement search. */
+size_t ame_settings_keyword_count(const ame_settings *settings, const char *id);
+const char *ame_settings_keyword_at(const ame_settings *settings, const char *id, size_t index);
 /* A supported non-live setting becomes implemented only when a non-NULL
  * applier is bound; a supported live setting is bound with a NULL applier and
  * the app reads its pending value via effective(). Other support states cannot

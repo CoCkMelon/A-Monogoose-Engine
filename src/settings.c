@@ -25,7 +25,7 @@ typedef struct entry {
     ame_setting_support requested;
     bool live, bound, has_min, has_max, has_step;
     ame_setting_value min, max, step, def, applied, pending;
-    toml_datum_t options;
+    toml_datum_t options, keywords;
     ame_setting_applier fn;
     void *user;
     int last_apply_result;
@@ -243,6 +243,14 @@ static bool init_entry(entry *e, toml_datum_t tab, const char *category) {
         }
     } else if (e->options.type != TOML_UNKNOWN)
         return fail(e->id, "options only allowed for enum");
+    e->keywords = toml_get(tab, "keywords");
+    if (e->keywords.type != TOML_UNKNOWN) {
+        if (e->keywords.type != TOML_ARRAY)
+            return fail(e->id, "keywords must be an array of strings");
+        for (int i = 0; i < e->keywords.u.arr.size; ++i)
+            if (!string_ok(e->keywords.u.arr.elem[i]))
+                return fail(e->id, "keywords must be strings without NUL");
+    }
     ame_setting_value v = {0};
     if (!datum_value(toml_get(tab, "default"), e->type, &v))
         return fail(e->id, "default has wrong type");
@@ -293,13 +301,14 @@ ame_settings *ame_settings_create(const char *text, size_t len) {
     size_t count = 0;
     for (int c = 0; c < cats.u.arr.size; ++c) {
         toml_datum_t cat = cats.u.arr.elem[c];
-        const char *name;
+        const char *name, *label;
         if (cat.type != TOML_TABLE) {
             fail(NULL, "category must contain tables");
             ame_settings_destroy(s);
             return NULL;
         }
-        if (!get_string(cat, "name", &name, true)) {
+        if (!get_string(cat, "name", &name, true) ||
+            !get_string(cat, "label", &label, false)) {
             ame_settings_destroy(s);
             return NULL;
         }
@@ -347,6 +356,31 @@ ame_settings *ame_settings_create(const char *text, size_t len) {
 size_t ame_settings_count(const ame_settings *s) {
     return s ? s->count : 0;
 }
+size_t ame_settings_category_count(const ame_settings *s) {
+    if (!s)
+        return 0;
+    toml_datum_t cats = toml_get(s->doc.toptab, "category");
+    return (size_t)cats.u.arr.size;
+}
+bool ame_settings_category_at(const ame_settings *s, size_t index, ame_setting_category *out) {
+    if (!s || !out || index >= ame_settings_category_count(s))
+        return fail(NULL, "invalid category index or output");
+    toml_datum_t cats = toml_get(s->doc.toptab, "category");
+    size_t first = 0;
+    for (size_t i = 0; i < index; ++i) {
+        toml_datum_t arr = toml_get(cats.u.arr.elem[i], "setting");
+        if (arr.type == TOML_ARRAY)
+            first += (size_t)arr.u.arr.size;
+    }
+    toml_datum_t cat = cats.u.arr.elem[index];
+    toml_datum_t name = toml_get(cat, "name"), label = toml_get(cat, "label");
+    toml_datum_t arr = toml_get(cat, "setting");
+    *out = (ame_setting_category){.name = name.u.s,
+                                  .label = label.type == TOML_STRING ? label.u.s : name.u.s,
+                                  .first = first,
+                                  .count = arr.type == TOML_ARRAY ? (size_t)arr.u.arr.size : 0};
+    return true;
+}
 bool ame_settings_info_at(const ame_settings *s, size_t index, ame_setting_info *out) {
     if (!s || !out || index >= s->count)
         return fail(NULL, "invalid info index or output");
@@ -380,6 +414,22 @@ const char *ame_settings_option_at(const ame_settings *s, const char *id, size_t
         return NULL;
     }
     return e->options.u.arr.elem[i].u.s;
+}
+size_t ame_settings_keyword_count(const ame_settings *s, const char *id) {
+    entry *e = find(s, id);
+    if (!e || e->keywords.type == TOML_UNKNOWN)
+        return 0;
+    return (size_t)e->keywords.u.arr.size;
+}
+const char *ame_settings_keyword_at(const ame_settings *s, const char *id, size_t index) {
+    entry *e = find(s, id);
+    if (!e)
+        return NULL;
+    if (e->keywords.type != TOML_ARRAY || index >= (size_t)e->keywords.u.arr.size) {
+        fail(id, "invalid keyword index");
+        return NULL;
+    }
+    return e->keywords.u.arr.elem[index].u.s;
 }
 bool ame_settings_bind(ame_settings *s, const char *id, ame_setting_applier fn, void *user) {
     entry *e = find(s, id);
