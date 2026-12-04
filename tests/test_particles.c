@@ -438,6 +438,12 @@ int main(void) {
                    "pt_capacity said %d but pt_spawn accepted %d - an app "
                    "bounding its own loop by pt_capacity would be wrong",
                    pt_capacity(&p), spawned);
+
+        UT_ASSERT(!pt_spawn(NULL, 0, 0, 0, 0, 0, 0, 1.0f, 1, 0, c0, c1));
+        pt_reset(&p);
+        UT_ASSERT(!pt_spawn(&p, 0, 0, 0, 0, 0, 0, 1.0f, 1, 0, NULL, c1));
+        UT_ASSERT(!pt_spawn(&p, 0, 0, 0, 0, 0, 0, 1.0f, 1, 0, c0, NULL));
+        UT_ASSERT(p.count == 0);
     }
 
 

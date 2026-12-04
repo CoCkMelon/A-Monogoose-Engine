@@ -191,12 +191,18 @@ static int mkpath(const char *dir)
         start += 2;
 #endif
     for (char *s = start; *s; s++) {
+#ifdef _WIN32
+        if (*s != '/' && *s != '\\')
+            continue;
+#else
         if (*s != '/')
             continue;
+#endif
+        char sep = *s;
         *s = '\0';
         if (tmp[0] && !is_dir(tmp) && AME_MKDIR(tmp) != 0 && !is_dir(tmp))
             return -1;
-        *s = '/';
+        *s = sep;
     }
     if (tmp[0] && !is_dir(tmp) && AME_MKDIR(tmp) != 0 && !is_dir(tmp))
         return -1;

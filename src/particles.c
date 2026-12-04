@@ -273,6 +273,10 @@ bool pt_spawn(ame_particles *p, float x, float y, float z,
               float vx, float vy, float vz, float ttl,
               float size0, float size1,
               const uint8_t col0[4], const uint8_t col1[4]) {
+    if (!p || !col0 || !col1) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT, "pt_spawn: NULL argument");
+        return false;
+    }
     /* the cap is the pool's, not the header's: pt_cap() answers inline-vs-heap
      * in one place, so the two storage layouts cannot disagree about full */
     if (p->count >= pt_cap(p) || ttl <= 0.0f)

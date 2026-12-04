@@ -60,3 +60,8 @@ AME_QUAT_FROM_M4 (issue #122)
   branch (4*x*z = m[8] + m[2]), q.z reads (m[8] + m[2]) / s. Verified
   across all four branches in tests/test_math.c and against cglm's
   glm_mat4_quat() in tests/test_math_cglm.c.
+
+AME_RAND_RANGE (include/ame/ame.h)
+  ame_rand_range(state, lo, hi) samples uniformly over [lo, hi]
+  inclusive using unsigned span arithmetic (handling the full 32-bit
+  range without signed overflow), and returns lo when hi <= lo.
