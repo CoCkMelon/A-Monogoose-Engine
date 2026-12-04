@@ -53,6 +53,80 @@ static void reject(const char *doc) {
     CHECK(ame_last_error_code() != AME_ERR_OK);
     ame_settings_destroy(s);
 }
+static void test_ui_metadata(void) {
+    const char *doc = "[[category]]\nname='display'\nlabel='Display settings'\n"
+        "[[category.setting]]\nid='scale'\nlabel='Scale'\ntype='int'\ndefault=1\nsupport='supported'\nlive=true\n"
+        "keywords=['size', 'zoom', '']\n"
+        "[[category.setting]]\nid='future'\nlabel='Future'\ntype='bool'\ndefault=false\n"
+        "keywords=[]\nsupport='hidden'\n"
+        "[[category]]\nname='empty'\n"
+        "[[category]]\nname='display'\nlabel='More display'\n"
+        "[[category.setting]]\nid='other'\nlabel='Other'\ntype='bool'\ndefault=true\nsupport='supported'\nlive=true\n";
+    ame_settings *s = ame_settings_create(doc, strlen(doc));
+    CHECK(s != NULL);
+    if (!s) return;
+    ame_setting_category c = {0};
+    ame_setting_info i;
+    CHECK(ame_settings_category_count(NULL) == 0);
+    CHECK(ame_settings_category_count(s) == 3);
+    CHECK(ame_settings_count(s) == 3);
+    CHECK(ame_settings_category_at(s, 0, &c));
+    CHECK(!strcmp(c.name, "display") && !strcmp(c.label, "Display settings") && c.first == 0 && c.count == 2);
+    CHECK(ame_settings_info_at(s, c.first + 1, &i) && !strcmp(i.id, "future"));
+    CHECK(ame_settings_category_at(s, 1, &c));
+    CHECK(!strcmp(c.name, "empty") && !strcmp(c.label, "empty") && c.first == 2 && c.count == 0);
+    CHECK(ame_settings_category_at(s, 2, &c));
+    CHECK(!strcmp(c.name, "display") && !strcmp(c.label, "More display") && c.first == 2 && c.count == 1);
+    CHECK(ame_settings_info_at(s, c.first, &i) && !strcmp(i.id, "other"));
+    const char *saved_label = c.label;
+    const char *saved_keyword = ame_settings_keyword_at(s, "scale", 1);
+    CHECK(ame_settings_bind(s, "scale", NULL, NULL));
+    CHECK(ame_settings_bind(s, "other", NULL, NULL));
+    ame_setting_value v = vi(4), out;
+    CHECK(ame_settings_set(s, "scale", &v));
+    v = (ame_setting_value){.type=AME_SETTING_BOOL, .as.b=false};
+    CHECK(ame_settings_set(s, "other", &v));
+    CHECK(ame_settings_apply(s) == 0);
+    CHECK(ame_settings_reset(s, "display"));
+    CHECK(ame_settings_pending(s, "scale", &out) && out.as.i == 1);
+    CHECK(ame_settings_pending(s, "other", &out) && out.as.b);
+    CHECK(!strcmp(saved_label, "More display") && !strcmp(saved_keyword, "zoom"));
+    CHECK(!ame_settings_category_at(s, 3, &c));
+    CHECK(!strcmp(c.label, "More display") && c.first == 2 && c.count == 1);
+    CHECK(!ame_settings_category_at(s, SIZE_MAX, &c));
+    CHECK(!ame_settings_category_at(s, 0, NULL));
+    CHECK(!ame_settings_category_at(NULL, 0, &c));
+    CHECK(ame_settings_keyword_count(s, "scale") == 3);
+    CHECK(!strcmp(ame_settings_keyword_at(s, "scale", 0), "size"));
+    CHECK(!strcmp(ame_settings_keyword_at(s, "scale", 1), "zoom"));
+    CHECK(!strcmp(ame_settings_keyword_at(s, "scale", 2), ""));
+    CHECK(ame_settings_keyword_count(s, "future") == 0);
+    CHECK(ame_settings_keyword_count(s, "other") == 0);
+    CHECK(!ame_settings_keyword_at(s, "scale", 3));
+    CHECK(!ame_settings_keyword_at(s, "future", 0));
+    CHECK(!ame_settings_keyword_at(s, "other", 0));
+    ame_clear_error();
+    CHECK(ame_settings_keyword_count(s, "missing") == 0 && ame_last_error_code() != AME_ERR_OK);
+    CHECK(!ame_settings_keyword_at(NULL, "scale", 0));
+    ame_settings_destroy(s);
+    const char *empty = "category=[]\n";
+    s = ame_settings_create(empty, strlen(empty));
+    CHECK(s != NULL);
+    if (s) {
+        CHECK(ame_settings_category_count(s) == 0 && ame_settings_count(s) == 0);
+        CHECK(!ame_settings_category_at(s, 0, &c));
+        ame_settings_destroy(s);
+    }
+    reject("[[category]]\nname='bad'\nlabel=42\n");
+    reject("[[category]]\nname='bad'\nlabel=\"bad\\u0000label\"\n");
+    reject("[[category]]\nname='bad'\n[[category.setting]]\nid='x'\nlabel='X'\ntype='bool'\ndefault=false\nkeywords=1\n");
+    reject("[[category]]\nname='bad'\n[[category.setting]]\nid='x'\nlabel='X'\ntype='bool'\ndefault=false\nkeywords=['ok',1]\n");
+    reject("[[category]]\nname='bad'\n[[category.setting]]\nid='x'\nlabel='X'\ntype='bool'\ndefault=false\nkeywords=[\"bad\\u0000word\"]\n");
+    /* Failure after an earlier string-valued row must free the partial catalog. */
+    reject("[[category]]\nname='bad'\n"
+           "[[category.setting]]\nid='first'\nlabel='First'\ntype='string'\ndefault='allocated'\n"
+           "[[category.setting]]\nid='second'\nlabel='Second'\ntype='bool'\ndefault=false\nkeywords=[true]\n");
+}
 static void test_reset(void) {
     const char *doc = "[[category]]\nname='display'\n"
         "[[category.setting]]\nid='i'\nlabel='I'\ntype='int'\ndefault=1\nsupport='supported'\n"
@@ -114,6 +188,7 @@ static void test_reset(void) {
     ame_settings_destroy(s);
 }
 int main(void) {
+    test_ui_metadata();
     const char *doc = "[[category]]\nname='display'\n"
                       "[[category.setting]]\nid='video.scale'\nlabel='Scale'\ntype='int'\ndefault="
                       "50\nmin=0\nmax=100\nstep=5\nlive=false\nsupport='supported'\n"

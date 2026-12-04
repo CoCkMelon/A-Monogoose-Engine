@@ -54,9 +54,9 @@ static void inject(int n) {
     allocation = 0;
     fail_at = n;
 }
-static const char doc[] = "[[category]]\nname='text'\n"
+static const char doc[] = "[[category]]\nname='text'\nlabel='Text settings'\n"
                           "[[category.setting]]\nid='a'\nlabel='A'\ntype='string'\ndefault='one'"
-                          "\nsupport='supported'\nlive=true\n"
+                          "\nsupport='supported'\nlive=true\nkeywords=['font','size']\n"
                           "[[category.setting]]\nid='b'\nlabel='B'\ntype='string'\ndefault='two'"
                           "\nsupport='supported'\nlive=true\n";
 int main(void) {
@@ -78,6 +78,16 @@ int main(void) {
     CHECK(s != NULL);
     if (!s)
         return 1;
+    /* Metadata getters must remain usable under allocator failure. */
+    inject(1);
+    ame_setting_category cat;
+    CHECK(ame_settings_category_count(s) == 1);
+    CHECK(ame_settings_category_at(s, 0, &cat));
+    CHECK(!strcmp(cat.name, "text") && !strcmp(cat.label, "Text settings") && cat.count == 2);
+    CHECK(ame_settings_keyword_count(s, "a") == 2);
+    CHECK(!strcmp(ame_settings_keyword_at(s, "a", 1), "size"));
+    CHECK(allocation == 0);
+    inject(0);
     CHECK(ame_settings_bind(s, "a", NULL, NULL));
     CHECK(ame_settings_bind(s, "b", NULL, NULL));
     ame_setting_value v = {.type = AME_SETTING_STRING, .as.s = "new-a"}, out;
