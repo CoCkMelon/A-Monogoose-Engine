@@ -275,10 +275,16 @@ message(STATUS "ame: audio backend '${AME_AUDIO_BACKEND_CHOICE}' "
 # library with stock flags - vendored code is not held to the engine's
 # warning set - shared by both dimension builds (it is dimension-agnostic C,
 # so the per-dimension component rule costs nothing here).
+set(AME_MINIAUDIO_TARGET "")
 if(AME_AUDIO_BACKEND_MINIAUDIO)
     add_library(ame_miniaudio STATIC external/miniaudio/miniaudio.c)
+    # BUILD/INSTALL split: the exported ameTargets must carry an install
+    # location for the vendored header, never this checkout's absolute path
     target_include_directories(ame_miniaudio PUBLIC
-        ${CMAKE_CURRENT_SOURCE_DIR}/external/miniaudio)
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/external/miniaudio>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/ame/miniaudio>)
+    set_target_properties(ame_miniaudio PROPERTIES EXPORT_NAME miniaudio)
+    set(AME_MINIAUDIO_TARGET ame_miniaudio)
     if(APPLE)
         target_link_libraries(ame_miniaudio PUBLIC
             "-framework CoreAudio" "-framework AudioToolbox")
@@ -654,6 +660,12 @@ function(ame_dim_lib dim)
         list(REMOVE_ITEM AME_UMBRELLA_SRC
              "${CMAKE_CURRENT_SOURCE_DIR}/src/${c}.c")
     endforeach()
+    # audio_backend*.c (#134) are AUDIO-COMPONENT TUs, not umbrella sources:
+    # they need AME_AUDIO_HAVE_* and the miniaudio vendor include, which live
+    # on the component - anything else would compile a second, define-less
+    # copy and break the EMPTY-umbrella goal state below.
+    list(FILTER AME_UMBRELLA_SRC EXCLUDE REGEX
+         ".*/audio_backend(_[a-z0-9]+)?\\.c$")
 
     # AME_UMBRELLA_SRC is EMPTY at this point, and that is the goal state of
     # the link split, not a mistake: every src/*.c is either a component or
@@ -955,7 +967,7 @@ endforeach()
 
 install(TARGETS ame_2d ame_3d ame_font
         ame_bootstrap_sdl_2d ame_bootstrap_sdl_3d
-        ${AME_COMPONENT_TARGETS}
+        ${AME_COMPONENT_TARGETS} ${AME_MINIAUDIO_TARGET}
     EXPORT ameTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
@@ -972,6 +984,10 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/ame")
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/external/tomlc17/LICENSE"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/ame/licenses" RENAME "tomlc17-LICENSE")
+if(AME_MINIAUDIO_TARGET)
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/external/miniaudio/miniaudio.h"
+            DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ame/miniaudio")
+endif()
 install(EXPORT ameTargets
     FILE ameTargets.cmake
     NAMESPACE ame::
