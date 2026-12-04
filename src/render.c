@@ -2474,6 +2474,8 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     return AME_ERR_OK;
 }
 
+static void compute_release(void);       /* defined with compute pool below */
+
 static void rp_shutdown_resources(void) {
     for (int i = 0; i < S.target_cap; i++) {
         if (S.target_depth && S.target_depth[i])
@@ -2504,6 +2506,8 @@ static void rp_shutdown_resources(void) {
     if (S.post_vao) glDeleteVertexArrays(1, &S.post_vao);
     rp_free_batch();
     geom_release();   /* compute geometry: kernel programs, input buffer */
+    rp_sort_batch_release();
+    compute_release();
     /* the app-sized tables (rp_init allocates, rp_shutdown releases; a
      * rp_shutdown without a matching init frees NULL, which is fine) */
     free(S.passes);       S.passes = NULL;
@@ -3619,6 +3623,7 @@ void rp_end_frame(void) {
     for (int h = 0; h < S.pass_count; h++)
         S.passes[h].span_first = S.passes[h].span_count = 0;
 
+    int drawn_quads = 0;
     if (n > 0) {
     /* WHICH SORT. RP_SORT_CPU (the default) is the code below, unchanged.
      * RP_SORT_PIPELINE routes COUNT through rp_sort_batch_count(), which runs
@@ -3657,18 +3662,31 @@ void rp_end_frame(void) {
         ame_error_code src = rp_sort_batch_count(S.batch.q_key, n, starts,
                                                  buckets);
         if (src != AME_ERR_OK) {
-            /* A failure here would silently draw LAST FRAME'S order. The batch
-             * is well-formed by construction (keys are computed from the caps at
-             * push time), so this is a workspace or capability problem - report
-             * it and draw nothing this frame rather than something wrong. */
+            /* A failure here would silently draw LAST FRAME'S order or fall back
+             * to CPU sort in RP_SORT_PIPELINE. The batch is well-formed by
+             * construction (keys are computed from the caps at push time), so
+             * this is a workspace or capability problem - report it and draw
+             * nothing this frame rather than something wrong. */
             ame_log(AME_LOG_ERROR, "rp_end_frame: pipeline sort: %s",
                     ame_last_error());
+            goto skip_batch;
         } else if (rp_sort_batch_scan(starts, buckets) != AME_ERR_OK) {
             /* The scan owns its own fallback (it returns OK after running on the
              * CPU), so a failure here means the workspace is inconsistent. Draw
-             * nothing rather than a wrong order. */
+             * nothing rather than a wrong order.
+             *
+             * AND NOTHING MEANS NOTHING, not "the CPU sort will cover it": both
+             * failures above jump to skip_batch, because falling through to the
+             * CPU counting sort below is a SILENT DOWNGRADE. RP_SORT_PIPELINE is
+             * a demand, not a preference (rp_init refuses it without compute),
+             * so a frame that suddenly ran the C sort while claiming the
+             * pipeline would be a label describing a smaller picture than it
+             * says - the one thing docs/compute_geometry.txt says must never
+             * happen. Measured before this guard: a refused count drew a
+             * correctly-sorted frame and the only evidence was a log line. */
             ame_log(AME_LOG_ERROR, "rp_end_frame: pipeline scan: %s",
                     ame_last_error());
+            goto skip_batch;
         } else {
             /* SCATTER, CPU: stable, because it runs in arrival order */
             for (int i = 0; i < n; i++)
@@ -3886,7 +3904,9 @@ order_ready:
             S.shadow_armed = true;
         }
     }
+    drawn_quads = n;
     }
+skip_batch:
     /* draw every non-empty pass in draw order (ranges grouped by texture), and
      * still clear any empty pass whose app target asked for a clear */
     for (int di = 0; di < S.draw_count; di++) {
@@ -3908,9 +3928,12 @@ order_ready:
         draw_span(P->span_first, P->span_count);
         pass_state_restore(h);
     }
-    S.quads = n;
+    /* drawn_quads, not n: when the batch was skipped (a refused pipeline sort)
+     * nothing was drawn, and reporting n would tell the debug counters a frame
+     * rendered that did not. */
+    S.quads = drawn_quads;
 #ifndef AME_GL_DIRECT
-    if (S.vbo_mapped && n > 0 && glFenceSync_) {
+    if (S.vbo_mapped && drawn_quads > 0 && glFenceSync_) {
         if (S.vbo_fence)
             glDeleteSync_((GLsync)S.vbo_fence);
         S.vbo_fence = (void *)glFenceSync_(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
@@ -4273,7 +4296,6 @@ typedef struct {
     int      buckets;      /* buckets the workspace holds */
     int      keys_buf;     /* GPU: the key array, written by the caller */
     int      hist_buf;     /* GPU: histogram, never needs clearing */
-    int      elem_buf;     /* GPU: the element indices */
     bool     prepared;
     /* The key staging array. rp_compute_write refuses a size mismatch, and a
      * batch SMALLER than the prepared workspace is legitimate (a light frame),
@@ -4319,18 +4341,23 @@ static rp_sort_ws g_sort;
 ame_rp_sort_caps rp_sort_batch_caps(void) {
     ame_rp_sort_caps c = { 0 };
     c.max_elements = RP_SORT_MAX_ELEMENTS;
-    c.workspace_bytes = g_sort.prepared
-        ? (int)((size_t)g_sort.count * 2u * sizeof(uint32_t)
-                + (size_t)g_sort.buckets * sizeof(uint32_t))
-        : 0;
+    size_t ws_bytes = g_sort.prepared
+        ? ((size_t)g_sort.count + (size_t)g_sort.buckets) * sizeof(uint32_t)
+        : 0u;
+    c.workspace_bytes = ws_bytes > (size_t)INT_MAX ? INT_MAX : (int)ws_bytes;
     /* The count kernel exists only where compute does, and only once prepare()
      * has allocated the buffers it writes into. Reporting true with no buffers
      * would be a capability claim the next call cannot honour. */
-    c.count_on_gpu = g_sort.prepared && rp_caps()->compute_available;
+    /* BOTH phases must name their own buffers. prepared alone is not enough:
+     * a partial allocation (the GPU buffers failed, the CPU path is live) would
+     * otherwise report count_on_gpu = true and the next call would refuse -
+     * a capability claim the next call cannot honour. */
+    c.count_on_gpu = g_sort.prepared && rp_caps()->compute_available
+                  && g_sort.keys_buf > 0 && g_sort.hist_buf > 0;
     /* The scan needs its own buffer for the per-block totals, so it is live only
      * when that allocated. Stated, not implied: a caller reading these knows
-     * exactly which phases ran. The scatter is ALWAYS false - see the note above
-     * rp_sort_batch_prepare: an unordered scatter draws a different picture. */
+     * exactly which phases ran. The scatter is ALWAYS false - an unordered
+     * scatter draws a different picture. */
     c.scan_on_gpu = g_sort.prepared && rp_caps()->compute_available
                  && g_sort.scan_block_sums_buf > 0 && g_sort.scan_buf > 0
                  && g_sort.scan_src[0] != NULL
@@ -4342,13 +4369,15 @@ ame_rp_sort_caps rp_sort_batch_caps(void) {
 void rp_sort_batch_release(void) {
     if (g_sort.keys_buf > 0) rp_compute_buffer_free(g_sort.keys_buf);
     if (g_sort.hist_buf > 0) rp_compute_buffer_free(g_sort.hist_buf);
-    if (g_sort.elem_buf > 0) rp_compute_buffer_free(g_sort.elem_buf);
-    /* count_src / scan_src point into static invariant buffers so
-     * C.prog_cache[8] pointer-identity keys stay stable across re-prepares. */
     if (g_sort.scan_block_sums_buf > 0)
         rp_compute_buffer_free(g_sort.scan_block_sums_buf);
     if (g_sort.scan_buf > 0)
         rp_compute_buffer_free(g_sort.scan_buf);
+    /* NO free(count_src) / free(scan_src[]) HERE: since #179 both point into
+     * static invariant buffers, precisely so the program cache's
+     * pointer-identity keys stay valid across re-prepares. Freeing them would be
+     * a free of static storage. (elem_buf is gone too - #163 removed the SSBO
+     * that was allocated, uploaded to by nothing, and only ever freed.) */
     free(g_sort.stage);
     free(g_sort.hist_stage);
     memset(&g_sort, 0, sizeof g_sort);
@@ -4374,7 +4403,7 @@ static bool sort_build_count_src(void) {
         "    int i = int(gl_GlobalInvocationID.x);\n"
         "    if (i >= u0) return;\n"
         "    uint key = k[i];\n"
-        "    if (int(key) >= u1) return;\n"
+        "    if (key >= uint(u1)) return;\n"
         "    /* SELF-CLEARING. The first arrival swaps 0 -> 1, planting the seed;\n"
         "     * every arrival then adds 1, so a bucket ends at (count + 1). The\n"
         "     * CPU side subtracts the 1 and stores 0, which is exactly the state\n"
@@ -4534,7 +4563,15 @@ ame_error_code rp_sort_batch_prepare(int count, int bucket_count) {
                        count, RP_SORT_MAX_ELEMENTS);
         return AME_ERR_INVALID_ARGUMENT;
     }
-    if (g_sort.prepared && g_sort.count >= count && g_sort.buckets >= bucket_count)
+    if ((size_t)bucket_count > (size_t)PTRDIFF_MAX / sizeof(uint32_t)) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rp_sort_batch_prepare: %d buckets exceeds buffer limit",
+                       bucket_count);
+        return AME_ERR_INVALID_ARGUMENT;
+    }
+    bool want_gpu = rp_caps()->compute_available;
+    if (g_sort.prepared && g_sort.count >= count && g_sort.buckets >= bucket_count
+        && (!want_gpu || (g_sort.keys_buf > 0 && g_sort.hist_buf > 0)))
         return AME_ERR_OK;
 
     rp_sort_batch_release();
@@ -4551,11 +4588,10 @@ ame_error_code rp_sort_batch_prepare(int count, int bucket_count) {
         return AME_ERR_OUT_OF_MEMORY;
     }
 
-    if (rp_caps()->compute_available) {
+    if (want_gpu) {
         g_sort.keys_buf = rp_compute_buffer((size_t)count * sizeof(uint32_t));
         g_sort.hist_buf = rp_compute_buffer((size_t)bucket_count * sizeof(uint32_t));
-        g_sort.elem_buf = rp_compute_buffer((size_t)count * sizeof(uint32_t));
-        if (g_sort.keys_buf > 0 && g_sort.hist_buf > 0 && g_sort.elem_buf > 0) {
+        if (g_sort.keys_buf > 0 && g_sort.hist_buf > 0) {
             /* the histogram must START zero or the self-clearing trick has no
              * ground to stand on; this is the one clear it ever needs */
             uint32_t *z = calloc((size_t)bucket_count, sizeof(uint32_t));
@@ -4597,8 +4633,7 @@ ame_error_code rp_sort_batch_prepare(int count, int bucket_count) {
              * leaving a half-allocated workspace whose caps claim GPU. */
             if (g_sort.keys_buf > 0) rp_compute_buffer_free(g_sort.keys_buf);
             if (g_sort.hist_buf > 0) rp_compute_buffer_free(g_sort.hist_buf);
-            if (g_sort.elem_buf > 0) rp_compute_buffer_free(g_sort.elem_buf);
-            g_sort.keys_buf = g_sort.hist_buf = g_sort.elem_buf = 0;
+            g_sort.keys_buf = g_sort.hist_buf = 0;
         }
     }
     g_sort.prepared = true;
@@ -4607,9 +4642,9 @@ ame_error_code rp_sort_batch_prepare(int count, int bucket_count) {
 
 ame_error_code rp_sort_batch_count(const uint32_t *keys, int count,
                                    uint32_t *starts, int bucket_count) {
-    if (!count || !keys || !starts || bucket_count <= 0) {
+    if (count <= 0 || !keys || !starts || bucket_count <= 0) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT,
-                      "rp_sort_batch_count: zero-sized request");
+                      "rp_sort_batch_count: invalid count, bucket_count, or NULL pointer");
         return AME_ERR_INVALID_ARGUMENT;
     }
     if (count > g_sort.count || bucket_count > g_sort.buckets) {
@@ -4627,7 +4662,7 @@ ame_error_code rp_sort_batch_count(const uint32_t *keys, int count,
          * kernel, so it is refused HERE with the element named. The kernel is
          * defensive too, but a refusal on the CPU names which key was wrong. */
         for (int i = 0; i < count; i++) {
-            if ((int)keys[i] >= bucket_count) {
+            if (keys[i] >= (uint32_t)bucket_count) {
                 ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
                                "rp_sort_batch_count: key %u at element %d is "
                                "outside the %d buckets",
@@ -4636,46 +4671,45 @@ ame_error_code rp_sort_batch_count(const uint32_t *keys, int count,
             }
         }
         memcpy(g_sort.stage, keys, (size_t)count * sizeof(uint32_t));
-        if (!rp_compute_write(g_sort.keys_buf, g_sort.stage,
-                              (size_t)g_sort.count * sizeof(uint32_t)))
-            return AME_ERR_OUT_OF_MEMORY;
-
-        unsigned groups = ((unsigned)count + RP_SORT_BLOCK - 1u) / RP_SORT_BLOCK;
-        ame_error_code rc = rp_compute_run(&(ame_rp_compute_desc){
-            .count = count, .block_x = RP_SORT_BLOCK,
-            .group_count = groups,
-            .uniforms = { count, bucket_count }, .uniform_count = 2,
-            .out_buf = g_sort.hist_buf
-        }, g_sort.count_src, g_sort.keys_buf);
-        if (rc == AME_ERR_OK) {
-            uint32_t *hist = g_sort.hist_stage;
-            if (!rp_compute_read_back(g_sort.hist_buf, hist,
-                                      (size_t)g_sort.buckets * sizeof(uint32_t)))
-                return AME_ERR_PLATFORM;
-            /* THE EQUIVALENCE: the kernel leaves (count + 1) per bucket, so the
-             * CPU subtracts the 1 and stores 0 - exactly the state a CPU count
-             * phase leaves behind. A second consecutive call therefore starts
-             * from what the first one started from, which the test checks by
-             * running the same batch three times.
-             *
-             * The store-back writes the WHOLE workspace because the upload
-             * requires it; the tail past `bucket_count` is already zero and
-             * stays zero, so it costs nothing but the copy. */
-            for (int k = 0; k < bucket_count; k++) {
-                if (hist[k] == 0u) { starts[k] = 0u; continue; }
-                starts[k] = hist[k] - 1u;
-                hist[k] = 0u;
+        if (rp_compute_write(g_sort.keys_buf, g_sort.stage,
+                             (size_t)g_sort.count * sizeof(uint32_t))) {
+            unsigned groups = ((unsigned)count + RP_SORT_BLOCK - 1u) / RP_SORT_BLOCK;
+            ame_error_code rc = rp_compute_run(&(ame_rp_compute_desc){
+                .count = count, .block_x = RP_SORT_BLOCK,
+                .group_count = groups,
+                .uniforms = { count, bucket_count }, .uniform_count = 2,
+                .out_buf = g_sort.hist_buf
+            }, g_sort.count_src, g_sort.keys_buf);
+            if (rc == AME_ERR_OK) {
+                uint32_t *hist = g_sort.hist_stage;
+                if (!rp_compute_read_back(g_sort.hist_buf, hist,
+                                          (size_t)g_sort.buckets * sizeof(uint32_t)))
+                    return AME_ERR_PLATFORM;
+                /* THE EQUIVALENCE: the kernel leaves (count + 1) per bucket, so the
+                 * CPU subtracts the 1 and stores 0 - exactly the state a CPU count
+                 * phase leaves behind. A second consecutive call therefore starts
+                 * from what the first one started from, which the test checks by
+                 * running the same batch three times.
+                 *
+                 * The store-back writes the WHOLE workspace because the upload
+                 * requires it; the tail past `bucket_count` is already zero and
+                 * stays zero, so it costs nothing but the copy. */
+                for (int k = 0; k < bucket_count; k++) {
+                    if (hist[k] == 0u) { starts[k] = 0u; continue; }
+                    starts[k] = hist[k] - 1u;
+                    hist[k] = 0u;
+                }
+                (void)rp_compute_write(g_sort.hist_buf, hist,
+                                       (size_t)g_sort.buckets * sizeof(uint32_t));
+                g_sort.last_run_on_gpu = true;
+                /* starts[] now holds COUNTS, not offsets: the scan that turns them
+                 * into offsets is the phase still on the CPU, and the caller's next
+                 * step (see the header: starts is a first slot only AFTER a scan). */
+                return AME_ERR_OK;
             }
-            (void)rp_compute_write(g_sort.hist_buf, hist,
-                                   (size_t)g_sort.buckets * sizeof(uint32_t));
-            g_sort.last_run_on_gpu = true;
-            /* starts[] now holds COUNTS, not offsets: the scan that turns them
-             * into offsets is the phase still on the CPU, and the caller's next
-             * step (see the header: starts is a first slot only AFTER a scan). */
-            return AME_ERR_OK;
         }
-        /* A failed dispatch is not a licence to return wrong counts: fall
-         * through to the CPU, which is always correct. */
+        /* A failed upload or dispatch is not a licence to return wrong counts:
+         * fall through to the CPU, which is always correct. */
         g_sort.last_run_on_gpu = false;
     }
 
@@ -4683,7 +4717,7 @@ ame_error_code rp_sort_batch_count(const uint32_t *keys, int count,
     memset(starts, 0, (size_t)bucket_count * sizeof(uint32_t));
     for (int i = 0; i < count; i++) {
         uint32_t key = keys[i];
-        if ((int)key >= bucket_count) {
+        if (key >= (uint32_t)bucket_count) {
             ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
                            "rp_sort_batch_count: key %u at element %d is "
                            "outside the %d buckets", key, i, bucket_count);
@@ -4959,6 +4993,23 @@ static GLuint compute_program(const char *src) {
     C.prog_cache[C.prog_count] = prog;
     C.prog_count++;
     return prog;
+}
+
+static void compute_release(void) {
+    for (int i = 0; i < RP_COMPUTE_BUFFERS; i++) {
+        if (C.buf[i].id) {
+            glDeleteBuffers(1, &C.buf[i].id);
+            C.buf[i].id = 0;
+            C.buf[i].bytes = 0;
+        }
+    }
+    for (int i = 0; i < C.prog_count; i++) {
+        if (C.prog_cache[i])
+            glDeleteProgram(C.prog_cache[i]);
+        C.prog_cache[i] = 0;
+        C.prog_src[i] = NULL;
+    }
+    C.prog_count = 0;
 }
 
 /* --- compute-side geometry (docs/compute_geometry.txt) --------------------
