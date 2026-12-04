@@ -546,7 +546,14 @@ bool in_text_input_enabled(void) {
 
 /* Drain committed text. Copies whole codepoints into `out` (NUL-terminated,
  * one byte reserved) and returns how many bytes were written, not counting
- * the NUL. 0 means there was nothing to read. */
+ * the NUL. 0 means there was nothing to read.
+ *
+ * A NEGATIVE return means the buffer was too small for the next codepoint:
+ * the magnitude is the CAPACITY the caller needs, the NUL included. The
+ * text is NOT consumed, so a poll with a buffer that big makes progress.
+ * Reporting 0 there would be indistinguishable from "nothing pending",
+ * and the text would sit in the queue forever - a caller polling a 3-byte
+ * buffer for a 3-byte codepoint could never drain it. */
 int in_text_poll(char *out, size_t cap) {
     if (!out || cap == 0)
         return 0;
@@ -580,9 +587,14 @@ int in_text_poll(char *out, size_t cap) {
     size_t left = (size_t)(ch->len - ch->off);
     size_t take = ime_truncate_utf8(ch->text + ch->off, left, room);
     if (take == 0) {
-        /* room is too small for even one codepoint: hand back the chunk so
-         * the text is not lost. */
-        return 0;
+        /* The buffer cannot hold even the NEXT codepoint. Report the
+         * capacity it needs and hand the chunk back, so the text is not
+         * lost and a caller with a bigger buffer can make progress. */
+        uint32_t cp;
+        int need = ime_decode_strict(ch->text + ch->off, left, &cp);
+        if (need <= 0)
+            return 0;                   /* cannot happen: the chunk is valid */
+        return -(need + 1);             /* the NUL is part of the capacity */
     }
     memcpy(out, ch->text + ch->off, take);
     out[take] = '\0';

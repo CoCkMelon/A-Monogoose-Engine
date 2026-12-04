@@ -211,6 +211,25 @@ OUTPUT TRUNCATION
   that was actually emitted - and the -1 SENTINELS STAY -1, because
   clamping them would turn an absent caret into a caret at offset 0.
 
+  THE COMMITTED PATH REPORTS THE SIZE IT NEEDS. in_text_poll returns a
+  NEGATIVE number when the buffer cannot hold even the NEXT codepoint:
+  the magnitude is the CAPACITY required, the NUL included, and the text
+  is NOT consumed, so polling again with a buffer that big makes
+  progress.
+
+  This was found by a test, not by inspection. A 3-byte buffer asked
+  for a 3-byte codepoint: the drain could not split it (correctly) and
+  could not fit it (correctly), so it returned 0 - and 0 means "nothing
+  pending". The text then sat in the queue forever, with no way for the
+  caller to tell a stall from an empty queue. Returning the required
+  capacity removes the ambiguity and makes the stall impossible.
+
+  The preedit path does NOT have this problem: in_ime_composition
+  truncates to whatever fits and clamps the offsets into the emitted
+  text, so it always makes progress and never needs to report a
+  required size. A caller that wants the whole preedit sizes the buffer
+  to AME_IME_MAX_BYTES.
+
 THE PUBLIC API (include/ame/input.h)
   Platform side, called from inside the event callback:
 
@@ -290,11 +309,19 @@ THE TEST SUITE (tests/test_ime.c)
       character and snaps to that character's start;
     - all three sentinel shapes, including that a valid cursor with a -1
       length keeps BOTH facts apart;
-    - malformed input: five invalid sequences each rejected with the
-      last valid preedit preserved byte for byte, and a malformed commit
-      rejected without advancing the publication counter;
+    - malformed input: every invalid shape rejected with the last valid
+      preedit preserved byte for byte, a valid prefix next to a bad
+      byte rejected as a whole, and a malformed commit rejected without
+      advancing the publication counter;
     - truncation at EVERY output capacity across 2-, 3- and 4-byte
-      characters, and committed text never split mid-codepoint;
+      characters, for the preedit AND for the committed path, with
+      committed text never split mid-codepoint, and a buffer too small
+      for one codepoint reporting the capacity it needs instead of
+      stalling;
+    - one malformed case per CHECK in the strict decoder - every
+      continuation-byte position, every overlong bound, the surrogate
+      half, each truncated length and the out-of-range codepoint - so
+      relaxing any single check in the decoder fails a test;
     - the permutation invariant, asserted directly rather than inferred;
     - DETERMINISTIC INTERLEAVINGS, driven through named hook points
       rather than a soak: the consumer stopped inside the acquire while

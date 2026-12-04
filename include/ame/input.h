@@ -265,7 +265,13 @@ bool in_text_input_enabled(void);
 
 /* Drain committed (final) text. Copies whole UTF-8 codepoints into `out`
  * (NUL-terminated, one byte reserved) and returns the byte count written,
- * not counting the NUL. 0 means nothing was pending. */
+ * not counting the NUL. 0 means nothing was pending.
+ *
+ * A NEGATIVE return means the buffer was too small for the next codepoint;
+ * the magnitude is the CAPACITY the caller needs, the NUL included. The
+ * text is not consumed, so polling again with a buffer that big makes
+ * progress. (Returning 0 there would be indistinguishable from "nothing
+ * pending", and the text would sit in the queue forever.) */
 int  in_text_poll(char *out, size_t cap);
 
 /* The current preedit (composition). `cursor` and `sel_len` receive UTF-8

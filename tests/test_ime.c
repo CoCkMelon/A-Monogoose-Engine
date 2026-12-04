@@ -189,6 +189,25 @@ static int test_sentinels(void) {
     return 0;
 }
 
+/* The length of the first codepoint in s[0..n), or 0 when the sequence is
+ * incomplete or invalid. Used by the capacity sweep to prove that every
+ * poll hands back WHOLE codepoints: a poll that split one would still
+ * concatenate to the original bytes, so only this check can see it. */
+static int ime_test_step(const unsigned char *s, size_t n) {
+    if (n == 0)
+        return 0;
+    if (s[0] < 0x80u)
+        return 1;
+    if (s[0] >= 0xC2u && s[0] <= 0xDFu)
+        return (n >= 2 && (s[1] & 0xC0u) == 0x80u) ? 2 : 0;
+    if (s[0] >= 0xE0u && s[0] <= 0xEFu)
+        return (n >= 3 && (s[1] & 0xC0u) == 0x80u && (s[2] & 0xC0u) == 0x80u) ? 3 : 0;
+    if (s[0] >= 0xF0u && s[0] <= 0xF4u)
+        return (n >= 4 && (s[1] & 0xC0u) == 0x80u && (s[2] & 0xC0u) == 0x80u &&
+                (s[3] & 0xC0u) == 0x80u) ? 4 : 0;
+    return 0;
+}
+
 /* --- strict validation and the reject policy ------------------------------ */
 
 static int test_malformed(void) {
@@ -200,20 +219,47 @@ static int test_malformed(void) {
         UT_ASSERT(in_ime_composition(buf, sizeof buf, &cur, &sel));
         UT_ASSERT(!strcmp(buf, "good"));
 
-        /* A lone continuation byte, an overlong form, a surrogate half, a
-         * truncated sequence and an out-of-range codepoint are all invalid
-         * strict UTF-8. */
-        in_on_ime_preedit("\x80", 0, -1, AME_IME_BACKEND_WAYLAND);
-        in_on_ime_preedit("\xC0\xAF", 0, -1, AME_IME_BACKEND_WAYLAND);
-        in_on_ime_preedit("\xED\xA0\x80", 0, -1, AME_IME_BACKEND_WAYLAND);
-        in_on_ime_preedit("\xE2\x82", 0, -1, AME_IME_BACKEND_WAYLAND);
-        in_on_ime_preedit("\xF4\x90\x80\x80", 0, -1, AME_IME_BACKEND_WAYLAND);
+        /* One case per CHECK in the strict decoder. Every branch of
+         * ime_decode_strict is pinned, so relaxing any single check -
+         * a continuation byte, an overlong bound, a surrogate half, a
+         * truncated tail, an out-of-range codepoint - fails here. */
+        in_on_ime_preedit("\x80", 0, -1, AME_IME_BACKEND_WAYLAND);       /* lone continuation byte */
+        in_on_ime_preedit("\xC0\xAF", 0, -1, AME_IME_BACKEND_WAYLAND);   /* overlong 2-byte */
+        in_on_ime_preedit("\xC2", 0, -1, AME_IME_BACKEND_WAYLAND);        /* truncated 2-byte */
+        in_on_ime_preedit("\xC2\x41", 0, -1, AME_IME_BACKEND_WAYLAND);   /* 2-byte, bad continuation */
+        in_on_ime_preedit("\xE0\x80\x80", 0, -1, AME_IME_BACKEND_WAYLAND);   /* overlong 3-byte (E0) */
+        in_on_ime_preedit("\xE1\x28\x80", 0, -1, AME_IME_BACKEND_WAYLAND);   /* 3-byte, bad 2nd byte */
+        in_on_ime_preedit("\xE1\x80\x28", 0, -1, AME_IME_BACKEND_WAYLAND);   /* 3-byte, bad 3rd byte */
+        in_on_ime_preedit("\xED\xA0\x80", 0, -1, AME_IME_BACKEND_WAYLAND);   /* surrogate half */
+        in_on_ime_preedit("\xE2\x82", 0, -1, AME_IME_BACKEND_WAYLAND);   /* truncated 3-byte */
+        in_on_ime_preedit("\xF0\x80\x80\x80", 0, -1, AME_IME_BACKEND_WAYLAND);   /* overlong 4-byte (F0) */
+        in_on_ime_preedit("\xF1\x28\x80\x80", 0, -1, AME_IME_BACKEND_WAYLAND);   /* 4-byte, bad 2nd byte */
+        in_on_ime_preedit("\xF1\x80\x28\x80", 0, -1, AME_IME_BACKEND_WAYLAND);   /* 4-byte, bad 3rd byte */
+        in_on_ime_preedit("\xF1\x80\x80\x28", 0, -1, AME_IME_BACKEND_WAYLAND);   /* 4-byte, bad 4th byte */
+        in_on_ime_preedit("\xF4\x90\x80\x80", 0, -1, AME_IME_BACKEND_WAYLAND);   /* above U+10FFFF */
+        in_on_ime_preedit("\xF5\x80\x80\x80", 0, -1, AME_IME_BACKEND_WAYLAND);   /* lead byte above F4 */
+        in_on_ime_preedit("\xF0\x90\x80", 0, -1, AME_IME_BACKEND_WAYLAND);   /* truncated 4-byte */
 
         /* The preedit is UNCHANGED: the malformed updates were dropped. */
         UT_ASSERT(!in_ime_composition(buf, sizeof buf, &cur, &sel));
         UT_ASSERT(!strcmp(buf, "good"));
         UT_ASSERT(cur == 1);
-        UT_ASSERT(in_ime_rejected() == 5);
+        UT_ASSERT(in_ime_rejected() == 16);
+    }
+
+    UT_CASE("a valid codepoint next to a bad one is still rejected whole");
+    {
+        /* The decoder must not stop at the first bad byte and accept the
+         * valid PREFIX: "ok" followed by a malformed byte is malformed as
+         * a whole, and accepting the prefix would silently DROP the
+         * producer's text. */
+        in_ime_reset();
+        in_on_ime_preedit("ok", 1, -1, AME_IME_BACKEND_WAYLAND);
+        in_on_ime_preedit("ok\xC2\x41", 0, -1, AME_IME_BACKEND_WAYLAND);
+        char buf[64]; int cur = 0, sel = 0;
+        UT_ASSERT(in_ime_composition(buf, sizeof buf, &cur, &sel));
+        UT_ASSERT(!strcmp(buf, "ok"));     /* the valid prefix was NOT adopted */
+        UT_ASSERT(in_ime_rejected() == 1);
     }
 
     UT_CASE("malformed committed text is rejected too");
@@ -266,6 +312,96 @@ static int test_truncation(void) {
         got = in_text_poll(rest, sizeof rest);
         UT_ASSERT(got == 3);
         UT_ASSERT(!strcmp(rest, "\xE2\x98\x83"));
+    }
+    UT_CASE("committed text is whole codepoints at EVERY output capacity");
+    {
+        /* The same sweep as the preedit below, but for the COMMITTED path.
+         * A poll that split a codepoint would still concatenate to the
+         * original bytes, so the check that matters is PER POLL: every
+         * poll must hand back whole codepoints only. A byte-count drain
+         * would return 3 bytes of a 2-byte-then-3-byte string and leave a
+         * half-emitted sequence in the caller's buffer. */
+        const char *mixed = "\xC3\xA9"          /* U+00E9, 2 bytes */
+                           "\xE2\x98\x83"      /* U+2603, 3 bytes */
+                           "\xF0\x9F\x98\x80";  /* U+1F600, 4 bytes */
+        for (size_t cap = 1; cap <= 16; cap++) {
+            in_ime_reset();
+            in_on_ime_commit(mixed);
+            char acc[64];
+            size_t accn = 0;
+            for (;;) {
+                char one[16];
+                int n = in_text_poll(one, cap);
+                if (n < 0) {
+                    /* The buffer is too small for the next codepoint. The
+                     * return says how big it must be, and the text is NOT
+                     * consumed - so a buffer that big makes progress. */
+                    int need = -n;
+                    UT_ASSERTF(need >= 2 && need <= 5,
+                               "cap %zu: reported a required capacity of %d, "
+                               "which is not a codepoint plus a NUL", cap, need);
+                    UT_ASSERTF(need > (int)cap,
+                               "cap %zu: reported a required capacity of %d, "
+                               "which the buffer already has", cap, need);
+                    char bigger[16];
+                    int m = in_text_poll(bigger, (size_t)need);
+                    UT_ASSERTF(m > 0,
+                               "cap %zu: polling with the reported capacity "
+                               "%d still returned %d", cap, need, m);
+                    size_t walked0 = 0;
+                    while (walked0 < (size_t)m) {
+                        int w0 = ime_test_step((const unsigned char *)bigger + walked0,
+                                               (size_t)m - walked0);
+                        UT_ASSERTF(w0 > 0, "cap %zu: partial codepoint after resize", cap);
+                        if (w0 <= 0) break;
+                        walked0 += (size_t)w0;
+                    }
+                    UT_ASSERTF(walked0 == (size_t)m, "cap %zu: partial codepoint after resize", cap);
+                    UT_ASSERTF(accn + (size_t)m < sizeof acc, "accumulator overflow");
+                    memcpy(acc + accn, bigger, (size_t)m);
+                    accn += (size_t)m;
+                    continue;
+                }
+                if (n == 0)
+                    break;
+                size_t walked = 0;
+                while (walked < (size_t)n) {
+                    int w = ime_test_step((const unsigned char *)one + walked,
+                                          (size_t)n - walked);
+                    UT_ASSERTF(w > 0,
+                               "cap %zu: a poll returned a PARTIAL codepoint "
+                               "at byte %zu of %d", cap, walked, n);
+                    if (w <= 0)
+                        break;
+                    walked += (size_t)w;
+                }
+                UT_ASSERTF(walked == (size_t)n,
+                           "cap %zu: poll returned %d bytes, which is not "
+                           "whole codepoints", cap, n);
+                UT_ASSERTF(accn + (size_t)n < sizeof acc, "accumulator overflow");
+                memcpy(acc + accn, one, (size_t)n);
+                accn += (size_t)n;
+            }
+            UT_ASSERTF(accn == 9, "cap %zu: drained %zu bytes, want 9", cap, accn);
+            UT_ASSERTF(!memcmp(acc, mixed, 9),
+                       "cap %zu: the drained text differs from what was committed", cap);
+        }
+    }
+    UT_CASE("a buffer too small for one codepoint reports the size it needs");
+    {
+        /* The stall this closes: a 3-byte buffer asked for a 3-byte
+         * codepoint. Reporting 0 ("nothing pending") would leave the text
+         * in the queue forever with no way for the caller to know. */
+        in_ime_reset();
+        in_on_ime_commit("\xE2\x98\x83");       /* one 3-byte snowman */
+        char small[3];                             /* room for 2 bytes */
+        int n = in_text_poll(small, sizeof small);
+        UT_ASSERT(n == -4);                       /* 3 bytes + the NUL */
+        /* Nothing was consumed: the same text is still there. */
+        char big[16];
+        int m = in_text_poll(big, sizeof big);
+        UT_ASSERT(m == 3);
+        UT_ASSERT(!strcmp(big, "\xE2\x98\x83"));
     }
     UT_CASE("every output capacity across 2/3/4-byte characters");
     {
