@@ -1003,7 +1003,19 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # PINNED, not `latest`. Unpinned, this job is a coin flip on whatever
+      # emsdk release upstream published most recently, which has nothing to
+      # do with our code. Measured on 2026-12-04:
+      #   17:09  latest == 7.0.1  -> web job PASSED
+      #   18:12  emsdk published 7.0.2 (its own emcc expects binaryen 133
+      #          but ships 134, so every emcc call dies with
+      #          "unexpected binaryen version: 134 (expected 133)")
+      #   18:39  latest == 7.0.2  -> web job FAILED on the same tree
+      # A verdict that changes with the clock is not a verdict. 7.0.1 is the
+      # last release this build is known to pass on; bump it deliberately.
       - uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: 7.0.1
       - name: compile bundles
         run: sh web/build.sh
       - name: verify JavaScript bundles
