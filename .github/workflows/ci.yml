@@ -136,6 +136,7 @@ jobs:
             SDL_VIDEODRIVER=offscreen SDL_AUDIO_DRIVER=dummy \
             AME_FIXED_FRAME_DT=0.0166667 AME_SEED=1 \
             AME_WINDOW_W=320 AME_WINDOW_H=180 AME_SHOT_FRAMES=8 AME_SHOT_NOFLIP=1 \
+            AME_LINE_DEMO=1 \
             AME_SHOT_PPM="app_$e.ppm" \
               timeout -s KILL 60 "./examples/$e/$e" 2>&1 | tail -5 || true
             if [ -s "app_$e.ppm" ]; then
@@ -167,7 +168,7 @@ jobs:
             [ -s "app_$e.ppm" ] || { echo "$e: no reference capture, skipped"; continue; }
             if AME_SORT_PIPELINE=1 SDL_VIDEODRIVER=offscreen \
                SDL_AUDIO_DRIVER=dummy AME_FIXED_FRAME_DT=0.0166667 AME_SEED=1 \
-               AME_WINDOW_W=320 AME_WINDOW_H=180 \
+               AME_LINE_DEMO=1 AME_WINDOW_W=320 AME_WINDOW_H=180 \
                AME_SHOT_FRAMES=8 AME_SHOT_NOFLIP=1 \
                AME_SHOT_PPM="app_${e}_pipeline.ppm" \
                  timeout -s KILL 60 "./examples/$e/$e" 2>&1 | tail -3
@@ -197,7 +198,7 @@ jobs:
           # runner. AME_NO_COMPUTE=1 forces the capability false at the source,
           # and the CPU sort must still draw the SAME pinned capture.
           if [ -x ./examples/line_draw/line_draw ]; then
-            if AME_NO_COMPUTE=1 SDL_VIDEODRIVER=offscreen \
+            if AME_NO_COMPUTE=1 AME_LINE_DEMO=1 SDL_VIDEODRIVER=offscreen \
                SDL_AUDIO_DRIVER=dummy AME_WINDOW_W=320 AME_WINDOW_H=180 \
                AME_SHOT_FRAMES=8 AME_SHOT_NOFLIP=1 \
                AME_SHOT_PPM=app_line_draw_nocompute.ppm \
