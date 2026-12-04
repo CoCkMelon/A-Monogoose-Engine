@@ -38,10 +38,7 @@ void phys_add_seg(PhysWorld *w, float x0, float y0, float x1, float y1,
 /* Insertion sort is fine — N <= 512 and prepare runs once per reset. */
 void phys_world_prepare(PhysWorld *w)
 {
-    if (!w || w->n_seg < 2) {
-        if (w) w->segs_sorted = 1;
-        return;
-    }
+    if (!w) return;
     for (int i = 1; i < w->n_seg; i++) {
         PhysSeg key = w->seg[i];
         int j = i - 1;
@@ -50,6 +47,15 @@ void phys_world_prepare(PhysWorld *w)
             j--;
         }
         w->seg[j + 1] = key;
+    }
+    if (w->n_seg > 0) {
+        float run = w->seg[0].maxx;
+        w->max_maxx[0] = run;
+        for (int i = 1; i < w->n_seg; i++) {
+            if (w->seg[i].maxx > run)
+                run = w->seg[i].maxx;
+            w->max_maxx[i] = run;
+        }
     }
     w->segs_sorted = 1;
 }
@@ -114,10 +120,11 @@ int phys_circle_segs(PhysWorld *w, float *x, float *y, float *vx, float *vy, flo
         int any = 0;
         float lo = *x - r - 0.05f;
         float hi = *x + r + 0.05f;
-        /* Start a little before lower_bound so segs that begin left of `lo`
-         * but still overlap [lo,hi] are not missed: walk back while maxx>=lo. */
+        /* Start before lower_bound so any segment beginning left of `lo` that
+         * reaches >= `lo` is included, even across shorter segments with
+         * maxx < lo between them (prefix max of maxx). */
         int start = seg_lower_bound(w, lo);
-        while (start > 0 && w->seg[start - 1].maxx >= lo) start--;
+        while (start > 0 && w->max_maxx[start - 1] >= lo) start--;
 
         for (int i = start; i < w->n_seg; i++) {
             PhysSeg *s = &w->seg[i];

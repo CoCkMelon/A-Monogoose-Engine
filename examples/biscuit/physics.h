@@ -29,6 +29,7 @@ typedef struct PhysWorld {
     PhysPlat plat[PHYS_MAX_PLAT];
     int n;
     PhysSeg seg[PHYS_MAX_SEG];
+    float max_maxx[PHYS_MAX_SEG]; /* prefix max of seg[0..i].maxx */
     int n_seg;
     int segs_sorted;
 } PhysWorld;

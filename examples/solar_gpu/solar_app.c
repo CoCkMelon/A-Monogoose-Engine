@@ -38,6 +38,7 @@
 #include <ame/mesh.h>
 #include <ame/render.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -133,6 +134,7 @@ typedef struct { int32_t flags, frame; } sim_frame;
 AME_SNAP_DEFINE(sim_frame)
 static sim_frame_snap g_sim_snap;
 static int32_t g_frame_no;
+static _Atomic int g_pause_pending;
 
 static ame_camera CAM;
 static ame_cam_desc CAM_desc;
@@ -546,6 +548,15 @@ static bool gpu_build_texture(int *out, int w, int h, int variant, int seed) {
     return true;
 }
 
+static void free_sources(void) {
+    free(g_cs_glsl);    g_cs_glsl = NULL;
+    free(g_src_sim);    g_src_sim = NULL;
+    free(g_src_mesh);   g_src_mesh = NULL;
+    free(g_src_tex);    g_src_tex = NULL;
+    free(g_src_ring);   g_src_ring = NULL;
+    free(g_src_sphere); g_src_sphere = NULL;
+}
+
 int app_init(void) {
     /* THE GLSL TABLES ARE GENERATED FROM THE C ONES.
      *
@@ -583,8 +594,10 @@ int app_init(void) {
         || !in_bind_key(AME_ACT_RIGHT, AME_KEY_RIGHT)
         || !in_bind_key(AME_ACT_UP,    AME_KEY_UP)
         || !in_bind_key(AME_ACT_DOWN,  AME_KEY_DOWN)
-        || !in_bind_key(AME_ACT_PAUSE, AME_KEY_SPACE))
+        || !in_bind_key(AME_ACT_PAUSE, AME_KEY_SPACE)) {
+        free_sources();
         return 1;
+    }
 
     CAM_desc = (ame_cam_desc){
         .kind = AME_CAM_PERSP3D,
@@ -600,10 +613,13 @@ int app_init(void) {
     if (rp_init(&(ame_rp_desc){
             .width = (int)g_vw, .height = (int)g_vh, .max_quads = MAX_QUADS,
             .clear = { 0.005f, 0.006f, 0.014f, 1.0f },
-            .cam = CAM, .depth_test = true, .blend = true }) != AME_ERR_OK)
+            .cam = CAM, .depth_test = true, .blend = true }) != AME_ERR_OK) {
+        free_sources();
         return 1;
+    }
     if (!rp_caps()->compute_available) {
         rp_shutdown();
+        free_sources();
         ame_log(AME_LOG_ERROR,
                 "solar_gpu: compute is unavailable on this context, and EVERY "
                 "PART OF THIS EXAMPLE runs in a compute shader - including the "
@@ -623,7 +639,7 @@ int app_init(void) {
         snprintf(fixed, sizeof fixed,
                  "layout(local_size_x = %d, local_size_y = 1) in;", SPH_LON);
         const char *at = strstr(SPHERE_GEOM_KERNEL, a);
-        if (!at) { ame_log(AME_LOG_ERROR, "solar_gpu: sphere kernel prologue"); rp_shutdown(); return 1; }
+        if (!at) { ame_log(AME_LOG_ERROR, "solar_gpu: sphere kernel prologue"); rp_shutdown(); free_sources(); return 1; }
         size_t pre = (size_t)(at - SPHERE_GEOM_KERNEL);
         snprintf(sph, sizeof sph, "%.*s%s%s", (int)pre, SPHERE_GEOM_KERNEL,
                  fixed, at + strlen(a));
@@ -633,11 +649,13 @@ int app_init(void) {
     if (!g_src_sim || !g_src_mesh || !g_src_tex || !g_src_ring || !g_src_sphere) {
         ame_log(AME_LOG_ERROR, "solar_gpu: out of memory assembling kernels");
         rp_shutdown();
+        free_sources();
         return 1;
     }
     if (!gpu_build_state() || !gpu_build_geom()) {
         ame_log(AME_LOG_ERROR, "solar_gpu: GPU init failed: %s", ame_last_error());
         rp_shutdown();
+        free_sources();
         return 1;
     }
     for (int i = 0; i < NBODY; i++) {
@@ -646,6 +664,7 @@ int app_init(void) {
             ame_log(AME_LOG_ERROR, "solar_gpu: body %d texture: %s",
                     i, ame_last_error());
             rp_shutdown();
+            free_sources();
             return 1;
         }
     }
@@ -653,6 +672,7 @@ int app_init(void) {
         .dir = { 0.45f, -0.75f, -0.5f }, .col = { 1.0f, 0.97f, 0.92f },
         .amb = { 0.22f, 0.24f, 0.32f } });
 
+    atomic_init(&g_pause_pending, 0);
     sim_frame_snap_init(&g_sim_snap);
     const char *dump = getenv("AME_SOLAR_DUMP");
     if (dump && *dump) {
@@ -661,6 +681,10 @@ int app_init(void) {
         g_dump_every = every && atoi(every) > 0 ? atoi(every) : 60;
     }
     return 0;
+}
+
+void app_quit(void) {
+    free_sources();
 }
 
 /* ---- the loop -------------------------------------------------------------
@@ -674,7 +698,8 @@ int app_init(void) {
 int app_fixed(float dt) {
     (void)dt;   /* fixed-rate loop: ticks advance by the step, never wall time */
     int32_t f = 0;
-    if (in_pressed(AME_ACT_PAUSE)) f |= 1;   /* edge, latched here */
+    if (in_pressed(AME_ACT_PAUSE))   /* edge accumulated across 1 kHz steps */
+        atomic_fetch_xor_explicit(&g_pause_pending, 1, memory_order_relaxed);
     if (in_held(AME_ACT_LEFT))      f |= 2;
     if (in_held(AME_ACT_RIGHT))     f |= 4;
     if (in_held(AME_ACT_UP))        f |= 8;
@@ -692,8 +717,11 @@ static int sim_step(void) {
      * never settled. The FRAME still draws last frame's geometry, so nothing
      * flickers. */
     if (sim_frame_latest_copy(&g_sim_snap, &fr)) {
+        int32_t flags = fr.flags & ~F_PAUSED;
+        if (atomic_exchange_explicit(&g_pause_pending, 0, memory_order_acq_rel))
+            flags |= F_PAUSED;
         ame_error_code rc = rp_compute_run(&(ame_rp_compute_desc){
-            .count = 1, .uniforms = { fr.flags, fr.frame }, .uniform_count = 2
+            .count = 1, .uniforms = { flags, fr.frame }, .uniform_count = 2
         }, g_src_sim, g_state_buf);
         if (rc != AME_ERR_OK) {
             ame_log(AME_LOG_ERROR, "solar_gpu: sim kernel: %s", ame_last_error());

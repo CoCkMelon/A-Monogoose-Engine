@@ -258,6 +258,8 @@ static bool build_sphere_once(void) {
             .count = SPH_QUADS, .uniforms = { SPH_LON, SPH_LAT }, .uniform_count = 2
         }, g_src_sphere, g_sphere_buf) != AME_ERR_OK) {
         ame_log(AME_LOG_ERROR, "solar_cpu: sphere kernel: %s", ame_last_error());
+        rp_compute_buffer_free(g_sphere_buf);
+        g_sphere_buf = 0;
         return false;
     }
     /* ONE readback, at init: the documented one-off initialisation fetch. From
@@ -265,9 +267,15 @@ static bool build_sphere_once(void) {
      * the GPU and is never repeated. */
     g_sphere_verts = malloc(bytes);
     g_sphere_idx = malloc(sizeof(unsigned int) * (size_t)VERTS);
-    if (!g_sphere_verts || !g_sphere_idx) return false;
+    if (!g_sphere_verts || !g_sphere_idx) {
+        rp_compute_buffer_free(g_sphere_buf);
+        g_sphere_buf = 0;
+        return false;
+    }
     if (!rp_compute_read_back(g_sphere_buf, g_sphere_verts, bytes)) {
         ame_log(AME_LOG_ERROR, "solar_cpu: %s", ame_last_error());
+        rp_compute_buffer_free(g_sphere_buf);
+        g_sphere_buf = 0;
         return false;
     }
     for (int i = 0; i < VERTS; i++)
@@ -293,10 +301,19 @@ static bool build_texture_once(int *out, int w, int h, int variant, int seed) {
             , .uniforms = { w * h, w, variant, seed }, .uniform_count = 4
         }, g_src_surface, 0) != AME_ERR_OK) {
         ame_log(AME_LOG_ERROR, "solar_cpu: surface kernel: %s", ame_last_error());
+        rp_free_texture(tex);
         return false;
     }
     *out = tex;
     return true;
+}
+
+static void free_resources(void) {
+    free(g_cs_glsl);      g_cs_glsl = NULL;
+    free(g_src_sphere);   g_src_sphere = NULL;
+    free(g_src_surface);  g_src_surface = NULL;
+    free(g_sphere_verts); g_sphere_verts = NULL;
+    free(g_sphere_idx);   g_sphere_idx = NULL;
 }
 
 /* The kernels need CS in scope. rp_compute_run caches programs BY SOURCE
@@ -322,8 +339,10 @@ int app_init(void) {
         || !in_bind_key(AME_ACT_RIGHT, AME_KEY_RIGHT)
         || !in_bind_key(AME_ACT_UP,    AME_KEY_UP)
         || !in_bind_key(AME_ACT_DOWN,  AME_KEY_DOWN)
-        || !in_bind_key(AME_ACT_PAUSE, AME_KEY_SPACE))
+        || !in_bind_key(AME_ACT_PAUSE, AME_KEY_SPACE)) {
+        free_resources();
         return 1;
+    }
 
     CAM_desc = (ame_cam_desc){
         .kind = AME_CAM_PERSP3D,
@@ -339,10 +358,13 @@ int app_init(void) {
     if (rp_init(&(ame_rp_desc){
             .width = (int)g_vw, .height = (int)g_vh, .max_quads = MAX_QUADS,
             .clear = { 0.005f, 0.006f, 0.014f, 1.0f },
-            .cam = CAM, .depth_test = true, .blend = true }) != AME_ERR_OK)
+            .cam = CAM, .depth_test = true, .blend = true }) != AME_ERR_OK) {
+        free_resources();
         return 1;
+    }
     if (!rp_caps()->compute_available) {
         rp_shutdown();
+        free_resources();
         ame_log(AME_LOG_ERROR,
                 "solar_cpu: compute is unavailable on this context, and this "
                 "example exists to show the GPU mesh and texture paths. See "
@@ -351,15 +373,24 @@ int app_init(void) {
     }
     g_src_sphere = assemble(SPHERE_KERNEL);
     g_src_surface = assemble(SURFACE_KERNEL);
-    if (!g_src_sphere || !g_src_surface) return 1;
+    if (!g_src_sphere || !g_src_surface) {
+        rp_shutdown();
+        free_resources();
+        return 1;
+    }
 
-    if (!build_sphere_once()) { rp_shutdown(); return 1; }
+    if (!build_sphere_once()) {
+        rp_shutdown();
+        free_resources();
+        return 1;
+    }
     for (int i = 0; i < NBODY; i++) {
         /* the star gets its own variant and a bigger image: it is the closest
          * object and its granulation should not be blocky */
         if (!build_texture_once(&g_tex[i], i == 0 ? 256 : 128, i == 0 ? 256 : 128,
                                 i == 0 ? 0 : 1, i * 7 + 3)) {
             rp_shutdown();
+            free_resources();
             return 1;
         }
     }
@@ -376,6 +407,10 @@ int app_init(void) {
     solar_state_snap_init(&g_snap);
     solar_state_publish(&g_snap, &g_logic);
     return 0;
+}
+
+void app_quit(void) {
+    free_resources();
 }
 
 /* ---- every frame, on the CPU --------------------------------------------- */
