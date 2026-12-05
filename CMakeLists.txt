@@ -355,7 +355,8 @@ ame_require_dep("${FYAML_FOUND}" "libfyaml"
 set(AME_CORE_SRC error fs)
 set(AME_COMPONENT_SRC audio audio_ray geometry camera render text
                        time events prefab input input_asyncinput app_ime mesh
-                       particles tilemap debug_watch dialogue obj settings save)
+                       particles tilemap debug_watch dialogue obj settings save
+                       net)
 
 function(ame_component name dim)
     set(src "${CMAKE_CURRENT_SOURCE_DIR}/src/${name}.c")
@@ -579,6 +580,14 @@ function(ame_components_for dim)
     ame_component(events ${dim})
     if(TARGET ame_comp_events_${dim}d)
         target_link_libraries(ame_comp_events_${dim}d PUBLIC ame_core_${dim}d)
+    endif()
+    # net: 1D replicated motion (ranges, playout cursor, measured latency
+    # budget). Pure functions over integers and floats - no socket, no clock,
+    # no allocation - so it links on its own and is testable without a
+    # transport (issue #243). Needs nothing but libm.
+    ame_component(net ${dim})
+    if(TARGET ame_comp_net_${dim}d)
+        target_link_libraries(ame_comp_net_${dim}d PUBLIC ame_core_${dim}d)
     endif()
     # prefab: entity assembly + spawn. Needs core only (it reads no files: the
     # caller parses, prefab builds the entities).
