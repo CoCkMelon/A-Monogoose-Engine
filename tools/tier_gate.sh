@@ -68,6 +68,13 @@ TIER = {
     # RP_SORT_PIPELINE and not getting it is REFUSED at rp_init, never
     # downgraded - but a zero cannot request anything.
     'sort_mode': -1,
+    # srgb: tier -1 for the same measured shape as sort_mode. Zero is the
+    # historical pipeline - byte-identical frames, pinned by test_srgb's off
+    # cases (127.5 blend / sRGB-space multiply) and by every golden captured
+    # with .srgb omitted - so omitting it cannot change a frame. The field is
+    # NOT harmless in general: true reroutes every colour path through the
+    # linear pipeline (docs/color.txt) - but a zero cannot request anything.
+    'srgb': -1,
 }
 # TIER is a hand-written judgement, but the FIELD LIST is not: it is derived
 # from ame_rp_desc in include/ame/render.h and every member must be classified
