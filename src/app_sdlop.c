@@ -1,20 +1,14 @@
-/* ame-next — the sdlop pull bootstrap (#134 Phase 2).
+/* ame-next — the sdlop (pull) bootstrap (#134 Phase 2).
  *
- * The thin per-target bootstrap (build.txt rule 7) for the PULL loop:
- * SDL brings up the GL window and the input devices (the sdlop platform
- * backend), and this main() drives the shared runtime itself - no
- * SDL_App* callbacks, no push delivery. app_runtime_frame() drains
- * pump_events() internally, so the loop is literally "run frames".
- *
- * Capture parity is the contract: the same runtime frame body runs
- * under both bootstraps, so an AME_SHOT_PPM capture here must match
- * app_sdl.c's byte for byte. */
-#ifndef AME_HEADLESS
-
-#include <ame/app.h>
+ * The thin per-target bootstrap rule, literally: own main(), own loop,
+ * everything else shared. SDL provides the GL window only (the platform
+ * backend's sdlop kind); events are PULLED through pump_events inside
+ * app_runtime_frame(), input devices ride in_sdl_backend. The frame body
+ * is app_sdl.c's - one C implementation (build.txt rule 7). */
 #include <ame/error.h>
 
 #include "internal/app_runtime.h"
+#include "internal/input_sdl.h"
 
 #include <SDL3/SDL.h>
 
@@ -29,24 +23,17 @@ int main(int argc, char *argv[]) {
     if (!SDL_InitSubSystem(SDL_INIT_SENSOR))
         ame_log(AME_LOG_WARN, "SDL_INIT_SENSOR failed: %s", SDL_GetError());
 
-    /* the pull glue needs a PULL-event backend: sdl3 pushes to an
-     * SDL_AppEvent this bootstrap does not have */
-    const ame_app_backend_kind chain[] = {
-        AME_APP_BACKEND_SDLOP, AME_APP_BACKEND_DUMMY,
-    };
-    if (app_runtime_boot(argc, argv, chain, 2) != 0) {
-        app_runtime_shutdown(); /* the teardown contract holds either way */
+    if (app_runtime_boot(argc, argv) != 0) {
+        app_runtime_shutdown();
         SDL_Quit();
         ame_log_close();
         return 1;
     }
     while (app_runtime_frame()) {
-        /* the frame body owns the cadence: pump, steps, render, swap */
+        /* the pull loop: pump_events + steps + render + swap per frame */
     }
     app_runtime_shutdown();
     SDL_Quit();
     ame_log_close();
     return 0;
 }
-
-#endif /* !AME_HEADLESS */

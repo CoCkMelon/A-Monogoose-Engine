@@ -158,6 +158,12 @@ list(FILTER AME_ENGINE_SRC EXCLUDE REGEX ".*/app_web\.c$")
 # one frame body, so captures match across bootstraps (#134 P2).
 set(AME_BOOTSTRAP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/app_sdl.c"
                      "${CMAKE_CURRENT_SOURCE_DIR}/src/app_runtime.c")
+# the sdlop build swaps the push glue for the pull bootstrap (#134 P2):
+# same runtime, same frame body, own main() and loop
+if(AME_APP_BACKEND_SDLOP)
+    set(AME_BOOTSTRAP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/app_sdlop.c"
+                         "${CMAKE_CURRENT_SOURCE_DIR}/src/app_runtime.c")
+endif()
 
 # ---------------------------------------------------------------------------
 # AME_WITH_*: DECLARING A FACILITY ABSENT ON PURPOSE.
@@ -1086,8 +1092,7 @@ endforeach()
 # in-tree examples still compile the thin source directly so their existing
 # build shape remains unchanged.
 function(ame_bootstrap_lib dim)
-    add_library(ame_bootstrap_sdl_${dim}d STATIC src/app_sdl.c
-                                                 src/app_runtime.c)
+    add_library(ame_bootstrap_sdl_${dim}d STATIC ${AME_BOOTSTRAP_SRC})
     target_include_directories(ame_bootstrap_sdl_${dim}d PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>)
