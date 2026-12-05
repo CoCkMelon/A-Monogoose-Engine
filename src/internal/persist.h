@@ -6,6 +6,7 @@
 #include <stdatomic.h>
 #include <time.h>
 #include <ame/fs.h>
+#include "utf8.h"
 #include <errno.h>
 #include <float.h>
 #include <locale.h>
@@ -17,37 +18,20 @@
 #include <sys/stat.h>
 #endif
 
-/* Strings later serialized as TOML must be valid UTF-8. */
+/* Strings later serialized as TOML must be valid UTF-8.
+ *
+ * The rule set is NOT written out here: it lives in src/internal/utf8.h,
+ * shared with the text layout decoder and the IME composed-text
+ * validator, so "what valid UTF-8 is" is one answer in the engine
+ * rather than three that can drift apart. This function used to carry
+ * its own copy of the ranges; it now walks the shared decoder. */
 static bool ame_persist_valid_utf8(const char *s) {
-    const unsigned char *p = (const unsigned char *)s;
+    const char *p = s;
     while (*p) {
-        unsigned char a = *p++;
-        if (a < 0x80)
-            continue;
-        unsigned char b = *p;
-        if (!b)
+        size_t len = 0;
+        if (!ame_utf8_decode_cstr(p, &len))
             return false;
-        ++p;
-        if (a >= 0xc2 && a <= 0xdf) {
-            if ((b & 0xc0) != 0x80)
-                return false;
-            continue;
-        }
-        if ((b & 0xc0) != 0x80 || (a == 0xe0 && b < 0xa0) || (a == 0xed && b >= 0xa0) ||
-            (a == 0xf0 && b < 0x90) || (a == 0xf4 && b >= 0x90))
-            return false;
-        unsigned char c = *p;
-        if (!c || (c & 0xc0) != 0x80)
-            return false;
-        ++p;
-        if (a >= 0xe0 && a <= 0xef)
-            continue;
-        if (a < 0xf0 || a > 0xf4)
-            return false;
-        unsigned char d = *p;
-        if (!d || (d & 0xc0) != 0x80)
-            return false;
-        ++p;
+        p += len;
     }
     return true;
 }

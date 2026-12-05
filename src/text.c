@@ -6,6 +6,7 @@
 #include "font_atlas.h"
 #include "font_atlas_dsdf.h"
 #include "font_atlas_hires.h"
+#include "internal/utf8.h" /* the engine's one strict UTF-8 rule set */
 
 /* The hard ceiling on a reserved layout. A layout is ONE contiguous block that
  * layout, alignment and draw all walk in order, so the limit is memory, not
@@ -324,26 +325,30 @@ float text_line_h(int face) { return cur_line_h(face_resolve(face)); }
  * can never flip a floor(x+0.5) boundary (the Lean model's exact Rat) */
 static float pen_snap(double x) { return (float)floor(x + 0.5); }
 
-/* --- utf-8 decode --------------------------------------------------------- */
+/* --- utf-8 decode ---------------------------------------------------------
+ *
+ * STRICT, and strict in ONE place: the rule set lives in
+ * src/internal/utf8.h, shared with the IME composed-text validator
+ * (app_ime.c) and the persistence validator (internal/persist.h).
+ *
+ * This used to be permissive: it accepted overlong encodings (C0/C1
+ * lead bytes, so "C1 81" decoded to a REAL 'A'), UTF-16 surrogate
+ * halves (ED A0 80 -> U+D800) and codepoints above U+10FFFF (F5..F7
+ * lead bytes, F4 90 80 80 -> U+110000). The engine already shipped a
+ * strict decoder for IME input, so the same bytes meant different
+ * codepoints depending on which door they came through.
+ *
+ * An ill-formed sequence now decodes to U+FFFD. U+FFFD has NO glyph in
+ * any baked face (generated/font_atlas*.h), so it renders as the
+ * documented fallback box - docs/text.txt: "A missing glyph renders as
+ * a visible fallback box, never a crash" - instead of silently drawing
+ * some OTHER character.
+ */
 static uint32_t utf8_next(const char **s) {
-    const unsigned char *p = (const unsigned char *)*s;
-    uint32_t c = *p++;
-    if (c < 0x80) { /* ascii */ }
-    else if ((c & 0xE0) == 0xC0 && (*p & 0xC0) == 0x80) {
-        c = ((c & 0x1Fu) << 6) | (*p++ & 0x3Fu);
-    } else if ((c & 0xF0) == 0xE0 && (*p & 0xC0) == 0x80 && (p[1] & 0xC0) == 0x80) {
-        c = ((c & 0x0Fu) << 12) | ((p[0] & 0x3Fu) << 6) | (p[1] & 0x3Fu);
-        p += 2;
-    } else if ((c & 0xF8) == 0xF0 && (*p & 0xC0) == 0x80 && (p[1] & 0xC0) == 0x80
-               && (p[2] & 0xC0) == 0x80) {
-        c = ((c & 0x07u) << 18) | ((p[0] & 0x3Fu) << 12) | ((p[1] & 0x3Fu) << 6)
-          | (p[2] & 0x3Fu);
-        p += 3;
-    } else {
-        c = 0xFFFDu; /* invalid byte: replacement char */
-    }
-    *s = (const char *)p;
-    return c;
+    size_t len = 0;
+    uint32_t cp = ame_utf8_decode_cstr(*s, &len);
+    *s += len; /* on failure len is the maximal subpart: always >= 1 */
+    return cp ? cp : 0xFFFDu;
 }
 
 /* --- tag parser: {c=RRGGBB} {c} {p=0.5} ------------------------------------ */

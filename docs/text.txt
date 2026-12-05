@@ -106,6 +106,23 @@ FONT SOURCE
     ranges (latin, latin-ext, cyrillic, plus a fallback). A missing
     glyph renders as a visible fallback box, never a crash.
 
+INVALID UTF-8
+  The decoder is STRICT (RFC 3629 / Unicode 5.2), and it is the
+  same strictness the IME path uses for composed text. An
+  ill-formed sequence decodes to U+FFFD, which has no glyph in any
+  baked face and therefore renders as the fallback box above. The
+  engine never guesses: an overlong encoding does not become the
+  character it pretends to be ("C1 81" is not an 'A'), a UTF-16
+  surrogate half is not a codepoint, and nothing above U+10FFFF
+  exists.
+
+  A rejected sequence consumes its MAXIMAL SUBPART - the lead byte
+  plus the continuation bytes that could still have begun a valid
+  sequence - so a truncated tail is ONE replacement character, and
+  the decoder always makes progress (it can never spin on one byte).
+  "E2 82" is one replacement; "E2 41" is one replacement followed
+  by a real 'A'.
+
 WHERE TEXT LIVES (2D and 3D)
   Text can be placed in three ways from one layout engine:
     - SCREEN/UI text: stays in front, in the UI layer. Used by HUD
