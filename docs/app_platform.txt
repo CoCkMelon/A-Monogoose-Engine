@@ -1,0 +1,60 @@
+ame-next ENGINE SPEC
+File: app_platform.txt - the app platform seam (#134 Phase 2)
+
+GOAL
+Window, GL context, event pump and timer behind ONE selectable backend -
+the audio_backend pattern applied to the bootstrap layer. Games never
+see the seam (the SDL boundary gate keeps platform code in src/app_*),
+and the bootstraps stay thin (build.txt rule 7: one C implementation).
+
+THE SURFACE (include/ame/app_platform.h)
+  create/destroy/active/name/windowed
+  perf_now / perf_freq / delay_ns     ONE clock (see rulings)
+  gl_loader / swap / window_size_px / window_scale
+  pump_events                         pull-mode event entry
+
+RULINGS
+1. ONE CLOCK. The loop policy, the audio pump and the game-facing
+   ame_time_seconds() all read the same source through the backend.
+   Two clocks is how capture runs and normal runs drift apart.
+
+2. EVENT TRANSLATION OWNS ITS DRIVE. sdl3 is PUSH-driven: SDL delivers
+   to SDL_AppEvent in the bootstrap, where the window policy (redraw on
+   expose, focus handling, the click contract) lives. sdlop is PULL:
+   pump_events() drains the queue, owning the same window policy.
+   The INPUT half in both drives is ONE translation - in_sdl_event
+   (input_sdl.c), so keys/mouse/gamepads/IME cannot diverge. A pull loop
+   redraws every frame by construction; the push bootstrap needs the
+   synchronous WM-expose redraw (and gets it).
+
+3. ABSENCE, NOT STUBS. AME_WITH_APP_BACKEND = sdl3 | sdlop | dummy picks
+   which TUs compile; AME_APP_BACKEND picks the kind at startup (env.txt).
+   A kind whose TU is absent fails create() with AME_ERR_UNSUPPORTED
+   naming the option. The dummy is compiled into EVERY build: window-less
+   but on a REAL clock, so loop policies and the audio pump keep cadence
+   headless. windowed() tells them apart.
+
+4. THE SEAM OWNS THE GL ATTRIBUTE RECIPE (the ES/Core split, the depth
+   size). A backend that opens a window opens it the way the engine
+   expects; bootstraps do not negotiate GL.
+
+5. EQUIVALENCE IS BY CAPTURE. A refactor here must keep the fixed-dt
+   captures byte-identical (AME_SHOT_PPM, pinned seed). That check has
+   already earned its keep twice: it caught an SDL3 contract bug no unit
+   test covers (SDL_AppInit must return SDL_APP_CONTINUE to enter the
+   loop - SUCCESS means "quit cleanly"), and a fallback chain that
+   skipped the build's only real backend.
+
+COST
+Frame-rate only: the seam is not on any sample path. One indirect call
+per operation through the backend ops table; the audio pump dispatch is
+counted in the audio backend doc (once per <=1024-frame chunk).
+
+THE BOOTSTRAPS
+  app_runtime.c  the shared runtime: loop policy (loop.txt), the step
+                 machinery, the audio pump, the capture shots, the weak
+                 hook fallbacks. ONE C implementation.
+  app_sdl.c      thin push glue: SDL main callbacks + window event policy.
+  app_sdlop.c    thin pull glue: own main() + own loop; SDL for the GL
+                 window only.
+AME_BOOTSTRAP_SRC selects between the glues for game targets.

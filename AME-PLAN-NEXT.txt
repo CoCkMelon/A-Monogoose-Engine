@@ -94,7 +94,11 @@ STEP 3 - slice 3: the sdlop backend (the point of the exercise)  [DONE 2026-12-0
   - CHECK: AME_WITH_APP_BACKEND=sdlop runs the game; capture goldens
     match the sdl3 backend's (same scene, same pixels).
 
-STEP 4 - docs + thread wrap
+STEP 4 - docs + thread wrap                          [DONE 2026-12-05]
+  docs/app_platform.txt landed (five rulings incl. the two the capture
+  checks caught); env.txt entry went in with the delegation change.
+  ALL FOUR STEPS DONE. The lane is complete: the seam, the runtime,
+  the input adapter, both bootstraps, docs, and the tests/CI coverage.
   - docs/app_platform.txt (the seam's rulings: one clock, event
     translation ownership, the windowed/live contract) + env.txt entry
     for AME_APP_BACKEND; the drift gate enforces both.
