@@ -9,9 +9,14 @@ uniform mat4 u_vp;
 out vec2 v_uv;
 out vec4 v_col;
 out float v_dsdf;
+#include "color.glsl"
 void main() {
     v_uv = a_uv;
+#ifdef AME_SRGB
+    v_col = vec4(ame_srgb_to_lin(a_col.rgb), a_col.a);
+#else
     v_col = a_col;
+#endif
     v_dsdf = a_nrm.y;
     gl_Position = u_vp * vec4(a_pos, 1.0);
 }

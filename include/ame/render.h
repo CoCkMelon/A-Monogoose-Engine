@@ -44,6 +44,25 @@ typedef struct {
     bool  depth_test;
     bool  blend;
     bool  gles;          /* GLSL 300 es vs 330 core (context flavor) */
+    /* THE NAIVE sRGB PIPELINE (docs/color.txt). False (the zero default)
+     * is byte-identical to the engine without the pipeline: same formats,
+     * same shaders, same pixels. True:
+     *   - authored colours (vertex/tint/clear/text/light uniforms) are
+     *     sRGB-encoded; the engine decodes them to linear light - clears
+     *     too (glClearColor takes LINEAR components per spec and the
+     *     clear encodes them into the sRGB store);
+     *   - rp_load_texture / rp_load_texture_file colour uploads are
+     *     sRGB-encoded and sample decoded to linear (hardware);
+     *   - ALL blending and shader math happen in linear light (the frame
+     *     composites into an sRGB compose target even with no POST pass);
+     *   - the frame is stored and read back in sRGB (rp_read_pixels
+     *     returns display-space bytes).
+     * "Naive" names the coverage - fixed conversion points, LDR RGBA8,
+     * no HDR, no tone mapping, no colour management - never the curve
+     * (the transfer function is exact piecewise sRGB). Data textures
+     * (distance fields, masks) use rp_load_texture_linear and are never
+     * decoded. Alpha is linear coverage everywhere. */
+    bool  srgb;
     float clear[4];
     int   max_quads;     /* batch capacity */
     /* CAPS THE APP OWNS. Zero means "use the documented default", so an
@@ -701,6 +720,14 @@ void rp_push_text_quad(const ame_rp_quad *q);
  * comps 3/4 are plain RGB/RGBA. */
 int  rp_load_texture(const uint8_t *pixels, int w, int h, int comps,
                      bool nearest_sampling);
+/* DATA, not colour: distance fields, coverage masks, lookup tables. The
+ * bytes are never sRGB-decoded whatever .srgb says (docs/text.txt and
+ * docs/color.txt: the DSDF/pixel atlases are data). The engine's own
+ * text atlases go through this; an app with normal maps or other data
+ * textures must too when .srgb is on. Same signature as
+ * rp_load_texture on purpose - one call site, one flipped meaning. */
+int  rp_load_texture_linear(const uint8_t *pixels, int w, int h, int comps,
+                            bool nearest_sampling);
 /* Iteration path: decode an image file with the vendored stb_image decoder,
  * force RGBA8, upload, and free the CPU pixels. Returns a texture id or -1;
  * the shipping bake-to-C path still uses rp_load_texture directly. */
@@ -813,6 +840,8 @@ typedef struct {
 void rp_post(const ame_rp_post *p);
 
 /* screenshot for golden tests: RGBA8 bottom-up rows flipped to top-down */
+/* Display-space bytes: with .srgb on, the store holds sRGB-encoded
+ * values and this returns them unchanged (docs/color.txt). */
 bool rp_read_pixels(uint8_t *rgba_out, int w, int h);
 
 /* diagnostics */

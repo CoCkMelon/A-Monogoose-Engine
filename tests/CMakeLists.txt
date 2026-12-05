@@ -457,6 +457,18 @@ if(UNIX AND NOT APPLE)
         target_compile_options(test_light_nan PRIVATE -Wno-error=implicit-function-declaration)
         add_test(NAME light_nan COMMAND test_light_nan)
 
+        # docs/color.txt: the naive sRGB pipeline's conversion points -
+        # the default-off pin (byte-identical), the linear blend, the
+        # round trips, and the linear multiply (disjoint bands from the
+        # old sRGB-space product).
+        add_executable(test_srgb test_srgb.c)
+        target_link_libraries(test_srgb PRIVATE ame::2d ame_font
+            ${AME_EGL_LIBRARY})
+        target_include_directories(test_srgb PRIVATE ${AME_EGL_INCLUDE_DIR})
+        target_compile_definitions(test_srgb PRIVATE AME_2D=1 SDL_MAIN_HANDLED=1)
+        target_compile_options(test_srgb PRIVATE -Wno-error=implicit-function-declaration)
+        add_test(NAME srgb COMMAND test_srgb)
+
         # docs/compute.txt: the capability half of compute, on every
         # platform. Asserted both ways - a machine with compute proves the
         # fields are self-consistent and the ordinary render path is

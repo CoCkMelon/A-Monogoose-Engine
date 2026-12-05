@@ -179,7 +179,7 @@ int text_init_dsdf(void) {
     if (g_dsdf_tex >= 0)
         return g_dsdf_tex;
     /* atlas bytes are already RGBA-encoded DSDF samples */
-    g_dsdf_tex = rp_load_texture(ame_dsdf_atlas, AME_DSDF_ATLAS_W,
+    g_dsdf_tex = rp_load_texture_linear(ame_dsdf_atlas, AME_DSDF_ATLAS_W,
                                  AME_DSDF_ATLAS_H, 4, false /*linear*/);
     if (g_dsdf_tex < 0) {
         if (ame_last_error_code() == AME_ERR_OK)
@@ -303,7 +303,7 @@ int text_init(bool nearest_sampling) {
         rgba[i * 4 + 2] = 255;
         rgba[i * 4 + 3] = ame_font_atlas_a8[i];
     }
-    g_atlas_tex = rp_load_texture(rgba, AME_FONT_ATLAS_WIDTH, AME_FONT_ATLAS_HEIGHT,
+    g_atlas_tex = rp_load_texture_linear(rgba, AME_FONT_ATLAS_WIDTH, AME_FONT_ATLAS_HEIGHT,
                                   4, nearest_sampling);
     free(rgba);
     if (g_atlas_tex < 0 && ame_last_error_code() == AME_ERR_OK)
