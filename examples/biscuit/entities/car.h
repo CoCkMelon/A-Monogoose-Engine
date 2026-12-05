@@ -2,8 +2,25 @@
 #define BF_CAR_H
 
 /*
- * Car body + round wheels. Chassis is an AABB (walls/ceiling only).
- * Wheels are circles on spring-damper struts. No Box2D.
+ * CarBody + CarWheel — the drivable entity.
+ *
+ * Reading: CarBody is the entity, CarWheel its sub-parts, and the CarBody_*Verb
+ * naming mirrors a Unity MonoBehaviour's methods (CarBody.Step,
+ * CarBody.TakeDamage). It is still a plain struct plus plain functions: no
+ * vtable, no per-entity dispatch, no MonoBehaviour base (principles.txt CORE
+ * IDEA 2; components.txt boundary: DATA + EXPLICIT TABLES, never OBJECTS +
+ * VIRTUAL DISPATCH).
+ *
+ * SERIALIZED FIELDS — the [SerializeField] analogue, without reflection:
+ *   every field of CarBody/CarWheel is public and addressable, and the debug
+ *   overlay binds the ones worth watching BY ADDRESS, once, at startup:
+ *       ame_debug_watch("car_x", &g_w_car_x);   // app.c, hand-registered
+ *   That is the whole serialization story. There are no attributes because there
+ *   is no reflection; a field is "serialized" because app code registers its
+ *   address, and every registration is visible in one place.
+ *
+ * CarBody is an AABB (walls/ceiling only). CarWheel is a circle on a
+ * spring-damper strut. No Box2D.
  */
 
 #define BODY_W      1.70f
@@ -26,33 +43,33 @@
 
 enum { N_W = 2 };
 
-typedef struct Chassis {
+typedef struct CarBody {
     float x, y, vx, vy;
     float a, omega;
     float w, h;
     float mass, I;
     float hp, max_hp;
     float fuel, max_fuel;
-} Chassis;
+} CarBody;
 
-typedef struct Wheel {
+typedef struct CarWheel {
     float lx;           /* body-space axle x */
     float x, y, vx, vy;
     float r, mass;
     float spin, spin_vel;
     int   grounded;
     float nx, ny;
-} Wheel;
+} CarWheel;
 
 
 struct PhysWorld;
 
-void car_init(Chassis *c, Wheel *wheels);
-void car_seat_wheels(Chassis *c, Wheel *wheels);
-void car_step(Chassis *c, Wheel *wheels, struct PhysWorld *world,
+void CarBody_Init(CarBody *c, CarWheel *wheels);
+void CarBody_SeatWheels(CarBody *c, CarWheel *wheels);
+void CarBody_Step(CarBody *c, CarWheel *wheels, struct PhysWorld *world,
               int driving, int accel, int yaw, int boost, float dt);
-void car_apply_damage(Chassis *c, float dmg);
-void car_refuel(Chassis *c, float amount);
-int  car_try_hop(Chassis *c, Wheel *wheels);
+void CarBody_TakeDamage(CarBody *c, float dmg);
+void CarBody_Refuel(CarBody *c, float amount);
+int  CarBody_TryHop(CarBody *c, CarWheel *wheels);
 
 #endif

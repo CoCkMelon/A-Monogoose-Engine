@@ -1,25 +1,35 @@
 #ifndef BF_HUMAN_H
 #define BF_HUMAN_H
 
-/* On-foot avatar. AABB vs platforms (floors on). Hidden while seated. */
+/*
+ * Player — the on-foot avatar.
+ *
+ * Same shape as CarBody: a plain struct with plain functions, and Player_*Verb
+ * method naming rather than a MonoBehaviour. Fields are public and the debug
+ * overlay binds the ones worth watching by address (see entities/car.h for the
+ * [SerializeField] analogue without reflection).
+ *
+ * AABB against platforms (floors on). Hidden while seated in the car; while
+ * hidden it is carried by CarBody rather than stepped on its own.
+ */
 
-typedef struct Person {
+typedef struct Player {
     float x, y, vx, vy;
     float w, h;
     int hidden, facing, grounded, wall;
     float hp, max_hp;
     float lock;
-} Person;
+} Player;
 
 
 struct PhysWorld;
-struct Chassis;
+struct CarBody;
 
-void human_init(Person *h);
-void human_step(Person *h, const struct Chassis *car, struct PhysWorld *world,
+void Player_Init(Player *h);
+void Player_Step(Player *h, const struct CarBody *car, struct PhysWorld *world,
                 int move, float dt);
-int  human_try_jump(Person *h); /* 1 if jumped */
-void human_apply_damage(Person *h, float dmg);
-void human_hide(Person *h, int hide);
+int  Player_TryJump(Player *h); /* 1 if jumped */
+void Player_TakeDamage(Player *h, float dmg);
+void Player_SetHidden(Player *h, int hide);
 
 #endif

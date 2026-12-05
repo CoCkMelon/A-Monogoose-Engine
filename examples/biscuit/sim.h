@@ -48,9 +48,9 @@ typedef struct BfSim {
     int inited;
     int input_ok;
     int mode;
-    Chassis car;
-    Wheel wheel[N_W];
-    Person human;
+    CarBody car;
+    CarWheel wheel[N_W];
+    Player human;
     int accel, yaw, move, boost;
     int won;
     float cam_x, cam_y;
