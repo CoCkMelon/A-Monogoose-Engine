@@ -316,6 +316,20 @@ add_executable(test_obj test_obj.c)
 target_link_libraries(test_obj PRIVATE ame::3d)
 add_test(NAME obj COMMAND test_obj)
 
+# the OBJ loader's READ verdict: a short read and a failed read must both
+# be errors, not a truncated mesh reported as a successful load. The fault
+# is injected into the loader's own source (the test_save_fault.c pattern),
+# because a short read cannot be produced by reading a real file.
+#
+# The device-error case needs a POSIX descriptor, so it is skipped on
+# Windows (the case prints "skipped"); the short-read case runs everywhere.
+if(TARGET ame_comp_mesh_3d AND NOT EMSCRIPTEN)
+    add_executable(test_obj_fault test_obj_fault.c)
+    target_link_libraries(test_obj_fault PRIVATE ame::mesh_3d)
+    target_compile_options(test_obj_fault PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME obj_fault COMMAND test_obj_fault)
+endif()
+
 # prefab registry: marker name / kind prefix -> spawn callback
 add_executable(test_prefab test_prefab.c)
 target_link_libraries(test_prefab PRIVATE ame::3d)
