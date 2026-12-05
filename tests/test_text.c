@@ -7,6 +7,7 @@
 #include "font_atlas.h" /* advance oracle (audit P1) */
 #include "font_atlas_dsdf.h" /* baked DSDF-face table */
 #include "font_atlas_hires.h" /* baked smooth-face table */
+#include "../src/internal/utf8.h" /* the engine's one strict UTF-8 rule set */
 
 int main(void) {
     printf("=== test_text ===\n");
@@ -628,6 +629,661 @@ int main(void) {
         text_layout(many_lines, 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &l);
         UT_ASSERT(l.count == AME_TXT_MAX_GLYPHS);
         UT_ASSERT(l.h <= (float)(AME_TXT_MAX_GLYPHS + 1) * text_line_h(AME_FONT_PIXEL));
+    }
+
+    UT_CASE("strict utf-8: overlong, surrogate and >U+10FFFF are rejected (#208)");
+    {
+        /* A layout of its own: never reserved, so el[] IS the inline array
+         * and is where the elements live (text.h: read through text_el()
+         * only AFTER reserve()). */
+        ame_text_layout tl = { 0 };
+        int a_glyph;
+
+        /* the oracle: 'A' has a real glyph, and that glyph is the thing an
+         * overlong encoding must NOT be allowed to produce. */
+        text_layout("A", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &tl);
+        a_glyph = tl.el[0].glyph;
+        UT_ASSERTF(a_glyph >= 0, "oracle broken: 'A' has no glyph");
+
+        /* "C1 81" is an OVERLONG 'A'. The permissive decoder returned the
+         * real 'A' glyph for it: the engine drew a character that was
+         * never in the string. */
+        int n = text_layout("\xC1\x81", 0, AME_TEXT_ALIGN_L, 1.0f,
+                            AME_FONT_PIXEL, &tl);
+        UT_ASSERTF(n == 2, "overlong 'C1 81' must be 2 replacements, got %d", n);
+        UT_ASSERTF(tl.el[0].glyph < 0, "overlong 'C1 81' must draw no glyph");
+        UT_ASSERTF(tl.el[0].glyph != a_glyph,
+                   "overlong 'C1 81' decoded to 'A' (glyph %d)", tl.el[0].glyph);
+        UT_ASSERT(tl.el[1].glyph < 0);
+        UT_ASSERT(tl.el[0].src_byte == 0 && tl.el[1].src_byte == 1);
+
+        /* overlong 2-byte NUL, overlong 3-byte NUL, overlong 4-byte NUL:
+         * the permissive decoder mapped all three to U+0000 (one element,
+         * no glyph). They are ill-formed, so they are replacements. */
+        n = text_layout("\xC0\x80", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &tl);
+        UT_ASSERTF(n == 2, "overlong NUL must be 2 replacements, got %d", n);
+        n = text_layout("\xE0\x80\x80", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &tl);
+        UT_ASSERTF(n == 3, "overlong 3-byte must be 3 replacements, got %d", n);
+        n = text_layout("\xF0\x80\x80\x80", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &tl);
+        UT_ASSERTF(n == 4, "overlong 4-byte must be 4 replacements, got %d", n);
+
+        /* a UTF-16 surrogate half is not a codepoint: ED A0 80 -> U+D800 */
+        n = text_layout("\xED\xA0\x80", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &tl);
+        UT_ASSERTF(n == 3, "surrogate must be 3 replacements, got %d", n);
+        for (int i = 0; i < n; i++)
+            UT_ASSERTF(tl.el[i].glyph < 0, "surrogate half drew a glyph");
+
+        /* above U+10FFFF: F4 90 80 80 -> U+110000, and F5..F7 are never
+         * legal lead bytes at all */
+        n = text_layout("\xF4\x90\x80\x80", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &tl);
+        UT_ASSERTF(n == 4, "above U+10FFFF must be 4 replacements, got %d", n);
+        n = text_layout("\xF5\x80\x80\x80", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &tl);
+        UT_ASSERTF(n == 4, "F5 lead must be 4 replacements, got %d", n);
+        for (int i = 0; i < n; i++)
+            UT_ASSERTF(tl.el[i].glyph < 0, "out-of-range codepoint drew a glyph");
+    }
+
+    UT_CASE("strict utf-8: a rejected sequence eats its maximal subpart only");
+    {
+        ame_text_layout tl = { 0 };
+        int n;
+
+        /* a truncated tail is ONE replacement: "E2 82" could still have
+         * become a valid 3-byte sequence, so both bytes are consumed
+         * together. (The permissive decoder turned them into two.) */
+        n = text_layout("\xE2\x82", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &tl);
+        UT_ASSERTF(n == 1, "truncated tail must be 1 replacement, got %d", n);
+        UT_ASSERT(tl.el[0].glyph < 0);
+        UT_ASSERT(tl.el[0].src_byte == 0);
+
+        /* a bad continuation stops the subpart at the lead byte, so the
+         * rest of the string still lays out as itself: "E2 41" is one
+         * replacement followed by a real 'A'. */
+        n = text_layout("\xE2\x41", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &tl);
+        UT_ASSERTF(n == 2, "bad continuation must leave the tail alone, got %d", n);
+        UT_ASSERT(tl.el[0].glyph < 0);
+        UT_ASSERTF(tl.el[1].glyph >= 0, "'A' after a bad continuation lost its glyph");
+        UT_ASSERT(tl.el[0].src_byte == 0 && tl.el[1].src_byte == 1);
+
+        /* a stray continuation byte is one replacement, and the decoder
+         * always moves forward (it can never spin on one byte) */
+        n = text_layout("\x80", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &tl);
+        UT_ASSERTF(n == 1, "stray continuation must be 1 replacement, got %d", n);
+        UT_ASSERT(tl.el[0].glyph < 0);
+    }
+
+    UT_CASE("strict utf-8: valid sequences still decode to the same glyphs");
+    {
+        ame_text_layout tl = { 0 };
+        int n;
+
+        /* 2-byte (Cyrillic TE, U+0422) */
+        n = text_layout("\xD0\xA2", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &tl);
+        UT_ASSERTF(n == 1, "valid 2-byte must be 1 codepoint, got %d", n);
+        UT_ASSERTF(tl.el[0].glyph >= 0, "valid 2-byte lost its glyph");
+
+        /* 4-byte (U+1F600): no glyph in the baked face, but it is ONE
+         * codepoint - a strict decoder must not split it up */
+        n = text_layout("\xF0\x9F\x98\x80", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &tl);
+        UT_ASSERTF(n == 1, "valid 4-byte must be 1 codepoint, got %d", n);
+        UT_ASSERT(tl.el[0].glyph < 0);   /* not in the atlas */
+        UT_ASSERT(tl.el[0].src_byte == 0);
+
+        /* the two-byte boundary cases that the strict rules exist for:
+         * C2 80 is the smallest legal 2-byte, and it is NOT in the atlas,
+         * so it is one codepoint with the fallback box */
+        n = text_layout("\xC2\x80", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &tl);
+        UT_ASSERTF(n == 1, "C2 80 must be 1 codepoint, got %d", n);
+        UT_ASSERT(tl.el[0].glyph < 0);
+
+        /* and a mixed string keeps its valid characters */
+        n = text_layout("a\xD0\xA2" "b", 0, AME_TEXT_ALIGN_L, 1.0f, AME_FONT_PIXEL, &tl);
+        UT_ASSERTF(n == 3, "mixed string must be 3 codepoints, got %d", n);
+        UT_ASSERT(tl.el[0].glyph >= 0);
+        UT_ASSERT(tl.el[1].glyph >= 0);
+        UT_ASSERT(tl.el[2].glyph >= 0);
+        UT_ASSERT(tl.el[0].src_byte == 0);
+        UT_ASSERT(tl.el[1].src_byte == 1);
+        UT_ASSERT(tl.el[2].src_byte == 3);
+    }
+
+    UT_CASE("strict utf-8: the decoder agrees with the CPython oracle (#208)");
+    {
+        /* Golden table: CPython's strict UTF-8 decoder
+         * (bytes.decode('utf-8'), which rejects overlong encodings,
+         * UTF-16 surrogate halves and codepoints above U+10FFFF) is the
+         * ORACLE for "is this byte sequence well-formed". Each row is
+         * the sequence and whether CPython accepts it.
+         *
+         * The table covers every lead-byte class, every boundary of the
+         * second byte's range (0x8F/0x90, 0x9F/0xA0), the truncated
+         * tails, and a random corpus. The engine's decoder is checked
+         * against it directly - not through the layout - so the rule
+         * itself is pinned, not just its visible effect. */
+        static const struct { const char *bytes; int len; int ok; } cases[] = {
+    { "\x01", 1, 1 },
+    { "\x41", 1, 1 },
+    { "\x7F", 1, 1 },
+    { "\xC2\x80", 2, 1 },
+    { "\xC2\xA0", 2, 1 },
+    { "\xC3\xBF", 2, 1 },
+    { "\xDF\xBF", 2, 1 },
+    { "\xE0\xA0\x80", 3, 1 },
+    { "\xE2\x80\xA8", 3, 1 },
+    { "\xED\x9F\xBF", 3, 1 },
+    { "\xEE\x80\x80", 3, 1 },
+    { "\xEF\xBF\xBD", 3, 1 },
+    { "\xEF\xBF\xBF", 3, 1 },
+    { "\xF0\x90\x80\x80", 4, 1 },
+    { "\xF0\x9F\x98\x80", 4, 1 },
+    { "\xF4\x8F\xBF\xBF", 4, 1 },
+    { "\xC0", 1, 0 },
+    { "\xC1", 1, 0 },
+    { "\xF5", 1, 0 },
+    { "\xFF", 1, 0 },
+    { "\x80", 1, 0 },
+    { "\xC2", 1, 0 },
+    { "\xE0", 1, 0 },
+    { "\xF0", 1, 0 },
+    { "\xED", 1, 0 },
+    { "\xF4", 1, 0 },
+    { "\xC0\x80", 1, 0 },
+    { "\xC1\x80", 1, 0 },
+    { "\xF5\x80", 1, 0 },
+    { "\xFF\x80", 1, 0 },
+    { "\x80\x80", 1, 0 },
+    { "\xE0\x80", 1, 0 },
+    { "\xF0\x80", 1, 0 },
+    { "\xED\x80", 2, 0 },
+    { "\xF4\x80", 2, 0 },
+    { "\xC2\xC0", 1, 0 },
+    { "\xC2\xC1", 1, 0 },
+    { "\xC2\xF5", 1, 0 },
+    { "\xC2\xFF", 1, 0 },
+    { "\xC2\x41", 1, 0 },
+    { "\xC2\x7F", 1, 0 },
+    { "\xC2\xC2", 1, 0 },
+    { "\xC2\xE0", 1, 0 },
+    { "\xC2\xF0", 1, 0 },
+    { "\xC2\xED", 1, 0 },
+    { "\xC2\xF4", 1, 0 },
+    { "\xC0\xBF", 1, 0 },
+    { "\xC1\xBF", 1, 0 },
+    { "\xF5\xBF", 1, 0 },
+    { "\xFF\xBF", 1, 0 },
+    { "\x80\xBF", 1, 0 },
+    { "\xC2\xBF", 2, 1 },
+    { "\xE0\xBF", 2, 0 },
+    { "\xF0\xBF", 2, 0 },
+    { "\xED\xBF", 1, 0 },
+    { "\xF4\xBF", 1, 0 },
+    { "\xDF\xC0", 1, 0 },
+    { "\xDF\xC1", 1, 0 },
+    { "\xDF\xF5", 1, 0 },
+    { "\xDF\xFF", 1, 0 },
+    { "\xDF\x80", 2, 1 },
+    { "\xDF\x41", 1, 0 },
+    { "\xDF\x7F", 1, 0 },
+    { "\xDF\xC2", 1, 0 },
+    { "\xDF\xE0", 1, 0 },
+    { "\xDF\xF0", 1, 0 },
+    { "\xDF\xED", 1, 0 },
+    { "\xDF\xF4", 1, 0 },
+    { "\xDF", 1, 0 },
+    { "\xC0\xA0\x80", 1, 0 },
+    { "\xC1\xA0\x80", 1, 0 },
+    { "\xF5\xA0\x80", 1, 0 },
+    { "\xFF\xA0\x80", 1, 0 },
+    { "\x80\xA0\x80", 1, 0 },
+    { "\xF0\xA0\x80", 3, 0 },
+    { "\xED\xA0\x80", 1, 0 },
+    { "\xF4\xA0\x80", 1, 0 },
+    { "\xE0\xC0\x80", 1, 0 },
+    { "\xE0\xC1\x80", 1, 0 },
+    { "\xE0\xF5\x80", 1, 0 },
+    { "\xE0\xFF\x80", 1, 0 },
+    { "\xE0\x80\x80", 1, 0 },
+    { "\xE0\x41\x80", 1, 0 },
+    { "\xE0\x7F\x80", 1, 0 },
+    { "\xE0\xC2\x80", 1, 0 },
+    { "\xE0\xE0\x80", 1, 0 },
+    { "\xE0\xF0\x80", 1, 0 },
+    { "\xE0\xED\x80", 1, 0 },
+    { "\xE0\xF4\x80", 1, 0 },
+    { "\xE0\xA0\xC0", 2, 0 },
+    { "\xE0\xA0\xC1", 2, 0 },
+    { "\xE0\xA0\xF5", 2, 0 },
+    { "\xE0\xA0\xFF", 2, 0 },
+    { "\xE0\xA0\x41", 2, 0 },
+    { "\xE0\xA0\x7F", 2, 0 },
+    { "\xE0\xA0\xC2", 2, 0 },
+    { "\xE0\xA0\xE0", 2, 0 },
+    { "\xE0\xA0\xF0", 2, 0 },
+    { "\xE0\xA0\xED", 2, 0 },
+    { "\xE0\xA0\xF4", 2, 0 },
+    { "\xE0\xA0", 2, 0 },
+    { "\xC0\x9F\xBF", 1, 0 },
+    { "\xC1\x9F\xBF", 1, 0 },
+    { "\xF5\x9F\xBF", 1, 0 },
+    { "\xFF\x9F\xBF", 1, 0 },
+    { "\x80\x9F\xBF", 1, 0 },
+    { "\xE0\x9F\xBF", 1, 0 },
+    { "\xF0\x9F\xBF", 3, 0 },
+    { "\xF4\x9F\xBF", 1, 0 },
+    { "\xED\xC0\xBF", 1, 0 },
+    { "\xED\xC1\xBF", 1, 0 },
+    { "\xED\xF5\xBF", 1, 0 },
+    { "\xED\xFF\xBF", 1, 0 },
+    { "\xED\x80\xBF", 3, 1 },
+    { "\xED\x41\xBF", 1, 0 },
+    { "\xED\x7F\xBF", 1, 0 },
+    { "\xED\xC2\xBF", 1, 0 },
+    { "\xED\xE0\xBF", 1, 0 },
+    { "\xED\xF0\xBF", 1, 0 },
+    { "\xED\xED\xBF", 1, 0 },
+    { "\xED\xF4\xBF", 1, 0 },
+    { "\xED\x9F\xC0", 2, 0 },
+    { "\xED\x9F\xC1", 2, 0 },
+    { "\xED\x9F\xF5", 2, 0 },
+    { "\xED\x9F\xFF", 2, 0 },
+    { "\xED\x9F\x80", 3, 1 },
+    { "\xED\x9F\x41", 2, 0 },
+    { "\xED\x9F\x7F", 2, 0 },
+    { "\xED\x9F\xC2", 2, 0 },
+    { "\xED\x9F\xE0", 2, 0 },
+    { "\xED\x9F\xF0", 2, 0 },
+    { "\xED\x9F\xED", 2, 0 },
+    { "\xED\x9F\xF4", 2, 0 },
+    { "\xED\x9F", 2, 0 },
+    { "\xC0\xBF\xBF", 1, 0 },
+    { "\xC1\xBF\xBF", 1, 0 },
+    { "\xF5\xBF\xBF", 1, 0 },
+    { "\xFF\xBF\xBF", 1, 0 },
+    { "\x80\xBF\xBF", 1, 0 },
+    { "\xE0\xBF\xBF", 3, 1 },
+    { "\xF0\xBF\xBF", 3, 0 },
+    { "\xED\xBF\xBF", 1, 0 },
+    { "\xF4\xBF\xBF", 1, 0 },
+    { "\xEF\xC0\xBF", 1, 0 },
+    { "\xEF\xC1\xBF", 1, 0 },
+    { "\xEF\xF5\xBF", 1, 0 },
+    { "\xEF\xFF\xBF", 1, 0 },
+    { "\xEF\x80\xBF", 3, 1 },
+    { "\xEF\x41\xBF", 1, 0 },
+    { "\xEF\x7F\xBF", 1, 0 },
+    { "\xEF\xC2\xBF", 1, 0 },
+    { "\xEF\xE0\xBF", 1, 0 },
+    { "\xEF\xF0\xBF", 1, 0 },
+    { "\xEF\xED\xBF", 1, 0 },
+    { "\xEF\xF4\xBF", 1, 0 },
+    { "\xEF\xBF\xC0", 2, 0 },
+    { "\xEF\xBF\xC1", 2, 0 },
+    { "\xEF\xBF\xF5", 2, 0 },
+    { "\xEF\xBF\xFF", 2, 0 },
+    { "\xEF\xBF\x80", 3, 1 },
+    { "\xEF\xBF\x41", 2, 0 },
+    { "\xEF\xBF\x7F", 2, 0 },
+    { "\xEF\xBF\xC2", 2, 0 },
+    { "\xEF\xBF\xE0", 2, 0 },
+    { "\xEF\xBF\xF0", 2, 0 },
+    { "\xEF\xBF\xED", 2, 0 },
+    { "\xEF\xBF\xF4", 2, 0 },
+    { "\xEF", 1, 0 },
+    { "\xEF\xBF", 2, 0 },
+    { "\xC0\x90\x80\x80", 1, 0 },
+    { "\xC1\x90\x80\x80", 1, 0 },
+    { "\xF5\x90\x80\x80", 1, 0 },
+    { "\xFF\x90\x80\x80", 1, 0 },
+    { "\x80\x90\x80\x80", 1, 0 },
+    { "\xE0\x90\x80\x80", 1, 0 },
+    { "\xF4\x90\x80\x80", 1, 0 },
+    { "\xF0\xC0\x80\x80", 1, 0 },
+    { "\xF0\xC1\x80\x80", 1, 0 },
+    { "\xF0\xF5\x80\x80", 1, 0 },
+    { "\xF0\xFF\x80\x80", 1, 0 },
+    { "\xF0\x80\x80\x80", 1, 0 },
+    { "\xF0\x41\x80\x80", 1, 0 },
+    { "\xF0\x7F\x80\x80", 1, 0 },
+    { "\xF0\xC2\x80\x80", 1, 0 },
+    { "\xF0\xE0\x80\x80", 1, 0 },
+    { "\xF0\xF0\x80\x80", 1, 0 },
+    { "\xF0\xED\x80\x80", 1, 0 },
+    { "\xF0\xF4\x80\x80", 1, 0 },
+    { "\xF0\x90\xC0\x80", 2, 0 },
+    { "\xF0\x90\xC1\x80", 2, 0 },
+    { "\xF0\x90\xF5\x80", 2, 0 },
+    { "\xF0\x90\xFF\x80", 2, 0 },
+    { "\xF0\x90\x41\x80", 2, 0 },
+    { "\xF0\x90\x7F\x80", 2, 0 },
+    { "\xF0\x90\xC2\x80", 2, 0 },
+    { "\xF0\x90\xE0\x80", 2, 0 },
+    { "\xF0\x90\xF0\x80", 2, 0 },
+    { "\xF0\x90\xED\x80", 2, 0 },
+    { "\xF0\x90\xF4\x80", 2, 0 },
+    { "\xF0\x90\x80\xC0", 3, 0 },
+    { "\xF0\x90\x80\xC1", 3, 0 },
+    { "\xF0\x90\x80\xF5", 3, 0 },
+    { "\xF0\x90\x80\xFF", 3, 0 },
+    { "\xF0\x90\x80\x41", 3, 0 },
+    { "\xF0\x90\x80\x7F", 3, 0 },
+    { "\xF0\x90\x80\xC2", 3, 0 },
+    { "\xF0\x90\x80\xE0", 3, 0 },
+    { "\xF0\x90\x80\xF0", 3, 0 },
+    { "\xF0\x90\x80\xED", 3, 0 },
+    { "\xF0\x90\x80\xF4", 3, 0 },
+    { "\xF0\x90", 2, 0 },
+    { "\xF0\x90\x80", 3, 0 },
+    { "\xC0\x8F\xBF\xBF", 1, 0 },
+    { "\xC1\x8F\xBF\xBF", 1, 0 },
+    { "\xF5\x8F\xBF\xBF", 1, 0 },
+    { "\xFF\x8F\xBF\xBF", 1, 0 },
+    { "\x80\x8F\xBF\xBF", 1, 0 },
+    { "\xE0\x8F\xBF\xBF", 1, 0 },
+    { "\xF0\x8F\xBF\xBF", 1, 0 },
+    { "\xF4\xC0\xBF\xBF", 1, 0 },
+    { "\xF4\xC1\xBF\xBF", 1, 0 },
+    { "\xF4\xF5\xBF\xBF", 1, 0 },
+    { "\xF4\xFF\xBF\xBF", 1, 0 },
+    { "\xF4\x80\xBF\xBF", 4, 1 },
+    { "\xF4\x41\xBF\xBF", 1, 0 },
+    { "\xF4\x7F\xBF\xBF", 1, 0 },
+    { "\xF4\xC2\xBF\xBF", 1, 0 },
+    { "\xF4\xE0\xBF\xBF", 1, 0 },
+    { "\xF4\xF0\xBF\xBF", 1, 0 },
+    { "\xF4\xED\xBF\xBF", 1, 0 },
+    { "\xF4\xF4\xBF\xBF", 1, 0 },
+    { "\xF4\x8F\xC0\xBF", 2, 0 },
+    { "\xF4\x8F\xC1\xBF", 2, 0 },
+    { "\xF4\x8F\xF5\xBF", 2, 0 },
+    { "\xF4\x8F\xFF\xBF", 2, 0 },
+    { "\xF4\x8F\x80\xBF", 4, 1 },
+    { "\xF4\x8F\x41\xBF", 2, 0 },
+    { "\xF4\x8F\x7F\xBF", 2, 0 },
+    { "\xF4\x8F\xC2\xBF", 2, 0 },
+    { "\xF4\x8F\xE0\xBF", 2, 0 },
+    { "\xF4\x8F\xF0\xBF", 2, 0 },
+    { "\xF4\x8F\xED\xBF", 2, 0 },
+    { "\xF4\x8F\xF4\xBF", 2, 0 },
+    { "\xF4\x8F\xBF\xC0", 3, 0 },
+    { "\xF4\x8F\xBF\xC1", 3, 0 },
+    { "\xF4\x8F\xBF\xF5", 3, 0 },
+    { "\xF4\x8F\xBF\xFF", 3, 0 },
+    { "\xF4\x8F\xBF\x80", 4, 1 },
+    { "\xF4\x8F\xBF\x41", 3, 0 },
+    { "\xF4\x8F\xBF\x7F", 3, 0 },
+    { "\xF4\x8F\xBF\xC2", 3, 0 },
+    { "\xF4\x8F\xBF\xE0", 3, 0 },
+    { "\xF4\x8F\xBF\xF0", 3, 0 },
+    { "\xF4\x8F\xBF\xED", 3, 0 },
+    { "\xF4\x8F\xBF\xF4", 3, 0 },
+    { "\xF4\x8F", 2, 0 },
+    { "\xF4\x8F\xBF", 3, 0 },
+    { "\x02", 1, 1 },
+    { "\x03", 1, 1 },
+    { "\x04", 1, 1 },
+    { "\x05", 1, 1 },
+    { "\x06", 1, 1 },
+    { "\x07", 1, 1 },
+    { "\x08", 1, 1 },
+    { "\x09", 1, 1 },
+    { "\x0A", 1, 1 },
+    { "\x0B", 1, 1 },
+    { "\x0C", 1, 1 },
+    { "\x0D", 1, 1 },
+    { "\x0E", 1, 1 },
+    { "\x0F", 1, 1 },
+    { "\x10", 1, 1 },
+    { "\x11", 1, 1 },
+    { "\x12", 1, 1 },
+    { "\x13", 1, 1 },
+    { "\x14", 1, 1 },
+    { "\x15", 1, 1 },
+    { "\x16", 1, 1 },
+    { "\x17", 1, 1 },
+    { "\x18", 1, 1 },
+    { "\x19", 1, 1 },
+    { "\x1A", 1, 1 },
+    { "\x1B", 1, 1 },
+    { "\x1C", 1, 1 },
+    { "\x1D", 1, 1 },
+    { "\x1E", 1, 1 },
+    { "\x1F", 1, 1 },
+    { "\x20", 1, 1 },
+    { "\x21", 1, 1 },
+    { "\x22", 1, 1 },
+    { "\x23", 1, 1 },
+    { "\x24", 1, 1 },
+    { "\x25", 1, 1 },
+    { "\x26", 1, 1 },
+    { "\x27", 1, 1 },
+    { "\x28", 1, 1 },
+    { "\x29", 1, 1 },
+    { "\x2A", 1, 1 },
+    { "\x2B", 1, 1 },
+    { "\x2C", 1, 1 },
+    { "\x2D", 1, 1 },
+    { "\x2E", 1, 1 },
+    { "\x2F", 1, 1 },
+    { "\x30", 1, 1 },
+    { "\x31", 1, 1 },
+    { "\x32", 1, 1 },
+    { "\x33", 1, 1 },
+    { "\x34", 1, 1 },
+    { "\x35", 1, 1 },
+    { "\x36", 1, 1 },
+    { "\x37", 1, 1 },
+    { "\x38", 1, 1 },
+    { "\x39", 1, 1 },
+    { "\x3A", 1, 1 },
+    { "\x3B", 1, 1 },
+    { "\x3C", 1, 1 },
+    { "\x3D", 1, 1 },
+    { "\x3E", 1, 1 },
+    { "\x3F", 1, 1 },
+    { "\x40", 1, 1 },
+    { "\x42", 1, 1 },
+    { "\x43", 1, 1 },
+    { "\x44", 1, 1 },
+    { "\x45", 1, 1 },
+    { "\x46", 1, 1 },
+    { "\x47", 1, 1 },
+    { "\x48", 1, 1 },
+    { "\x49", 1, 1 },
+    { "\x4A", 1, 1 },
+    { "\x4B", 1, 1 },
+    { "\x4C", 1, 1 },
+    { "\x4D", 1, 1 },
+    { "\x4E", 1, 1 },
+    { "\x4F", 1, 1 },
+    { "\x50", 1, 1 },
+    { "\x51", 1, 1 },
+    { "\x52", 1, 1 },
+    { "\x53", 1, 1 },
+    { "\x54", 1, 1 },
+    { "\x55", 1, 1 },
+    { "\x56", 1, 1 },
+    { "\x57", 1, 1 },
+    { "\x58", 1, 1 },
+    { "\x59", 1, 1 },
+    { "\x5A", 1, 1 },
+    { "\x5B", 1, 1 },
+    { "\x5C", 1, 1 },
+    { "\x5D", 1, 1 },
+    { "\x5E", 1, 1 },
+    { "\x5F", 1, 1 },
+    { "\x60", 1, 1 },
+    { "\x61", 1, 1 },
+    { "\x62", 1, 1 },
+    { "\x63", 1, 1 },
+    { "\x64", 1, 1 },
+    { "\x65", 1, 1 },
+    { "\x66", 1, 1 },
+    { "\x67", 1, 1 },
+    { "\x68", 1, 1 },
+    { "\x69", 1, 1 },
+    { "\x6A", 1, 1 },
+    { "\x6B", 1, 1 },
+    { "\x6C", 1, 1 },
+    { "\x6D", 1, 1 },
+    { "\x6E", 1, 1 },
+    { "\x6F", 1, 1 },
+    { "\x70", 1, 1 },
+    { "\x71", 1, 1 },
+    { "\x72", 1, 1 },
+    { "\x73", 1, 1 },
+    { "\x74", 1, 1 },
+    { "\x75", 1, 1 },
+    { "\x76", 1, 1 },
+    { "\x77", 1, 1 },
+    { "\x78", 1, 1 },
+    { "\x79", 1, 1 },
+    { "\x7A", 1, 1 },
+    { "\x7B", 1, 1 },
+    { "\x7C", 1, 1 },
+    { "\x7D", 1, 1 },
+    { "\x7E", 1, 1 },
+    { "\x81", 1, 0 },
+    { "\x82", 1, 0 },
+    { "\x83", 1, 0 },
+    { "\x84", 1, 0 },
+    { "\x85", 1, 0 },
+    { "\x86", 1, 0 },
+    { "\x87", 1, 0 },
+    { "\x88", 1, 0 },
+    { "\x89", 1, 0 },
+    { "\x8A", 1, 0 },
+    { "\x8B", 1, 0 },
+    { "\x8C", 1, 0 },
+    { "\x8D", 1, 0 },
+    { "\x8E", 1, 0 },
+    { "\x8F", 1, 0 },
+    { "\x90", 1, 0 },
+    { "\x91", 1, 0 },
+    { "\x92", 1, 0 },
+    { "\x93", 1, 0 },
+    { "\x94", 1, 0 },
+    { "\x95", 1, 0 },
+    { "\x96", 1, 0 },
+    { "\x97", 1, 0 },
+    { "\x98", 1, 0 },
+    { "\x99", 1, 0 },
+    { "\x9A", 1, 0 },
+    { "\x9B", 1, 0 },
+    { "\x9C", 1, 0 },
+    { "\x9D", 1, 0 },
+    { "\x9E", 1, 0 },
+    { "\x9F", 1, 0 },
+    { "\xA0", 1, 0 },
+    { "\xA1", 1, 0 },
+    { "\xA2", 1, 0 },
+    { "\xA3", 1, 0 },
+    { "\xA4", 1, 0 },
+    { "\xA5", 1, 0 },
+    { "\xA6", 1, 0 },
+    { "\xA7", 1, 0 },
+    { "\xA8", 1, 0 },
+    { "\xA9", 1, 0 },
+    { "\xAA", 1, 0 },
+    { "\xAB", 1, 0 },
+    { "\xAC", 1, 0 },
+    { "\xAD", 1, 0 },
+    { "\xAE", 1, 0 },
+    { "\xAF", 1, 0 },
+    { "\xB0", 1, 0 },
+    { "\xB1", 1, 0 },
+    { "\xB2", 1, 0 },
+    { "\xB3", 1, 0 },
+    { "\xB4", 1, 0 },
+    { "\xB5", 1, 0 },
+    { "\xB6", 1, 0 },
+    { "\xB7", 1, 0 },
+    { "\xB8", 1, 0 },
+    { "\xB9", 1, 0 },
+    { "\xBA", 1, 0 },
+    { "\xBB", 1, 0 },
+    { "\xBC", 1, 0 },
+    { "\xBD", 1, 0 },
+    { "\xBE", 1, 0 },
+    { "\xBF", 1, 0 },
+    { "\xC3", 1, 0 },
+    { "\xC4", 1, 0 },
+    { "\xC5", 1, 0 },
+    { "\xC6", 1, 0 },
+    { "\xC7", 1, 0 },
+    { "\xC8", 1, 0 },
+    { "\xC9", 1, 0 },
+    { "\xCA", 1, 0 },
+    { "\xCB", 1, 0 },
+    { "\xCC", 1, 0 },
+    { "\xCD", 1, 0 },
+    { "\xCE", 1, 0 },
+    { "\xCF", 1, 0 },
+    { "\xD0", 1, 0 },
+    { "\xD1", 1, 0 },
+    { "\xD2", 1, 0 },
+    { "\xD3", 1, 0 },
+    { "\xD4", 1, 0 },
+    { "\xD5", 1, 0 },
+    { "\xD6", 1, 0 },
+    { "\xD7", 1, 0 },
+    { "\xD8", 1, 0 },
+    { "\xD9", 1, 0 },
+    { "\xDA", 1, 0 },
+    { "\xDB", 1, 0 },
+    { "\xDC", 1, 0 },
+    { "\xDD", 1, 0 },
+    { "\xDE", 1, 0 },
+    { "\xE1", 1, 0 },
+    { "\xE2", 1, 0 },
+    { "\xE3", 1, 0 },
+    { "\xE4", 1, 0 },
+    { "\xE5", 1, 0 },
+    { "\xE6", 1, 0 },
+    { "\xE7", 1, 0 },
+    { "\xE8", 1, 0 },
+    { "\xE9", 1, 0 },
+    { "\xEA", 1, 0 },
+    { "\xEB", 1, 0 },
+    { "\xEC", 1, 0 },
+    { "\xEE", 1, 0 },
+    { "\xF1", 1, 0 },
+    { "\xF2", 1, 0 },
+    { "\xF3", 1, 0 },
+    { "\xF6", 1, 0 },
+    { "\xF7", 1, 0 },
+    { "\xF8", 1, 0 },
+    { "\xF9", 1, 0 },
+    { "\xFA", 1, 0 },
+    { "\xFB", 1, 0 },
+    { "\xFC", 1, 0 },
+    { "\xFD", 1, 0 },
+    { "\xFE", 1, 0 },
+        };
+        int checked = 0;
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            size_t len = 0;
+            uint32_t cp = ame_utf8_decode_cstr(cases[i].bytes, &len);
+            char hex[24];
+            size_t h = 0;
+            for (int k = 0; k < cases[i].len && h + 3 < sizeof hex; k++)
+                h += (size_t)snprintf(hex + h, sizeof hex - h, "%s%02X",
+                                       k ? " " : "", (unsigned char)cases[i].bytes[k]);
+            hex[h] = 0;
+            UT_ASSERTF((cp != 0) == (cases[i].ok != 0),
+                       "row %u (%s): the decoder says %s, CPython says %s",
+                       (unsigned)i, hex, cp ? "valid" : "invalid",
+                       cases[i].ok ? "valid" : "invalid");
+            /* the CONSUMPTION must match too: on a rejected sequence
+             * that is the maximal subpart, which is what Python reports
+             * as the error range. */
+            UT_ASSERTF(len == (size_t)cases[i].len,
+                       "row %u (%s): consumed %u bytes, the oracle says %d",
+                       (unsigned)i, hex, (unsigned)len, cases[i].len);
+            checked++;
+        }
+        UT_ASSERTF(checked == (int)(sizeof cases / sizeof cases[0]),
+                   "the oracle table did not run");
+        UT_ASSERTF(checked > 250, "the oracle table is smaller than expected");
     }
 
     UT_OK();

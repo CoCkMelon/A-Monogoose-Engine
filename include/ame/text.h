@@ -195,6 +195,15 @@ int  text_face_resolve(int face);
  * truncation without counting anything itself.
  * out may be NULL to just measure.
  *
+ * UTF-8 INPUT IS DECODED STRICTLY (RFC 3629 / Unicode 5.2). An
+ * ill-formed sequence becomes U+FFFD, which has no glyph in any baked
+ * face and renders as the documented fallback box - the engine never
+ * substitutes a different character for the one that was written. A
+ * rejected sequence consumes its MAXIMAL SUBPART (lead byte plus the
+ * continuation bytes that could still have begun a valid sequence), so
+ * a truncated tail is ONE replacement character and the decoder always
+ * makes progress. See docs/text.txt, "INVALID UTF-8".
+ *
  * GRID CONTRACT (mirrored in lean/Ame/Text.lean): el[].x/.y and w are
  * SNAPPED to whole pixels (floor(+0.5)) - the pen grid. Draw snaps
  * its origin once and consumes them as-is. Carets, selection rects
