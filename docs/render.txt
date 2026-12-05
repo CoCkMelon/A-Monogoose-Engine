@@ -20,7 +20,10 @@ ARCHITECTURE - PASSES (v1: multipass, decided - see note after rule 5)
     - SHADOW: a depth-only re-draw of the lit batch through an ortho
       light camera (3x3 PCF, slope-scaled bias). Removes only the
       diffuse direct term inside shadow; with shadows off the output
-      is bit-identical to the no-shadow path.
+      is bit-identical to the no-shadow path. The removed term carries
+      the surface's albedo (the texture is multiplied in), so a shaded
+      TEXTURED surface keeps its ambient instead of being crushed to
+      black; for the engine's white texture the result is unchanged.
     - POST: scene renders into an offscreen RGBA8 target, then one
       fullscreen triangle composes it (tint multiply + vignette).
     - DSDF: the DSDF text program (text.txt); text glyph quads pushed
