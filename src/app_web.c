@@ -252,8 +252,14 @@ static void on_event(SDL_Event *e) {
         return;
     }
     case SDL_EVENT_DROP_FILE: {
+        /* SDL reports the drop position in WINDOW POINTS (in the browser:
+         * CSS pixels), like every other SDL position, and the engine's
+         * contract (ame/app.h) is WINDOW PIXELS - so it is scaled like the
+         * mouse positions below. Without this a drop on a 2x display
+         * landed at half the position the game was told about. */
         const ame_ev ev = { .kind = AME_EV_DROP_FILE,
-                            .x = e->drop.x, .y = e->drop.y,
+                            .x = e->drop.x * g_mouse_scale,
+                            .y = e->drop.y * g_mouse_scale,
                             .path = e->drop.data };
         (void)app_event(&ev);
         return;
