@@ -1,0 +1,114 @@
+COLOUR AND THE NAIVE sRGB PIPELINE
+==================================
+
+WHAT THIS DOCUMENT IS. The colour contract of the 2D/3D render pipeline:
+what a colour NUMBER means at each boundary, where the sRGB conversions
+happen, and what "naive" admits about the pipeline's coverage. The flag
+is `ame_rp_desc.srgb`; the default (false) is byte-identical to the
+engine without this document. Implementation: src/render.c
+(srgb_to_lin3, the format selections), shaders/common/color.glsl (the
+shader half of the same curve). Regression: tests/test_srgb.c.
+
+
+THE PROBLEM THIS SOLVES
+-----------------------
+
+Blending sRGB-encoded values is wrong. A 50% black over white is
+alpha-blended in the STORED numbers (the arithmetic mean of 1.0 and 0.0
+is 0.5), which the display then shows as mid-gray 127 - perceptually far
+too dark. The physically right blend mixes LINEAR LIGHT (the mean of the
+two lights) and encodes the result: 0.5 linear encodes to ~188. Every
+blend in the old pipeline - alpha, additive, multiply - mixed display
+numbers instead of light. Lighting math had the same defect: multiplying
+a sRGB albedo by NdotL is not lighting; it is drawing.
+
+
+THE THREE CONVERSION POINTS (docs/color.txt contract)
+-----------------------------------------------------
+
+Exactly three, named, and nowhere else:
+
+  1. INPUT DECODE. Authored colours - vertex/tint colours (a_col), text
+     colours, engine-set light colours (u_lcol, u_lamb, u_pcol), the
+     post tint - are sRGB-encoded (the numbers humans author and the
+     numbers every paint tool stores). The engine decodes them to linear
+     light: vertex colours in the vertex shader (gradients therefore
+     interpolate in linear light), engine-set uniforms C-side
+     (srgb_to_lin3).
+
+     Clear colours join this point with no exception: glClearColor TAKES
+     LINEAR components (ARB_framebuffer_sRGB question 20, consistent
+     with Direct3D - the clear ENCODES the value into an sRGB store), so
+     the engine decodes the authored colour and the spec's encode stores
+     exactly the authored display value. tests/test_srgb.c pins the round
+     trip; the naive assumption "clears store what you pass" was measured
+     wrong on Mesa and is wrong per spec.
+
+  2. TEXTURE DECODE. Colour texture uploads (rp_load_texture and
+     rp_load_texture_file, comps 3/4) are stored with an sRGB internal
+     format (GL_SRGB8 / GL_SRGB8_ALPHA8), so sampling decodes them to
+     linear light in hardware. DATA textures - distance fields, coverage
+     masks, lookup tables (the text atlases among them) - upload through
+     rp_load_texture_linear and are NEVER decoded. Coverage uploads
+     (comps == 1) are coverage by definition and also never decode.
+
+  3. OUTPUT ENCODE. The frame always composites into an sRGB compose
+     target (the POST module, or the engine's own present program at
+     identity settings when the app has no POST pass), and the compose
+     shader's AME_SRGB branch is the present-side encode: linear result
+     -> sRGB store. Blending happens in linear light because the compose
+     target is SRGB8_ALPHA8 and the blend unit decodes dst / encodes
+     results around every blend (the encode on write is the hardware's,
+     per the same spec).
+
+Alpha is linear coverage at every point. Decoding alpha would change
+every blend; no path does it.
+
+
+WHAT "NAIVE" MEANS
+------------------
+
+The pipeline is naive in COVERAGE, never in the curve:
+
+  - The transfer function is EXACT piecewise sRGB (IEC 61966-2-1), not a
+    gamma-2.2 approximation. The approximation is visibly wrong in the
+    darks (~7/255 at 10% gray) and costs nothing more to get right.
+  - LDR RGBA8 only. No HDR, no tone mapping, no wide gamut, no ICC
+    profiles, no per-pixel colour management.
+  - Conversions happen at the fixed points above and nowhere else. A
+    custom pass shader that does its own colour math gets the AME_SRGB
+    define (every program compiles with it when the pipeline is on) and
+    is responsible for using it - the engine does not inspect app code.
+  - With .srgb on, EVERY comps 3/4 upload through rp_load_texture is
+    sRGB colour. An app with RGBA data textures must use
+    rp_load_texture_linear. This is the naive coverage: one flag, two
+    upload calls, no per-texture metadata.
+  - rp_read_pixels returns display-space (sRGB-encoded) bytes when the
+    pipeline is on: the readback is what the screen shows.
+
+Off (the zero default): same shaders (AME_SRGB undefined), same formats
+(GL_RGBA8/RGB8), same routing (no forced compose), same pixels. The
+compile, the formats and the routing are all keyed on the flag.
+
+
+DESKTOP GL vs ES / WEBGL2
+-------------------------
+
+GLES3 and WebGL2 convert sRGB attachments automatically and have no
+GL_FRAMEBUFFER_SRGB. Desktop GL needs the enable; rp_init issues it
+exactly when the live context is desktop GL. The behavior is identical
+across backends: same formats, same math, same pixels.
+
+
+WHY THE COMPOSE TARGET IS FORCED
+--------------------------------
+
+The blend unit can only mix linear light if the DESTINATION decodes its
+stored values around the blend - which only an sRGB-format attachment
+does. Rendering straight to the window (a non-sRGB store) cannot be made
+linear by shaders alone (the blend happens after the fragment shader).
+So the pipeline on means the frame composites through the scene target
+even when the app never asked for a POST pass, and the engine's present
+program runs the encode. The cost is one full-frame pass per frame; the
+result is that the flag means the same thing with or without a POST
+chain.

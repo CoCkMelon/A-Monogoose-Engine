@@ -352,6 +352,20 @@ static void load_buffer_storage_gl(void) {
 #endif
 
 /* ------------------------------------------------------------------ */
+/* exact sRGB->linear (IEC 61966-2-1), C side: engine-set colour uniforms
+ * and tints decode here when the sRGB pipeline is on (docs/color.txt).
+ * The shader half lives in shaders/common/color.glsl and must match. */
+static float srgb_to_lin1(float c) {
+    return c <= 0.04045f ? c / 12.92f
+                         : (float)pow((c + 0.055f) / 1.055f, 2.4);
+}
+static const float *srgb_to_lin3(float dst[3], const float src[3]) {
+    dst[0] = srgb_to_lin1(src[0]);
+    dst[1] = srgb_to_lin1(src[1]);
+    dst[2] = srgb_to_lin1(src[2]);
+    return dst;
+}
+
 /* shader modules (baked into shaders_gen from shaders/)               */
 /* ------------------------------------------------------------------ */
 static const char *shader_find(const char *name) {
@@ -466,6 +480,19 @@ static char *shader_compose(const char *src) {
 #endif
 #ifndef GL_RGBA8
 #define GL_RGBA8 0x8058
+#endif
+/* sRGB pipeline (docs/color.txt): sized sRGB formats and the desktop
+ * enable. GLES3/WebGL2 have no GL_FRAMEBUFFER_SRGB - sRGB attachments
+ * convert automatically there - and the enable is only issued when the
+ * live context is desktop GL (rp_init). */
+#ifndef GL_SRGB8
+#define GL_SRGB8 0x8C41
+#endif
+#ifndef GL_SRGB8_ALPHA8
+#define GL_SRGB8_ALPHA8 0x8C43
+#endif
+#ifndef GL_FRAMEBUFFER_SRGB
+#define GL_FRAMEBUFFER_SRGB 0x8DB9
 #endif
 
 typedef struct {
@@ -629,6 +656,12 @@ typedef struct {
     int scene_w, scene_h;
     GLuint post_vao, post_vbo;
     GLint u_ptex, u_ptint, u_pvig;
+    /* the sRGB pipeline's engine-owned present program (docs/color.txt):
+     * when the pipeline is on and the app has no POST pass, the frame is
+     * still composed through the POST module with identity settings, so
+     * the linear->sRGB encode exists exactly once per frame either way. */
+    GLuint pr_prog, pr_vao, pr_vbo;
+    GLint pr_u_ptex, pr_u_ptint, pr_u_pvig;
     float post_tint[3], post_vig;
     /* directional shadow map (the SHADOW pass module) */
     GLuint shadow_fbo, shadow_tex;
@@ -678,7 +711,7 @@ typedef struct {
      * any field declared here is not assigned in rp_init, because reads are not
      * evidence of a write. */
     struct {
-        bool gles, depth_test, blend;
+        bool gles, depth_test, blend, srgb;
         float clear[4];
     } live;
     /* ORDER-1: a missing camera is a CALLER BUG, reported once rather than
@@ -705,6 +738,21 @@ typedef struct {
 } rp_state;
 
 static rp_state S;
+
+/* glClearColor TAKES LINEAR COMPONENTS: with FRAMEBUFFER_SRGB on and an
+ * sRGB attachment the clear ENCODES the value (ARB_framebuffer_sRGB Q20,
+ * consistent with Direct3D) - so authored sRGB clears decode here and the
+ * spec's encode stores exactly the authored display value. Alpha is
+ * coverage and passes through (docs/color.txt). */
+static void clear_color_srgb(const float c[4]) {
+    if (!S.live.srgb) {
+        glClearColor(c[0], c[1], c[2], c[3]);
+        return;
+    }
+    float lin[3];
+    srgb_to_lin3(lin, c);
+    glClearColor(lin[0], lin[1], lin[2], c[3]);
+}
 
 /* ORDER-1: is there a camera a draw could actually use?
  *
@@ -762,9 +810,14 @@ static const char *fs_head(bool mediump) {
 }
 
 static GLuint compile(GLenum type, const char *head, const char *src) {
-    const char *parts[2] = { head, src };
+    /* the sRGB pipeline is a COMPILE-TIME contract (docs/color.txt): every
+     * program - engine module or app custom - is compiled with AME_SRGB
+     * defined when the pipeline is on, and without it when off, so the
+     * off path is byte-identical to the pre-sRGB engine. */
+    const char *defs = S.live.srgb ? "#define AME_SRGB 1\n" : "";
+    const char *parts[3] = { head, defs, src };
     GLuint sh = glCreateShader(type);
-    glShaderSource(sh, 2, parts, NULL);
+    glShaderSource(sh, 3, parts, NULL);
     glCompileShader(sh);
     GLint ok = 0;
     glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
@@ -871,7 +924,12 @@ static bool scene_target_ensure(int w, int h) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA,
+    /* sRGB pipeline (docs/color.txt): the compose target is SRGB8_ALPHA8,
+     * so the blend unit decodes dst/encodes results around every blend -
+     * the frame blends in LINEAR light and stores sRGB bytes, and the
+     * present pass decodes then re-encodes (identity) at the window. */
+    glTexImage2D(GL_TEXTURE_2D, 0,
+                 S.live.srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8, w, h, 0, GL_RGBA,
                  GL_UNSIGNED_BYTE, NULL);
     if (S.live.depth_test) {
         glGenRenderbuffers(1, &S.scene_depth_rb);
@@ -1045,7 +1103,9 @@ int rp_render_target(const ame_rp_target_desc *desc) {
                                 * sprite (the push path refuses comps != 4
                                 * targets explicitly) */
     } else {
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, desc->width, desc->height, 0,
+        glTexImage2D(GL_TEXTURE_2D, 0,
+                     S.live.srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8,
+                     desc->width, desc->height, 0,
                      GL_RGBA, GL_UNSIGNED_BYTE, NULL);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                                GL_TEXTURE_2D, S.tex[id], 0);
@@ -1800,7 +1860,7 @@ static void batch_mark_dirty(int q);
 static void compute_release(void);     /* compute SSBOs + program cache teardown */
 static void geom_release(void);        /* compute geometry teardown, defined below */
 static int load_texture_inner(const uint8_t *pixels, int w, int h, int comps,
-                              bool nearest_sampling);
+                              bool nearest_sampling, bool linear_data);
 
 /* ------------------------------------------------------------------ */
 /* compute capability (docs/compute.txt)                               */
@@ -2278,7 +2338,28 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     S.live.gles = desc->gles || gl_is_es();
     S.live.depth_test = desc->depth_test;
     S.live.blend = desc->blend;
+    S.live.srgb = desc->srgb;
     for (int i = 0; i < 4; i++) S.live.clear[i] = desc->clear[i];
+    if (S.live.srgb && !S.live.gles)
+        glEnable(GL_FRAMEBUFFER_SRGB); /* sRGB attachments convert; the
+                                        * window (non-sRGB) is unaffected */
+    if (S.live.srgb) {
+        S.pr_prog = make_program("post.vert", "post.frag", false, false);
+        if (!S.pr_prog)
+            return AME_ERR_SHADER_COMPILE;
+        S.pr_u_ptex = glGetUniformLocation(S.pr_prog, "u_tex");
+        S.pr_u_ptint = glGetUniformLocation(S.pr_prog, "u_tint");
+        S.pr_u_pvig = glGetUniformLocation(S.pr_prog, "u_vig");
+        static const float tri[6] = { -1, -1, 3, -1, -1, 3 };
+        glGenVertexArrays(1, &S.pr_vao);
+        glBindVertexArray(S.pr_vao);
+        glGenBuffers(1, &S.pr_vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, S.pr_vbo);
+        glBufferData(GL_ARRAY_BUFFER, sizeof tri, tri, GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, (void *)0);
+        glBindVertexArray(0);
+    }
     for (int i = 0; i < 4; i++) S.frame_clear[i] = desc->clear[i];
     for (int i = 0; i < 4; i++) S.desc_clear[i] = desc->clear[i];
     S.frame_clear_dirty = false;
@@ -2433,7 +2514,7 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
 
     /* white 1x1 texture = id 0 (always) */
     uint8_t white[4] = { 255, 255, 255, 255 };
-    if (load_texture_inner(white, 1, 1, 4, true) < 0) {
+    if (load_texture_inner(white, 1, 1, 4, true, true) < 0) {
         ame_error_code err = ame_last_error_code();
         rp_shutdown_resources();
         return err;
@@ -2516,6 +2597,10 @@ static void rp_shutdown_resources(void) {
             glDeleteProgram(S.passes[h].prog);
     scene_target_free();
     shadow_target_free();
+    if (S.pr_vbo) glDeleteBuffers(1, &S.pr_vbo);
+    if (S.pr_vao) glDeleteVertexArrays(1, &S.pr_vao);
+    if (S.pr_prog) glDeleteProgram(S.pr_prog);
+    S.pr_prog = S.pr_vao = S.pr_vbo = 0;
     if (S.post_vbo) glDeleteBuffers(1, &S.post_vbo);
     if (S.post_vao) glDeleteVertexArrays(1, &S.post_vao);
     rp_free_batch();
@@ -2625,7 +2710,7 @@ static uint8_t *expand_a8_to_rgba(const uint8_t *a8, int w, int h) {
 }
 
 static int load_texture_inner(const uint8_t *pixels, int w, int h, int comps,
-                              bool nearest_sampling) {
+                              bool nearest_sampling, bool linear_data) {
     if (!pixels || w <= 0 || h <= 0) {
         ame_set_error(AME_ERR_INVALID_ARGUMENT,
                       "texture pixels and dimensions are required");
@@ -2695,9 +2780,16 @@ static int load_texture_inner(const uint8_t *pixels, int w, int h, int comps,
      * COLOUR: sized. COVERAGE (comps == 1) keeps the unsized form because the
      * driver's expansion of a coverage mask to RGBA is the documented behaviour
      * for that path and changing it would alter text rendering. */
+    /* sRGB pipeline (docs/color.txt): colour uploads (comps 3/4) are
+     * sRGB-encoded bytes and get an sRGB internal format so sampling
+     * decodes them to linear light - hardware, no shader work. Coverage
+     * (comps == 1) and explicit DATA uploads (linear_data: distance
+     * fields, masks) are linear by nature and are never decoded. */
     GLint internal_fmt = (comps == 1) ? (GLint)fmt
-                      : (comps == 3) ? GL_RGB8
-                                     : GL_RGBA8;
+                      : (comps == 3) ? (S.live.srgb && !linear_data
+                                            ? GL_SRGB8 : GL_RGB8)
+                                     : (S.live.srgb && !linear_data
+                                            ? GL_SRGB8_ALPHA8 : GL_RGBA8);
     glTexImage2D(GL_TEXTURE_2D, 0, internal_fmt, w, h, 0, fmt, GL_UNSIGNED_BYTE,
                  up);
     free(exp);
@@ -2714,7 +2806,19 @@ int rp_load_texture(const uint8_t *pixels, int w, int h, int comps,
                       "call rp_init before loading textures");
         return -1;
     }
-    return load_texture_inner(pixels, w, h, comps, nearest_sampling);
+    return load_texture_inner(pixels, w, h, comps, nearest_sampling, false);
+}
+
+int rp_load_texture_linear(const uint8_t *pixels, int w, int h, int comps,
+                           bool nearest_sampling) {
+    if (!S.inited) {
+        ame_set_errorf(AME_ERR_NOT_INITIALIZED,
+                       "call rp_init before loading textures");
+        return -1;
+    }
+    /* DATA, not colour: distance fields, coverage masks, lookup tables.
+     * Never decoded, whatever the pipeline says (docs/color.txt). */
+    return load_texture_inner(pixels, w, h, comps, nearest_sampling, true);
 }
 
 int rp_load_texture_file(const char *path, bool nearest_sampling) {
@@ -3230,7 +3334,7 @@ void rp_begin_frame(void) {
                            ? S.tex_h[S.present_target] : 0,
                        S.vw, S.vh);
     }
-    if (S.post_pass >= 0) {
+    if (S.post_pass >= 0 || S.live.srgb) {
         /* draw the frame OFFSCREEN, compose in rp_end_frame into
          * whatever target the app had bound (0 with an SDL window; an
          * embedding test/host FBO otherwise) */
@@ -3252,8 +3356,7 @@ void rp_begin_frame(void) {
             || S.frame_clear_mode == AME_RP_CLEAR_ALL)
             bits |= GL_DEPTH_BUFFER_BIT;
         if (bits) {
-            glClearColor(S.frame_clear[0], S.frame_clear[1], S.frame_clear[2],
-                         S.frame_clear[3]);
+            clear_color_srgb(S.frame_clear);
             /* glClear respects the depth mask, and a frame that turned depth
              * writing off must still be able to clear depth - otherwise
              * "clear depth, do not write" is silently "clear nothing". */
@@ -3282,7 +3385,7 @@ void rp_begin_frame(void) {
  * while the rest of the frame lands in a target is a frame split across two
  * surfaces, which no error reports). */
 #define FRAME_TARGET_FBO()                                                    \
-    (S.post_pass >= 0 ? S.scene_fbo                                           \
+    ((S.post_pass >= 0 || S.live.srgb) ? S.scene_fbo                          \
                       : (S.present_active                                     \
                              ? S.target_fbo[S.present_target]                 \
                              : (GLuint)S.present_fbo))
@@ -3423,10 +3526,20 @@ static void pass_arm(int h) {
     glUniform1i(P->u_tex, 0);
     if (P->kind == AME_RP_PASS_LIT) {
         glUniform3fv(P->u_ldir, 1, S.l_dir);
-        glUniform3fv(P->u_lcol, 1, S.l_col);
-        glUniform3fv(P->u_lamb, 1, S.l_amb);
+        /* engine-set colour uniforms decode to linear light when the sRGB
+         * pipeline is on (docs/color.txt); a DIRECTION (u_ldir) and a
+         * POSITION (u_ppos) are never colour and never decode */
+        float lc[3], la[3], pc[3];
+        const float *lcol = S.live.srgb ? srgb_to_lin3(lc, S.l_col)
+                                        : (const float *)S.l_col;
+        const float *lamb = S.live.srgb ? srgb_to_lin3(la, S.l_amb)
+                                        : (const float *)S.l_amb;
+        const float *pcol = S.live.srgb ? srgb_to_lin3(pc, S.p_col)
+                                        : (const float *)S.p_col;
+        glUniform3fv(P->u_lcol, 1, lcol);
+        glUniform3fv(P->u_lamb, 1, lamb);
         glUniform3fv(P->u_ppos, 1, S.p_pos);
-        glUniform3fv(P->u_pcol, 1, S.p_col);
+        glUniform3fv(P->u_pcol, 1, pcol);
         glUniform1f(P->u_prange, S.p_range);
         if (S.shadow_armed) {
             glUniform1f(P->u_shadow_amt, 1.0f);
@@ -3570,8 +3683,7 @@ static void bind_pass_target(int h) {
         glGetFloatv(GL_DEPTH_CLEAR_VALUE, &had_depth);
         glDepthMask(GL_TRUE);
         if (P->clear != AME_RP_CLEAR_DEPTH) {
-            glClearColor(P->clear_color[0], P->clear_color[1],
-                         P->clear_color[2], P->clear_color[3]);
+            clear_color_srgb(P->clear_color);
         }
         if (P->clear != AME_RP_CLEAR_COLOR)
             clear_depth_value(P->clear_depth);
@@ -3582,8 +3694,7 @@ static void bind_pass_target(int h) {
         /* restore everything: the frame's colour, the pass's mask, the depth
          * clear value. A leaked clear colour is the exact class of bug the
          * per-pass blend work already found once. */
-        glClearColor(S.live.clear[0], S.live.clear[1], S.live.clear[2],
-                     S.live.clear[3]);
+        clear_color_srgb(S.live.clear);
         clear_depth_value(had_depth);
         glDepthMask(had_mask);
     }
@@ -3977,12 +4088,23 @@ skip_batch:
         glViewport(0, 0, S.vw, S.vh);
         S.frame_fbo_pass = -1;
     }
-    if (S.post_pass >= 0) {
+    if (S.post_pass >= 0 || S.live.srgb) {
         /* compose: into the active present target (if any, so the present
          * blit or manual readback sees the post-processed frame) or directly
          * to the default/host framebuffer; no depth, no blend; the fullscreen
          * triangle is exactly the offscreen image at identity settings
-         * (u_tint=1, u_vig=0) */
+         * (u_tint=1, u_vig=0)
+         *
+         * sRGB (docs/color.txt): with the pipeline on and NO app POST pass,
+         * the engine's own present program (the POST module at identity
+         * settings) runs here instead - the module's AME_SRGB branch is the
+         * ONE encode point of the frame, so the rule does not change whether
+         * or not the app composites. */
+        GLuint prog = S.post_pass >= 0 ? S.passes[S.post_pass].prog
+                                       : S.pr_prog;
+        GLint u_ptex = S.post_pass >= 0 ? S.u_ptex : S.pr_u_ptex;
+        GLint u_ptint = S.post_pass >= 0 ? S.u_ptint : S.pr_u_ptint;
+        GLint u_pvig = S.post_pass >= 0 ? S.u_pvig : S.pr_u_pvig;
         GLuint compose_fb = S.present_active
                                 ? S.target_fbo[S.present_target]
                                 : (GLuint)S.present_fbo;
@@ -3990,13 +4112,23 @@ skip_batch:
         glViewport(0, 0, S.vw, S.vh);
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_BLEND);
-        glUseProgram(S.passes[S.post_pass].prog);
+        glUseProgram(prog);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, S.scene_tex);
-        glUniform1i(S.u_ptex, 0);
-        glUniform3fv(S.u_ptint, 1, S.post_tint);
-        glUniform1f(S.u_pvig, S.post_vig);
-        glBindVertexArray(S.post_vao);
+        glUniform1i(u_ptex, 0);
+        /* the app's POST pass owns S.post_tint/S.post_vig; the engine's
+         * present pass is IDENTITY (docs/color.txt: one encode point, no
+         * effect) - S.post_tint is BSS-zero without an app post pass and
+         * must never be read here */
+        static const float identity_tint[3] = { 1, 1, 1 };
+        const float *tint_src = S.post_pass >= 0 ? (const float *)S.post_tint
+                                                 : identity_tint;
+        float tint_lin[3];
+        const float *tint = S.live.srgb ? srgb_to_lin3(tint_lin, tint_src)
+                                        : tint_src;
+        glUniform3fv(u_ptint, 1, tint);
+        glUniform1f(u_pvig, S.post_pass >= 0 ? S.post_vig : 0.0f);
+        glBindVertexArray(S.post_pass >= 0 ? S.post_vao : S.pr_vao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
         glBindVertexArray(0);
         /* restore pipeline state for the next begin_frame */
