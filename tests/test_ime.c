@@ -22,6 +22,7 @@
  * tests (tests/test_error.c, tests/test_input.c) use SDL_CreateThread,
  * and native Windows clang has no <pthread.h> at all. */
 #include <SDL3/SDL_thread.h>
+#include <SDL3/SDL_timer.h>
 #include <stdatomic.h>
 #include <string.h>
 
@@ -711,6 +712,10 @@ static int test_interleavings(void) {
 #define TEAR_LEN 64
 
 static _Atomic bool g_producer_done;
+/* The tear handshake: the producer must not start publishing until the
+ * consumer is IN its polling loop. Without it the test assumed a scheduling
+ * order, not a property - see test_threaded_handover. */
+static _Atomic bool g_consumer_in;
 
 /* The producer publishes a payload that is ALL 'A' or ALL 'B'. If the
  * consumer ever sees a buffer that mixes the two, it read a slot while the
@@ -719,6 +724,11 @@ static _Atomic bool g_producer_done;
 static int tear_producer(void *arg) {
     (void)arg;
     char payload[TEAR_LEN + 1];
+    /* Wait for the consumer to be inside its polling loop before producing:
+     * the interleaving under test needs overlap, and overlap must not depend
+     * on which thread the scheduler happens to run first. */
+    while (!atomic_load_explicit(&g_consumer_in, memory_order_acquire))
+        SDL_Delay(0);
     for (int i = 0; i < 200000; i++) {
         memset(payload, (i & 1) ? 'B' : 'A', TEAR_LEN);
         payload[TEAR_LEN] = '\0';
@@ -733,11 +743,31 @@ static int test_threaded_handover(void) {
     {
         in_ime_reset();
         atomic_store_explicit(&g_producer_done, false, memory_order_relaxed);
+        atomic_store_explicit(&g_consumer_in, false, memory_order_relaxed);
         SDL_Thread *th = SDL_CreateThread(tear_producer, "ime-tear", NULL);
         UT_ASSERT(th != NULL);
         char buf[256];
         int cur = 0, sel = 0;
         int polls = 0;
+        /* The first poll runs BEFORE the producer is released, so the loop
+         * body provably executes at least once. The old `while (!done)` +
+         * `polls > 0` pair asserted a SCHEDULING ORDER: if the producer
+         * finished all 200000 publishes before the consumer's first check
+         * (seen on CI under valgrind on a steal-heavy runner:
+         * "test_ime.c:754: assert failed: polls > 0", run 47539491982), the
+         * test failed with no torn buffer involved. polls > 0 is now true by
+         * construction; the tear checks still run for as long as the
+         * producer keeps publishing. */
+        if (in_ime_composition(buf, sizeof buf, &cur, &sel)) {
+            size_t n = strlen(buf);
+            UT_ASSERTF(n == TEAR_LEN, "torn length %zu (expected %d)",
+                       n, TEAR_LEN);
+            for (size_t i = 1; i < n; i++)
+                UT_ASSERTF(buf[i] == buf[0],
+                           "TORN payload at %zu: %c vs %c", i, buf[i], buf[0]);
+        }
+        polls++;
+        atomic_store_explicit(&g_consumer_in, true, memory_order_release);
         while (!atomic_load_explicit(&g_producer_done, memory_order_acquire)) {
             if (in_ime_composition(buf, sizeof buf, &cur, &sel)) {
                 size_t n = strlen(buf);
