@@ -52,12 +52,13 @@ bool ame_app_backend_window_size_px(const ame_app_backend *backend,
  * pixels (fractional HiDPI). 0 when the query fails; dummy reports 1. */
 float ame_app_backend_window_scale(const ame_app_backend *backend);
 
-/* Pull-mode event entry: drain the platform queue into the engine's
- * callbacks (in_on_*, app_resize) and return how many were handled.
- * PULL-mode backends (sdlop, dummy) drive events through this; the sdl3
- * backend is PUSH-driven instead - SDL delivers to SDL_AppEvent in the
- * bootstrap, where the event policy (redraw, IME, gamepads) lives - and
- * its pump_events() therefore drains nothing, by architecture. */
+/* Pull-mode event entry: drain the platform queue and return how many
+ * events were handled. The pump owns the window-half translation (quit,
+ * drop, resize -> rp_viewport/app_resize, focus loss -> clear down state)
+ * and routes the input half to the shared adapter (in_on_*). The sdlop
+ * backend drives events through this; the sdl3 backend is PUSH-driven -
+ * SDL delivers to SDL_AppEvent in the bootstrap - and its pump_events()
+ * therefore drains nothing, by architecture. */
 int ame_app_backend_pump_events(ame_app_backend *backend);
 
 #ifdef __cplusplus

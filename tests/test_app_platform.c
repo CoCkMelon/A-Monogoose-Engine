@@ -6,8 +6,26 @@
  * what they got. */
 #include "utest.h"
 #include <ame/ame.h>
+#include <ame/app.h>
 #include <ame/app_platform.h>
+#include <SDL3/SDL.h>
 #include <string.h>
+
+/* minimal game hooks: the sdlop pump routes window events into the app
+ * layer (app.h), so the test records what arrives */
+static int g_ev_seen[4];
+static int g_ev_count;
+int app_event(const ame_ev *ev) {
+    if (g_ev_count < 4)
+        g_ev_seen[g_ev_count] = ev->kind;
+    g_ev_count++;
+    return 0;
+}
+static int g_resized_w, g_resized_h;
+void app_resize(int w, int h) {
+    g_resized_w = w;
+    g_resized_h = h;
+}
 
 static const ame_app_backend_kind KINDS[3] = {
     AME_APP_BACKEND_SDL3, AME_APP_BACKEND_SDLOP, AME_APP_BACKEND_DUMMY,
@@ -16,6 +34,10 @@ static const char *KIND_NAMES[3] = { "sdl3", "sdlop", "dummy" };
 
 int main(void) {
     printf("=== test_app_platform ===\n");
+    /* before ANY backend creation: the video driver is chosen at the
+     * first SDL video init, and offscreen is what makes windowed backends
+     * testable on headless runners */
+    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
 
     UT_CASE("every compiled backend creates, reports itself, destroys");
     {
@@ -93,6 +115,45 @@ int main(void) {
         UT_ASSERT(ame_app_backend_create(AME_APP_BACKEND_DUMMY, "t", 640, -1)
                   == NULL);
         UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+    }
+
+    UT_CASE("sdlop: the pull pump translates window + input events");
+    {
+        ame_app_backend *be =
+            ame_app_backend_create(AME_APP_BACKEND_SDLOP, "test", 320, 240);
+        if (!be) {
+            fprintf(stderr, "  sdlop %s - skipped\n",
+                    ame_last_error_code() == AME_ERR_UNSUPPORTED
+                        ? "not compiled in (build with AME_WITH_APP_BACKEND=sdlop)"
+                        : "cannot open a window here");
+        } else {
+            UT_ASSERT(ame_app_backend_windowed(be));
+            /* window creation injects a startup burst (shown/resize/focus);
+             * drain it so the counts below describe OUR events */
+            (void)ame_app_backend_pump_events(be);
+            SDL_Event e;
+            memset(&e, 0, sizeof e);
+            e.type = SDL_EVENT_QUIT;
+            SDL_PushEvent(&e);
+            e.type = SDL_EVENT_KEY_DOWN;
+            e.key.scancode = SDL_SCANCODE_A;
+            SDL_PushEvent(&e);
+            e.type = SDL_EVENT_DROP_FILE;
+            e.drop.x = 3.0f;
+            e.drop.y = 4.0f;
+            SDL_PushEvent(&e);
+            g_ev_count = 0;
+            int n = ame_app_backend_pump_events(be);
+            UT_ASSERTF(n >= 3, "pump handled %d of the 3 pushed events", n);
+            /* the CONTRACT: app_event saw the window events (quit, drop)
+             * and ONLY those - the key went to in_on_key via the shared
+             * adapter, and injected window noise never reaches app_event */
+            UT_ASSERTF(g_ev_count == 2, "app_event saw %d of 2 window events",
+                       g_ev_count);
+            UT_ASSERT(g_ev_seen[0] == AME_EV_QUIT);
+            UT_ASSERT(g_ev_seen[1] == AME_EV_DROP_FILE);
+            ame_app_backend_destroy(be);
+        }
     }
 
     UT_OK();

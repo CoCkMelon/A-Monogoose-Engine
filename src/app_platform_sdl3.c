@@ -16,6 +16,11 @@
 #include <ame/error.h>
 
 #include "internal/app_platform_impl.h"
+#include "internal/input_sdl.h"
+
+#include <ame/app.h>
+#include <ame/input.h>
+#include <ame/render.h>
 
 #include <SDL3/SDL.h>
 #include <stdlib.h>
@@ -100,6 +105,70 @@ static const ame_app_backend_ops SDL3_APP_OPS = {
     .destroy = sdl3_destroy,
 };
 
+/* --- sdlop: the same SDL window/GL, PULLED events (#134 P2) ------------- *
+ * SDL stays for the GL window only; the event queue is drained here
+ * instead of pushed through SDL_AppEvent. The window half of the
+ * translation is this pump's policy (quit/drop/resize/focus), the input
+ * half is the shared adapter (in_sdl_event). A pull loop redraws every
+ * frame by construction, so the WM-expose synchronous redraw that the
+ * push bootstrap needs does not apply here. */
+static int sdlop_pump_events(ame_app_backend *base) {
+    SDL_Event event;
+    int n = 0;
+    while (SDL_PollEvent(&event)) {
+        n++;
+        switch (event.type) {
+        case SDL_EVENT_QUIT: {
+            const ame_ev ev = { .kind = AME_EV_QUIT };
+            (void)app_event(&ev);
+            ame_request_quit();
+            break;
+        }
+        case SDL_EVENT_DROP_FILE: {
+            const ame_ev ev = { .kind = AME_EV_DROP_FILE,
+                                .x = event.drop.x, .y = event.drop.y,
+                                .path = event.drop.data };
+            (void)app_event(&ev);
+            break;
+        }
+        case SDL_EVENT_WINDOW_RESIZED:
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: {
+            int pw = 0, ph = 0;
+            if (sdl3_window_size_px(base, &pw, &ph) && pw > 0 && ph > 0) {
+                rp_viewport(pw, ph);
+                app_resize(pw, ph);
+            }
+            break;
+        }
+        case SDL_EVENT_WINDOW_FOCUS_LOST:
+        case SDL_EVENT_WINDOW_MINIMIZED:
+        case SDL_EVENT_WINDOW_HIDDEN:
+            /* the OS drops key-up/button-up on focus loss: clear state
+             * instead of leaving stuck movement (#29), and end the IME
+             * composition with it */
+            in_clear_down();
+            in_on_ime_focus_lost();
+            break;
+        default:
+            in_sdl_event(&event, sdl3_window_scale(base));
+            break;
+        }
+    }
+    return n;
+}
+
+static const ame_app_backend_ops SDLOP_APP_OPS = {
+    .swap = sdl3_swap,
+    .window_size_px = sdl3_window_size_px,
+    .window_scale = sdl3_window_scale,
+    .pump_events = sdlop_pump_events,
+    .perf_now = sdl3_perf_now,
+    .perf_freq = sdl3_perf_freq,
+    .delay_ns = sdl3_delay_ns,
+    .gl_loader = sdl3_gl_loader,
+    .destroy = sdl3_destroy,
+};
+
 ame_app_backend *ame_app_backend_sdl3_create(const char *title, int w, int h) {
     sdl3_app_backend *be = calloc(1, sizeof *be);
     if (!be) {
@@ -156,5 +225,17 @@ ame_app_backend *ame_app_backend_sdl3_create(const char *title, int w, int h) {
     }
     SDL_GL_SetSwapInterval(1);
     be->base.windowed = true;
+    return &be->base;
+}
+
+ame_app_backend *ame_app_backend_sdlop_create(const char *title, int w, int h) {
+    /* same window/GL construction; the ops table swaps the event drive */
+    sdl3_app_backend *be =
+        (sdl3_app_backend *)ame_app_backend_sdl3_create(title, w, h);
+    if (!be)
+        return NULL;
+    be->base.ops = &SDLOP_APP_OPS;
+    be->base.kind = AME_APP_BACKEND_SDLOP;
+    be->base.name = "sdlop";
     return &be->base;
 }

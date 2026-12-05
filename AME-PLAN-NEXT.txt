@@ -63,7 +63,17 @@ STEP 2 - slice 2: the sdl3 move (pure code motion)      [DONE 2026-12-05]
   - CHECK: windows/macos/android/web compile jobs green (the file they
     compile moves, so their source lists may need the new TU).
 
-STEP 3 - slice 3: the sdlop backend (the point of the exercise)
+STEP 3 - slice 3: the sdlop backend (the point of the exercise)  [HALF DONE]
+  DONE: app_platform_sdlop - the pull pump (window policy + shared
+  in_sdl_event) on the same SDL window/GL (one TU serves both SDL
+  kinds). Checks run: AME_WITH_APP_BACKEND=sdlop build 31/31 incl. the
+  synthetic-event pump test; default build 26/26 with correct absence.
+  Also landed earlier: the input_sdl adapter extraction (step 3's
+  companion).
+  REMAINING: app_sdlop.c - the thin pull bootstrap (own loop: pump ->
+  app_render -> swap, loop policy, audio pump, shot capture) so
+  AME_WITH_APP_BACKEND=sdlop RUNS THE GAME and the goldens compare
+  against the sdl3 backend's.
   - src/app_platform_sdlop.c: platform window + own event loop feeding
     the same seam; SDL stays for GL only (or drops entirely per the
     issue's phase plan). Input rides in_set_backend() - asyncinput is

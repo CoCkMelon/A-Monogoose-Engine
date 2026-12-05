@@ -577,15 +577,17 @@ function(ame_components_for dim)
         target_sources(ame_comp_app_platform_${dim}d PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src/app_platform.c
             ${CMAKE_CURRENT_SOURCE_DIR}/src/app_platform_dummy.c)
-        if(AME_APP_BACKEND_SDL3)
+        # one TU serves both SDL-window kinds: sdlop = the same window/GL
+        # with a PULL event pump (#134 P2)
+        if(AME_APP_BACKEND_SDL3 OR AME_APP_BACKEND_SDLOP)
             target_sources(ame_comp_app_platform_${dim}d PRIVATE
                 ${CMAKE_CURRENT_SOURCE_DIR}/src/app_platform_sdl3.c)
+        endif()
+        if(AME_APP_BACKEND_SDL3)
             target_compile_definitions(ame_comp_app_platform_${dim}d PRIVATE
                 AME_APP_HAVE_SDL3=1)
         endif()
         if(AME_APP_BACKEND_SDLOP)
-            target_sources(ame_comp_app_platform_${dim}d PRIVATE
-                ${CMAKE_CURRENT_SOURCE_DIR}/src/app_platform_sdlop.c)
             target_compile_definitions(ame_comp_app_platform_${dim}d PRIVATE
                 AME_APP_HAVE_SDLOP=1)
         endif()
