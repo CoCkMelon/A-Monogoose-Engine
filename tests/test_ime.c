@@ -786,6 +786,49 @@ static int test_threaded_handover(void) {
     return 0;
 }
 
+/* The schedule the valgrind CI job hit, made deterministic.
+ *
+ * The CI job was red with
+ *
+ *     tests/test_ime.c:754: assert failed: polls > 0
+ *     ERROR SUMMARY: 0 errors from 0 contexts
+ *
+ * - a green memory check next to a red test, over a SCHEDULE rather than
+ * over the module. The producer had finished all 200000 publishes before
+ * the consumer's first look, so the harness's "the loop body ran at least
+ * once" assert fired with no torn buffer anywhere in sight.
+ *
+ * The schedule is gone from the suite (the handshake above makes the
+ * interleaving deterministic), but the PROPERTY it was reaching for was
+ * never asserted in a way that could fail: that a payload published
+ * before the consumer looked is still delivered WHOLE. This case asserts
+ * exactly that, with no thread and no race - the producer publishes on
+ * this thread and is finished before the consumer looks.
+ *
+ * It is the regression test for the defect the CI flake was reporting: if
+ * the handover ever drops a payload that was published before the consumer
+ * arrived, this case fails, and it fails the same way every time. */
+static int test_handover_after_the_producer_finished(void) {
+    UT_CASE("a payload published before the consumer looked is still whole");
+    {
+        in_ime_reset();
+        char payload[TEAR_LEN + 1];
+        memset(payload, 'A', TEAR_LEN);
+        payload[TEAR_LEN] = '\0';
+        in_on_ime_preedit(payload, 0, -1, AME_IME_BACKEND_WAYLAND);
+        /* The producer is finished BEFORE the consumer looks. */
+
+        char buf[256];
+        int cur = 0, sel = 0;
+        int updated = in_ime_composition(buf, sizeof buf, &cur, &sel);
+        UT_ASSERT(updated);
+        UT_ASSERT(strlen(buf) == TEAR_LEN);
+        for (size_t i = 1; i < TEAR_LEN; i++)
+            UT_ASSERT(buf[i] == buf[0]);
+    }
+    return 0;
+}
+
 /* --- committed text -------------------------------------------------------- */
 
 static int test_committed_text(void) {
@@ -870,6 +913,7 @@ int main(void) {
     if (test_interleavings())    return 1;
 #endif
     if (test_threaded_handover()) return 1;
+    if (test_handover_after_the_producer_finished()) return 1;
     if (test_committed_text())   return 1;
     return ut_done("test_ime");
 }
