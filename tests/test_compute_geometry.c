@@ -12,6 +12,7 @@
  * so that GPU-side geometry can be compared to a reference at all.
  */
 #include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -46,6 +47,32 @@ static const int32_t CS[64] = {
 static int32_t cos6(int i) { return CS[i & 63]; }
 static int32_t sin6(int i) { return CS[(i + 48) & 63]; }
 
+/* floor(v / 65536) for a signed 64-bit value, spelled out.
+ *
+ * C23 6.5.7p5 still leaves the right shift of a NEGATIVE signed integer
+ * implementation-defined ("every compiler does the arithmetic shift" is
+ * not "every compiler must"). The rotation needs the FLOOR, not the
+ * truncation towards zero, so the division is done here instead: C
+ * division truncates towards zero, and a negative remainder means the
+ * quotient has to come down by one. */
+static int64_t floor_div_65536(int64_t v) {
+    int64_t q = v / 65536;
+    if (v % 65536 < 0)
+        q -= 1;
+    return q;
+}
+
+/* Narrow a 64-bit fixed-point result to the int32 the API's output slot
+ * holds, keeping the low 32 bits. Spelled out rather than left to the
+ * implementation's choice of narrowing a value that does not fit: the
+ * result is the unique int32 congruent to v modulo 2^32. */
+static int32_t narrow32(int64_t v) {
+    uint32_t u = (uint32_t)(uint64_t)v;          /* the low 32 bits */
+    return u <= (uint32_t)INT32_MAX
+        ? (int32_t)u
+        : (int32_t)(u - 0x80000000u) + INT32_MIN;
+}
+
 /* Mirror of the kernel's per-quad descriptor. */
 typedef struct {
     int32_t px, py;      /* centre, 1/256 px */
@@ -72,10 +99,21 @@ static void cpu_expand(const qdesc *q, int n, float *out, int stride_floats) {
             { q[i].u1, q[i].v1 }, { q[i].u0, q[i].v1 },
         };
         for (int k = 0; k < 4; k++) {
-            int32_t rx = (c * corner[k][0] - s * corner[k][1]) >> 16;
-            int32_t ry = (s * corner[k][0] + c * corner[k][1]) >> 16;
-            int32_t wx = q[i].px + rx;
-            int32_t wy = q[i].py + ry;
+            /* 16.16 rotate, then undo the scale: (c*p.x - s*p.y) / 65536.
+             *
+             * int64_t, NOT int32_t. c and s are 16.16 magnitudes and the
+             * corner coordinates are int32 1/256-px values, so c*p.x
+             * reaches 2^47 and the sum of two such products reaches 2^48:
+             * both are outside int32. Written in int32 this line was
+             * signed-overflow UB - the SAME defect the shader had, so a
+             * reference that overflowed the same way could not referee a
+             * kernel that did. */
+            int64_t rx = floor_div_65536((int64_t)c * corner[k][0]
+                                       - (int64_t)s * corner[k][1]);
+            int64_t ry = floor_div_65536((int64_t)s * corner[k][0]
+                                       + (int64_t)c * corner[k][1]);
+            int32_t wx = narrow32((int64_t)q[i].px + rx);
+            int32_t wy = narrow32((int64_t)q[i].py + ry);
             /* the kernel's VOut, field for field:
              * pos.xyz, nrm.xyz, uv.xy, col(rgba), layer, lit = 14 floats */
             float *v = out + (size_t)(i * 4 + k) * stride_floats;
@@ -196,6 +234,146 @@ int main(void) {
     UT_ASSERTF(bad < 0, "GPU geometry differs from the C reference");
     printf("  %d quads -> %d vertices, identical to the C expansion\n",
            NQ, NQ * 4);
+
+    /* LARGE EXTENTS: THE 16.16 ROTATION MULTIPLY MUST NOT OVERFLOW.
+     *
+     * The rotation is 16.16 fixed point: c and s are 16-bit magnitudes
+     * (|c|,|s| <= 65536) and the corner coordinates are int32 1/256-px
+     * values, so c*p.x reaches 2^47 and the SUM of two such products
+     * reaches 2^48. The kernel wrote those in an int, which GLSL leaves
+     * UNDEFINED on overflow - it does not promise wraparound - and the C
+     * reference had the same defect as signed-overflow UB. A quad with
+     * half extents around 128 px therefore had no defined answer on
+     * either side, and comparing the two could not see that.
+     *
+     * The corners below are written out BY HAND, from the table entries
+     * these quads use and their half extents, so the expected values do
+     * not come from the code under test. For the first quad (angle 0, so
+     * c = CS[0] = 65536 and s = CS[48] = 55947) with half extents
+     * 32768 = 128 px:
+     *
+     *   BL (-32768,-32768): rx = (65536*-32768 - 55947*-32768) / 2^16
+     *                       = (-2147483648 + 1833271296) / 2^16
+     *                       = -314212352 / 2^16 = -4795
+     *                       ry = (55947*-32768 + 65536*-32768) / 2^16
+     *                       = (-1833271296 - 2147483648) / 2^16
+     *                       = -3980754944 / 2^16 = -60742
+     *   BR ( 32768,-32768): rx = ( 2147483648 + 1833271296) / 2^16 =  60741
+     *                       ry = ( 1833271296 - 2147483648) / 2^16 =  -4795
+     *   TR ( 32768, 32768): rx = ( 2147483648 - 1833271296) / 2^16 =   4794
+     *                       ry = ( 1833271296 + 2147483648) / 2^16 =  60741
+     *   TL (-32768, 32768): rx = (-2147483648 - 1833271296) / 2^16 = -60742
+     *                       ry = (-1833271296 + 2147483648) / 2^16 =   4794
+     *
+     * Look at which of those intermediates do not fit in int32:
+     * 65536 * 32768 = 2147483648 is one more than INT32_MAX, and the
+     * sums reach 3980754944. A 32-bit MULTIPLY cannot hold them and a
+     * 32-bit SUM cannot hold them either, so both the multiply and the
+     * add/subtract had to move to exact 64-bit arithmetic - the
+     * multiply by imulExtended and split words on the GPU, int64_t here.
+     */
+    UT_CASE("large extents: the 16.16 rotation multiply does not overflow");
+    {
+        enum { LQ = 4 };
+        static const struct { int32_t px, py, hx, hy, ang; } LP[LQ] = {
+            {        0,        0, 32768, 32768,  0 },
+            {        0,        0, 32768, 32768, 16 },
+            {   123456,  -654321, 32768, 32768, 32 },
+            { -1000000,  2000000, 32768, 32767,  8 },
+        };
+        /* the corners those quads must produce, hand-written */
+        static const int32_t LEX[LQ][4][2] = {
+            { {  -4795,  -60742 }, {  60741,   -4795 },
+              {   4794,   60741 }, { -60742,    4794 } },
+            { {    610,  -64926 }, {  64925,     610 },
+              {   -611,   64925 }, { -64926,    -611 } },
+            { { 125133, -716959 }, { 186094, -652644 },
+              { 121779, -591683 }, {  60818, -655998 } },
+            { { -1006122, 1940899 }, { -940900, 1993879 },
+              { -993879, 2059100 }, { -1059101, 2006120 } },
+        };
+        /* The expectations are derived from the table's own entries, so a
+         * change to the table invalidates them. Say that here rather than
+         * let them fail as a mystery: the sin/cos table is a separate
+         * defect, and this test does not touch it. */
+        UT_ASSERTF(CS[0] == 65536 && CS[48] == 55947,
+                   "the sin/cos table changed: the hand-written corners "
+                   "above come from CS[0] and CS[48] and must be redone");
+
+        qdesc lq[LQ];
+        for (int i = 0; i < LQ; i++) {
+            lq[i].px = LP[i].px; lq[i].py = LP[i].py;
+            lq[i].hx = LP[i].hx; lq[i].hy = LP[i].hy;
+            lq[i].ang = LP[i].ang;
+            lq[i].layer = i; lq[i].lit = i & 1;
+            lq[i].col[0] = 10 + i; lq[i].col[1] = 20 + i;
+            lq[i].col[2] = 30 + i; lq[i].col[3] = 255;
+            lq[i].u0 = 0.0f; lq[i].v0 = 0.0f;
+            lq[i].u1 = 1.0f; lq[i].v1 = 1.0f;
+        }
+
+        /* The C REFERENCE must agree with the hand-written corners too.
+         * Otherwise "GPU == reference" would only be saying that two
+         * wrong implementations agree, which is exactly what the
+         * overflowing pair used to do. */
+        float lref[LQ * 4 * 14];
+        cpu_expand(lq, LQ, lref, 14);
+        for (int i = 0; i < LQ; i++)
+            for (int k = 0; k < 4; k++) {
+                float ex = (float)LEX[i][k][0] / 256.0f;
+                float ey = (float)LEX[i][k][1] / 256.0f;
+                const float *v = lref + (i * 4 + k) * 14;
+                UT_ASSERTF(v[0] == ex && v[1] == ey,
+                           "the C reference is wrong for large quad %d "
+                           "corner %d: (%f,%f), expected (%f,%f)",
+                           i, k, v[0], v[1], ex, ey);
+            }
+
+        static ame_rp_compute_quad lgq[LQ];
+        for (int i = 0; i < LQ; i++) {
+            lgq[i].pos[0] = lq[i].px;  lgq[i].pos[1] = lq[i].py;
+            lgq[i].half[0] = lq[i].hx; lgq[i].half[1] = lq[i].hy;
+            lgq[i].ang = lq[i].ang;
+            lgq[i].layer = lq[i].layer; lgq[i].lit = lq[i].lit;
+            for (int cc = 0; cc < 4; cc++) lgq[i].col[cc] = lq[i].col[cc];
+            lgq[i].uv[0] = lq[i].u0; lgq[i].uv[1] = lq[i].v0;
+            lgq[i].uv[2] = lq[i].u1; lgq[i].uv[3] = lq[i].v1;
+        }
+        size_t lbytes = sizeof(float) * 14 * LQ * 4;
+        int lout = rp_compute_buffer(lbytes);
+        UT_ASSERTF(lout > 0, "large-extent output buffer: %s",
+                    ame_last_error());
+        UT_ASSERTF(rp_compute_geometry_quad(lgq, LQ, lout, 0) == AME_ERR_OK,
+                   "large-extent geometry pass: %s", ame_last_error());
+        float lgpu[LQ * 4 * 14];
+        UT_ASSERT(rp_compute_read_back(lout, lgpu, lbytes));
+
+        int lbad = -1;
+        for (int i = 0; i < LQ * 4 * 14; i++)
+            if (lgpu[i] != lref[i]) { lbad = i; break; }
+        if (lbad >= 0)
+            printf("  first mismatch at float %d: gpu %a cpu %a "
+                   "(quad %d, corner %d, field %d)\n",
+                   lbad, lgpu[lbad], lref[lbad], lbad / 56,
+                   (lbad / 14) % 4, lbad % 14);
+        UT_ASSERTF(lbad < 0, "the GPU's large-extent rotation differs from "
+                             "the C reference");
+
+        /* and the GPU's own corners must be the hand-written ones */
+        for (int i = 0; i < LQ; i++)
+            for (int k = 0; k < 4; k++) {
+                float ex = (float)LEX[i][k][0] / 256.0f;
+                float ey = (float)LEX[i][k][1] / 256.0f;
+                const float *v = lgpu + (i * 4 + k) * 14;
+                UT_ASSERTF(v[0] == ex && v[1] == ey,
+                           "the GPU rotated large quad %d corner %d to "
+                           "(%f,%f), expected (%f,%f)",
+                           i, k, v[0], v[1], ex, ey);
+            }
+        rp_compute_buffer_free(lout);
+        printf("  %d large quads -> %d vertices, exact to the 1/256 px\n",
+               LQ, LQ * 4);
+    }
 
     /* A VARYING BATCH SIZE MUST NOT RUN OUT OF KERNELS. The first version
      * injected the count as a #define and cached one program per count in 8
