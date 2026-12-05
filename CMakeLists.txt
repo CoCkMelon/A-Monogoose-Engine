@@ -148,6 +148,9 @@ file(GLOB AME_ENGINE_SRC CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.c"
 # the SDL bootstrap is THIN PER-TARGET glue (input backend is a target
 # choice, build.txt rule 7): games compile it themselves via AME_BOOTSTRAP_SRC
 list(FILTER AME_ENGINE_SRC EXCLUDE REGEX ".*/app_sdl\.c$")
+# the pull bootstrap is the OTHER thin glue (#134 P2): per-target mains
+# are never umbrella sources
+list(FILTER AME_ENGINE_SRC EXCLUDE REGEX ".*/app_sdlop\.c$")
 # the Emscripten bootstrap is web-only (needs <emscripten/*>, built by
 # web/build.sh, never by desktop CMake): keep it out of the glob too
 list(FILTER AME_ENGINE_SRC EXCLUDE REGEX ".*/app_web\.c$")
