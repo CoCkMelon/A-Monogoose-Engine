@@ -208,9 +208,20 @@ static void backspace(void) {
     }
     if (caret <= 0)
         return;
-    int start = caret;
-    while (start > 0 && (buf[start - 1] & 0xC0) == 0x80)
-        start--; /* delete the WHOLE glyph, not one of its bytes */
+    /* The caret is a BYTE index, and the byte before it is the LAST byte of
+     * the glyph that ends there. So the walk-back starts at that byte and
+     * steps over the CONTINUATION bytes before it - which is the same
+     * alignment the arrow keys use (see AME_KEY_LEFT below).
+     *
+     * It used to start AT THE CARET and look only at continuation bytes, so
+     * on ASCII it never moved and the function deleted NOTHING, and on a
+     * multi-byte glyph it stopped one byte past the lead byte, deleting
+     * only the continuation bytes and leaving an orphaned lead byte in the
+     * buffer. Both failures are silent: the buffer stays NUL-terminated
+     * and the caret stays in range, so the text simply does not change. */
+    int start = caret - 1;
+    while (start > 0 && (buf[start] & 0xC0) == 0x80)
+        start--;
     memmove(buf + start, buf + caret, (size_t)(buf_len - caret));
     buf_len -= caret - start;
     caret = start;
@@ -749,6 +760,107 @@ int main(void) {
             if (ax != want_x) {
                 printf("FAIL basis: idx %d px %.1f != PAD+pen %.1f\n", idx,
                        ax, want_x);
+                ed_failures++;
+            }
+        }
+    }
+
+    /* backspace must delete EXACTLY ONE GLYPH: the whole codepoint, and
+     * nothing else.
+     *
+     * It used to do neither. The walk-back started AT THE CARET and only
+     * ever looked at CONTINUATION bytes (0x80..0xBF), so on ASCII it never
+     * moved at all and the function deleted ZERO bytes; and on a multi-byte
+     * glyph it stopped one byte past the lead byte, deleting only the
+     * continuation bytes and leaving an orphaned lead byte in the buffer.
+     * Both halves are silent - the buffer is still NUL-terminated, the
+     * caret is still in range, and the text simply does not change - which
+     * is why a smoke test that types a character and looks at the screen
+     * never sees it.
+     *
+     * The caret is a BYTE index (this editor's law, see the header comment),
+     * so "one glyph" means "one codepoint", and the deletion has to land on
+     * a codepoint boundary or it cuts a character in half. */
+    {
+        /* text, caret offset, expected buffer after the backspace, and the
+         * caret the editor must end up with (the two differ only in the
+         * "nothing to delete" case, where the caret stays where it was) */
+        static const struct {
+            const char *text;
+            int at;
+            const char *want;
+            int want_caret;
+            const char *what;
+        } cases[] = {
+            { "abc", 3, "ab", 2, "ASCII deletes one byte" },
+            { "abc", 1, "bc", 0, "ASCII in the middle" },
+            { "abc", 0, "abc", 0, "caret at 0 deletes nothing" },
+            { "a\xD0\xB1", 3, "a", 1, "two-byte glyph (U+0431)" },
+            { "\xE2\x82\xAC", 3, "", 0, "three-byte glyph (U+20AC)" },
+            { "x\xF0\x9F\x98\x80", 5, "x", 1, "four-byte glyph (U+1F600)" },
+            { "a\xE2\x82\xAC" "b", 4, "ab", 1, "multi-byte before ASCII" },
+            { "a\xE2\x82\xAC" "b", 1, "\xE2\x82\xAC" "b", 0,
+              "ASCII before multi-byte" },
+        };
+        for (unsigned c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+            const char *t = cases[c].text;
+            int len = (int)strlen(t);
+            memcpy(buf, t, (size_t)len + 1);
+            buf_len = len;
+            caret = cases[c].at;
+            sel_clear();
+            backspace();
+            int want_len = (int)strlen(cases[c].want);
+            if (buf_len != want_len ||
+                memcmp(buf, cases[c].want, (size_t)want_len) != 0 ||
+                buf[buf_len] != '\0' ||
+                caret != cases[c].want_caret) {
+                printf("FAIL backspace: %s - len %d (want %d), caret %d "
+                       "(want %d), buffer \"", cases[c].what, buf_len, want_len,
+                       caret, cases[c].want_caret);
+                for (int i = 0; i < buf_len; i++)
+                    printf("%02X ", (unsigned char)buf[i]);
+                printf("\" want \"");
+                for (int i = 0; i < want_len; i++)
+                    printf("%02X ", (unsigned char)cases[c].want[i]);
+                printf("\"\n");
+                ed_failures++;
+            }
+        }
+    }
+    {
+        /* the same rule, swept: for EVERY codepoint boundary of a mixed
+         * corpus, one backspace removes exactly the previous codepoint and
+         * leaves the rest byte-identical. The expected result is a prefix
+         * of a well-formed string, so this also rules out the orphaned
+         * lead byte - a buffer that lost only the continuation bytes would
+         * still be NUL-terminated and still have a plausible length. */
+        static const char *corpus =
+            "abc" "\xD0\xB1" "\xE2\x82\xAC" "x" "\xF0\x9F\x98\x80" "de";
+        int len = (int)strlen(corpus);
+        int starts[64];
+        int ns = 0;
+        for (int i = 0; i < len && ns < 64;) {
+            starts[ns++] = i;
+            unsigned char b0 = (unsigned char)corpus[i];
+            int w = (b0 < 0x80) ? 1 : (b0 < 0xE0) ? 2 : (b0 < 0xF0) ? 3 : 4;
+            i += w;
+        }
+        for (int s = 1; s < ns; s++) {
+            int at = starts[s];      /* a codepoint boundary */
+            int want_len = starts[s - 1];
+            memcpy(buf, corpus, (size_t)at);
+            buf[at] = '\0';
+            buf_len = at;
+            caret = at;
+            sel_clear();
+            backspace();
+            if (buf_len != want_len ||
+                memcmp(buf, corpus, (size_t)want_len) != 0 ||
+                buf[buf_len] != '\0' || caret != want_len) {
+                printf("FAIL backspace sweep at byte %d: len %d (want %d), "
+                       "caret %d (want %d)\n", at, buf_len, want_len, caret,
+                       want_len);
                 ed_failures++;
             }
         }
