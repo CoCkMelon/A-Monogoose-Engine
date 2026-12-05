@@ -66,6 +66,15 @@ static void au_jack_quiet(const char *msg) { (void)msg; }
  * setenv+setdefault, not overwrite: an operator debugging PipeWire sets
  * PIPEWIRE_DEBUG themselves and must keep it. Only the default is ours. */
 static void au_silence_pipewire_chatter(void) {
+    /* Once, at FIRST create, and only when the operator has not set the
+     * variable (env.txt: an existing value is theirs). setenv mutates
+     * environ and is not thread-safe against concurrent getenv - the
+     * once-gate keeps it before any device thread of ours exists
+     * (#208 §16: the fix for "every create" was the gate, not a safer
+     * setenv - there is no safe setenv). */
+    static _Atomic int done;
+    if (atomic_exchange_explicit(&done, 1, memory_order_relaxed))
+        return;
     if (!getenv("PIPEWIRE_DEBUG"))
         setenv("PIPEWIRE_DEBUG", "0", 0);
 }
