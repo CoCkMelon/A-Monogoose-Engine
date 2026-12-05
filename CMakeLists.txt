@@ -279,6 +279,27 @@ message(STATUS "ame: audio backend '${AME_AUDIO_BACKEND_CHOICE}' "
                "(sdl3=${AME_AUDIO_BACKEND_SDL3} "
                "miniaudio=${AME_AUDIO_BACKEND_MINIAUDIO} dummy=always)")
 
+# Which windowing/input provider the tree links. The TARGET wiring happens next
+# to find_package(SDL3) below; the NAME and its validation live here so the
+# audio cross-check can see it (the audio block runs first).
+set(AME_WITH_PLATFORM_BACKEND "sdl3" CACHE STRING
+    "windowing/input provider: sdl3 (default) | sdlop")
+set_property(CACHE AME_WITH_PLATFORM_BACKEND PROPERTY STRINGS sdl3 sdlop)
+string(TOLOWER "${AME_WITH_PLATFORM_BACKEND}" AME_PLATFORM_BACKEND_CHOICE)
+if(NOT AME_PLATFORM_BACKEND_CHOICE MATCHES "^(sdl3|sdlop)$")
+    message(FATAL_ERROR "ame: AME_WITH_PLATFORM_BACKEND=${AME_WITH_PLATFORM_BACKEND}"
+                        " - expected sdl3 or sdlop")
+endif()
+
+# SDLop implements no audio (README: out of scope by design), so the pairing is
+# wrong by construction - refuse it here instead of failing at link time with
+# undefined audio symbols.
+if(AME_PLATFORM_BACKEND_CHOICE STREQUAL "sdlop" AND AME_AUDIO_BACKEND_SDL3)
+    message(FATAL_ERROR "ame: AME_WITH_PLATFORM_BACKEND=sdlop cannot use the sdl3 "
+                        "audio backend (SDLop has no audio). Pass "
+                        "-DAME_WITH_AUDIO_BACKEND=miniaudio (or dummy).")
+endif()
+
 # miniaudio vendor lib (external/miniaudio, see AME-VENDOR.txt): ONE static
 # library with stock flags - vendored code is not held to the engine's
 # warning set - shared by both dimension builds (it is dimension-agnostic C,
@@ -779,7 +800,59 @@ function(ame_dim_lib dim)
     set_target_properties(ame_${dim}d PROPERTIES EXPORT_NAME ${dim}d)
 endfunction()
 
-find_package(SDL3 REQUIRED)
+# ---------------------------------------------------------------------------
+# AME_WITH_PLATFORM_BACKEND: WHICH LIBRARY PROVIDES THE WINDOWING/INPUT SPINE.
+#
+#   -DAME_WITH_PLATFORM_BACKEND=sdl3   (default) system SDL3 via find_package;
+#                                      the engine has always built against it
+#   -DAME_WITH_PLATFORM_BACKEND=sdlop  a prebuilt SDLop tree, located with
+#                                      AME_SDLOP_ROOT=<prefix> containing
+#                                      lib/libsdlop.a and include/SDL3/
+#
+# SDLop is API/ABI-compatible with SDL3 3.4.x for windowing and input, so the
+# whole tree compiles unchanged against it: it presents a SDL3::SDL3 target
+# here and no C source has an SDLop branch.
+#
+# AUDIO IS NOT PART OF THIS SWITCH. SDLop does not implement audio by design,
+# so an sdlop build must also be given a non-SDL3 audio backend; that is
+# enforced below rather than discovered at link time.
+if(AME_PLATFORM_BACKEND_CHOICE STREQUAL "sdlop")
+    if(NOT AME_SDLOP_ROOT)
+        message(FATAL_ERROR "ame: AME_WITH_PLATFORM_BACKEND=sdlop needs "
+                            "-DAME_SDLOP_ROOT=<prefix> (lib/libsdlop.a, include/SDL3)")
+    endif()
+    if(NOT EXISTS "${AME_SDLOP_ROOT}/lib/libsdlop.a")
+        message(FATAL_ERROR "ame: ${AME_SDLOP_ROOT}/lib/libsdlop.a not found")
+    endif()
+    # NOT add_library(... IMPORTED): an imported target is not exported, and
+    # ameTargets.cmake would then record a bare "-lame_sdlop" with no -L, so a
+    # downstream find_package(ame) could not link. An INTERFACE target with
+    # BUILD/INSTALL interfaces is exported properly: the build tree links the
+    # archive from AME_SDLOP_ROOT, the install tree links the copy installed
+    # beside our own libraries, both by full path.
+    add_library(ame_sdlop INTERFACE)
+    target_include_directories(ame_sdlop INTERFACE
+        "$<BUILD_INTERFACE:${AME_SDLOP_ROOT}/include>")
+    target_link_libraries(ame_sdlop INTERFACE
+        "$<BUILD_INTERFACE:${AME_SDLOP_ROOT}/lib/libsdlop.a>"
+        "$<INSTALL_INTERFACE:$<INSTALL_PREFIX>/${CMAKE_INSTALL_LIBDIR}/libame_sdlop.a>")
+    add_library(SDL3::SDL3 ALIAS ame_sdlop)
+    # the INTERFACE provider must JOIN the export set: an exported target cannot
+    # require a target that is not exported (CMake refuses to generate)
+    set(AME_SDLOP_EXPORT_TARGET ame_sdlop)
+    # Versioned SDL3 is NOT installed: no public ame/ header includes SDL3, so a
+    # consumer never needs the headers.
+    install(FILES "${AME_SDLOP_ROOT}/lib/libsdlop.a"
+            DESTINATION "${CMAKE_INSTALL_LIBDIR}" RENAME "libame_sdlop.a")
+    if(EXISTS "${AME_SDLOP_ROOT}/LICENSE")
+        install(FILES "${AME_SDLOP_ROOT}/LICENSE"
+                DESTINATION "${CMAKE_INSTALL_DATADIR}/ame/licenses" RENAME "sdlop-LICENSE")
+    endif()
+    message(STATUS "ame: platform backend 'sdlop' (${AME_SDLOP_ROOT})")
+else()
+    find_package(SDL3 REQUIRED)
+    message(STATUS "ame: platform backend 'sdl3' (${SDL3_VERSION})")
+endif()
 
 # deploy.txt LIBRARY LINKING: release links SDL3 STATICALLY wherever
 # available (the "works on my machine, missing .so on a clean one" bug
@@ -1009,7 +1082,7 @@ endif()
 
 install(TARGETS ame_2d ame_3d ame_font
         ame_bootstrap_sdl_2d ame_bootstrap_sdl_3d
-        ${AME_COMPONENT_TARGETS} ${AME_MINIAUDIO_TARGET}
+        ${AME_COMPONENT_TARGETS} ${AME_MINIAUDIO_TARGET} ${AME_SDLOP_EXPORT_TARGET}
     EXPORT ameTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"

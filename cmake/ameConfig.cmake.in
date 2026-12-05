@@ -1,7 +1,19 @@
 @PACKAGE_INIT@
 
 include(CMakeFindDependencyMacro)
-find_dependency(SDL3 CONFIG REQUIRED)
+
+# WHICH LIBRARY PROVIDES THE WINDOWING SPINE. A build configured with
+# -DAME_WITH_PLATFORM_BACKEND=sdlop links its SDL3 symbols from a prebuilt
+# libsdlop.a, which is recorded in ameTargets.cmake as a plain library path:
+# an IMPORTED target is not exported, so this config must NOT go looking for a
+# system SDL3 package that the build never used. Consumers that need SDL3 in
+# their own code still call find_package(SDL3) themselves.
+if("@AME_PLATFORM_BACKEND_CHOICE@" STREQUAL "sdlop")
+    set(ame_PLATFORM_BACKEND "sdlop")
+else()
+    set(ame_PLATFORM_BACKEND "sdl3")
+    find_dependency(SDL3 CONFIG REQUIRED)
+endif()
 # Threads: the engine's own TUs use it, and #193 already required it in the
 # exported config. #156 wants it REQUIRED plus an xkbcommon probe for the native
 # input path - both are additive, so take the union rather than either side.
