@@ -248,6 +248,26 @@ target_include_directories(test_mem_sim PRIVATE
     ${CMAKE_SOURCE_DIR}/examples/memory_game)
 add_test(NAME mem_sim COMMAND test_mem_sim)
 
+# memory game render snapshot: every published byte must be determined
+# (issue #208 section 6 - the uninitialised `mem_snap s;`). The app's own
+# source is compiled INTO the test, the way test_obj_fault.c compiles
+# src/obj.c, so the REAL publisher is what is under test.
+add_executable(test_mem_snapshot test_mem_snapshot.c
+    ${CMAKE_SOURCE_DIR}/examples/memory_game/mem_sim.c
+    ${CMAKE_SOURCE_DIR}/examples/memory_game/mem_net.c
+    ${CMAKE_SOURCE_DIR}/examples/memory_game/mem_config.c)
+target_include_directories(test_mem_snapshot PRIVATE
+    ${CMAKE_SOURCE_DIR}/examples/memory_game
+    ${CMAKE_SOURCE_DIR}/external/stb)
+target_link_libraries(test_mem_snapshot PRIVATE
+    ame::3d ame_comp_audio_3d ame_comp_geometry_3d ame_font)
+target_compile_options(test_mem_snapshot PRIVATE
+    -Wall -Wextra -Werror -ffp-contract=off)
+if(WIN32)
+    target_link_libraries(test_mem_snapshot PRIVATE ws2_32) # winsock2 shim
+endif()
+add_test(NAME mem_snapshot COMMAND test_mem_snapshot)
+
 # memory game launch config (pure env parsing, no SDL/GL)
 add_executable(test_mem_config test_mem_config.c
     ${CMAKE_SOURCE_DIR}/examples/memory_game/mem_config.c)
