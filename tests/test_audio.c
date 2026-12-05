@@ -7,6 +7,9 @@
 #include <math.h>
 #include <string.h>
 #include "../src/internal/audio_wav.h" /* chunk-skip contract (not installed) */
+#if defined(__linux__)
+#include <malloc.h> /* mallinfo2: the heap-growth check (audio.txt CHECK) */
+#endif
 
 #define RATE 48000
 #define FRAMES 24000 /* 0.5 s */
@@ -556,6 +559,73 @@ int main(void) {
             remove(tmp);
         }
     }
+    UT_CASE("soft limiter clamps hot mixes (the golden case never reaches it)");
+    {
+        /* audio.txt CHECK promises "synth + pan + LIMITER"; the golden
+         * schedule's loudest sum is ~0.7 into a 0.95 clamp - the limiter
+         * is dead code there. Three voices at full gain peak ~2.7, so the
+         * clamp must be IN the bytes (found by the #134 gap audit). */
+        audio_init(RATE, 2);
+        ame_synth_cfg hot = { .wave = AME_WAVE_SINE, .freq = 220.0f,
+                              .gain = 1.0f, .pan = 0.0f,
+                              .attack = 0.0f, .hold = 10.0f,
+                              .release = 0.01f, .loop = true };
+        for (int v = 0; v < 3; v++) {
+            int id = audio_new_synth(&hot);
+            UT_ASSERT(id >= 0);
+            audio_play(id);
+        }
+        static float out[512 * 2];
+        audio_render(out, 512);
+        float peak = 0.0f;
+        int clamped = 0;
+        for (int i = 0; i < 512 * 2; i++) {
+            float a = fabsf(out[i]);
+            if (a > peak)
+                peak = a;
+            if (a == 0.95f)
+                clamped++;
+        }
+        UT_ASSERTF(peak <= 0.95f, "peak %f escaped the limiter", peak);
+        UT_ASSERTF(clamped > 0, "the limiter never engaged (peak %f)", peak);
+        audio_shutdown();
+    }
+
+    UT_CASE("no heap growth over minutes of synthesis (audio.txt CHECK)");
+#if defined(__linux__)
+    {
+        /* audio_render's no-allocation contract, enforced: 60 s of audio
+         * through every waveform and a decoded voice must leave the
+         * process heap EXACTLY where it was (setup may allocate; the
+         * render loop may not). mallinfo2 avoids allocator interposition
+         * entirely. */
+        audio_init(RATE, 2);
+        static float pcm[8 * 2] = { 0.25f, -0.25f };
+        int dv = audio_new_decoded(pcm, 8, true);
+        UT_ASSERT(dv >= 0);
+        audio_play(dv);
+        for (int w = AME_WAVE_SINE; w <= AME_WAVE_NOISE; w++) {
+            ame_synth_cfg c = { .wave = (ame_wave)w, .freq = 330.0f,
+                                .gain = 0.4f, .pan = 0.3f,
+                                .attack = 0.001f, .hold = 0.1f,
+                                .release = 0.01f, .loop = true };
+            int id = audio_new_synth(&c);
+            UT_ASSERT(id >= 0);
+            audio_play(id);
+        }
+        struct mallinfo2 before = mallinfo2();
+        static float blk[1024 * 2];
+        for (int i = 0; i < 60 * 47; i++) /* 60 s of audio, accelerated */
+            audio_render(blk, 1024);
+        struct mallinfo2 after = mallinfo2();
+        UT_ASSERTF(after.uordblks == before.uordblks,
+                   "the render loop grew the heap: %zu -> %zu bytes",
+                   (size_t)before.uordblks, (size_t)after.uordblks);
+        audio_shutdown();
+    }
+#else
+    fprintf(stderr, "  mallinfo2 unavailable here - skipped\n");
+#endif
 
     UT_OK();
     return ut_done("test_audio");
