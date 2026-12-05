@@ -11,10 +11,17 @@
 #include "input.h"
 #include "render/pipeline.h"
 #include "ui.h"
+
+/* OPT-IN: Unity-style names for the engine lifecycle (include/ame/unity.h).
+ * Adds no code: every alias is an #define to the symbol below, so this file
+ * still defines app_init / app_fixed / app_render under the names the engine
+ * links against. Included after the engine headers so the aliases can never
+ * rewrite an engine declaration. */
+#include <ame/unity.h>
 #ifdef BF_WEB_PERSIST
 #include "web_persist.h"
 #include <emscripten.h>
-/* Browser buttons request actions; app_fixed remains the sole writer. */
+/* Browser buttons request actions; FixedUpdate (app_fixed) remains the sole writer. */
 static int web_save_request, web_watch_toggle_request, web_watch_save_request, web_retry_request;
 static int web_watch_reset_request;
 EMSCRIPTEN_KEEPALIVE void biscuit_request_save(void) { web_save_request = 1; }
@@ -88,7 +95,7 @@ static void apply_preset(const char *span, size_t len, const char *name)
 }
 #ifdef BF_WEB_PERSIST
 /* Browser builds are single-threaded. The loader copies bounded file bytes
- * into this buffer and queues them; only app_fixed edits WATCH_SETTINGS. */
+ * into this buffer and queues them; only FixedUpdate (app_fixed) edits WATCH_SETTINGS. */
 #define BF_PROFILE_MAX 1048576
 static unsigned char web_profile_buffer[BF_PROFILE_MAX + 1];
 static int web_profile_pending; /* byte count + 1; zero means idle */
@@ -127,14 +134,14 @@ static int g_progress_writable;
  * snapshot feeds them per frame, the overlay reads the pinned pointers. */
 static float g_w_car_x, g_w_car_y, g_w_speed, g_w_fuel, g_w_hp;
 
-/* loop declaration (app.h, loop.txt): this app is stepped at a fixed rate,
+/* loop declaration (app.h, loop.txt) - Setup() aliases app_loop: this app is stepped at a fixed rate,
  * so dt is exactly 1/hz every call and replays stay frame-rate independent.
  * ame_loop_defaults() = FIXED 1000 Hz, 4-step gate: copy and change hz. */
-ame_loop_desc app_loop(void) {
+ame_loop_desc Setup(void) {
     return ame_loop_defaults();
 }
 
-int app_init(void)
+int Awake(void)
 {
 #ifdef BF_WEB_PERSIST
     if (!bf_web_persist_init())
@@ -232,7 +239,7 @@ int app_init(void)
     return 0;
 }
 
-int app_fixed(float dt)
+int FixedUpdate(float dt)
 {
     /* The settings screen is modal: F10 toggles it; while open the gameplay
      * poll is suppressed (holds zeroed) and the screen keys are read below. */
@@ -420,12 +427,12 @@ int app_fixed(float dt)
     return 0;
 }
 
-void app_resize(int w, int h)
+void OnResize(int w, int h)
 {
     bf_view_resize(&VIEW, w, h);
 }
 
-int app_render(void)
+int OnRender(void)
 {
     static BfSnap frame;
     (void)BfSnap_latest_copy(&SNAP, &frame);
@@ -465,7 +472,7 @@ int app_render(void)
     return 0;
 }
 
-void app_quit(void)
+void OnDestroy(void)
 {
 #ifdef BF_WEB_PERSIST
     bf_web_persist_shutdown();
