@@ -436,7 +436,8 @@ message(STATUS "ame: app backend '${AME_APP_BACKEND_CHOICE}' "
 
 set(AME_COMPONENT_SRC audio audio_ray geometry camera render text
                       app_platform
-                       time events prefab input input_asyncinput app_ime mesh
+                       time events prefab input input_asyncinput input_sdl
+                       app_ime mesh
                        particles tilemap debug_watch dialogue obj settings save
                        net)
 
@@ -733,6 +734,14 @@ function(ame_components_for dim)
     # component. On non-Linux targets the TU compiles empty and asyncinput is
     # not linked so macOS/Windows/Android builds never pull evdev/platform code.
     ame_component(input_asyncinput ${dim})
+    # input_sdl (#134 P2): the SDL input adapter, extracted from app_sdl.c
+    # so pull-mode backends drive the same translation. Needs core + input.
+    ame_component(input_sdl ${dim})
+    if(TARGET ame_comp_input_sdl_${dim}d)
+        target_link_libraries(ame_comp_input_sdl_${dim}d PUBLIC
+                              ame_core_${dim}d ame_comp_input_${dim}d)
+        target_link_libraries(ame_comp_input_sdl_${dim}d PUBLIC ${AME_SDL3_LINK})
+    endif()
     if(TARGET ame_comp_input_asyncinput_${dim}d)
         target_link_libraries(ame_comp_input_asyncinput_${dim}d PUBLIC
                               ame_core_${dim}d ame_comp_input_${dim}d)
