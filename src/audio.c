@@ -10,6 +10,7 @@
 #include <ame/audio_backend.h>
 #include "ame/fs.h"
 #include "internal/audio_backend_impl.h"
+#include "internal/audio_wav.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -567,9 +568,24 @@ float *audio_load_wav(const char *path, int *frames_out) {
             data_at = ftell(f);
             break;
         }
-        /* skip unknown chunk (word-aligned) */
-        if (fseek(f, (long)sz + (sz & 1), SEEK_CUR) != 0)
-            break;
+        /* skip unknown chunk (word-aligned).
+         *
+         * The size is a 32-bit field but `fseek`'s offset is a `long`,
+         * which is 32 bits on LLP64 (Windows) and ILP32 (32-bit
+         * Linux/Android). A corrupt size of 0xFFFFFFF8u sign-extends to
+         * a NEGATIVE long there, so the seek moves BACKWARD onto the
+         * 8-byte header just read and this loop never ends. Bound the
+         * size before the seek: anything above the ceiling is not a
+         * chunk this loader can trust, and the bound also guarantees
+         * the offset is a small non-negative value that fits a 32-bit
+         * `long`. See src/internal/audio_wav.h for the whole contract. */
+        {
+            uint32_t skip = 0;
+            if (!ame_wav_chunk_skip(sz, &skip))
+                break; /* malformed size: stop walking chunks */
+            if (fseek(f, (long)skip, SEEK_CUR) != 0)
+                break;
+        }
     }
     if (fmt != 1 /* PCM */ || (channels != 1 && channels != 2)
         || bits != 16 || rate == 0 || data_at < 0 || data_bytes == 0

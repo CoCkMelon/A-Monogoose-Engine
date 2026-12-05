@@ -6,6 +6,7 @@
 #include <ame/audio.h>
 #include <math.h>
 #include <string.h>
+#include "../src/internal/audio_wav.h" /* chunk-skip contract (not installed) */
 
 #define RATE 48000
 #define FRAMES 24000 /* 0.5 s */
@@ -326,6 +327,117 @@ int main(void) {
                 p = audio_load_wav(tmp, &f);
                 UT_ASSERT(p != NULL);
                 UT_ASSERT(f == 1);
+                free(p);
+            }
+            remove(tmp);
+        }
+    }
+
+    UT_CASE("wav chunk skip never yields a backward seek (#208)");
+    {
+        uint32_t skip = 0;
+
+        /* The size that hung 32-bit targets: 0xFFFFFFF8u cast to a
+         * 32-bit `long` is -8, so the seek moved BACKWARD onto the
+         * 8-byte chunk header it had just read and the walk never
+         * ended. It must be rejected, not skipped. */
+        UT_ASSERTF(!ame_wav_chunk_skip(0xFFFFFFF8u, &skip),
+                   "a corrupt 32-bit chunk size must be rejected");
+        /* and every size at or above the 32-bit sign bit */
+        UT_ASSERTF(!ame_wav_chunk_skip(0x80000000u, &skip),
+                   "0x80000000 must be rejected");
+        UT_ASSERTF(!ame_wav_chunk_skip(0xFFFFFFFFu, &skip),
+                   "0xFFFFFFFF must be rejected (sz + pad would overflow)");
+        UT_ASSERTF(!ame_wav_chunk_skip(0x7FFFFFFFu, &skip),
+                   "2 GiB must be rejected");
+        /* just over the ceiling */
+        UT_ASSERTF(!ame_wav_chunk_skip(AME_WAV_MAX_CHUNK_BYTES + 1u, &skip),
+                   "one byte over the ceiling must be rejected");
+        UT_ASSERTF(!ame_wav_chunk_skip(AME_WAV_MAX_CHUNK_BYTES + 2u, &skip),
+                   "one byte over the ceiling must be rejected");
+
+        /* exactly at the ceiling, and the odd-size case just under it:
+         * RIFF chunks are word-aligned, so an odd size carries one pad
+         * byte and the skip is sz + 1 */
+        UT_ASSERTF(ame_wav_chunk_skip(AME_WAV_MAX_CHUNK_BYTES, &skip),
+                   "the ceiling itself must be accepted");
+        UT_ASSERT(skip == AME_WAV_MAX_CHUNK_BYTES);
+        UT_ASSERTF(ame_wav_chunk_skip(AME_WAV_MAX_CHUNK_BYTES - 1u, &skip),
+                   "one under the ceiling must be accepted");
+        UT_ASSERT(skip == AME_WAV_MAX_CHUNK_BYTES); /* odd: +1 pad byte */
+
+        /* a zero-size chunk is legal and skips nothing: the header was
+         * already consumed, so the walk still advances */
+        UT_ASSERTF(ame_wav_chunk_skip(0, &skip), "a zero-size chunk must be accepted");
+        UT_ASSERT(skip == 0);
+        UT_ASSERTF(ame_wav_chunk_skip(1, &skip), "a one-byte chunk must be accepted");
+        UT_ASSERT(skip == 2); /* word-aligned */
+
+        /* THE PROPERTY, over a deterministic sweep: whatever is accepted
+         * must fit a 32-bit `long` as a NON-NEGATIVE value. A size that
+         * sign-extends negative is the bug; this is the invariant that
+         * removes it. */
+        uint32_t seed = 0x12345678u;
+        uint64_t accepted = 0;
+        for (int i = 0; i < 200000; i++) {
+            uint32_t sz;
+            seed = seed * 1664525u + 1013904223u;
+            sz = seed;
+            if (ame_wav_chunk_skip(sz, &skip)) {
+                accepted++;
+                UT_ASSERTF(skip <= 0x7FFFFFFFu,
+                           "accepted size %u produced skip %u, which is "
+                           "negative as a 32-bit long", sz, skip);
+                UT_ASSERTF(skip <= AME_WAV_MAX_CHUNK_BYTES,
+                           "accepted size %u produced skip %u over the ceiling",
+                           sz, skip);
+            }
+        }
+        UT_ASSERTF(accepted > 0, "the sweep accepted nothing - the rule is broken");
+    }
+
+    UT_CASE("audio_load_wav walks an unknown chunk, and rejects a corrupt size");
+    {
+        /* fmt, then a LIST chunk the loader does not know, then data:
+         * the walk must SKIP the unknown chunk and still find the data. */
+        const uint8_t wav_with_list[60] = {
+            'R','I','F','F', 52,0,0,0, 'W','A','V','E',
+            'f','m','t',' ', 16,0,0,0,
+            1,0, 2,0, 0x80,0xbb,0,0, 0x00,0xee,2,0, 4,0, 16,0,
+            'L','I','S','T', 4,0,0,0,
+            1,2,3,4,
+            'd','a','t','a', 4,0,0,0, 0,0, 0,0x40
+        };
+        /* the same file with the unknown chunk's size corrupted to
+         * 0xFFFFFFF8u: the loader must not seek on it. */
+        const uint8_t wav_bad_size[60] = {
+            'R','I','F','F', 52,0,0,0, 'W','A','V','E',
+            'f','m','t',' ', 16,0,0,0,
+            1,0, 2,0, 0x80,0xbb,0,0, 0x00,0xee,2,0, 4,0, 16,0,
+            'J','U','N','K', 0xF8,0xFF,0xFF,0xFF,
+            'd','a','t','a', 4,0,0,0, 0,0, 0,0x40
+        };
+        const char *tmp = "tmp_wav_chunk_skip_test.wav";
+        FILE *fp = fopen(tmp, "wb");
+        UT_ASSERT(fp != NULL);
+        if (fp) {
+            fwrite(wav_with_list, 1, sizeof wav_with_list, fp);
+            fclose(fp);
+            int f = 99;
+            float *p = audio_load_wav(tmp, &f);
+            UT_ASSERTF(p != NULL, "a LIST chunk before data must still be skipped");
+            UT_ASSERT(f == 1);
+            free(p);
+
+            fp = fopen(tmp, "wb");
+            UT_ASSERT(fp != NULL);
+            if (fp) {
+                fwrite(wav_bad_size, 1, sizeof wav_bad_size, fp);
+                fclose(fp);
+                f = 99;
+                p = audio_load_wav(tmp, &f);
+                UT_ASSERTF(p == NULL, "a corrupt chunk size must not be skipped");
+                UT_ASSERT(f == 0);
                 free(p);
             }
             remove(tmp);
