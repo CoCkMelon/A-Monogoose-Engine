@@ -1,0 +1,131 @@
+ame-next ENGINE SPEC
+File: net.txt - replicated 1D motion: what the local player is shown, why
+ranges rather than positions, and the two invariants that are not negotiable
+
+WHY THIS FILE EXISTS
+Online 1D movement has one visible failure and it is always the same one: the
+dot that rubber-bands. It is not a rendering bug and it is not a network bug -
+it is a decision about WHICH TIME the player is looking at. An engine that has
+never written that decision down re-derives it in every game and gets it wrong
+in the same two ways: it snaps to the newest position (rewinds, then jumps
+ahead), or it guesses the future to hide the gap (overshoots every reversal).
+
+This file specifies the model, the two invariants, and the exact cost of the
+timebase choice. It is the specification for include/ame/net.h.
+
+THE MODEL IS RANGES, NOT POSITIONS
+A snapshot position, on its own, carries LESS information than the interval
+that produced it. Between two confirmed inputs the simulated velocity is
+CONSTANT, so the true motion over that interval is a straight line in
+(position, time). Storing it as a line - a range [t0, t1, x0, x1] - makes
+sampling EXACT: there is no interpolation error to damp, because the sampler
+evaluates the same function the simulation integrated.
+
+So the engine does not interpolate positions and does not blend between
+snapshots. Those designs (the "snapshot then interpolate" shape) are not
+wrong so much as under-informed: they throw away the velocity, then pay a
+correction pass to hide what they threw away. Feeding the same authoritative
+stream to a position-interpolation library underperforms for this reason, and
+that was measured, not assumed (issue #243).
+
+CONSEQUENCE - the range is authoritative. A range must be committed for an
+interval only after that interval is CONFIRMED, because a range asserts
+"nothing else happened in here". Committing one early and then learning about a
+reversal is what makes a dot teleport.
+
+SOURCE TIME, NOT WALL TIME
+Every range is in SERVER-ANCHORED SOURCE TIME, and the player's view is driven
+by a separate per-player SOURCE-TIME CURSOR (`sourceT`): the time the currently
+displayed position represents. Timekeeping therefore has two clocks, and they
+must not be confused:
+
+  - SOURCE TIME  what the simulation said. Integer milliseconds.
+  - WALL TIME    when this machine happened to be. Never stored in a range.
+
+The cursor lags wall time by the measured budget; it does not follow it.
+
+TIME IS INTEGER MILLISECONDS
+The original implementation this was ported from uses float milliseconds.
+Integer ms is used here so that an interval's duration is EXACT and the
+timebase itself cannot accumulate drift - the ported benchmark's headline
+result, interval-duration error 0.0001 ms, must stay reproducible.
+
+THE COST IS REAL AND IS PAID IN ONE PLACE. 1000/36 = 27.7778 ms cannot be
+represented. Rounding to 28 is correct; TRUNCATING to 27 is not, because it
+discards up to 1 ms of real motion per interval and the dot reaches the wall
+early - a systematic bias in one direction, which is exactly the shape that
+looks like "the physics drifts". Any code that converts a distance to a
+duration in this module ROUNDS, and says so.
+
+INVARIANT 1 - NO UNEARNED CATCH-UP
+The playout cursor may advance at most one frame of real time per frame, and it
+must never move backward.
+
+  - It never rewinds. A rewind is visible rubber-banding.
+  - It never accelerates through MOVING history to chase a latency budget. An
+    acceleration is a visible speed-up.
+  - A confirmed STALL may be reclaimed as idle time, but ONLY over a flat
+    prefix: a pause between two known movements keeps its real duration. Time
+    the player already watched as idle is the one kind of time that may be
+    reclaimed, because nothing moves when it is reclaimed.
+
+This is why the cursor tracks the newest confirmed source time instead of a
+wall clock: a wall clock would silently do exactly the catch-up this rule
+forbids, and it would look like "the game runs faster after a hiccup".
+
+INVARIANT 2 - NO EXTRAPOLATION BY DEFAULT
+Past the newest confirmed source time the position HOLDS. It does not continue
+at the last velocity.
+
+The reason is asymmetric and worth stating plainly: for continuous motion a
+guess is a small win, but for a REVERSAL a guess is a large, visible error, and
+reversals are the motion that 1D games are made of. A guess that overshoots a
+reversal makes the dot appear to have already turned and then correct itself -
+worse than standing still for 40 ms.
+
+Extrapolation is therefore OPT-IN and, when enabled, BOUNDED by
+AME_NET_EXTRAP_MAX_MS (180 ms). A long stall must not become a long guess. When
+enabled the guess is plain constant velocity from the newest range, clamped to
+the track; it never invents motion from rest.
+
+THE MEASURED BUDGET
+The playout delay is measured, not compiled in. It is the nearest-rank p95 of
+the last 64 source-time ages plus one sample interval, clamped to a floor and a
+ceiling.
+
+  - p95 of 64 samples, not a maximum: one outlier would otherwise set the
+    delay for the whole session.
+  - Negative ages and ages over 5000 ms are ignored: those are clock glitches,
+    and letting one of them set the delay makes the delay permanent. A clock
+    glitch must cost one sample, never the session.
+  - No samples at all falls back to the FLOOR, never to zero. Zero delay means
+    "sample the future", which is the same error as unbounded extrapolation.
+  - Adapting on elapsed time rather than frame count keeps the behaviour the
+    same at 30 fps and 240 fps.
+
+STATELESS BY DESIGN
+Nothing in this module allocates, opens a socket, reads a clock, or logs. It is
+a set of pure functions over integers and floats. That is not tidiness: the
+transport is a separate decision (see issue #242), and a motion model that can
+only be tested through a transport cannot be tested at all in CI.
+
+WHAT THIS MODULE DOES NOT DO
+  - No transport. No sockets, no WebSocket, no framing.
+  - No reliability. Recomputation from confirmations is the caller's job.
+  - No input sampling or batching. The local input is delivered as confirmed
+    intervals; how they become message-sized batches is a transport concern.
+  - No reorder/stall-burst handling. Over a TCP-backed transport (WebSocket) a
+    stall delivers a BURST of stale-but-valid inputs, and the correct response
+    is a resync decision, not a motion decision. That gap is tracked in #243
+    and must be closed with jitter/reorder/burst-after-stall tests before this
+    is called production-ready.
+
+FAILURE MODES THIS SPEC EXISTS TO PREVENT
+  1. Snapping to the newest position: the dot jumps, then sits.
+  2. Blending toward a target: smooth in the average case, and visibly wrong on
+     every reversal, which is the case that matters.
+  3. Guessing the future: overshoots the turn it could not know about.
+  4. Chasing a latency budget with a wall clock: the game speeds up after a
+     hiccup and nobody can find out why.
+  5. Truncating a duration: a systematic sub-millisecond bias, one direction,
+     for the whole session.
