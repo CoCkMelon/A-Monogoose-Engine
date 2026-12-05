@@ -401,7 +401,7 @@ endif()
 # from the JS implementation this was ported from (issue #243), so this suite
 # is what makes "the port behaves like the original" checkable.
 add_executable(test_net_1d test_net_1d.c)
-target_link_libraries(test_net_1d PRIVATE ame::net_2d m)
+target_link_libraries(test_net_1d PRIVATE ame::net_2d)
 target_compile_definitions(test_net_1d PRIVATE AME_2D=1)
 add_test(NAME net_1d COMMAND test_net_1d)
 
