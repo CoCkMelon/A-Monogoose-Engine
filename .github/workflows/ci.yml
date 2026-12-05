@@ -1068,6 +1068,32 @@ jobs:
       - name: test Biscuit browser persistence
         timeout-minutes: 5
         run: python3 tests/web/run_biscuit_full_browser.py "$RUNNER_TEMP/biscuit-browser"
+  wasm-freshness:
+    name: web bundles match the sources (committed docs/ is Pages)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # Same pinned toolchain as pages.yml and the web job: the bundles only
+      # byte-reproduce on the version that produced the committed ones.
+      - uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: 7.0.1
+      # WHY THIS JOB EXISTS. pages.yml regenerates docs/games/*.js on every
+      # push and only ever PUSHES. Nothing asked whether the committed bundles
+      # match the sources, so if that job fails, is cancelled, or races a
+      # burst of merges (it runs with concurrency cancel-in-progress), the site
+      # keeps serving the previous build - compiled from code no longer in the
+      # repository - and every other check stays green. Same class as #118's
+      # stale generated/shaders_gen.c, but worse: the bundles are the only
+      # thing the browser ever runs.
+      - name: committed bundles reproduce from this tree
+        run: tools/web_bundle_check.sh
+
   drift:
     name: spec/code drift (public header -> docs/)
     runs-on: ubuntu-latest
