@@ -181,6 +181,7 @@ set(AME_BOOTSTRAP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/app_sdl.c")
 set(AME_ABSENT_COMPONENTS "" CACHE STRING
     "components absent from this build (AME_WITH_*=OFF, or a dependency is off)")
 set(AME_WITH_COMPONENTS render audio dialogue audio_ray text mesh input prefab
+                        app_platform
                         particles tilemap obj debug_watch events time camera settings save)
 foreach(_c ${AME_WITH_COMPONENTS})
     string(TOUPPER "${_c}" _C)
@@ -408,7 +409,33 @@ ame_require_dep("${FYAML_FOUND}" "libfyaml"
 # both are needed the moment audio leaves the umbrella (undefined ame_set_errorf
 # / ame_fs_fopen in a game that linked audio alone).
 set(AME_CORE_SRC error fs)
+# ---------------------------------------------------------------------------
+# AME_WITH_APP_BACKEND: which PLATFORM path the app layer ships (#134 P2).
+# The audio option's twin: sdl3 (default) | sdlop | dummy. The dummy TU is
+# in every build (headless fallback), sdl3/sdlop TUs follow the choice, and
+# a kind this build lacks fails create() with AME_ERR_UNSUPPORTED naming
+# the option - absence, not stubs.
+set(AME_WITH_APP_BACKEND "sdl3" CACHE STRING
+    "app platform backend: sdl3 (default) | sdlop | dummy")
+set_property(CACHE AME_WITH_APP_BACKEND PROPERTY STRINGS sdl3 sdlop dummy)
+string(TOLOWER "${AME_WITH_APP_BACKEND}" AME_APP_BACKEND_CHOICE)
+if(NOT AME_APP_BACKEND_CHOICE MATCHES "^(sdl3|sdlop|dummy)$")
+    message(FATAL_ERROR "ame: AME_WITH_APP_BACKEND=${AME_WITH_APP_BACKEND} "
+                        "- expected sdl3, sdlop or dummy")
+endif()
+set(AME_APP_BACKEND_SDL3 FALSE)
+set(AME_APP_BACKEND_SDLOP FALSE)
+if(AME_APP_BACKEND_CHOICE STREQUAL "sdl3")
+    set(AME_APP_BACKEND_SDL3 TRUE)
+elseif(AME_APP_BACKEND_CHOICE STREQUAL "sdlop")
+    set(AME_APP_BACKEND_SDLOP TRUE)
+endif()
+message(STATUS "ame: app backend '${AME_APP_BACKEND_CHOICE}' "
+               "(sdl3=${AME_APP_BACKEND_SDL3} "
+               "sdlop=${AME_APP_BACKEND_SDLOP} dummy=always)")
+
 set(AME_COMPONENT_SRC audio audio_ray geometry camera render text
+                      app_platform
                        time events prefab input input_asyncinput app_ime mesh
                        particles tilemap debug_watch dialogue obj settings save
                        net)
@@ -429,7 +456,8 @@ function(ame_component name dim)
     # SDL3 is the app shell's dependency, not a component's (#134): the audio
     # component keeps it only when the sdl3 backend is in the build. A
     # miniaudio/dummy build then compiles NO SDL3 header from audio at all.
-    if(NOT ("${name}" STREQUAL "audio" AND NOT AME_AUDIO_BACKEND_SDL3))
+    if(NOT (("${name}" STREQUAL "audio" AND NOT AME_AUDIO_BACKEND_SDL3)
+            OR ("${name}" STREQUAL "app_platform" AND NOT AME_APP_BACKEND_SDL3)))
         target_link_libraries(${tgt} PUBLIC ${AME_SDL3_LINK})
     endif()
     if(UNIX AND NOT APPLE)
@@ -537,6 +565,29 @@ function(ame_components_for dim)
         target_compile_definitions(ame_comp_audio_${dim}d PRIVATE AME_HAVE_OPUSFILE=1)
         target_include_directories(ame_comp_audio_${dim}d PRIVATE ${OPUSFILE_INCLUDE_DIRS})
         target_link_libraries(ame_comp_audio_${dim}d PRIVATE ${OPUSFILE_LIBRARIES})
+    endif()
+    # app_platform: the bootstrap seam (#134 Phase 2). Dispatcher + dummy
+    # in every build; the sdl3/sdlop TUs follow AME_WITH_APP_BACKEND, same
+    # absence rule as the audio backends above.
+    ame_component(app_platform ${dim})
+    if(TARGET ame_comp_app_platform_${dim}d)
+        target_link_libraries(ame_comp_app_platform_${dim}d PUBLIC
+            ame_core_${dim}d)
+        target_sources(ame_comp_app_platform_${dim}d PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/app_platform.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/app_platform_dummy.c)
+        if(AME_APP_BACKEND_SDL3)
+            target_sources(ame_comp_app_platform_${dim}d PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/app_platform_sdl3.c)
+            target_compile_definitions(ame_comp_app_platform_${dim}d PRIVATE
+                AME_APP_HAVE_SDL3=1)
+        endif()
+        if(AME_APP_BACKEND_SDLOP)
+            target_sources(ame_comp_app_platform_${dim}d PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/app_platform_sdlop.c)
+            target_compile_definitions(ame_comp_app_platform_${dim}d PRIVATE
+                AME_APP_HAVE_SDLOP=1)
+        endif()
     endif()
     # geometry: shapes, broadphase, queries. Needs core (its refusals set a
     # diagnostic) and NOTHING else - it does not touch fs, render or input.
@@ -770,6 +821,9 @@ function(ame_dim_lib dim)
     # copy and break the EMPTY-umbrella goal state below.
     list(FILTER AME_UMBRELLA_SRC EXCLUDE REGEX
          ".*/audio_backend(_[a-z0-9]+)?\\.c$")
+    # same reason, same shape for the app platform seam (#134 Phase 2).
+    list(FILTER AME_UMBRELLA_SRC EXCLUDE REGEX
+         ".*/app_platform(_[a-z0-9]+)?\\.c$")
     # app_ime.c is a COMPONENT TU, not an umbrella source, for the same
     # reason: the umbrella's goal state is EMPTY.
     list(FILTER AME_UMBRELLA_SRC EXCLUDE REGEX ".*/app_ime\\.c$")

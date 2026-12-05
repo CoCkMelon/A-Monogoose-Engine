@@ -1,0 +1,148 @@
+/* ame-next — sdl3 app platform backend (#134 Phase 2).
+ *
+ * The platform primitives behind the bootstrap: window + GL context
+ * lifecycle, the swap, the size query, the timer. The GL attribute
+ * recipe is app_sdl.c's, verbatim (Android speaks GLES only).
+ *
+ * EVENTS are deliberately NOT translated here: SDL3 is PUSH-driven -
+ * SDL_AppEvent in the bootstrap feeds the input and window callbacks
+ * (in_on_* and app_resize) alongside the IME adapter and the input
+ * producers. pump_events() is the PULL entry
+ * for backends without a push loop (sdlop); on sdl3 it drains nothing
+ * because nothing is queued for it. Slice 2 moves app_sdl.c onto these
+ * primitives; the event policy stays at the app layer where its state
+ * (redraw policy, IME, gamepad slots) already lives. */
+#include <ame/app_platform.h>
+#include <ame/error.h>
+
+#include "internal/app_platform_impl.h"
+
+#include <SDL3/SDL.h>
+#include <stdlib.h>
+
+typedef struct {
+    ame_app_backend base; /* MUST be first: ops cast back through it */
+    SDL_Window *window;
+    SDL_GLContext gl;
+} sdl3_app_backend;
+
+static bool sdl3_swap(ame_app_backend *base) {
+    sdl3_app_backend *be = (sdl3_app_backend *)base;
+    if (!be->window)
+        return false;
+    SDL_GL_SwapWindow(be->window);
+    return true;
+}
+
+static void sdl3_window_size_px(const ame_app_backend *base, int *w, int *h) {
+    const sdl3_app_backend *be = (const sdl3_app_backend *)base;
+    int pw = 0, ph = 0;
+    if (be->window)
+        SDL_GetWindowSizeInPixels(be->window, &pw, &ph);
+    if (w) *w = pw;
+    if (h) *h = ph;
+}
+
+static int sdl3_pump_events(ame_app_backend *base) {
+    (void)base;
+    return 0; /* push-driven: SDL delivers to SDL_AppEvent (see above) */
+}
+
+static uint64_t sdl3_perf_now(const ame_app_backend *base) {
+    (void)base;
+    return SDL_GetPerformanceCounter();
+}
+
+static uint64_t sdl3_perf_freq(const ame_app_backend *base) {
+    (void)base;
+    return SDL_GetPerformanceFrequency();
+}
+
+static void sdl3_delay_ns(ame_app_backend *base, uint64_t ns) {
+    (void)base;
+    SDL_DelayPrecise((Uint64)ns);
+}
+
+static ame_gl_getproc_fn sdl3_gl_loader(const ame_app_backend *base) {
+    (void)base;
+    return (ame_gl_getproc_fn)SDL_GL_GetProcAddress;
+}
+
+static void sdl3_destroy(ame_app_backend *base) {
+    sdl3_app_backend *be = (sdl3_app_backend *)base;
+    if (be->gl)
+        SDL_GL_DestroyContext(be->gl);
+    if (be->window)
+        SDL_DestroyWindow(be->window);
+    free(be);
+}
+
+static const ame_app_backend_ops SDL3_APP_OPS = {
+    .swap = sdl3_swap,
+    .window_size_px = sdl3_window_size_px,
+    .pump_events = sdl3_pump_events,
+    .perf_now = sdl3_perf_now,
+    .perf_freq = sdl3_perf_freq,
+    .delay_ns = sdl3_delay_ns,
+    .gl_loader = sdl3_gl_loader,
+    .destroy = sdl3_destroy,
+};
+
+ame_app_backend *ame_app_backend_sdl3_create(const char *title, int w, int h) {
+    sdl3_app_backend *be = calloc(1, sizeof *be);
+    if (!be) {
+        ame_set_errorf(AME_ERR_OUT_OF_MEMORY,
+                       "app platform (sdl3): no memory for the handle");
+        return NULL;
+    }
+    be->base.ops = &SDL3_APP_OPS;
+    be->base.kind = AME_APP_BACKEND_SDL3;
+    be->base.name = "sdl3";
+
+    if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+        /* headless runner without a video driver: same contract as the
+         * audio backends' silent handle - say so and let the caller fall
+         * back to the dummy (tests and capture do exactly that) */
+        ame_set_errorf(AME_ERR_PLATFORM,
+                       "app platform (sdl3): SDL video init failed: %s",
+                       SDL_GetError());
+        free(be);
+        return NULL;
+    }
+    /* GL attributes: app_sdl.c's recipe, verbatim */
+#ifdef __ANDROID__
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+#else
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+#endif
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+
+    be->window = SDL_CreateWindow(title, w, h,
+                                  SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
+    if (!be->window) {
+        ame_set_errorf(AME_ERR_PLATFORM,
+                       "app platform (sdl3): window creation failed: %s",
+                       SDL_GetError());
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        free(be);
+        return NULL;
+    }
+    be->gl = SDL_GL_CreateContext(be->window);
+    if (!be->gl) {
+        ame_set_errorf(AME_ERR_PLATFORM,
+                       "app platform (sdl3): GL context creation failed: %s",
+                       SDL_GetError());
+        SDL_DestroyWindow(be->window);
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        free(be);
+        return NULL;
+    }
+    SDL_GL_SetSwapInterval(1);
+    be->base.windowed = true;
+    return &be->base;
+}

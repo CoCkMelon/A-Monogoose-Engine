@@ -23,11 +23,16 @@ int main(void) {
             ame_app_backend *be =
                 ame_app_backend_create(KINDS[k], "test", 640, 480);
             if (!be) {
-                UT_ASSERTF(ame_last_error_code() == AME_ERR_UNSUPPORTED,
+                /* two honest refusals, both skip: the kind is not
+                 * compiled (absence) or the environment cannot open a
+                 * window (headless runner, AME_ERR_PLATFORM) */
+                ame_error_code e = ame_last_error_code();
+                UT_ASSERTF(e == AME_ERR_UNSUPPORTED || e == AME_ERR_PLATFORM,
                            "create(%s) failed for another reason: %s",
                            KIND_NAMES[k], ame_last_error());
-                fprintf(stderr, "  %-8s not compiled in - skipped\n",
-                        KIND_NAMES[k]);
+                fprintf(stderr, "  %-8s %s - skipped\n", KIND_NAMES[k],
+                        e == AME_ERR_UNSUPPORTED ? "not compiled in"
+                                                 : "no window available");
                 continue;
             }
             UT_ASSERT(ame_app_backend_active(be) == KINDS[k]);

@@ -49,9 +49,12 @@ bool ame_app_backend_swap(ame_app_backend *backend);
 void ame_app_backend_window_size_px(const ame_app_backend *backend,
                                     int *w, int *h);
 
-/* poll platform events and translate them into the engine's callbacks
- * (in_on_*, app_resize) - the translation lives in the backend, like the
- * audio callback lives in the device backend. Returns events handled. */
+/* Pull-mode event entry: drain the platform queue into the engine's
+ * callbacks (in_on_*, app_resize) and return how many were handled.
+ * PULL-mode backends (sdlop, dummy) drive events through this; the sdl3
+ * backend is PUSH-driven instead - SDL delivers to SDL_AppEvent in the
+ * bootstrap, where the event policy (redraw, IME, gamepads) lives - and
+ * its pump_events() therefore drains nothing, by architecture. */
 int ame_app_backend_pump_events(ame_app_backend *backend);
 
 #ifdef __cplusplus

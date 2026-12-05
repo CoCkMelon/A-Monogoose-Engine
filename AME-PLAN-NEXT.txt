@@ -14,7 +14,17 @@ STATE AT WRITING
     tests/test_app_platform.c (25/25 standalone). The sdl3 move and
     CMake wiring are the open halves.
 
-STEP 1 - finish slice 1: make it part of the build        [NEXT]
+STEP 1 - finish slice 1: make it part of the build        [DONE 2026-12-05]
+  Checks run: 348/348 build; app_platform + audio suites 7/7; the
+  sdl3 TU lands with the primitives (window/GL/swap/size/timer) and a
+  documented push/pull split (see below). The CMake wiring was authored
+  in the shared workspace and lands with this step.
+  REFINEMENT found while building: the event SWITCH is app-layer policy
+  (redraw handling, IME adapter, gamepad slots), not platform
+  primitives - moving it into the seam was the wrong boundary. sdl3 is
+  push-driven (SDL_AppEvent in the bootstrap); pump_events() is the pull
+  entry for sdlop/dummy. Slice 2 = app_sdl.c delegating the PRIMITIVES;
+  the event policy moves only when sdlop forces a common shape.
   - CMake: AME_WITH_APP_BACKEND = sdl3 | sdlop | dummy next to the
     audio option block; app_platform becomes a component
     (AME_COMPONENT_SRC + the AME_WITH_* toggle list), dummy TU always,

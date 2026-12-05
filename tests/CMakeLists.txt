@@ -250,6 +250,9 @@ if(_ok_audio)
 endif()
 if(_ok_audio_backend)
     add_test(NAME audio_backend COMMAND test_audio_backend)
+add_executable(test_app_platform test_app_platform.c)
+target_link_libraries(test_app_platform PRIVATE ame::3d)
+add_test(NAME app_platform COMMAND test_app_platform)
 # contract item 1 (#134 review): pin miniaudio's null device so the ring
 # path runs deterministically on every runner instead of depending on what
 # the audio stack does - and so libasound probing stays out of the logs
