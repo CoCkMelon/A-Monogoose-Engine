@@ -43,7 +43,7 @@ int Player_TryJump(Player *h)
     return 0;
 }
 
-void Player_Step(Player *h, const struct CarBody *car, struct PhysWorld *world,
+void Player_FixedUpdate(Player *h, const struct CarBody *car, struct PhysWorld *world,
                 int move, float dt)
 {
     if (h->hidden) {
