@@ -445,6 +445,18 @@ if(UNIX AND NOT APPLE)
         target_compile_options(test_render_2d PRIVATE -Wno-error=implicit-function-declaration)
         add_test(NAME render_2d COMMAND test_render_2d)
 
+        # #208 section 3: the forward-lighting equation must not produce
+        # NaN when the point light sits AT the fragment. The regression runs
+        # the REAL baked lighting module in a compute kernel and reads the
+        # result back - a shader defect cannot be pinned by a C mirror.
+        add_executable(test_light_nan test_light_nan.c)
+        target_link_libraries(test_light_nan PRIVATE ame::2d ame_font
+            ${AME_EGL_LIBRARY})
+        target_include_directories(test_light_nan PRIVATE ${AME_EGL_INCLUDE_DIR})
+        target_compile_definitions(test_light_nan PRIVATE AME_2D=1 SDL_MAIN_HANDLED=1)
+        target_compile_options(test_light_nan PRIVATE -Wno-error=implicit-function-declaration)
+        add_test(NAME light_nan COMMAND test_light_nan)
+
         # docs/compute.txt: the capability half of compute, on every
         # platform. Asserted both ways - a machine with compute proves the
         # fields are self-consistent and the ordinary render path is
