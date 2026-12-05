@@ -112,3 +112,20 @@ even when the app never asked for a POST pass, and the engine's present
 program runs the encode. The cost is one full-frame pass per frame; the
 result is that the flag means the same thing with or without a POST
 chain.
+
+
+WHO RUNS THIS
+-------------
+
+tests/test_srgb.c owns the numeric contract (15 checks: the byte-identical
+default, the linear blend, the round trips, the linear multiply).
+
+examples/line_draw is the visual showcase and boots with .srgb = true on
+purpose: its AME_LINE_DEMO scene is a staircase of overlapping TRANSLUCENT
+quads - the exact picture the old pipeline got wrong - and its golden
+app_line_draw.ppm is pinned in tools/golden_gate.sh as a capture taken in
+linear space. The gate comment carries the re-record evidence (three
+reproducing runs, the CPU-sort/pipeline-sort byte equivalence, and a
+flag-off mutation that reproduces the previous reference), and the other
+app goldens stay on the default pipeline - the two pictures side by side
+in the gate are the two contracts, both pinned.

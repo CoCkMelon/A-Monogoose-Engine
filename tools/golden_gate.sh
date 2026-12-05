@@ -95,7 +95,20 @@ REF_RENDER=3b3a6c3c2981b22f8b3fedb6f517067b
 # THE GEOMETRY IS PART OF THE REFERENCE. The first attempt pinned the 800x600
 # capture (8a44a39d...) while CI captures at 320x180, and the gate failed on the
 # size - correctly. A reference is (recipe, hash), never just a hash.
-REF_LINE_DRAW=b2ee0e36282bb4530306f9b4336b54d0
+# REF_LINE_DRAW RE-RECORDED IN LINEAR SPACE. line_draw is now the sRGB
+# pipeline showcase: it boots with ame_rp_desc.srgb = true (docs/color.txt),
+# because its AME_LINE_DEMO scene is overlapping TRANSLUCENT quads - exactly
+# the case the old pipeline got wrong (a 50% blend STORED 0.5 instead of
+# mixing linear light). Evidence for 4b547f18... (same recipe, 320x180):
+#   * three consecutive local runs: identical (4b547f18...);
+#   * AME_SORT_PIPELINE=1 twin: byte-identical to the CPU-sort capture
+#     (the sort-equivalence claim holds on the corrected pipeline too);
+#   * mutation: flipping .srgb back off reproduces the PREVIOUS reference
+#     b2ee0e36282bb4530306f9b4336b54d0 byte-for-byte, so the delta is the
+#     pipeline and nothing else;
+#   * the other app pins (text_pad 0c10f8bf...) are unchanged - the default
+#     engine stays byte-identical, which is the contract the flag ships on.
+REF_LINE_DRAW=4b547f1863215b3940e604810750f723
 REF_TEXT_PAD=0c10f8bf70faedec6255869f311b7189
 
 fails=0
