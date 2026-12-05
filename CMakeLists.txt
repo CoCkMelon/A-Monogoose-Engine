@@ -151,6 +151,11 @@ list(FILTER AME_ENGINE_SRC EXCLUDE REGEX ".*/app_sdl\.c$")
 # the Emscripten bootstrap is web-only (needs <emscripten/*>, built by
 # web/build.sh, never by desktop CMake): keep it out of the glob too
 list(FILTER AME_ENGINE_SRC EXCLUDE REGEX ".*/app_web\.c$")
+# The bootstrap a game compiles (build.txt rule 7) follows the app
+# backend choice - selected BELOW, after AME_WITH_APP_BACKEND is parsed
+# (a condition on a variable set later in the file is always false: that
+# cost one capture-parity hunt). Both bootstraps share app_runtime.c -
+# one frame body, so captures match across bootstraps (#134 P2).
 set(AME_BOOTSTRAP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/app_sdl.c"
                      "${CMAKE_CURRENT_SOURCE_DIR}/src/app_runtime.c")
 
@@ -434,6 +439,14 @@ endif()
 message(STATUS "ame: app backend '${AME_APP_BACKEND_CHOICE}' "
                "(sdl3=${AME_APP_BACKEND_SDL3} "
                "sdlop=${AME_APP_BACKEND_SDLOP} dummy=always)")
+
+# The bootstrap selection needs the parsed choice (see the AME_BOOTSTRAP_SRC
+# note above): sdlop builds compile the PULL bootstrap, everything else the
+# SDL main-callback one.
+if(AME_APP_BACKEND_CHOICE STREQUAL "sdlop")
+    set(AME_BOOTSTRAP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/app_sdlop.c"
+                         "${CMAKE_CURRENT_SOURCE_DIR}/src/app_runtime.c")
+endif()
 
 set(AME_COMPONENT_SRC audio audio_ray geometry camera render text
                       app_platform

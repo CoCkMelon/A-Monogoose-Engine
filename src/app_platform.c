@@ -53,6 +53,10 @@ bool ame_app_backend_windowed(const ame_app_backend *backend) {
     return backend ? backend->windowed : false;
 }
 
+bool ame_app_backend_pulls_events(const ame_app_backend *backend) {
+    return backend ? backend->pulls_events : false;
+}
+
 uint64_t ame_app_backend_perf_now(const ame_app_backend *backend) {
     return backend ? backend->ops->perf_now(backend) : 0;
 }

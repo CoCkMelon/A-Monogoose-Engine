@@ -225,6 +225,7 @@ ame_app_backend *ame_app_backend_sdl3_create(const char *title, int w, int h) {
     }
     SDL_GL_SetSwapInterval(1);
     be->base.windowed = true;
+    be->base.pulls_events = false; /* SDL pushes via SDL_AppEvent */
     return &be->base;
 }
 
@@ -237,5 +238,6 @@ ame_app_backend *ame_app_backend_sdlop_create(const char *title, int w, int h) {
     be->base.ops = &SDLOP_APP_OPS;
     be->base.kind = AME_APP_BACKEND_SDLOP;
     be->base.name = "sdlop";
+    be->base.pulls_events = true; /* its pump_events is the real drainer */
     return &be->base;
 }

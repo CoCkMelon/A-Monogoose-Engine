@@ -269,7 +269,8 @@ static bool app_resize_is_stub(void) {
 }
 #endif
 
-int app_runtime_boot(int argc, char **argv) {
+int app_runtime_boot(int argc, char **argv,
+                     const ame_app_backend_kind *chain, int chain_len) {
     g_argc = argc;
     g_argv = argv;
     const char *log_path = SDL_getenv("AME_LOG_FILE");
@@ -315,11 +316,18 @@ int app_runtime_boot(int argc, char **argv) {
         }
         g_app_be = ame_app_backend_create(appkind, title, win_w, win_h);
     } else {
-        g_app_be = ame_app_backend_create(AME_APP_BACKEND_SDL3, title, win_w,
-                                          win_h);
-        if (!g_app_be)
-            g_app_be = ame_app_backend_create(AME_APP_BACKEND_DUMMY, title,
-                                              win_w, win_h);
+        /* the bootstrap's own preference chain (each glue names the
+         * kinds its drive model can use); the last entry is always the
+         * headless fallback. A kind this build lacks reports
+         * AME_ERR_UNSUPPORTED and the chain moves on - logged, because a
+         * silent fallback is hidden state (docs/env.txt rule). */
+        for (int i = 0; i < chain_len && !g_app_be; i++) {
+            g_app_be = ame_app_backend_create(chain[i], title, win_w, win_h);
+            if (!g_app_be)
+                ame_log(AME_LOG_WARN,
+                        "AME_APP_BACKEND: kind %d unavailable (%s) - trying "
+                        "the next in chain", (int)chain[i], ame_last_error());
+        }
     }
     if (!g_app_be) {
         ame_log_last_error();
@@ -440,8 +448,11 @@ int app_runtime_boot(int argc, char **argv) {
 int app_runtime_frame(void) {
     if (!atomic_load_explicit(&g_run, memory_order_relaxed))
         return 0;
-    ame_app_backend_pump_events(g_app_be); /* pull backends drain here;
-                                            * sdl3 is push-driven: no-op */
+    /* pull-driven backends drain here; push-driven sdl3 has its events
+     * delivered to the bootstrap's SDL_AppEvent instead (draining here
+     * would steal them) */
+    if (ame_app_backend_pulls_events(g_app_be))
+        ame_app_backend_pump_events(g_app_be);
     audio_pump_backend();
     if (g_fixed_dt > 0.0) {
         /* fixed-frame QA mode: step logic inline, exact dt per frame,

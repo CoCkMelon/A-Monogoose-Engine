@@ -48,8 +48,13 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     /* SDL3 contract: AppInit returns SDL_APP_CONTINUE to enter the loop;
      * SDL_APP_SUCCESS means "done, quit cleanly" (that mistake ended the
      * app after one frame - found by the capture-parity check). */
-    return app_runtime_boot(argc, argv) == 0 ? SDL_APP_CONTINUE
-                                             : SDL_APP_FAILURE;
+    /* the push glue drives BOTH window kinds: the sdlop backend drains
+     * its own events even here (frame() pumps what pulls) */
+    const ame_app_backend_kind chain[] = {
+        AME_APP_BACKEND_SDL3, AME_APP_BACKEND_SDLOP, AME_APP_BACKEND_DUMMY,
+    };
+    return app_runtime_boot(argc, argv, chain, 3) == 0
+               ? SDL_APP_CONTINUE : SDL_APP_FAILURE;
 }
 
 SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event) {

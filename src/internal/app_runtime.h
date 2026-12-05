@@ -13,8 +13,12 @@
 
 /* boot: log file, env (window + AME_APP_BACKEND + capture knobs), the
  * platform backend, input/audio bring-up, app_init(), the resize sync,
- * the loop resolution. Returns 0 on success. */
-int app_runtime_boot(int argc, char **argv);
+ * the loop resolution. Returns 0 on success.
+ * chain/chain_len: the bootstrap's preference order for the UNSET case
+ * (AME_APP_BACKEND overrides) - each glue names the kinds its event
+ * drive model can use, and the last entry should be the dummy fallback. */
+int app_runtime_boot(int argc, char **argv,
+                     const ame_app_backend_kind *chain, int chain_len);
 
 /* one frame: steps + error drain + app_render + swap + shot capture.
  * Returns 1 to keep going, 0 when the app is done. */

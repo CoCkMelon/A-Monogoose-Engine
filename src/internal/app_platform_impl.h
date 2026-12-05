@@ -26,6 +26,7 @@ struct ame_app_backend {
     ame_app_backend_kind kind;
     const char *name;               /* static string */
     bool windowed;                  /* real window + GL context */
+    bool pulls_events;              /* pump_events drains; else push */
 };
 
 /* one constructor per backend TU (title/w/h: the window to open) */

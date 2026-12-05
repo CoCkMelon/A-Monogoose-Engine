@@ -92,6 +92,7 @@ ame_app_backend *ame_app_backend_dummy_create(const char *title, int w,
     be->base.kind = AME_APP_BACKEND_DUMMY;
     be->base.name = "dummy";
     be->base.windowed = false;
+    be->base.pulls_events = true; /* its pump is a no-op drain */
     be->w = w;
     be->h = h;
     return &be->base;

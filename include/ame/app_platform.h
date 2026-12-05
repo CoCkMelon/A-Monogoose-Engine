@@ -36,6 +36,10 @@ ame_app_backend_kind ame_app_backend_active(const ame_app_backend *backend);
 const char *ame_app_backend_name(const ame_app_backend *backend);
 /* true when a real window + GL context exists (dummy: false) */
 bool ame_app_backend_windowed(const ame_app_backend *backend);
+/* true when events arrive by PULL (pump_events drains the queue); false
+ * for push-driven sdl3, whose events come through the bootstrap's
+ * SDL_AppEvent instead. The runtime pumps only what pulls. */
+bool ame_app_backend_pulls_events(const ame_app_backend *backend);
 
 /* timer: the loop policy and the audio pump must read ONE clock */
 uint64_t ame_app_backend_perf_now(const ame_app_backend *backend);

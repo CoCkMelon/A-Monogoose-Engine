@@ -72,7 +72,11 @@ STEP 2 - slice 2: the sdl3 move (pure code motion)      [DONE 2026-12-05]
   - CHECK: windows/macos/android/web compile jobs green (the file they
     compile moves, so their source lists may need the new TU).
 
-STEP 3 - slice 3: the sdlop backend (the point of the exercise)  [HALF DONE]
+STEP 3 - slice 3: the sdlop backend (the point of the exercise)  [DONE 2026-12-05]
+  Checks run: memory_game + line_draw captures BYTE-IDENTICAL under BOTH
+  bootstraps (sdl3 push + sdlop pull) in BOTH build configs; suites 10/10
+  in both. app_sdlop.c is the thin pull bootstrap over the shared
+  app_runtime frame body.
   DONE: app_platform_sdlop - the pull pump (window policy + shared
   in_sdl_event) on the same SDL window/GL (one TU serves both SDL
   kinds). Checks run: AME_WITH_APP_BACKEND=sdlop build 31/31 incl. the
