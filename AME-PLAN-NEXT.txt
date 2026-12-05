@@ -4,6 +4,15 @@ This is the ordered work plan with acceptance checks per step. It
 updates as steps land; keep it honest - a step is done when its check
 runs, not when its code is written.
 
+CLAIMS (anti-overlap protocol, operator directive 2026-12-05): agents
+working this repo in parallel must mark the step they are actively
+doing HERE before starting, and clear it when done. Check this file +
+git status + open PRs before starting any step. Current assignments:
+  - app platform / #134 P2 (this plan's steps): THIS SESSION
+  - #208 bug list (lighting, wav, editor, IME, obj): other agents
+  - pages/wasm rebuilds: automation
+Unclaimed steps are open season; CLAIMED steps are off-limits.
+
 STATE AT WRITING
   - #134 Phase 1 (audio backend split) + follow-ups are ON TRUNK
     (81b5171: sdl3|miniaudio|dummy backends, strict quiescence proof,
@@ -73,7 +82,7 @@ STEP 3 - slice 3: the sdlop backend (the point of the exercise)  [HALF DONE]
   REMAINING: app_sdlop.c - the thin pull bootstrap (own loop: pump ->
   app_render -> swap, loop policy, audio pump, shot capture) so
   AME_WITH_APP_BACKEND=sdlop RUNS THE GAME and the goldens compare
-  against the sdl3 backend's.
+  against the sdl3 backend's.        [CLAIMED: this session, next up]
   - src/app_platform_sdlop.c: platform window + own event loop feeding
     the same seam; SDL stays for GL only (or drops entirely per the
     issue's phase plan). Input rides in_set_backend() - asyncinput is
