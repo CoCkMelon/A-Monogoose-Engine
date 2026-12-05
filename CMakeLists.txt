@@ -291,6 +291,40 @@ if(NOT AME_PLATFORM_BACKEND_CHOICE MATCHES "^(sdl3|sdlop)$")
                         " - expected sdl3 or sdlop")
 endif()
 
+# TWO NAMES, ONE QUESTION - refuse a contradiction rather than pick silently.
+# `feature/app-platform-seam` (#134 Phase 2) carries AME_WITH_APP_BACKEND
+# (sdl3 | sdlop | dummy) for which app-platform TU ships; this option chooses
+# which windowing/input library is LINKED. They are different axes - the seam
+# branch has src/app_sdlop.c but no way to locate a SDLop prefix, which is what
+# AME_SDLOP_ROOT supplies here - so both are legitimate and they will coexist.
+#
+# But two switches that can disagree is a trap: `-DAME_WITH_APP_BACKEND=sdlop
+# -DAME_WITH_PLATFORM_BACKEND=sdl3` compiles the SDLop pull bootstrap against
+# stock SDL3, and it BUILDS. Nothing downstream would say why the window
+# behaves unlike either.
+#
+# This block is inert until that branch lands (the variable simply is not
+# defined here), so it cannot break this PR or trunk. When Phase 2 merges, the
+# guard is already in place instead of being remembered. Deliberately NOT
+# folding the two options into one: renaming an option another branch is
+# actively using is its author's call, not a merge-conflict resolution.
+if(DEFINED AME_WITH_APP_BACKEND)
+    string(TOLOWER "${AME_WITH_APP_BACKEND}" AME_APP_BACKEND_CHOICE_XCHECK)
+    # 'dummy' ships a headless app TU only and makes no claim about the
+    # windowing library, so it cannot contradict this option.
+    if(NOT AME_APP_BACKEND_CHOICE_XCHECK STREQUAL "dummy"
+       AND NOT AME_APP_BACKEND_CHOICE_XCHECK STREQUAL AME_PLATFORM_BACKEND_CHOICE)
+        message(FATAL_ERROR
+            "ame: AME_WITH_APP_BACKEND=${AME_WITH_APP_BACKEND} contradicts "
+            "AME_WITH_PLATFORM_BACKEND=${AME_WITH_PLATFORM_BACKEND}.\n"
+            "  The app backend selects which platform TU ships; the platform "
+            "backend selects which library it links.\n"
+            "  They must agree (or use app backend 'dummy').")
+    endif()
+    message(STATUS "ame: app backend '${AME_APP_BACKEND_CHOICE_XCHECK}' agrees "
+                   "with platform backend '${AME_PLATFORM_BACKEND_CHOICE}'")
+endif()
+
 # SDLop implements no audio (README: out of scope by design), so the pairing is
 # wrong by construction - refuse it here instead of failing at link time with
 # undefined audio symbols.
