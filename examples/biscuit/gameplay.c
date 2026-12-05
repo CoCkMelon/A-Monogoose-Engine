@@ -47,7 +47,7 @@ void sim_teleport_unlocked(float x, float y)
     G.car.vx = G.car.vy = 0;
     G.car.a = 0;
     G.car.omega = 0;
-    car_seat_wheels(&G.car, G.wheel);
+    CarBody_SeatWheels(&G.car, G.wheel);
     G.human.x = x;
     G.human.y = y + 0.85f;
     G.human.vx = G.human.vy = 0;
@@ -203,8 +203,8 @@ void bf_reset(uint32_t seed)
     (void)seed;
     sim_ensure();
     bf_lock(&G.mu);
-    car_init(&G.car, G.wheel);
-    human_init(&G.human);
+    CarBody_Init(&G.car, G.wheel);
+    Player_Init(&G.human);
     G.mode = BF_MODE_CAR;
     G.accel = G.yaw = G.move = G.boost = 0;
     G.won = 0;
@@ -274,10 +274,10 @@ void bf_request_jump(void)
         bf_unlock(&G.mu);
         return;
     }
-    if (G.mode == BF_MODE_HUMAN && human_try_jump(&G.human))
+    if (G.mode == BF_MODE_HUMAN && Player_TryJump(&G.human))
         sim_push_ev(BF_EV_JUMP, G.human.x, G.human.y);
     else if (G.mode == BF_MODE_CAR && ability_get_car_jump()
-             && car_try_hop(&G.car, G.wheel))
+             && CarBody_TryHop(&G.car, G.wheel))
         sim_push_ev(BF_EV_JUMP, G.car.x, G.car.y);
     bf_unlock(&G.mu);
 }
@@ -297,11 +297,11 @@ void bf_request_switch(void)
         G.human.y = G.car.y + 0.85f;
         G.human.vx = G.car.vx;
         G.human.vy = 0;
-        human_hide(&G.human, 0);
+        Player_SetHidden(&G.human, 0);
         G.mode = BF_MODE_HUMAN;
         sim_push_ev(BF_EV_SWITCH, G.car.x, G.car.y);
     } else if (d2 < ABILITY_SWITCH_R * ABILITY_SWITCH_R) {
-        human_hide(&G.human, 1);
+        Player_SetHidden(&G.human, 1);
         G.mode = BF_MODE_CAR;
         sim_push_ev(BF_EV_SWITCH, G.car.x, G.car.y);
     }
@@ -342,8 +342,8 @@ void bf_tick(float dt, double now_s)
     float sdt = dt / (float)n;
     int driving = (G.mode == BF_MODE_CAR);
     for (int i = 0; i < n; i++) {
-        car_step(&G.car, G.wheel, &G.world, driving, G.accel, G.yaw, G.boost, sdt);
-        human_step(&G.human, &G.car, &G.world, G.move, sdt);
+        CarBody_Step(&G.car, G.wheel, &G.world, driving, G.accel, G.yaw, G.boost, sdt);
+        Player_Step(&G.human, &G.car, &G.world, G.move, sdt);
     }
     triggers_tick(dt);
     float tx = driving ? G.car.x : G.human.x;

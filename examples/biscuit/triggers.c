@@ -87,7 +87,7 @@ void triggers_tick(float dt)
         if (!G.fuel_pool.alive[i]) continue;
         float dx = G.fuel_x[i] - G.car.x, dy = G.fuel_y[i] - G.car.y;
         if (dx * dx + dy * dy < 0.85f * 0.85f) {
-            car_refuel(&G.car, G.fuel_amt[i]);
+            CarBody_Refuel(&G.car, G.fuel_amt[i]);
             if (G.fuel_kind[i] == 1 && !ability_get_car_jump()) {
                 ability_set_car_jump(1);
                 dialogue_start_scene("enableJump");
@@ -104,11 +104,11 @@ void triggers_tick(float dt)
         if (dx * dx + dy * dy < 0.70f * 0.70f) {
             sim_push_ev(BF_EV_MINE, G.mine_x[i], G.mine_y[i]);
             if (G.mode == BF_MODE_CAR) {
-                car_apply_damage(&G.car, 50.0f);
+                CarBody_TakeDamage(&G.car, 50.0f);
                 G.car.vy += 8.0f;
                 G.car.vx += (G.car.x > G.mine_x[i]) ? 4.0f : -4.0f;
             } else {
-                human_apply_damage(&G.human, 50.0f);
+                Player_TakeDamage(&G.human, 50.0f);
                 G.human.vy += 8.0f;
             }
             sim_push_ev(BF_EV_HURT, tx, ty);
@@ -123,8 +123,8 @@ void triggers_tick(float dt)
         float rr = G.saw_r[i] + 0.35f;
         if (dx * dx + dy * dy < rr * rr) {
             float dps = (G.mode == BF_MODE_CAR) ? 50.0f : 80.0f;
-            if (G.mode == BF_MODE_CAR) car_apply_damage(&G.car, dps * dt);
-            else human_apply_damage(&G.human, dps * dt);
+            if (G.mode == BF_MODE_CAR) CarBody_TakeDamage(&G.car, dps * dt);
+            else Player_TakeDamage(&G.human, dps * dt);
             sim_push_ev(BF_EV_SAW, G.saw_x[i], G.saw_y[i]);
         }
     }

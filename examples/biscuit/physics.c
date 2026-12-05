@@ -72,14 +72,14 @@ static int seg_lower_bound(const PhysWorld *w, float lo)
     return lo_i;
 }
 
-void phys_body_axes(const Chassis *c, float *fx, float *fy, float *ux, float *uy)
+void phys_body_axes(const CarBody *c, float *fx, float *fy, float *ux, float *uy)
 {
     float cs = cosf(c->a), sn = sinf(c->a);
     *fx = cs; *fy = sn;
     *ux = -sn; *uy = cs;
 }
 
-void phys_attach_of(const Chassis *c, const Wheel *w,
+void phys_attach_of(const CarBody *c, const CarWheel *w,
                     float *ax, float *ay, float *avx, float *avy)
 {
     float fx, fy, ux, uy;
@@ -91,7 +91,7 @@ void phys_attach_of(const Chassis *c, const Wheel *w,
     *avy = c->vy + c->omega * rx;
 }
 
-void phys_apply_force_at(Chassis *c, float px, float py, float fx, float fy, float dt)
+void phys_apply_force_at(CarBody *c, float px, float py, float fx, float fy, float dt)
 {
     c->vx += fx / c->mass * dt;
     c->vy += fy / c->mass * dt;
@@ -228,12 +228,12 @@ int phys_aabb_world(PhysWorld *w, float *x, float *y, float *vx, float *vy,
     return gnd;
 }
 
-void phys_strut_forces(Chassis *car, Wheel *wheels, int n, float dt)
+void phys_strut_forces(CarBody *car, CarWheel *wheels, int n, float dt)
 {
     float fx, fy, ux, uy;
     phys_body_axes(car, &fx, &fy, &ux, &uy);
     for (int i = 0; i < n; i++) {
-        Wheel *w = &wheels[i];
+        CarWheel *w = &wheels[i];
         float ax, ay, avx, avy;
         phys_attach_of(car, w, &ax, &ay, &avx, &avy);
         float dx = w->x - ax, dy = w->y - ay;
@@ -248,13 +248,13 @@ void phys_strut_forces(Chassis *car, Wheel *wheels, int n, float dt)
     }
 }
 
-void phys_strut_lateral(Chassis *car, Wheel *wheels, int n)
+void phys_strut_lateral(CarBody *car, CarWheel *wheels, int n)
 {
     float fx, fy, ux, uy;
     phys_body_axes(car, &fx, &fy, &ux, &uy);
     (void)ux; (void)uy;
     for (int i = 0; i < n; i++) {
-        Wheel *w = &wheels[i];
+        CarWheel *w = &wheels[i];
         float ax, ay, avx, avy;
         phys_attach_of(car, w, &ax, &ay, &avx, &avy);
         float dx = w->x - ax, dy = w->y - ay;
@@ -282,13 +282,13 @@ void phys_strut_lateral(Chassis *car, Wheel *wheels, int n)
     }
 }
 
-void phys_strut_limits(Chassis *car, Wheel *wheels, int n)
+void phys_strut_limits(CarBody *car, CarWheel *wheels, int n)
 {
     float fx, fy, ux, uy;
     phys_body_axes(car, &fx, &fy, &ux, &uy);
     (void)fx; (void)fy;
     for (int i = 0; i < n; i++) {
-        Wheel *w = &wheels[i];
+        CarWheel *w = &wheels[i];
         float ax, ay, avx, avy;
         phys_attach_of(car, w, &ax, &ay, &avx, &avy);
         float dx = w->x - ax, dy = w->y - ay;
