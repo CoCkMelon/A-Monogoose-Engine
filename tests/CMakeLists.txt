@@ -649,7 +649,8 @@ if(UNIX AND NOT APPLE)
         ame_test_needs(_ok_app_probe audio)
         if(_ok_app_probe)
         add_executable(app_probe_optional app_probe_optional.c
-            ${CMAKE_SOURCE_DIR}/src/app_sdl.c)
+            ${CMAKE_SOURCE_DIR}/src/app_sdl.c
+            ${CMAKE_SOURCE_DIR}/src/app_runtime.c)
         target_link_libraries(app_probe_optional PRIVATE ame::2d)
         target_compile_definitions(app_probe_optional PRIVATE
             AME_2D=1 AME_INPUT_SDL=1)
@@ -657,7 +658,8 @@ if(UNIX AND NOT APPLE)
             -Wall -Wextra -Werror -ffp-contract=off)
 
         add_executable(app_probe_missing_resize app_probe_missing_resize.c
-            ${CMAKE_SOURCE_DIR}/src/app_sdl.c)
+            ${CMAKE_SOURCE_DIR}/src/app_sdl.c
+            ${CMAKE_SOURCE_DIR}/src/app_runtime.c)
         target_link_libraries(app_probe_missing_resize PRIVATE ame::2d)
         target_compile_definitions(app_probe_missing_resize PRIVATE
             AME_2D=1 AME_INPUT_SDL=1)

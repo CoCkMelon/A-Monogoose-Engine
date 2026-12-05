@@ -1,311 +1,41 @@
-/* ame-next — desktop SDL3 bootstrap + split threads (loop.txt).
+/* ame-next — the SDL desktop bootstrap (#134 Phase 2).
  *
- * The engine owns the platform layer so games never duplicate it:
- *   SDL_AppInit  : window + GL context + subsystems + game app_init
- *                  + spawns the LOGIC thread (1000 Hz fixed step)
- *   SDL_AppEvent : window events; input backend writes atomics only
- *   SDL_AppIterate: game app_render + present (main thread, display rate)
- *   SDL_AppQuit  : stop logic thread, teardown, game app_quit
+ * THIN by rule (build.txt): the loop policy, the audio pump, the capture
+ * shots and the platform/audio/input bring-up live in app_runtime.c (the
+ * ONE C implementation, shared with the sdlop bootstrap); this file is
+ * the SDL main-callback glue and the window-layer event policy.
  *
- * On web (later stage) the same app_* hooks run under the Emscripten main
- * loop shim; this file is desktop-only and NOT compiled for AME_HEADLESS
- * test targets (tests drive the hooks directly).
+ *   SDL_AppInit   : SDL subsystems + app_runtime_boot()
+ *   SDL_AppEvent  : window policy (quit/drop/resize/expose/focus) + the
+ *                   click contract; input rides in_sdl_event via the
+ *                   runtime's frame or the shared adapter
+ *   SDL_AppIterate: app_runtime_frame()
+ *   SDL_AppQuit   : app_runtime_shutdown() + SDL teardown
+ *
+ * This file is desktop-only and NOT compiled for AME_HEADLESS (tests use
+ * app_services_stub.c / their own mains there).
  */
 #ifndef AME_HEADLESS
 
 /* SDL3 app-callback entry: SDL_main.h generates main() for this TU and runs
- * the SDL_AppInit/Event/Iterate/Quit loop below (loop.txt rule 1). */
+ * the SDL_App* callbacks. Debian SDL3's SDL.h does NOT pull SDL_main.h, so
+ * the bootstrap defines SDL_MAIN_USE_CALLBACKS and includes it explicitly
+ * in ONE TU. */
 #define SDL_MAIN_USE_CALLBACKS
 #include <SDL3/SDL_main.h>
-#include "ame/fs.h"
-#include <stdio.h>
-
-/* MSVC's UCRT deprecates bare fopen in favour of fopen_s, which under the
- * project's -Werror is a hard error on the windows clang job. SDL3 has no
- * FILE*-returning wrapper to lean on here (SDL_IOFromFile returns an
- * SDL_IOStream, and the PPM writer below needs fprintf/fputc on a real FILE*),
- * so this file gets the same thin shim src/fs.c uses. Not
- * _CRT_SECURE_NO_WARNINGS: defining that globally would hide every genuinely
- * unsafe use the deprecation exists to flag. */
-#ifdef _WIN32
-static FILE *ame_shot_fopen(const char *path, const char *mode) {
-    FILE *f = NULL;
-    return fopen_s(&f, path, mode) == 0 ? f : NULL;
-}
-#define AME_SHOT_FOPEN(p, m) ame_shot_fopen((p), (m))
-#else
-#define AME_SHOT_FOPEN(p, m) fopen((p), (m))
-#endif
-#include <string.h>
-#include <stdlib.h> /* generates main() -> SDL_App* callbacks */
 
 #include <ame/app.h>
-#include <ame/audio.h>
-#include <ame/audio_backend.h>
-#include <ame/app_platform.h>
-#include <ame/camera.h>
+#include <ame/error.h>
 #include <ame/input.h>
 #include <ame/render.h>
 
-#include <SDL3/SDL.h>
-#include <stdatomic.h>
-/* the SDL input adapter (#134 P2): gamepads, sensors, keys/mouse, IME */
+#include "internal/app_runtime.h"
 #include "internal/input_sdl.h"
 
-static ame_app_backend *g_app_be = NULL; /* the platform seam (#134 P2):
-                                          * window + GL + timer live behind it */
-
-/* --- audio device pump (#134). The sdl3 backend is CALLBACK-DRIVEN: the
- * device pulls audio_render from its own thread, byte-identical to the old
- * path, and pays NOTHING here - the pump is one never-taken branch per
- * frame. Push-mode backends (miniaudio, dummy) have no pulling callback, so
- * the frame loop feeds them from a wall-clock accumulator. Cost audit: the
- * sample loop has zero abstraction (audio_render is untouched); the only
- * dispatch is one indirect call per <=1024-frame chunk through the backend
- * ops table, i.e. once per ~21 ms of audio, not per sample. */
-static ame_audio_backend *g_audio_be = NULL;
-static bool   g_audio_pull = false; /* sdl3: callback pulls, pump is idle */
-static Uint64 g_audio_clock = 0;    /* perf counter of the next frame due */
-static int    g_audio_rate = 48000; /* mixer rate at backend creation */
-static float  g_audio_buf[1024 * 2];
-
-static void audio_pump_backend(void) {
-    if (g_audio_pull || !g_audio_be)
-        return;
-    const double freq = (double)ame_app_backend_perf_freq(g_app_be);
-    Uint64 now = ame_app_backend_perf_now(g_app_be);
-    if (!g_audio_clock) {
-        g_audio_clock = now;
-        return;
-    }
-    double due = (double)(now - g_audio_clock) / freq * (double)g_audio_rate;
-    if (due < 1.0)
-        return;
-    int want;
-    if (due > 8192.0) {
-        want = 8192;        /* a stalled frame loses TIME, never tries to */
-        g_audio_clock = now; /* catch up the backlog into the device ring */
-    } else {
-        want = (int)due;
-        g_audio_clock += (Uint64)((double)want * freq / (double)g_audio_rate);
-    }
-    for (int left = want; left > 0;) {
-        int n = left > 1024 ? 1024 : left;
-        audio_render(g_audio_buf, n);
-        (void)ame_audio_backend_submit(g_audio_be, g_audio_buf, n);
-        left -= n;
-    }
-}
-
-/* (the SDL input adapter lives in input_sdl.c - #134 P2) */
-static float g_mouse_scale = 1.0f; /* window px per point (HiDPI) */
-static bool g_expose_redraw = true; /* offscreen (headless QA) opts out:
-                                    * extra presents shift game-frame counters */
-/* (the GL context is owned by the app platform backend) */
-static SDL_Thread *g_logic = NULL;
-static _Atomic int g_run;       /* 1 = running, 0 = stop requested */
-static _Atomic int g_exit_code;
-static int g_argc;
-static char **g_argv;
-
-void ame_request_quit(void) {
-    atomic_store_explicit(&g_run, 0, memory_order_release);
-}
-
-int ame_argc(void) {
-    return g_argc;
-}
-
-const char *ame_argv(int index) {
-    return (index >= 0 && index < g_argc && g_argv) ? g_argv[index] : NULL;
-}
-
-void ame_cursor_visible(bool on) {
-    if (on)
-        SDL_ShowCursor();
-    else
-        SDL_HideCursor();
-}
-
-double ame_time_seconds(void) {
-    return (double)ame_app_backend_perf_now(g_app_be)
-         / (double)ame_app_backend_perf_freq(g_app_be);
-}
-
-void ame_sleep_seconds(double seconds) {
-    if (seconds <= 0.0)
-        return;
-    if (seconds > 10.0)
-        seconds = 10.0;
-    ame_app_backend_delay_ns(g_app_be, (uint64_t)(seconds * 1000000000.0));
-}
-/* --- loop state (time.h, loop.txt) -------------------------------------
- * The MODE is not runtime state: app_loop() is read ONCE at startup, the
- * hook it names is resolved into g_step_hook, and the whole thing is
- * logged. Nothing can change the mode afterwards. */
-static ame_time g_time;
-static int (*g_step_hook)(float);   /* app_fixed or app_step, chosen once */
-static const char *g_hook_name = "?";
-
-/* Weak fallbacks: a mode/hook mismatch fails loudly at the first step
- * instead of silently running an empty loop. */
-#if defined(__GNUC__) || defined(__clang__)
-#define AME_WEAK __attribute__((weak))
-#else
-#define AME_WEAK
-#endif
-
-AME_WEAK int app_fixed(float dt) {
-    (void)dt;
-    ame_set_error(AME_ERR_PLATFORM,
-                  "app_loop() declared AME_LOOP_FIXED but app_fixed() is not "
-                  "implemented - did you write app_step() instead? (app.h)");
-    ame_log_last_error();
-    return 1;
-}
-
-AME_WEAK int app_step(float dt) {
-    (void)dt;
-    ame_set_error(AME_ERR_PLATFORM,
-                  "app_loop() declared AME_LOOP_VARIABLE but app_step() is not "
-                  "implemented - did you write app_fixed() instead? (app.h)");
-    ame_log_last_error();
-    return 1;
-}
-
-AME_WEAK int app_event(const ame_ev *event) {
-    (void)event;
-    return 0;
-}
-
-AME_WEAK void app_quit(void) {
-}
-
-#if defined(__ELF__) || defined(__EMSCRIPTEN__)
-static void ame_weak_app_resize(int w, int h) {
-    (void)w;
-    (void)h;
-}
-
-void app_resize(int w, int h)
-    __attribute__((weak, alias("ame_weak_app_resize")));
-
-static bool app_resize_is_stub(void) {
-    void (*hook)(int, int) = app_resize;
-    void (*stub)(int, int) = ame_weak_app_resize;
-    return hook == stub;
-}
-#else
-static bool g_resize_stub_ran = false;
-
-AME_WEAK void app_resize(int w, int h) {
-    (void)w;
-    (void)h;
-    g_resize_stub_ran = true;
-}
-
-static bool app_resize_is_stub(void) {
-    return g_resize_stub_ran;
-}
-#endif
-
-double ame_loop_fixed_dt(void) { return g_time.variable ? 0.0 : g_time.step; }
-uint64_t ame_loop_dropped_steps(void) { return g_time.dropped; }
-double ame_sim_time(void) { return g_time.time; }
-void ame_loop_set_scale(float scale) { ame_time_set_scale(&g_time, scale); }
-
-/* Resolve app_loop() into state + hook, then say so in the log. QA knobs
- * (AME_LOOP_HZ / AME_LOOP_VARIABLE / AME_LOOP_MAX_STEPS) override the
- * declaration and are logged as overrides, so the line is never a lie. */
-static void resolve_loop(void) {
-    ame_loop_desc d = app_loop();
-    const char *forced = NULL;
-    const char *vz = SDL_getenv("AME_LOOP_VARIABLE");
-    const char *hz = SDL_getenv("AME_LOOP_HZ");
-    const char *ms = SDL_getenv("AME_LOOP_MAX_STEPS");
-    if (vz || hz || ms) {
-        forced = "QA override";
-        if (vz)
-            d.mode = (vz[0] && vz[0] != '0') ? AME_LOOP_VARIABLE
-                                             : AME_LOOP_FIXED;
-        if (hz)
-            d.hz = SDL_strtod(hz, NULL);
-        if (ms)
-            d.max_steps = (int)SDL_strtol(ms, NULL, 10);
-    }
-    ame_time_configure(&g_time, &d);
-    g_step_hook = g_time.variable ? app_step : app_fixed;
-    g_hook_name = g_time.variable ? "app_step" : "app_fixed";
-    if (g_time.variable)
-        ame_log(AME_LOG_INFO,
-                "loop: VARIABLE%s  hook=%s  dt clamp=%.3f s  (per frame, no "
-                "logic thread)", forced ? " [QA override]" : "", g_hook_name,
-                g_time.hitch_max);
-    else
-        ame_log(AME_LOG_INFO,
-                "loop: FIXED%s  hz=%.3f  hook=%s  gate=%d steps  dt clamp=%.3f s",
-                forced ? " [QA override]" : "", 1.0 / g_time.step, g_hook_name,
-                g_time.max_steps, g_time.hitch_max);
-}
-
-/* QA/headless: AME_FIXED_FRAME_DT=seconds runs the logic INLINE in the
- * render iterate (exactly dt per rendered frame, no logic thread), so
- * frame N always sees sim time N*dt - byte-deterministic captures of
- * mid-game animation (with e.g. AME_AUTOPLAY). Unset = the app's policy
- * (default: split-thread 1 kHz loop, loop.txt). */
-static double g_fixed_dt = 0.0;
-
-/* one step of the declared mode: input edges, the resolved hook, commit */
-static int run_one_step(void) {
-    in_begin_step(); /* input.txt: edges computed once per step */
-    if (g_step_hook((float)g_time.delta) != 0)
-        return 1;
-    ame_time_commit(&g_time);
-    return 0;
-}
-
-/* FIXED-policy logic thread: wake every `step`, hand the MEASURED elapsed
- * time to ame_time_plan(), run what it asks for. A late wake therefore asks
- * for several steps; past max_steps the gate drops the excess, so the sim
- * slows instead of spiralling (time.h). */
-static int logic_thread(void *ud) {
-    (void)ud;
-    const double step = g_time.step;
-    const double freq = (double)ame_app_backend_perf_freq(g_app_be);
-    const Uint64 one = (Uint64)(freq * step);
-    Uint64 next = ame_app_backend_perf_now(g_app_be);
-    Uint64 last = next;
-    while (atomic_load_explicit(&g_run, memory_order_relaxed)) {
-        Uint64 now = ame_app_backend_perf_now(g_app_be);
-        int n = ame_time_plan(&g_time, (double)(now - last) / freq);
-        last = now;
-        for (int i = 0; i < n; i++) {
-            if (run_one_step() != 0) {
-                atomic_store(&g_exit_code, 1);
-                atomic_store(&g_run, 0);
-                ame_request_quit();
-                return 0;
-            }
-        }
-        next += one;
-        now = ame_app_backend_perf_now(g_app_be);
-        if (now < next) {
-            double wait_s = (double)(next - now) / freq;
-            ame_app_backend_delay_ns(g_app_be, (uint64_t)(wait_s * 1e9));
-        } else {
-            next = now; /* woke late: do not add extra wakes on top */
-        }
-    }
-    return 0;
-}
+#include <SDL3/SDL.h>
 
 SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
-    g_argc = argc;
-    g_argv = argv;
     *appstate = NULL;
-    const char *log_path = SDL_getenv("AME_LOG_FILE");
-    if (log_path && log_path[0] && !ame_log_open(log_path))
-        ame_log(AME_LOG_WARN, "could not open AME_LOG_FILE '%s'", log_path);
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
         ame_set_errorf(AME_ERR_PLATFORM, "SDL_Init failed: %s", SDL_GetError());
         ame_log_last_error();
@@ -315,210 +45,16 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
         ame_log(AME_LOG_WARN, "SDL_INIT_GAMEPAD failed: %s", SDL_GetError());
     if (!SDL_InitSubSystem(SDL_INIT_SENSOR))
         ame_log(AME_LOG_WARN, "SDL_INIT_SENSOR failed: %s", SDL_GetError());
-    /* GL attributes moved with the window into the platform backend
-     * (#134 P2): the sdl3 TU carries app_sdl.c's recipe verbatim. */
-    int win_w = 1280, win_h = 720;
-    const char *ew = SDL_getenv("AME_WINDOW_W");
-    const char *eh = SDL_getenv("AME_WINDOW_H");
-    if (ew && eh) {
-        int w = atoi(ew), h = atoi(eh);
-        if (w > 0 && h > 0) {
-            win_w = w; win_h = h;
-            /* an override that is not logged is hidden state (docs/env.txt):
-             * say what replaced the default, every time */
-            ame_log(AME_LOG_INFO, "window: AME_WINDOW_W/H=%dx%d replaces the "
-                    "app default 1280x720", w, h);
-        }
-    }
-    const char *title = SDL_getenv("AME_WINDOW_TITLE");
-    if (!title || !title[0])
-        title = "ame app";
-    else
-        ame_log(AME_LOG_INFO, "window: AME_WINDOW_TITLE=\"%s\"", title);
-    /* #134 P2: window + GL + timer come from the platform backend.
-     * AME_APP_BACKEND picks it; unset = sdl3 then dummy (the audio
-     * selection's shape). */
-    const char *abk = SDL_getenv("AME_APP_BACKEND");
-    if (abk && abk[0]) {
-        ame_app_backend_kind appkind;
-        if (SDL_strcasecmp(abk, "sdl3") == 0)
-            appkind = AME_APP_BACKEND_SDL3;
-        else if (SDL_strcasecmp(abk, "sdlop") == 0)
-            appkind = AME_APP_BACKEND_SDLOP;
-        else if (SDL_strcasecmp(abk, "dummy") == 0)
-            appkind = AME_APP_BACKEND_DUMMY;
-        else {
-            ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
-                           "AME_APP_BACKEND=%s: expected sdl3, sdlop or dummy",
-                           abk);
-            ame_log_last_error();
-            return SDL_APP_FAILURE;
-        }
-        g_app_be = ame_app_backend_create(appkind, title, win_w, win_h);
-    } else {
-        g_app_be = ame_app_backend_create(AME_APP_BACKEND_SDL3, title, win_w,
-                                          win_h);
-        if (!g_app_be)
-            g_app_be = ame_app_backend_create(AME_APP_BACKEND_DUMMY, title,
-                                              win_w, win_h);
-    }
-    if (!g_app_be) {
-        ame_log_last_error();
-        return SDL_APP_FAILURE;
-    }
-    ame_log(AME_LOG_INFO, "AME_APP_BACKEND: platform path %s",
-            ame_app_backend_name(g_app_be));
-    rp_set_gl_loader(ame_app_backend_gl_loader(g_app_be));
-
-    ame_time_init(&g_time); /* arithmetic defaults; app_loop() decides the mode */
-    in_reset();
-    in_set_backend(in_sdl_backend()); /* sensor opens ride the backend */
-#if defined(AME_INPUT_ASYNCINPUT)
-    if (!in_asyncinput_init())
-        ame_log(AME_LOG_WARN, "asyncinput unavailable (device permissions?) - "
-                "no raw keyboard/mouse; SDL does windowing only");
-#endif
-    audio_init(48000, 2); /* default mixer format; app_init() may re-init */
-
-    if (app_init() != 0) {
-        if (ame_last_error_code() == AME_ERR_OK)
-            ame_set_error(AME_ERR_PLATFORM, "app_init returned failure");
-        ame_log_last_error();
-        return SDL_APP_FAILURE;
-    }
-
-    /* #134: create the device backend AFTER app_init(), on purpose. Two
-     * reasons, both fatal if ignored:
-     *  - apps call audio_init[_cap]() in app_init(), and init_cap() memsets
-     *    the mixer state; a device callback already running would race it.
-     *  - the device must open against the mixer's ACTUAL format: an app that
-     *    calls audio_init(44100, 2) must get a 44100 Hz device and pump, not
-     *    a hardcoded 48000.
-     * AME_AUDIO_BACKEND=sdl3|miniaudio|dummy picks the device path (unset =
-     * first compiled kind, sdl3 first - the CMake default). An EXPLICIT choice
-     * this build does not compile fails loudly (the dispatcher's
-     * AME_ERR_UNSUPPORTED names AME_WITH_AUDIO_BACKEND). */
-    {
-        const char *ab = SDL_getenv("AME_AUDIO_BACKEND");
-        const ame_audio_backend_kind chain[3] = {
-            AME_AUDIO_BACKEND_SDL3, AME_AUDIO_BACKEND_MINIAUDIO,
-            AME_AUDIO_BACKEND_DUMMY,
-        };
-        const int rate = audio_sample_rate();
-        const int ch = audio_channel_count();
-        g_audio_rate = rate;
-        if (ab && ab[0]) {
-            ame_audio_backend_kind want = AME_AUDIO_BACKEND_SDL3;
-            if (SDL_strcasecmp(ab, "sdl3") == 0)
-                want = AME_AUDIO_BACKEND_SDL3;
-            else if (SDL_strcasecmp(ab, "miniaudio") == 0)
-                want = AME_AUDIO_BACKEND_MINIAUDIO;
-            else if (SDL_strcasecmp(ab, "dummy") == 0)
-                want = AME_AUDIO_BACKEND_DUMMY;
-            else {
-                ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
-                               "AME_AUDIO_BACKEND=%s: expected sdl3, "
-                               "miniaudio or dummy", ab);
-                ame_log_last_error();
-                return SDL_APP_FAILURE;
-            }
-            g_audio_be = ame_audio_backend_create(want, rate, ch, 0);
-        } else {
-            for (int i = 0; i < 3 && !g_audio_be; i++)
-                g_audio_be = ame_audio_backend_create(chain[i], rate, ch, 0);
-        }
-    }
-    if (!g_audio_be) {
-        ame_log_last_error();
-        return SDL_APP_FAILURE;
-    }
-    g_audio_pull =
-        ame_audio_backend_active(g_audio_be) == AME_AUDIO_BACKEND_SDL3;
-    ame_log(AME_LOG_INFO, "AME_AUDIO_BACKEND: device path %s",
-            ame_audio_backend_name(g_audio_be));
-
-#if !defined(__ELF__) && !defined(__EMSCRIPTEN__)
-    if (rp_has_camera()) {
-        int pw = 0, ph = 0;
-        ame_app_backend_window_size_px(g_app_be, &pw, &ph);
-        g_resize_stub_ran = false;
-        if (pw > 0 && ph > 0)
-            app_resize(pw, ph);
-    }
-#endif
-    if (rp_has_camera() && app_resize_is_stub()) {
-        ame_set_error(AME_ERR_PLATFORM,
-                      "camera installed (rp_init desc or rp_set_camera) but "
-                      "app_resize() is not implemented - implement "
-                      "app_resize(int w, int h) to rebuild your camera on "
-                      "window resize (app.h)");
-        ame_log_last_error();
-        return SDL_APP_FAILURE;
-    }
-
-    /* The game sets up for a DEFAULT size; sync it to the window's REAL
-     * pixel size now (WM may have opened it larger/smaller or scaled it),
-     * so the aspect is correct from the FIRST frame, not after a resize. */
-    {
-        int pw = 0, ph = 0;
-        if (ame_app_backend_window_size_px(g_app_be, &pw, &ph) && pw > 0
-            && ph > 0 && (pw != 1280 || ph != 720)) {
-            rp_viewport(pw, ph);
-            app_resize(pw, ph);
-        }
-    }
-
-    {
-        float scale = ame_app_backend_window_scale(g_app_be);
-        if (scale > 0.0f)
-            g_mouse_scale = scale;
-    }
-    /* headless QA driver: extra presents shift game-level frame
-     * counters (goldens count renders); real WMs need them */
-    const char *drv = SDL_GetCurrentVideoDriver();
-    if (drv && strcmp(drv, "offscreen") == 0)
-        g_expose_redraw = false;
-    atomic_store(&g_run, 1);
-    atomic_store(&g_exit_code, 0);
-    resolve_loop(); /* app_loop() -> state + hook + one log line */
-    {
-        /* Read AFTER the policy line so the log reads cause-then-effect: the
-         * variable below does not tweak the declared policy, it REPLACES it
-         * and removes the logic thread (docs/env.txt, MODEL column). That
-         * was the audit's worst case of silent state - a capture run and a
-         * normal run differed in threading with nothing in the log. */
-        const char *ffd = SDL_getenv("AME_FIXED_FRAME_DT");
-        if (ffd && ffd[0]) {
-            g_fixed_dt = SDL_strtod(ffd, NULL);
-            if (g_fixed_dt > 0.0)
-                ame_log(AME_LOG_WARN, "loop: AME_FIXED_FRAME_DT=%.6f REPLACES "
-                        "the declared %s policy: logic runs INLINE, %.3f s of "
-                        "sim per rendered frame, NO logic thread (capture "
-                        "mode)",
-                        g_fixed_dt, g_time.variable ? "VARIABLE" : "FIXED",
-                        g_fixed_dt);
-        }
-    }
-
-    /* a VARIABLE app has no logic thread: its frame IS the step, so the
-     * measured frame dt is the dt the app sees (time.h) */
-    if (g_fixed_dt <= 0.0 && !g_time.variable)
-        g_logic = SDL_CreateThread(logic_thread, "ame-logic", NULL);
-    if (g_fixed_dt <= 0.0 && !g_time.variable && !g_logic) {
-        ame_set_error(AME_ERR_PLATFORM,
-                      "could not create the logic thread");
-        ame_log_last_error();
-        return SDL_APP_FAILURE;
-    }
-    return SDL_APP_CONTINUE;
+    /* SDL3 contract: AppInit returns SDL_APP_CONTINUE to enter the loop;
+     * SDL_APP_SUCCESS means "done, quit cleanly" (that mistake ended the
+     * app after one frame - found by the capture-parity check). */
+    return app_runtime_boot(argc, argv) == 0 ? SDL_APP_CONTINUE
+                                             : SDL_APP_FAILURE;
 }
-
-/* (the IME producer convention moved with the adapter to input_sdl.c) */
-static void present_frame(void);
 
 SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event) {
     (void)appstate;
-    /* window layer first */
+    /* window layer first (the input half rides the shared adapter) */
     switch (event->type) {
     case SDL_EVENT_QUIT: {
         const ame_ev ev = { .kind = AME_EV_QUIT };
@@ -551,7 +87,7 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event) {
         bool changed = false;
         if ((event->type == SDL_EVENT_WINDOW_RESIZED
              || event->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED)
-            && ame_app_backend_window_size_px(g_app_be, &pw, &ph) && pw > 0
+            && app_runtime_window_size_px(&pw, &ph) && pw > 0
             && ph > 0 && (pw != last_w || ph != last_h)) {
             last_w = pw;
             last_h = ph;
@@ -562,42 +98,40 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event) {
         /* mouse coordinates are POINTS; hit-testing runs in PIXELS -
          * track the scale (fractional HiDPI made every click land at
          * points*w instead of the clicked pixel) */
-        float scale = ame_app_backend_window_scale(g_app_be);
-        if (scale > 0.0f)
-            g_mouse_scale = scale;
+        app_runtime_set_mouse_scale(app_runtime_window_scale());
         /* WM resize/expose: present a fresh full-viewport frame NOW so
          * the drag never shows a stale or bottom-left-anchored buffer */
-        if (changed && g_expose_redraw)
-            present_frame(); /* re-render at the NEW size immediately */
-        else if (g_expose_redraw
+        if (changed && app_runtime_expose_redraw())
+            app_runtime_present(); /* re-render at the NEW size immediately */
+        else if (app_runtime_expose_redraw()
                  && (event->type == SDL_EVENT_WINDOW_EXPOSED
                      || event->type == SDL_EVENT_WINDOW_RESTORED
                      || event->type == SDL_EVENT_WINDOW_MAXIMIZED))
-            present_frame(); /* damage/restore: fresh frame NOW */
+            app_runtime_present(); /* damage/restore: fresh frame NOW */
         return SDL_APP_CONTINUE;
     }
     case SDL_EVENT_WINDOW_FOCUS_LOST:
     case SDL_EVENT_WINDOW_MINIMIZED:
     case SDL_EVENT_WINDOW_HIDDEN:
         /* Alt-Tab / minimize / hide drops key-up / button-up events from the
-         * OS, so clear all down state instead of leaving stuck movement (#29). */
+         * OS, so clear all down state instead of leaving stuck movement (#29).
+         * Focus loss also ends the IME composition. */
         in_clear_down();
-        /* Focus loss also ends the IME composition: the OS drops the
-         * composing text, so the preedit must go with it. */
         in_on_ime_focus_lost();
         return SDL_APP_CONTINUE;
     default:
         break;
     }
-    in_sdl_event(event, g_mouse_scale); /* input half -> input_sdl.c */
-    /* The notification is independent of the selected low-level input
-     * backend; asyncinput may own the button state, but apps still receive
-     * the same platform-neutral click contract. */
+    /* The input half goes to the shared adapter, and the click
+     * notification is independent of the selected low-level input
+     * backend (asyncinput may own the button state, but apps still
+     * receive the same platform-neutral click contract). */
+    in_sdl_event(event, app_runtime_mouse_scale());
     if (event->type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
         const ame_ev ev = {
             .kind = AME_EV_CLICK,
-            .x = event->button.x * g_mouse_scale,
-            .y = event->button.y * g_mouse_scale,
+            .x = event->button.x * app_runtime_mouse_scale(),
+            .y = event->button.y * app_runtime_mouse_scale(),
             .button = event->button.button - 1
         };
         (void)app_event(&ev);
@@ -605,152 +139,14 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event) {
     return SDL_APP_CONTINUE;
 }
 
-/* engine-level headless verification shot (Stage 0 exit for EVERY
- * app): AME_SHOT_PPM=path.ppm writes a zero-dependency P6 PPM after
- * AME_SHOT_FRAMES frames (default 5). Games with fancier needs (the
- * memory game's stb PNG path) keep their own AME_SCREENSHOT hook. */
-static int g_shot_left = -1;
-static char g_shot_path[256];
-
-/* one render+present, callable from the EVENT path too: WM-driven
- * resize/expose needs a fresh frame SYNCHRONOUSLY or the user sees a
- * stale bottom-left-anchored buffer while dragging (resize glitch:
- * "content moves with the drag / doesn't update when enlarged"). */
-static void present_frame(void) {
-    audio_pump_backend(); /* keep the device fed across WM resize/expose */
-    if (app_render() == 0)
-        ame_app_backend_swap(g_app_be);
-}
-
 SDL_AppResult SDL_AppIterate(void *appstate) {
     (void)appstate;
-    if (!atomic_load_explicit(&g_run, memory_order_relaxed))
-        return SDL_APP_SUCCESS;
-    audio_pump_backend();
-    if (g_shot_left < 0) {
-        /* SDL_getenv, not getenv: this file already reads every other AME_*
-         * variable through SDL_getenv (the loop policy, log path, window
-         * geometry, fixed-dt), and MSVC's UCRT deprecates bare getenv in
-         * favour of _dupenv_s, which under the project's -Werror is a hard
-         * error on the windows clang job. Using the SDL wrapper keeps this
-         * file consistent and needs no shim of its own - app_sdl.c is the one
-         * place SDL symbols are allowed, so leaning on SDL here costs nothing,
-         * unlike in src/fs.c or src/render.c where a _WIN32 shim is the price
-         * of staying platform-agnostic. */
-        const char *p = SDL_getenv("AME_SHOT_PPM");
-        if (p && p[0]) {
-            snprintf(g_shot_path, sizeof g_shot_path, "%s", p);
-            const char *fr = SDL_getenv("AME_SHOT_FRAMES");
-            g_shot_left = fr ? (int)SDL_strtol(fr, NULL, 0) : 5;
-            if (g_shot_left < 1)
-                g_shot_left = 1;
-        } else {
-            g_shot_left = 1000 * 1000; /* never */
-        }
-    }
-    if (g_fixed_dt > 0.0) {
-        /* fixed-frame QA mode: step logic inline, exact dt per frame,
-         * bypassing the policy so captures stay byte-deterministic */
-        in_begin_step();
-        if (g_step_hook((float)g_fixed_dt) != 0)
-            return SDL_APP_SUCCESS;
-    } else if (g_time.variable) {
-        /* VARIABLE policy: no logic thread - the frame IS the step, with the
-         * measured dt (time.h; tools/menus/calculators live here) */
-        static Uint64 last;
-        Uint64 now = ame_app_backend_perf_now(g_app_be);
-        double freq = (double)ame_app_backend_perf_freq(g_app_be);
-        double real = last ? (double)(now - last) / freq : 0.0;
-        last = now;
-        int n = ame_time_plan(&g_time, real);
-        for (int i = 0; i < n; i++) {
-            if (run_one_step() != 0)
-                return SDL_APP_SUCCESS;
-        }
-    }
-    /* the logic thread cannot log its own failures into the reporting
-     * thread's slot, so the inbox is drained once per frame: a step-thread
-     * error surfaces in the log with its origin, instead of the app running
-     * a broken simulation with an empty error slot (error.h, audit #3).
-     * Returns immediately when nothing is pending - the common case. */
-    (void)ame_error_drain();
-    if (app_render() != 0)
-        return SDL_APP_SUCCESS;
-    /* AME_SHOT_PPM IS an exit: the capture is requested by CI and by every
-     * headless check, and the app must STOP once it has written one. Without
-     * this the frame was written and the app then ran forever - measured on a
-     * default Release build, 19913 steps in a 20 s timeout - so every caller
-     * depended on `timeout` to end it, and exit code 124 was the "success".
-     * That masked the real question (did the app shut down CLEANLY?) behind a
-     * kill, and it is what made the #134 audio-backend jobs fail: their step
-     * runs two apps under one timeout budget and never got to the second. */
-    if (g_shot_left > 0 && --g_shot_left == 0 && g_shot_path[0]) {
-        int w = 0, h = 0;
-        ame_app_backend_window_size_px(g_app_be, &w, &h);
-        if (w > 0 && h > 0) {
-            /* RGBA8 read + flip to top-down RGB rows = P6 PPM */
-            uint8_t *rgba = (uint8_t *)malloc((size_t)w * h * 4);
-            uint8_t *row = (uint8_t *)malloc((size_t)w * 3);
-            if (rgba && row && rp_read_pixels(rgba, w, h)) {
-                FILE *f = AME_SHOT_FOPEN(g_shot_path, "wb");
-                if (f) {
-                    fprintf(f, "P6\n%d %d\n255\n", w, h);
-                    /* default: flip GL bottom-origin rows to top-down.
-                     * AME_SHOT_NOFLIP=1 cancels it for TOP-LEFT-origin
-                     * offscreen pbuffers (SDL offscreen + EGL pbuffer),
-                     * whose reads already come back top-down. */
-                    int noflip = SDL_getenv("AME_SHOT_NOFLIP") != NULL;
-                    for (int y = noflip ? 0 : h - 1;
-                         noflip ? y < h : y >= 0;
-                         noflip ? y++ : y--) {
-                        for (int x = 0; x < w; x++) {
-                            const uint8_t *px =
-                                rgba + ((size_t)y * w + x) * 4;
-                            row[x * 3 + 0] = px[0];
-                            row[x * 3 + 1] = px[1];
-                            row[x * 3 + 2] = px[2];
-                        }
-                        fwrite(row, 3, (size_t)w, f);
-                    }
-                    fclose(f);
-                    ame_log(AME_LOG_INFO, "engine shot -> %s", g_shot_path);
-                }
-            }
-            free(rgba);
-            free(row);
-        }
-        ame_app_backend_swap(g_app_be);
-        return SDL_APP_SUCCESS;  /* capture done: the app's job is over */
-    }
-    ame_app_backend_swap(g_app_be);
-    return SDL_APP_CONTINUE;
+    return app_runtime_frame() ? SDL_APP_CONTINUE : SDL_APP_SUCCESS;
 }
 
 void SDL_AppQuit(void *appstate, SDL_AppResult result) {
     (void)appstate; (void)result;
-    atomic_store_explicit(&g_run, 0, memory_order_relaxed);
-    if (g_logic) { /* stop the step thread before reporting its counters */
-        SDL_WaitThread(g_logic, NULL);
-        g_logic = NULL;
-    }
-    ame_log(AME_LOG_INFO, "loop summary: %llu steps, %llu dropped, "
-            "sim %.3f s, wall %.3f s",
-            (unsigned long long)g_time.frame,
-            (unsigned long long)g_time.dropped, g_time.time,
-            g_time.unscaled_time);
-    app_quit();
-    /* #134: the device stops BEFORE the mixer's rings go away - a live
-     * callback may be inside au_pop() holding the command ring (audio.h) */
-    ame_audio_backend_destroy(g_audio_be);
-    g_audio_be = NULL;
-    audio_shutdown();
-#if defined(AME_INPUT_ASYNCINPUT)
-    in_asyncinput_shutdown();
-#endif
-    in_sdl_shutdown();
-    rp_shutdown();
-    ame_app_backend_destroy(g_app_be); /* window + GL + timer go together */
-    g_app_be = NULL;
+    app_runtime_shutdown();
     SDL_Quit();
     ame_log_close();
 }

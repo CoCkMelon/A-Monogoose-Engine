@@ -151,7 +151,8 @@ list(FILTER AME_ENGINE_SRC EXCLUDE REGEX ".*/app_sdl\.c$")
 # the Emscripten bootstrap is web-only (needs <emscripten/*>, built by
 # web/build.sh, never by desktop CMake): keep it out of the glob too
 list(FILTER AME_ENGINE_SRC EXCLUDE REGEX ".*/app_web\.c$")
-set(AME_BOOTSTRAP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/app_sdl.c")
+set(AME_BOOTSTRAP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/app_sdl.c"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/src/app_runtime.c")
 
 # ---------------------------------------------------------------------------
 # AME_WITH_*: DECLARING A FACILITY ABSENT ON PURPOSE.
@@ -835,6 +836,9 @@ function(ame_dim_lib dim)
     # same reason, same shape for the app platform seam (#134 Phase 2).
     list(FILTER AME_UMBRELLA_SRC EXCLUDE REGEX
          ".*/app_platform(_[a-z0-9]+)?\\.c$")
+    # app_runtime.c is the shared BOOTSTRAP runtime (#134 P2): it belongs
+    # to the bootstrap libs and the app fixtures, never the umbrella.
+    list(FILTER AME_UMBRELLA_SRC EXCLUDE REGEX ".*/app_runtime\\.c$")
     # app_ime.c is a COMPONENT TU, not an umbrella source, for the same
     # reason: the umbrella's goal state is EMPTY.
     list(FILTER AME_UMBRELLA_SRC EXCLUDE REGEX ".*/app_ime\\.c$")
@@ -1069,7 +1073,8 @@ endforeach()
 # in-tree examples still compile the thin source directly so their existing
 # build shape remains unchanged.
 function(ame_bootstrap_lib dim)
-    add_library(ame_bootstrap_sdl_${dim}d STATIC src/app_sdl.c)
+    add_library(ame_bootstrap_sdl_${dim}d STATIC src/app_sdl.c
+                                                 src/app_runtime.c)
     target_include_directories(ame_bootstrap_sdl_${dim}d PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>)
