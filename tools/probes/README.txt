@@ -1,8 +1,8 @@
 COMPUTE FEASIBILITY PROBES
 ==========================
 
-Two standalone probes behind docs/compute.txt. Neither is part of the build;
-both are here so the claims in that document can be re-run rather than
+Three standalone probes behind docs/compute.txt. None is part of the build;
+they are here so the claims in that document can be re-run rather than
 believed.
 
 compute_probe.c
@@ -15,6 +15,25 @@ compute_probe.c
   context and compute COMPILES. A GL version request is a minimum, not an
   exact match - which is why docs/compute.txt no longer calls the context a
   blocker on desktop.
+
+imul_probe.c
+  Measures what imulExtended does on the driver actually in front of you,
+  because the exact 64-bit rotation in shaders/geom_expand.comp is built on
+  it. Part A compares imulExtended's high and low words against int64_t for
+  18 operand pairs, and compares the ROTATION the kernel performs (the
+  16.16 multiply, the sum, and the shift) against an int64_t reference.
+  Part B does the same for constant-folded operands, because a compiler is
+  free to fold imulExtended differently from how it evaluates it at
+  runtime.
+  Build: gcc -std=c2x -O1 -Wall -Wextra imul_probe.c -o ip -lEGL -lGL
+  Run:   ./ip
+  Measured on Mesa 25.0.7 / llvmpipe, GLSL 4.50: 0 of 18 part-A cases and
+  0 of 16 part-B cases disagree with int64_t, and glGetError after the
+  dispatch is 0. The high word is the sign-extended one and the low word
+  is the low 32 bits, so (int64)msb * 2^32 + lsb is the exact product.
+  A software rasteriser is a measurement of the ARITHMETIC, not of any
+  particular GPU's behaviour; the point of the probe is that the answer
+  does not depend on the driver.
 
 transform_bench.c
   Reproduces the per-vertex CPU transform from src/render.c:3219-3245
