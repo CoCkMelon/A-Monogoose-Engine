@@ -23,7 +23,12 @@ int main(int argc, char *argv[]) {
     if (!SDL_InitSubSystem(SDL_INIT_SENSOR))
         ame_log(AME_LOG_WARN, "SDL_INIT_SENSOR failed: %s", SDL_GetError());
 
-    if (app_runtime_boot(argc, argv) != 0) {
+    /* this glue's drive model: the pull backend, then the silent
+     * fallback (sdl3 is push-driven - not this bootstrap's to drive) */
+    const ame_app_backend_kind chain[2] = {
+        AME_APP_BACKEND_SDLOP, AME_APP_BACKEND_DUMMY,
+    };
+    if (app_runtime_boot(argc, argv, chain, 2) != 0) {
         app_runtime_shutdown();
         SDL_Quit();
         ame_log_close();

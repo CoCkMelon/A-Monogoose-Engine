@@ -269,7 +269,8 @@ static bool app_resize_is_stub(void) {
 }
 #endif
 
-int app_runtime_boot(int argc, char **argv) {
+int app_runtime_boot(int argc, char **argv,
+                     const ame_app_backend_kind *chain, int chain_len) {
     g_argc = argc;
     g_argv = argv;
     const char *log_path = SDL_getenv("AME_LOG_FILE");
@@ -315,13 +316,9 @@ int app_runtime_boot(int argc, char **argv) {
         }
         g_app_be = ame_app_backend_create(appkind, title, win_w, win_h);
     } else {
-        /* unset: try every kind this build compiled (absence rules mean
-         * an absent kind fails with UNSUPPORTED and falls through) */
-        const ame_app_backend_kind chain[3] = {
-            AME_APP_BACKEND_SDL3, AME_APP_BACKEND_SDLOP,
-            AME_APP_BACKEND_DUMMY,
-        };
-        for (int i = 0; i < 3 && !g_app_be; i++)
+        /* unset: the glue's chain, in order (an absent kind fails with
+         * UNSUPPORTED and falls through - absence, not stubs) */
+        for (int i = 0; i < chain_len && !g_app_be; i++)
             g_app_be = ame_app_backend_create(chain[i], title, win_w, win_h);
     }
     if (!g_app_be) {
@@ -510,6 +507,13 @@ static bool capture_shot_if_due(int w, int h) {
             }
             fclose(f);
             ame_log(AME_LOG_INFO, "engine shot -> %s", g_shot_path);
+        } else {
+            /* a capture that silently fails is the audit's worst case:
+             * the run looked done and the artifact was never there */
+            ame_set_errorf(AME_ERR_FILE_OPEN,
+                           "engine shot: cannot open '%s' for writing",
+                           g_shot_path);
+            ame_log_last_error();
         }
     }
     free(rgba);
