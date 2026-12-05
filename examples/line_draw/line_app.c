@@ -103,6 +103,14 @@ ame_rp_desc d = {
          * than downgrading: a capture labelled "pipeline" must never have been
          * drawn by the CPU sort. */
         .sort_mode = RP_SORT_CPU,
+        /* The naive sRGB pipeline (docs/color.txt). This app is the colour
+         * showcase on purpose: AME_LINE_DEMO draws overlapping TRANSLUCENT
+         * quads - the exact case the old pipeline got wrong (a 50% black over
+         * white stored 0.5 instead of mixing linear light and encoding ~0.74)
+         * - and app_line_draw.ppm pins the corrected picture in the golden
+         * gate, re-recorded in linear space (tools/golden_gate.sh carries the
+         * evidence and the old reference). */
+        .srgb = true,
     };
     if (rp_init(&d)) {
         /* say WHY on stderr, because this app is run headlessly and a refusal

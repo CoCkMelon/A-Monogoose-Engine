@@ -116,6 +116,12 @@ jobs:
           # biscuit is included so the pipeline sweep below has a fourth scene
           # to compare; it needs the fixed frame step to be deterministic at all
           # (measured: without it, two runs of the SAME sort differ).
+          # DIAGNOSTIC: which Mesa/llvmpipe is drawing these captures. The
+          # sRGB conversions (blend decode/encode, clear encode, texture
+          # decode) are driver math, and Mesa 24 vs 25 differ by >=1/255 in
+          # at least one of them (app_line_draw.ppm hashes differently on
+          # ubuntu-latest vs Mesa 25.0.7) - name the stack next to the hashes.
+          dpkg -l 'libgl1-mesa-dri' 'mesa-libgallium' 'libegl-mesa0' 2>/dev/null | awk '/^ii/{print $2,$3}' || true
           for e in line_draw raymarch_arcade text_pad biscuit; do
             # Keep the app's own output. The first version sent it to
             # /dev/null, so "NO CAPTURE" on the runner came with no reason
@@ -317,6 +323,7 @@ jobs:
             build/game_shot.png
             build/render_golden.png
             build/biscuit_shot.ppm
+            build/app_*.ppm
           if-no-files-found: warn
 
   audio-backends:
