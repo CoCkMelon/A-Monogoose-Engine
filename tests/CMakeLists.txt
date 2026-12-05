@@ -468,6 +468,7 @@ if(UNIX AND NOT APPLE)
         target_compile_definitions(test_srgb PRIVATE AME_2D=1 SDL_MAIN_HANDLED=1)
         target_compile_options(test_srgb PRIVATE -Wno-error=implicit-function-declaration)
         add_test(NAME srgb COMMAND test_srgb)
+
         # #208 section 10: the shadow term must scale with the surface's
         # albedo. The LIT shader subtracted the direct diffuse WITHOUT the
         # texture, so a shadowed TEXTURED surface was crushed to black; the
@@ -482,7 +483,6 @@ if(UNIX AND NOT APPLE)
         target_compile_definitions(test_shadow_albedo PRIVATE SDL_MAIN_HANDLED=1)
         target_compile_options(test_shadow_albedo PRIVATE -Wno-error=implicit-function-declaration)
         add_test(NAME shadow_albedo COMMAND test_shadow_albedo)
-(fix(shading): the shadow term carries the surface's albedo (#208 section 10))
 
         # docs/compute.txt: the capability half of compute, on every
         # platform. Asserted both ways - a machine with compute proves the
