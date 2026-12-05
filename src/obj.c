@@ -595,7 +595,22 @@ int ame_obj_load_file(const char *path, ame_mesh *out)
         return -1;
     }
     size_t n = fread(buf, 1, (size_t)sz, f);
-    fclose(f);
+    /* The read's COUNT and its ERROR FLAG are the verdict on the read, and
+     * the file's SIZE is not proof that the bytes arrived: the file can
+     * shrink between the ftell and the fread, a network filesystem can
+     * deliver less than it promised, and a device can fail mid-read.
+     *
+     * Without these two checks a short read was parsed as if it were the
+     * whole file - a truncated mesh, reported as a successful load. audio.c,
+     * save.c, settings.c and tilemap.c all check; this loader did not. */
+    bool bad = (n != (size_t)sz) || (ferror(f) != 0);
+    if (fclose(f) != 0)
+        bad = true;
+    if (bad) {
+        free(buf);
+        ame_set_errorf(AME_ERR_FILE_READ, "%s: %zu of %ld bytes", path, n, sz);
+        return -1;
+    }
     buf[n] = 0;
     int r = ame_obj_parse(buf, out);
     free(buf);
