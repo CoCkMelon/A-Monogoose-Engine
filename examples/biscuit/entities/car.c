@@ -88,7 +88,7 @@ static void motor_wheels(CarBody *car, CarWheel *wheels, int driving,
     }
 }
 
-void CarBody_Step(CarBody *car, CarWheel *wheels, struct PhysWorld *world,
+void CarBody_FixedUpdate(CarBody *car, CarWheel *wheels, struct PhysWorld *world,
               int driving, int accel, int yaw, int boost, float dt)
 {
     car->vy += GRAV * dt;

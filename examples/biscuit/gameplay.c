@@ -342,8 +342,8 @@ void bf_tick(float dt, double now_s)
     float sdt = dt / (float)n;
     int driving = (G.mode == BF_MODE_CAR);
     for (int i = 0; i < n; i++) {
-        CarBody_Step(&G.car, G.wheel, &G.world, driving, G.accel, G.yaw, G.boost, sdt);
-        Player_Step(&G.human, &G.car, &G.world, G.move, sdt);
+        CarBody_FixedUpdate(&G.car, G.wheel, &G.world, driving, G.accel, G.yaw, G.boost, sdt);
+        Player_FixedUpdate(&G.human, &G.car, &G.world, G.move, sdt);
     }
     triggers_tick(dt);
     float tx = driving ? G.car.x : G.human.x;

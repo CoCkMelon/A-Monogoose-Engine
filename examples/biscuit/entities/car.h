@@ -5,11 +5,17 @@
  * CarBody + CarWheel — the drivable entity.
  *
  * Reading: CarBody is the entity, CarWheel its sub-parts, and the CarBody_*Verb
- * naming mirrors a Unity MonoBehaviour's methods (CarBody.Step,
+ * naming mirrors a Unity MonoBehaviour's methods (CarBody.FixedUpdate,
  * CarBody.TakeDamage). It is still a plain struct plus plain functions: no
  * vtable, no per-entity dispatch, no MonoBehaviour base (principles.txt CORE
  * IDEA 2; components.txt boundary: DATA + EXPLICIT TABLES, never OBJECTS +
  * VIRTUAL DISPATCH).
+ *
+ * FixedUpdate, not Step, and not Update: bf_tick() calls this in a fixed
+ * sub-step loop (n = dt / APP_FIXED_DT, clamped to APP_MAX_SUBSTEPS, each call
+ * receiving sdt = dt / n). That is Unity's FixedUpdate contract — a
+ * constant-dt tick, possibly several per frame — and calling it Step or Update
+ * would hide which dt the function actually gets.
  *
  * SERIALIZED FIELDS — the [SerializeField] analogue, without reflection:
  *   every field of CarBody/CarWheel is public and addressable, and the debug
@@ -66,7 +72,7 @@ struct PhysWorld;
 
 void CarBody_Init(CarBody *c, CarWheel *wheels);
 void CarBody_SeatWheels(CarBody *c, CarWheel *wheels);
-void CarBody_Step(CarBody *c, CarWheel *wheels, struct PhysWorld *world,
+void CarBody_FixedUpdate(CarBody *c, CarWheel *wheels, struct PhysWorld *world,
               int driving, int accel, int yaw, int boost, float dt);
 void CarBody_TakeDamage(CarBody *c, float dmg);
 void CarBody_Refuel(CarBody *c, float amount);
