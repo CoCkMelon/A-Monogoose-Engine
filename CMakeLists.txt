@@ -848,7 +848,39 @@ if(AME_PLATFORM_BACKEND_CHOICE STREQUAL "sdlop")
         install(FILES "${AME_SDLOP_ROOT}/LICENSE"
                 DESTINATION "${CMAKE_INSTALL_DATADIR}/ame/licenses" RENAME "sdlop-LICENSE")
     endif()
+    # WHICH SDLOP WAS THIS? Nothing else in this tree pins one: the archive is
+    # taken from a prefix the caller built, and SDLop is a live upstream another
+    # agent may be changing concurrently (issue #3). So the same source tree
+    # against two different SDLop commits produces two different binaries and no
+    # log says why - and "green CI" against an unrecorded library is not
+    # evidence of anything.
+    #
+    # Record the archive's identity in the configure output instead of pinning a
+    # revision we do not vendor. The size + a hash of the bytes is enough to tell
+    # two builds apart and to say which one a crash came from.
+    file(SIZE "${AME_SDLOP_ROOT}/lib/libsdlop.a" AME_SDLOP_BYTES)
+    file(SHA256 "${AME_SDLOP_ROOT}/lib/libsdlop.a" AME_SDLOP_SHA)
+    string(SUBSTRING "${AME_SDLOP_SHA}" 0 16 AME_SDLOP_SHA16)
+    # ...and the version the archive CLAIMS, read from the headers it shipped
+    # with. A mismatch between the two is not this build's problem to fix, but it
+    # is worth seeing, because a prefix assembled from two different checkouts
+    # links and then misbehaves in ways no test here would attribute correctly.
+    set(AME_SDLOP_VERSION "unknown")
+    if(EXISTS "${AME_SDLOP_ROOT}/include/SDL3/SDL_version.h")
+        file(STRINGS "${AME_SDLOP_ROOT}/include/SDL3/SDL_version.h" _ver
+             REGEX "#define SDL_(MAJOR|MINOR|MICRO)_VERSION[ \t]+[0-9]+")
+        foreach(_v MAJOR MINOR MICRO)
+            if(_ver MATCHES "#define SDL_${_v}_VERSION[ \t]+([0-9]+)")
+                set(_${_v} "${CMAKE_MATCH_1}")
+            endif()
+        endforeach()
+        if(DEFINED _MAJOR AND DEFINED _MINOR AND DEFINED _MICRO)
+            set(AME_SDLOP_VERSION "${_MAJOR}.${_MINOR}.${_MICRO}")
+        endif()
+    endif()
+    set(AME_SDLOP_IDENTITY "libsdlop.a sha256:${AME_SDLOP_SHA16} ${AME_SDLOP_BYTES}B, headers claim SDL ${AME_SDLOP_VERSION}")
     message(STATUS "ame: platform backend 'sdlop' (${AME_SDLOP_ROOT})")
+    message(STATUS "ame:   ${AME_SDLOP_IDENTITY}")
 else()
     find_package(SDL3 REQUIRED)
     message(STATUS "ame: platform backend 'sdl3' (${SDL3_VERSION})")
