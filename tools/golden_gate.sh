@@ -95,20 +95,39 @@ REF_RENDER=3b3a6c3c2981b22f8b3fedb6f517067b
 # THE GEOMETRY IS PART OF THE REFERENCE. The first attempt pinned the 800x600
 # capture (8a44a39d...) while CI captures at 320x180, and the gate failed on the
 # size - correctly. A reference is (recipe, hash), never just a hash.
-# REF_LINE_DRAW RE-RECORDED IN LINEAR SPACE. line_draw is now the sRGB
-# pipeline showcase: it boots with ame_rp_desc.srgb = true (docs/color.txt),
-# because its AME_LINE_DEMO scene is overlapping TRANSLUCENT quads - exactly
-# the case the old pipeline got wrong (a 50% blend STORED 0.5 instead of
-# mixing linear light). Evidence for 4b547f18... (same recipe, 320x180):
-#   * three consecutive local runs: identical (4b547f18...);
-#   * AME_SORT_PIPELINE=1 twin: byte-identical to the CPU-sort capture
-#     (the sort-equivalence claim holds on the corrected pipeline too);
-#   * mutation: flipping .srgb back off reproduces the PREVIOUS reference
-#     b2ee0e36282bb4530306f9b4336b54d0 byte-for-byte, so the delta is the
-#     pipeline and nothing else;
-#   * the other app pins (text_pad 0c10f8bf...) are unchanged - the default
-#     engine stays byte-identical, which is the contract the flag ships on.
-REF_LINE_DRAW=4b547f1863215b3940e604810750f723
+# REF_LINE_DRAW RE-RECORDED IN LINEAR SPACE - AND STACK-NAMED. line_draw is
+# the sRGB pipeline showcase: it boots with ame_rp_desc.srgb = true
+# (docs/color.txt), because AME_LINE_DEMO draws overlapping TRANSLUCENT
+# quads - exactly the case the old pipeline got wrong. The corrected picture
+# is captured here as a (recipe, stack, hash) triple, because the pipeline's
+# driver-side conversions (blend decode/encode on the SRGB8_ALPHA8 target,
+# clear encode, texture decode) are DRIVER math and the two llvmpipe stacks
+# this project draws on round them differently:
+#
+#   01f87e782edeb10807febf949fc72ad3  ubuntu-latest, Mesa 24.x llvmpipe
+#   4b547f1863215b3940e604810750f723  Debian 13, Mesa 25.0.7 llvmpipe
+#
+# MEASURED, NOT ASSUMED (pixel diff of the two captures): 9360 of 57600
+# pixels differ, EVERY one by exactly 1/255 in one channel (blended colours;
+# no structural difference). Everything flag-OFF is byte-identical across
+# both stacks (text_pad 0c10f8bf, biscuit_shot 4189d2cd, game ee291510,
+# render 3b3a6c3c - captured on both), which is the pipeline's shipping
+# contract and why this variance is confined to .srgb = true pixels.
+#
+# Evidence per hash (the gate's recipe, 320x180):
+#   * 01f87e78: two independent CI runs agree, and within a run the
+#     CPU-sort, AME_SORT_PIPELINE and AME_NO_COMPUTE captures are byte-
+#     identical to it;
+#   * 4b547f18: three consecutive local runs agree, CPU-sort == pipeline
+#     sort byte-identical;
+#   * mutation for BOTH stacks: flipping .srgb back off reproduces the
+#     PREVIOUS reference b2ee0e36282bb4530306f9b4336b54d0 byte-for-byte -
+#     the delta is the pipeline and nothing else.
+# A THIRD hash is a code change; either known hash is a known stack. That
+# is the strongest claim that is true here - a hardware GPU's sRGB LUTs
+# round differently again, and no golden can be cross-hardware exact.
+REF_LINE_DRAW_CI=01f87e782edeb10807febf949fc72ad3
+REF_LINE_DRAW_MESA25=4b547f1863215b3940e604810750f723
 REF_TEXT_PAD=0c10f8bf70faedec6255869f311b7189
 
 fails=0
@@ -201,7 +220,10 @@ else
 fi
 
 # --- app captures: two pinned, one deliberately not -----------------------
-for pair in "app_line_draw.ppm:$REF_LINE_DRAW" "app_text_pad.ppm:$REF_TEXT_PAD"; do
+# app_line_draw accepts EITHER known stack hash (see the REF_LINE_DRAW_CI
+# comment: the sRGB pipeline's driver-side conversions round differently on
+# Mesa 24.x vs 25.x; a third hash is a code change and fails).
+for pair in "app_line_draw.ppm:$REF_LINE_DRAW_CI/$REF_LINE_DRAW_MESA25" "app_text_pad.ppm:$REF_TEXT_PAD"; do
     f=${pair%%:*}
     ref=${pair#*:}
     P="$BUILD/$f"
@@ -214,9 +236,13 @@ for pair in "app_line_draw.ppm:$REF_LINE_DRAW" "app_text_pad.ppm:$REF_TEXT_PAD";
         sum=$(md5_of "$P")
         if [ "${GOLDEN_RECORD:-0}" = "1" ]; then
             say "  record $f  md5=$sum"
-        elif [ "$sum" != "$ref" ]; then
+        elif [ "$sum" != "${ref%%/*}" ] && [ "$sum" != "${ref##*/}" ]; then
             say "  FAIL $f md5 is $sum"
             say "       reference            $ref"
+            if [ "$ref" != "${ref%%/*}" ] || [ "$ref" != "${ref##*/}" ]; then
+                say "       (two known stack hashes: ${ref%%/*} = CI/Mesa 24.x,"
+                say "        ${ref##*/} = Mesa 25.0.7; anything else is a change)"
+            fi
             fails=$((fails + 1))
         else
             say "  ok   $f  $sum"
