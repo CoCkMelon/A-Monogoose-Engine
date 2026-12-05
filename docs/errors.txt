@@ -37,6 +37,13 @@ name, default severity, and base string. Do not compare or parse diagnostic
 text to branch program logic. Use the code for control flow and the detail for
 logs.
 
+  AME_ERR_NOT_FOUND is the code for "a NAME did not resolve": the thing
+  asked for is not there. It is distinct from AME_ERR_INVALID_ARGUMENT
+  (the request itself was malformed) and from a callee's own refusal
+  codes, so a loader can tell "your marker name is wrong" apart from
+  "your game refused to build it". See docs/levels.txt, "A MARKER THAT
+  DOES NOT RESOLVE SAYS SO".
+
 LOGGING
   ame_log(AME_LOG_ERROR, "load level %s", path);
   ame_log_open("ame.log");

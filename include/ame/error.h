@@ -50,7 +50,12 @@ typedef enum {
     /* Optional capability absent - NOT a defect. An app that branches on
      * rp_caps()->compute_available should never see this; one that assumed
      * compute exists does, and loudly, instead of silently doing nothing. */ \
-    X(AME_ERR_UNSUPPORTED,        AME_LOG_WARN,     "not supported on this platform")
+    X(AME_ERR_UNSUPPORTED,        AME_LOG_WARN,     "not supported on this platform") \
+    /* A NAME did not resolve: the thing asked for is not there. Distinct
+     * from INVALID_ARGUMENT (the request itself was malformed) and from a
+     * callee's own refusal codes. Appended, so the numeric values of the
+     * existing codes stay stable. */ \
+    X(AME_ERR_NOT_FOUND,          AME_LOG_ERROR,    "not found")
 
 typedef enum {
 #define AME_ERROR_ENUM(code, level, text) code,
