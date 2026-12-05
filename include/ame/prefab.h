@@ -51,7 +51,28 @@ const char *ame_prefab_match(const char *object_name);
 
 /* Resolves object_name and calls the builder with instance_name (the
  * full object name, so the game can keep stable ids). AME_HANDLE_INVALID
- * when nothing matches or the builder rejects. */
+ * when nothing matches or the builder rejects.
+ *
+ * EVERY REFUSAL SETS A DIAGNOSTIC (errors.txt: "a low-level failure sets
+ * the error and returns"), and it names the offending string:
+ *
+ *   - nothing matched -> AME_ERR_NOT_FOUND, "prefab: no kind matches
+ *     object name '<name>'". This is an AUTHORING error: a typo in a DCC
+ *     marker name, or a kind the game forgot to register. Before, both
+ *     refusals collapsed into one silent AME_HANDLE_INVALID and the
+ *     author only saw "my level is missing objects".
+ *   - the builder refused -> the BUILDER'S OWN diagnostic when it set
+ *     one. Only the builder knows why it said no (pool full, unknown
+ *     sub-kind), so a builder that cares should raise its own code and
+ *     the engine will not overwrite it. A silent builder still gets a
+ *     diagnostic: AME_ERR_INVALID_ARGUMENT naming the kind key and the
+ *     instance.
+ *
+ * A successful spawn sets no diagnostic, and does not erase an earlier
+ * failure either (errors.txt RULE).
+ *
+ * ame_prefab_match() is a QUERY and stays silent: its NULL is a
+ * legitimate answer, not a failure. */
 ame_handle ame_prefab_spawn(const char *object_name,
                            const char *instance_name, const float pos[3],
                            float angle);

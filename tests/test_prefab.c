@@ -70,6 +70,18 @@ static ame_handle reject(void *user, const char *instance_name,
     return AME_HANDLE_INVALID;
 }
 
+/* a builder that says WHY it refused: the engine must not clobber this */
+static ame_handle reject_oom(void *user, const char *instance_name,
+                              const float pos[3], float angle)
+{
+    (void)user;
+    (void)instance_name;
+    (void)pos;
+    (void)angle;
+    ame_set_errorf(AME_ERR_OUT_OF_MEMORY, "prefab pool is full");
+    return AME_HANDLE_INVALID;
+}
+
 int main(void)
 {
     printf("=== test_prefab (name -> spawn) ===\n");
@@ -155,6 +167,131 @@ int main(void)
         }
         UT_ASSERTF(ok == 64, "capacity 64, registered %d", ok);
         ame_prefab_reset();
+        UT_OK();
+    }
+
+    UT_CASE("a spawn that resolves nothing says so, and names the name (#218)");
+    {
+        ame_prefab_reset();
+        UT_ASSERT(ame_prefab_register_prefix("E_", spawn_slime, NULL) == 0);
+
+        /* A typo in a DCC marker name: the object does not resolve, and
+         * the author has to be told WHICH name failed and why. ("Turet"
+         * is the "Turet" of the jam game's silent-miss pattern.) */
+        ame_clear_error();
+        ame_handle h = ame_prefab_spawn("Turet_01", "Turet_01", NULL, 0.0f);
+        UT_ASSERT(!ame_handle_valid(h));
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_NOT_FOUND,
+                   "a name that resolves nothing must be AME_ERR_NOT_FOUND, got %s",
+                   ame_error_name(ame_last_error_code()));
+        UT_ASSERTF(strstr(ame_last_error_detail(), "Turet_01") != NULL,
+                   "the diagnostic must name the offending object, got '%s'",
+                   ame_last_error_detail());
+
+        /* the same for an exact name that is not registered */
+        ame_clear_error();
+        h = ame_prefab_spawn("Boss", NULL, NULL, 0.0f);
+        UT_ASSERT(!ame_handle_valid(h));
+        UT_ASSERT(ame_last_error_code() == AME_ERR_NOT_FOUND);
+        UT_ASSERT(strstr(ame_last_error_detail(), "Boss") != NULL);
+
+        /* a successful spawn sets NO diagnostic */
+        ame_clear_error();
+        h = ame_prefab_spawn("E_slime_01", "E_slime_01", NULL, 0.0f);
+        UT_ASSERT(ame_handle_valid(h));
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_OK,
+                   "a successful spawn must not raise a diagnostic");
+        UT_OK();
+    }
+
+    UT_CASE("a builder that refuses says so, and keeps its own reason (#218)");
+    {
+        ame_prefab_reset();
+        UT_ASSERT(ame_prefab_register_prefix("T_", reject, NULL) == 0);
+
+        /* a SILENT builder still gets a diagnostic naming the key and the
+         * instance: "the builder said no" beats silence. */
+        ame_clear_error();
+        ame_handle h = ame_prefab_spawn("T_door_keyred", "T_door_keyred", NULL, 0.0f);
+        UT_ASSERT(!ame_handle_valid(h));
+        UT_ASSERTF(ame_last_error_code() != AME_ERR_OK,
+                   "a failed spawn must leave a diagnostic, got OK");
+        UT_ASSERTF(strstr(ame_last_error_detail(), "T_door_keyred") != NULL,
+                   "the diagnostic must name the offending object, got '%s'",
+                   ame_last_error_detail());
+        UT_ASSERTF(strstr(ame_last_error_detail(), "T_") != NULL,
+                   "the diagnostic must name the kind key, got '%s'",
+                   ame_last_error_detail());
+        UT_OK();
+    }
+
+    UT_CASE("a builder's own diagnostic is not clobbered (#218)");
+    {
+        ame_prefab_reset();
+        UT_ASSERT(ame_prefab_register_prefix("P_", reject_oom, NULL) == 0);
+
+        /* the builder knows WHY (pool full); the engine must not overwrite
+         * that with a generic refusal. */
+        ame_clear_error();
+        ame_handle h = ame_prefab_spawn("P_gold_01", "P_gold_01", NULL, 0.0f);
+        UT_ASSERT(!ame_handle_valid(h));
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_OUT_OF_MEMORY,
+                   "the builder's own code must survive, got %s",
+                   ame_error_name(ame_last_error_code()));
+        UT_ASSERTF(strstr(ame_last_error_detail(), "pool is full") != NULL,
+                   "the builder's own detail must survive, got '%s'",
+                   ame_last_error_detail());
+        UT_OK();
+    }
+
+    UT_CASE("a failed spawn never leaves a stale diagnostic (#218)");
+    {
+        ame_prefab_reset();
+        UT_ASSERT(ame_prefab_register_prefix("T_", reject, NULL) == 0);
+
+        /* an unrelated earlier failure must not be mistaken for this
+         * spawn's diagnosis */
+        ame_set_error(AME_ERR_FILE_READ, "stale failure from an earlier step");
+        ame_handle h = ame_prefab_spawn("T_door_keyred", NULL, NULL, 0.0f);
+        UT_ASSERT(!ame_handle_valid(h));
+        UT_ASSERTF(ame_last_error_code() != AME_ERR_FILE_READ,
+                   "a failed spawn must replace the stale diagnostic, got %s",
+                   ame_error_name(ame_last_error_code()));
+        UT_ASSERTF(strstr(ame_last_error_detail(), "T_door_keyred") != NULL,
+                   "the diagnostic must be about THIS spawn, got '%s'",
+                   ame_last_error_detail());
+        UT_OK();
+    }
+
+    UT_CASE("a successful spawn does not erase an earlier failure (errors.txt)");
+    {
+        ame_prefab_reset();
+        UT_ASSERT(ame_prefab_register_prefix("E_", spawn_slime, NULL) == 0);
+
+        /* errors.txt: "Successful operations do not erase a previous
+         * failure from another operation". */
+        ame_set_error(AME_ERR_FILE_READ, "stale failure from an earlier step");
+        ame_handle h = ame_prefab_spawn("E_slime_01", "E_slime_01", NULL, 0.0f);
+        UT_ASSERT(ame_handle_valid(h));
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_FILE_READ,
+                   "a successful spawn must not erase an earlier failure");
+        UT_OK();
+    }
+
+    UT_CASE("the match query stays silent (#218)");
+    {
+        ame_prefab_reset();
+        UT_ASSERT(ame_prefab_register_prefix("E_", spawn_slime, NULL) == 0);
+
+        /* ame_prefab_match is a QUERY: its NULL is a legitimate answer,
+         * so it must not raise a diagnostic. */
+        ame_clear_error();
+        UT_ASSERT(ame_prefab_match("Z_nothing") == NULL);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_OK,
+                   "a query must not raise a diagnostic, got %s",
+                   ame_error_name(ame_last_error_code()));
+        UT_ASSERT(ame_prefab_match("E_slime_01") != NULL);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_OK);
         UT_OK();
     }
 

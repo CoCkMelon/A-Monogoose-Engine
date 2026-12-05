@@ -84,8 +84,32 @@ ame_handle ame_prefab_spawn(const char *object_name, const char *instance_name,
                            const float pos[3], float angle)
 {
     const ame_prefab_entry *e = find(object_name);
-    if (!e)
+    if (!e) {
+        /* No kind matched the object name: a typo in a DCC marker name, or
+         * a kind the game forgot to register. That is an AUTHORING error
+         * and it has to name the offending string - "my level is missing
+         * objects" is not a diagnosis. */
+        ame_set_errorf(AME_ERR_NOT_FOUND,
+                       "prefab: no kind matches object name '%s'",
+                       object_name ? object_name : "(null)");
         return AME_HANDLE_INVALID;
-    return e->fn(e->user, instance_name ? instance_name : object_name, pos,
-                 angle);
+    }
+    /* The builder owns WHY it rejected (pool full, unknown sub-kind,
+     * malformed id), and only the builder knows. So its diagnostic wins:
+     * remember what was in the slot and fill it ourselves ONLY when the
+     * builder left it exactly as it found it. A silent builder still gets
+     * a diagnostic naming the key and the instance - "the builder said no"
+     * is better than silence, and it is strictly better than a stale
+     * error from an unrelated earlier failure.
+     *
+     * find() stays silent: ame_prefab_match() is a QUERY and its NULL is a
+     * legitimate answer, so the diagnostic belongs to spawn() only. */
+    const ame_error_code before = ame_last_error_code();
+    ame_handle h = e->fn(e->user, instance_name ? instance_name : object_name,
+                          pos, angle);
+    if (!ame_handle_valid(h) && ame_last_error_code() == before)
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "prefab: builder for '%s' rejected '%s'",
+                       e->key, instance_name ? instance_name : object_name);
+    return h;
 }

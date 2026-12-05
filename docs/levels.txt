@@ -113,6 +113,26 @@ and the name carries ONLY a kind prefix plus a stable id:
   - A Blender addon for authoring components/variables is a LATER
     nicety. Nothing in v1 blocks on it.
 
+A MARKER THAT DOES NOT RESOLVE SAYS SO
+  The marker name is typed by hand in the DCC, so a name that does not
+  resolve is an AUTHORING error, and the one cheap defence against a
+  silently wrong level is to name it. So every refusal sets a
+  diagnostic (errors.txt):
+
+    - no kind matches the object name -> AME_ERR_NOT_FOUND, with the
+      offending name in the message. This is a typo in the marker name
+      or a kind the game forgot to register.
+    - the builder refused -> the BUILDER'S own diagnostic when it set
+      one. Only the builder knows why (pool full, unknown sub-kind), so
+      it should raise its own code; the engine does not overwrite it. A
+      silent builder still gets a diagnostic naming the kind key and the
+      instance.
+
+  The match query (ame_prefab_match) stays silent: its NULL is a
+  legitimate answer, not a failure. A caller that wants to skip names
+  it does not expect should ASK FIRST and then spawn, so one bad name
+  produces one diagnostic instead of one per name in the level.
+
 VARIABLE CONTENT (dialogue, tuning, messages)
 Author in YAML or TOML under a content folder. A codegen tool runs
 at build time and emits static const C tables plus an index.
