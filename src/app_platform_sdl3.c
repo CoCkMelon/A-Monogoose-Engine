@@ -34,13 +34,24 @@ static bool sdl3_swap(ame_app_backend *base) {
     return true;
 }
 
-static void sdl3_window_size_px(const ame_app_backend *base, int *w, int *h) {
+static bool sdl3_window_size_px(const ame_app_backend *base, int *w, int *h) {
     const sdl3_app_backend *be = (const sdl3_app_backend *)base;
     int pw = 0, ph = 0;
-    if (be->window)
-        SDL_GetWindowSizeInPixels(be->window, &pw, &ph);
+    bool ok = be->window
+              && SDL_GetWindowSizeInPixels(be->window, &pw, &ph);
     if (w) *w = pw;
     if (h) *h = ph;
+    return ok;
+}
+
+static float sdl3_window_scale(const ame_app_backend *base) {
+    const sdl3_app_backend *be = (const sdl3_app_backend *)base;
+    int iw = 0, ih = 0, pw = 0, ph = 0;
+    if (!be->window
+        || !SDL_GetWindowSize(be->window, &iw, &ih) || iw <= 0 || ih <= 0
+        || !SDL_GetWindowSizeInPixels(be->window, &pw, &ph) || pw <= 0)
+        return 0.0f;
+    return (float)pw / (float)iw;
 }
 
 static int sdl3_pump_events(ame_app_backend *base) {
@@ -80,6 +91,7 @@ static void sdl3_destroy(ame_app_backend *base) {
 static const ame_app_backend_ops SDL3_APP_OPS = {
     .swap = sdl3_swap,
     .window_size_px = sdl3_window_size_px,
+    .window_scale = sdl3_window_scale,
     .pump_events = sdl3_pump_events,
     .perf_now = sdl3_perf_now,
     .perf_freq = sdl3_perf_freq,

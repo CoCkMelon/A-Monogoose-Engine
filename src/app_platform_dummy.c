@@ -22,15 +22,21 @@ static bool dummy_swap(ame_app_backend *base) {
     return true; /* nothing to present */
 }
 
-static void dummy_window_size_px(const ame_app_backend *base, int *w, int *h) {
+static bool dummy_window_size_px(const ame_app_backend *base, int *w, int *h) {
     const dummy_app_backend *be = (const dummy_app_backend *)base;
     if (w) *w = be->w;
     if (h) *h = be->h;
+    return true; /* the recorded size always exists */
 }
 
 static int dummy_pump_events(ame_app_backend *base) {
     (void)base;
     return 0; /* no platform events exist */
+}
+
+static float dummy_window_scale(const ame_app_backend *base) {
+    (void)base;
+    return 1.0f; /* no windowing: points and pixels are the same space */
 }
 
 static uint64_t dummy_perf_now(const ame_app_backend *base) {
@@ -64,6 +70,7 @@ static void dummy_destroy(ame_app_backend *base) {
 static const ame_app_backend_ops DUMMY_APP_OPS = {
     .swap = dummy_swap,
     .window_size_px = dummy_window_size_px,
+    .window_scale = dummy_window_scale,
     .pump_events = dummy_pump_events,
     .perf_now = dummy_perf_now,
     .perf_freq = dummy_perf_freq,

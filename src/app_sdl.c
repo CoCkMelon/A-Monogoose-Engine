@@ -42,6 +42,7 @@ static FILE *ame_shot_fopen(const char *path, const char *mode) {
 #include <ame/app.h>
 #include <ame/audio.h>
 #include <ame/audio_backend.h>
+#include <ame/app_platform.h>
 #include <ame/camera.h>
 #include <ame/input.h>
 #include <ame/render.h>
@@ -49,7 +50,8 @@ static FILE *ame_shot_fopen(const char *path, const char *mode) {
 #include <SDL3/SDL.h>
 #include <stdatomic.h>
 
-static SDL_Window *g_window = NULL;
+static ame_app_backend *g_app_be = NULL; /* the platform seam (#134 P2):
+                                          * window + GL + timer live behind it */
 
 /* --- audio device pump (#134). The sdl3 backend is CALLBACK-DRIVEN: the
  * device pulls audio_render from its own thread, byte-identical to the old
@@ -68,8 +70,8 @@ static float  g_audio_buf[1024 * 2];
 static void audio_pump_backend(void) {
     if (g_audio_pull || !g_audio_be)
         return;
-    const double freq = (double)SDL_GetPerformanceFrequency();
-    Uint64 now = SDL_GetPerformanceCounter();
+    const double freq = (double)ame_app_backend_perf_freq(g_app_be);
+    Uint64 now = ame_app_backend_perf_now(g_app_be);
     if (!g_audio_clock) {
         g_audio_clock = now;
         return;
@@ -215,7 +217,7 @@ static const ame_input_backend g_sdl_input_backend = {
 static float g_mouse_scale = 1.0f; /* window px per point (HiDPI) */
 static bool g_expose_redraw = true; /* offscreen (headless QA) opts out:
                                     * extra presents shift game-frame counters */
-static SDL_GLContext g_gl = NULL;
+/* (the GL context is owned by the app platform backend) */
 static SDL_Thread *g_logic = NULL;
 static _Atomic int g_run;       /* 1 = running, 0 = stop requested */
 static _Atomic int g_exit_code;
@@ -242,8 +244,8 @@ void ame_cursor_visible(bool on) {
 }
 
 double ame_time_seconds(void) {
-    return (double)SDL_GetPerformanceCounter()
-         / (double)SDL_GetPerformanceFrequency();
+    return (double)ame_app_backend_perf_now(g_app_be)
+         / (double)ame_app_backend_perf_freq(g_app_be);
 }
 
 void ame_sleep_seconds(double seconds) {
@@ -251,7 +253,7 @@ void ame_sleep_seconds(double seconds) {
         return;
     if (seconds > 10.0)
         seconds = 10.0;
-    SDL_DelayPrecise((Uint64)(seconds * 1000000000.0));
+    ame_app_backend_delay_ns(g_app_be, (uint64_t)(seconds * 1000000000.0));
 }
 /* --- loop state (time.h, loop.txt) -------------------------------------
  * The MODE is not runtime state: app_loop() is read ONCE at startup, the
@@ -385,12 +387,12 @@ static int run_one_step(void) {
 static int logic_thread(void *ud) {
     (void)ud;
     const double step = g_time.step;
-    const double freq = (double)SDL_GetPerformanceFrequency();
+    const double freq = (double)ame_app_backend_perf_freq(g_app_be);
     const Uint64 one = (Uint64)(freq * step);
-    Uint64 next = SDL_GetPerformanceCounter();
+    Uint64 next = ame_app_backend_perf_now(g_app_be);
     Uint64 last = next;
     while (atomic_load_explicit(&g_run, memory_order_relaxed)) {
-        Uint64 now = SDL_GetPerformanceCounter();
+        Uint64 now = ame_app_backend_perf_now(g_app_be);
         int n = ame_time_plan(&g_time, (double)(now - last) / freq);
         last = now;
         for (int i = 0; i < n; i++) {
@@ -402,10 +404,10 @@ static int logic_thread(void *ud) {
             }
         }
         next += one;
-        now = SDL_GetPerformanceCounter();
+        now = ame_app_backend_perf_now(g_app_be);
         if (now < next) {
             double wait_s = (double)(next - now) / freq;
-            SDL_DelayPrecise((Uint64)(wait_s * 1e9));
+            ame_app_backend_delay_ns(g_app_be, (uint64_t)(wait_s * 1e9));
         } else {
             next = now; /* woke late: do not add extra wakes on top */
         }
@@ -429,27 +431,8 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
         ame_log(AME_LOG_WARN, "SDL_INIT_GAMEPAD failed: %s", SDL_GetError());
     if (!SDL_InitSubSystem(SDL_INIT_SENSOR))
         ame_log(AME_LOG_WARN, "SDL_INIT_SENSOR failed: %s", SDL_GetError());
-#ifdef __ANDROID__
-    /* Android EGL speaks GLES 2.0/3.0/3.1/3.2 - asking for the desktop
-     * 3.3 numbers makes eglCreateContext fail with EGL_BAD_CONFIG.
-     * 3.0 is exactly the GLSL 300 es the rp GLES branch emits. */
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
-#else
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
-#endif
-#ifdef __ANDROID__
-    /* bionic only speaks GLES: ask for the ES profile explicitly (the
-     * desktop core-profile request is meaningless on this platform) */
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
-    /* orientation follows the manifest (fullUser): memory_game frames
-     * itself for any aspect via its aspect-fit camera. */
-#else
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-#endif
-    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+    /* GL attributes moved with the window into the platform backend
+     * (#134 P2): the sdl3 TU carries app_sdl.c's recipe verbatim. */
     int win_w = 1280, win_h = 720;
     const char *ew = SDL_getenv("AME_WINDOW_W");
     const char *eh = SDL_getenv("AME_WINDOW_H");
@@ -468,22 +451,40 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
         title = "ame app";
     else
         ame_log(AME_LOG_INFO, "window: AME_WINDOW_TITLE=\"%s\"", title);
-    g_window = SDL_CreateWindow(title, win_w, win_h,
-                                SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
-    if (!g_window) {
-        ame_set_errorf(AME_ERR_PLATFORM, "window creation failed: %s", SDL_GetError());
+    /* #134 P2: window + GL + timer come from the platform backend.
+     * AME_APP_BACKEND picks it; unset = sdl3 then dummy (the audio
+     * selection's shape). */
+    const char *abk = SDL_getenv("AME_APP_BACKEND");
+    if (abk && abk[0]) {
+        ame_app_backend_kind appkind;
+        if (SDL_strcasecmp(abk, "sdl3") == 0)
+            appkind = AME_APP_BACKEND_SDL3;
+        else if (SDL_strcasecmp(abk, "sdlop") == 0)
+            appkind = AME_APP_BACKEND_SDLOP;
+        else if (SDL_strcasecmp(abk, "dummy") == 0)
+            appkind = AME_APP_BACKEND_DUMMY;
+        else {
+            ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                           "AME_APP_BACKEND=%s: expected sdl3, sdlop or dummy",
+                           abk);
+            ame_log_last_error();
+            return SDL_APP_FAILURE;
+        }
+        g_app_be = ame_app_backend_create(appkind, title, win_w, win_h);
+    } else {
+        g_app_be = ame_app_backend_create(AME_APP_BACKEND_SDL3, title, win_w,
+                                          win_h);
+        if (!g_app_be)
+            g_app_be = ame_app_backend_create(AME_APP_BACKEND_DUMMY, title,
+                                              win_w, win_h);
+    }
+    if (!g_app_be) {
         ame_log_last_error();
         return SDL_APP_FAILURE;
     }
-    g_gl = SDL_GL_CreateContext(g_window);
-    if (!g_gl) {
-        ame_set_errorf(AME_ERR_PLATFORM, "GL context creation failed: %s", SDL_GetError());
-        ame_log_last_error();
-        return SDL_APP_FAILURE;
-    }
-    SDL_GL_SetSwapInterval(1);
-
-    rp_set_gl_loader((ame_gl_getproc_fn)SDL_GL_GetProcAddress);
+    ame_log(AME_LOG_INFO, "AME_APP_BACKEND: platform path %s",
+            ame_app_backend_name(g_app_be));
+    rp_set_gl_loader(ame_app_backend_gl_loader(g_app_be));
 
     ame_time_init(&g_time); /* arithmetic defaults; app_loop() decides the mode */
     in_reset();
@@ -555,7 +556,7 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
 #if !defined(__ELF__) && !defined(__EMSCRIPTEN__)
     if (rp_has_camera()) {
         int pw = 0, ph = 0;
-        SDL_GetWindowSizeInPixels(g_window, &pw, &ph);
+        ame_app_backend_window_size_px(g_app_be, &pw, &ph);
         g_resize_stub_ran = false;
         if (pw > 0 && ph > 0)
             app_resize(pw, ph);
@@ -576,18 +577,17 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
      * so the aspect is correct from the FIRST frame, not after a resize. */
     {
         int pw = 0, ph = 0;
-        if (SDL_GetWindowSizeInPixels(g_window, &pw, &ph) && pw > 0 && ph > 0
-            && (pw != 1280 || ph != 720)) {
+        if (ame_app_backend_window_size_px(g_app_be, &pw, &ph) && pw > 0
+            && ph > 0 && (pw != 1280 || ph != 720)) {
             rp_viewport(pw, ph);
             app_resize(pw, ph);
         }
     }
 
     {
-        int iw = 0, ih = 0, pw = 0, ph = 0;
-        if (SDL_GetWindowSize(g_window, &iw, &ih) && iw > 0
-            && SDL_GetWindowSizeInPixels(g_window, &pw, &ph) && pw > 0)
-            g_mouse_scale = (float)pw / (float)iw;
+        float scale = ame_app_backend_window_scale(g_app_be);
+        if (scale > 0.0f)
+            g_mouse_scale = scale;
     }
     /* headless QA driver: extra presents shift game-level frame
      * counters (goldens count renders); real WMs need them */
@@ -715,7 +715,7 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event) {
         bool changed = false;
         if ((event->type == SDL_EVENT_WINDOW_RESIZED
              || event->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED)
-            && SDL_GetWindowSizeInPixels(g_window, &pw, &ph) && pw > 0
+            && ame_app_backend_window_size_px(g_app_be, &pw, &ph) && pw > 0
             && ph > 0 && (pw != last_w || ph != last_h)) {
             last_w = pw;
             last_h = ph;
@@ -726,11 +726,9 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event) {
         /* mouse coordinates are POINTS; hit-testing runs in PIXELS -
          * track the scale (fractional HiDPI made every click land at
          * points*w instead of the clicked pixel) */
-        int iw = 0, ih = 0;
-        if (SDL_GetWindowSize(g_window, &iw, &ih) && iw > 0 && ih > 0
-            && SDL_GetWindowSizeInPixels(g_window, &pw, &ph) && pw > 0
-            && ph > 0)
-            g_mouse_scale = (float)pw / (float)iw;
+        float scale = ame_app_backend_window_scale(g_app_be);
+        if (scale > 0.0f)
+            g_mouse_scale = scale;
         /* WM resize/expose: present a fresh full-viewport frame NOW so
          * the drag never shows a stale or bottom-left-anchored buffer */
         if (changed && g_expose_redraw)
@@ -882,7 +880,7 @@ static char g_shot_path[256];
 static void present_frame(void) {
     audio_pump_backend(); /* keep the device fed across WM resize/expose */
     if (app_render() == 0)
-        SDL_GL_SwapWindow(g_window);
+        ame_app_backend_swap(g_app_be);
 }
 
 SDL_AppResult SDL_AppIterate(void *appstate) {
@@ -921,8 +919,8 @@ SDL_AppResult SDL_AppIterate(void *appstate) {
         /* VARIABLE policy: no logic thread - the frame IS the step, with the
          * measured dt (time.h; tools/menus/calculators live here) */
         static Uint64 last;
-        Uint64 now = SDL_GetPerformanceCounter();
-        double freq = (double)SDL_GetPerformanceFrequency();
+        Uint64 now = ame_app_backend_perf_now(g_app_be);
+        double freq = (double)ame_app_backend_perf_freq(g_app_be);
         double real = last ? (double)(now - last) / freq : 0.0;
         last = now;
         int n = ame_time_plan(&g_time, real);
@@ -949,7 +947,7 @@ SDL_AppResult SDL_AppIterate(void *appstate) {
      * runs two apps under one timeout budget and never got to the second. */
     if (g_shot_left > 0 && --g_shot_left == 0 && g_shot_path[0]) {
         int w = 0, h = 0;
-        SDL_GetWindowSizeInPixels(g_window, &w, &h);
+        ame_app_backend_window_size_px(g_app_be, &w, &h);
         if (w > 0 && h > 0) {
             /* RGBA8 read + flip to top-down RGB rows = P6 PPM */
             uint8_t *rgba = (uint8_t *)malloc((size_t)w * h * 4);
@@ -982,10 +980,10 @@ SDL_AppResult SDL_AppIterate(void *appstate) {
             free(rgba);
             free(row);
         }
-        SDL_GL_SwapWindow(g_window);
+        ame_app_backend_swap(g_app_be);
         return SDL_APP_SUCCESS;  /* capture done: the app's job is over */
     }
-    SDL_GL_SwapWindow(g_window);
+    ame_app_backend_swap(g_app_be);
     return SDL_APP_CONTINUE;
 }
 
@@ -1016,10 +1014,8 @@ void SDL_AppQuit(void *appstate, SDL_AppResult result) {
         gp_close_slot(g);
     in_set_backend(NULL);
     rp_shutdown();
-    if (g_gl)
-        SDL_GL_DestroyContext(g_gl);
-    if (g_window)
-        SDL_DestroyWindow(g_window);
+    ame_app_backend_destroy(g_app_be); /* window + GL + timer go together */
+    g_app_be = NULL;
     SDL_Quit();
     ame_log_close();
 }

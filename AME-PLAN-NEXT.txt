@@ -40,7 +40,15 @@ STEP 1 - finish slice 1: make it part of the build        [DONE 2026-12-05]
     app_platform TUs) and reports AME_ERR_UNSUPPORTED for sdl3.
   - CHECK: push, CI matrix green.
 
-STEP 2 - slice 2: the sdl3 move (pure code motion)
+STEP 2 - slice 2: the sdl3 move (pure code motion)      [DONE 2026-12-05]
+  Checks run: full build green; memory_game + line_draw captures
+  BYTE-IDENTICAL pre/post (the equivalence proof, locally); suites
+  green. app_sdl.c now delegates window/GL/swap/size/scale/timer to the
+  seam (g_app_be); the event switch stays push-driven policy in the
+  bootstrap, as the slice-1 refinement decided. AME_APP_BACKEND selects
+  the platform path (env.txt, same change set).
+  REMAINING of the old step 2 scope: nothing - the gamepad/sensor move
+  to in_set_backend is step 3's companion (it is what sdlop needs).
   - src/app_platform_sdl3.c takes app_sdl.c's platform code verbatim:
     window + GL attrs/context/swap/loader, the event switch -> in_on_*
     translation, the perf-counter timer. NO behavior edits; the

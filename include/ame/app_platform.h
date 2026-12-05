@@ -46,8 +46,11 @@ void ame_app_backend_delay_ns(ame_app_backend *backend, uint64_t ns);
  * per-frame swap */
 ame_gl_getproc_fn ame_app_backend_gl_loader(const ame_app_backend *backend);
 bool ame_app_backend_swap(ame_app_backend *backend);
-void ame_app_backend_window_size_px(const ame_app_backend *backend,
-                                    int *w, int *h);
+bool ame_app_backend_window_size_px(const ame_app_backend *backend,
+                                    int *w, int *h); /* false + zeros on failure */
+/* pixels per POINT: mouse coordinates are points, hit-testing runs in
+ * pixels (fractional HiDPI). 0 when the query fails; dummy reports 1. */
+float ame_app_backend_window_scale(const ame_app_backend *backend);
 
 /* Pull-mode event entry: drain the platform queue into the engine's
  * callbacks (in_on_*, app_resize) and return how many were handled.

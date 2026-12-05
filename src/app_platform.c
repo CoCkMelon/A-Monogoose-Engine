@@ -74,16 +74,19 @@ bool ame_app_backend_swap(ame_app_backend *backend) {
     return backend ? backend->ops->swap(backend) : false;
 }
 
-void ame_app_backend_window_size_px(const ame_app_backend *backend, int *w,
+bool ame_app_backend_window_size_px(const ame_app_backend *backend, int *w,
                                     int *h) {
-    if (backend) {
-        backend->ops->window_size_px(backend, w, h);
-        return;
-    }
+    if (backend)
+        return backend->ops->window_size_px(backend, w, h);
     if (w) *w = 0;
     if (h) *h = 0;
+    return false;
 }
 
 int ame_app_backend_pump_events(ame_app_backend *backend) {
     return backend ? backend->ops->pump_events(backend) : 0;
+}
+
+float ame_app_backend_window_scale(const ame_app_backend *backend) {
+    return backend ? backend->ops->window_scale(backend) : 0.0f;
 }

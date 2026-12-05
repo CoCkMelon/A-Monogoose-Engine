@@ -11,7 +11,8 @@
 
 typedef struct {
     bool (*swap)(ame_app_backend *b);
-    void (*window_size_px)(const ame_app_backend *b, int *w, int *h);
+    bool (*window_size_px)(const ame_app_backend *b, int *w, int *h);
+    float (*window_scale)(const ame_app_backend *b);
     int (*pump_events)(ame_app_backend *b);
     uint64_t (*perf_now)(const ame_app_backend *b);
     uint64_t (*perf_freq)(const ame_app_backend *b);
