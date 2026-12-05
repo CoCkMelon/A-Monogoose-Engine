@@ -6,8 +6,8 @@
  * less information than the interval + direction that produced it: over an
  * interval the velocity is constant, so sampling a range is EXACT and there is
  * nothing left to interpolate. That is why this is smooth without a
- * position-interpolation library, and why interpolating positions (achieve
- * @geckos.io style) is the wrong shape for this motion.
+ * position-interpolation library, and why interpolating positions (the
+ * snapshot-and-blend shape) is the wrong shape for this motion.
  *
  * TWO INVARIANTS THAT ARE NOT NEGOTIABLE, both tested below with the original
  * vectors from archive B's tests/:

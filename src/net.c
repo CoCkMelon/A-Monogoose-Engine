@@ -92,6 +92,12 @@ static int first_moving_end_after(const ame_net_range *r, int count, int64_t cur
 int64_t ame_net_advance(int64_t cursor, int64_t dt_ms, int64_t desired,
                           int64_t known_through, const ame_net_range *ranges,
                           int count, bool primed, int64_t idle_credit) {
+    /* A NULL range list is legal with count == 0 (no history yet): the guards
+     * below all consult `count` first. Guarding the pair here means a caller
+     * cannot hand us NULL+nonzero and have every read below fault. */
+    if (!ranges) count = 0;
+    if (count < 0) count = 0;
+
     if (cursor < 0) {
         const int64_t c = desired < known_through ? desired : known_through;
         return c < 0 ? 0 : c;
@@ -105,7 +111,7 @@ int64_t ame_net_advance(int64_t cursor, int64_t dt_ms, int64_t desired,
      * time the user already watched can be reclaimed, a pause between two
      * known movements cannot be shortened. */
     int idx = first_moving_end_after(ranges, count, cursor);
-    int64_t flat_end = idx < 0 ? target : ranges[idx].t0;
+    int64_t flat_end = target;
     if (idx >= 0) {
         flat_end = ranges[idx].t0;
         if (flat_end > target) flat_end = target;
@@ -130,7 +136,7 @@ int64_t ame_net_advance(int64_t cursor, int64_t dt_ms, int64_t desired,
 
 float ame_net_sample(const ame_net_range *ranges, int count, int64_t t,
                        bool allow_extrap, float hold_velocity) {
-    if (count <= 0) return 0.0f;
+    if (!ranges || count <= 0) return 0.0f;
 
     /* Exact inside a range: constant velocity means no interpolation error. */
     for (int i = 0; i < count; i++) {
@@ -142,10 +148,34 @@ float ame_net_sample(const ame_net_range *ranges, int count, int64_t t,
         }
     }
 
+    /* Not inside any range, and not past the end. Two cases, and conflating
+     * them with "before the newest range" was a real bug (review on #244):
+     *
+     *   t < ranges[0].t0     BEFORE the first confirmed range. Nothing is known
+     *                        this early, so hold the earliest position known -
+     *                        ranges[0].x0. The previous code returned the start
+     *                        of the LAST range, i.e. the position at the newest
+     *                        time, which teleports the dot forward.
+     *
+     *   a gap between ranges   Hold the x1 of the latest range that ended at or
+     *                        before t: that is the last thing actually confirmed,
+     *                        and holding it is the same policy as past the end.
+     *                        A gap should not exist in a well-formed stream (a
+     *                        confirmation sequence covers its span), but the
+     *                        sampler must not invent motion if one does.
+     */
+    if (t < ranges[0].t0) return ranges[0].x0;
+    const ame_net_range *newest = &ranges[count - 1];
+    if (t < newest->t1) {
+        /* in a gap: the last range that has finished by t */
+        const ame_net_range *last = &ranges[0];
+        for (int i = 0; i < count; i++)
+            if (ranges[i].t1 <= t) last = &ranges[i];
+        return last->x1;
+    }
+
     /* Past the newest confirmed time: HOLD by default. Guessing overshoots an
      * unreceived reversal, and a reversal is the whole game. */
-    const ame_net_range *newest = &ranges[count - 1];
-    if (t <= newest->t1) return newest->x0;
     if (!allow_extrap) return newest->x1;
 
     int64_t age = t - newest->t1;

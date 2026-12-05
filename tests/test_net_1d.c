@@ -119,6 +119,45 @@ static int test_sample(void) {
     UT_ASSERT_NEAR(ame_net_sample(r, 1, 100, false, 0.0f), 18.6, 1e-4);
     UT_OK();
 
+    /* BEFORE the first range nothing is confirmed yet, so hold the EARLIEST
+     * position known. This returned the start of the LAST range, which
+     * teleports a dot forward through history it has not been shown - found in
+     * review on #244, and the example below is the reviewer's. */
+    UT_CASE("before the first range the sample holds the earliest position");
+    {
+        const ame_net_range rr[2] = {
+            { 0, 100, 15.0f, 18.6f },
+            { 100, 200, 18.6f, 15.0f },
+        };
+        UT_ASSERT_NEAR(ame_net_sample(rr, 2, -5, false, 0.0f), 15.0, 1e-6);
+        UT_ASSERT_NEAR(ame_net_sample(rr, 2, -1000, true, 36.0f), 15.0, 1e-6);
+        UT_OK();
+    }
+
+    /* A gap should not exist in a well-formed confirmation stream, but a
+     * sampler must not invent motion if one does: hold the last position that
+     * was actually confirmed, which is the range ending at or before t. */
+    UT_CASE("inside a gap the sample holds the last CONFIRMED position");
+    {
+        const ame_net_range gap[2] = {
+            { 0, 100, 10.0f, 20.0f },
+            { 150, 250, 30.0f, 40.0f },
+        };
+        UT_ASSERT_NEAR(ame_net_sample(gap, 2, 125, false, 0.0f), 20.0, 1e-6);
+        UT_ASSERT_NEAR(ame_net_sample(gap, 2, 125, true, 36.0f), 20.0, 1e-6);
+        /* and past the end it still extrapolates from the NEWEST range */
+        UT_ASSERT_NEAR(ame_net_sample(gap, 2, 300, true, 36.0f), 41.8, 1e-3);
+        UT_OK();
+    }
+
+    /* A NULL list is legal with count 0; a caller handing NULL must get a
+     * defined answer rather than a read through it. */
+    UT_CASE("a NULL or empty range list is defined, not a fault");
+    UT_ASSERT_NEAR(ame_net_sample(NULL, 0, 50, true, 36.0f), 0.0, 1e-6);
+    UT_ASSERT_NEAR(ame_net_sample(NULL, 5, 50, false, 0.0f), 0.0, 1e-6);
+    UT_ASSERT(ame_net_advance(0, 10, 100, 200, NULL, 0, true, 0) >= 0);
+    UT_OK();
+
     UT_CASE("past the newest confirmed time the position HOLDS by default");
     UT_ASSERT_NEAR(ame_net_sample(r, 1, 250, false, 36.0f), 18.6, 1e-6);
     UT_OK();
