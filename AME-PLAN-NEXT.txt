@@ -1,0 +1,89 @@
+ame-next AGENT PLAN - next actions
+Written: 2026-12-05, on feature/app-platform-seam (after the #214 merge).
+This is the ordered work plan with acceptance checks per step. It
+updates as steps land; keep it honest - a step is done when its check
+runs, not when its code is written.
+
+STATE AT WRITING
+  - #134 Phase 1 (audio backend split) + follow-ups are ON TRUNK
+    (81b5171: sdl3|miniaudio|dummy backends, strict quiescence proof,
+    init_cap enforcement, miniaudio dev-0.12 pinned for native
+    PipeWire). 38/38 audio checks, bench_audio_backend in the suite.
+  - Phase 2 slice 1 is ON THIS BRANCH, not yet in the build:
+    include/ame/app_platform.h + impl + dispatcher + dummy +
+    tests/test_app_platform.c (25/25 standalone). The sdl3 move and
+    CMake wiring are the open halves.
+
+STEP 1 - finish slice 1: make it part of the build        [NEXT]
+  - CMake: AME_WITH_APP_BACKEND = sdl3 | sdlop | dummy next to the
+    audio option block; app_platform becomes a component
+    (AME_COMPONENT_SRC + the AME_WITH_* toggle list), dummy TU always,
+    sdl3 TU only when sdl3 is selected, same AME_APP_HAVE_* defines as
+    audio's AME_AUDIO_HAVE_*.
+  - The umbrella exclusion filter must also drop
+    app_platform(_[a-z0-9]+)?\.c (the EMPTY-umbrella invariant).
+  - Register tests/test_app_platform (absence-gated like the audio
+    suite) with the same ENVIRONMENT pin style where relevant.
+  - CHECK: full build green locally; ctest shows app_platform green in
+    the sdl3 build; a -DAME_WITH_APP_BACKEND=dummy configure compiles
+    the audio-style SDL3-free proof (dep-files clean of SDL3 for the
+    app_platform TUs) and reports AME_ERR_UNSUPPORTED for sdl3.
+  - CHECK: push, CI matrix green.
+
+STEP 2 - slice 2: the sdl3 move (pure code motion)
+  - src/app_platform_sdl3.c takes app_sdl.c's platform code verbatim:
+    window + GL attrs/context/swap/loader, the event switch -> in_on_*
+    translation, the perf-counter timer. NO behavior edits; the
+    fixed-dt capture mode and resize/expose ordering are the golden
+    contract (the audio slice's byte-identity lesson).
+  - app_sdl.c shrinks to policy: backend selection (AME_APP_BACKEND env,
+    documented in docs/env.txt in the SAME change set or the drift gate
+    fails), the loop policy, the audio pump, game hooks.
+  - CHECK: ctest identical to trunk's; the headless screenshot smoke
+    byte-compares clean (AME_SHOT_PPM captures + the pinned goldens);
+    the game-side SDL boundary gate still passes (examples/ clean).
+  - CHECK: windows/macos/android/web compile jobs green (the file they
+    compile moves, so their source lists may need the new TU).
+
+STEP 3 - slice 3: the sdlop backend (the point of the exercise)
+  - src/app_platform_sdlop.c: platform window + own event loop feeding
+    the same seam; SDL stays for GL only (or drops entirely per the
+    issue's phase plan). Input rides in_set_backend() - asyncinput is
+    the precedent.
+  - CHECK: AME_WITH_APP_BACKEND=sdlop runs the game; capture goldens
+    match the sdl3 backend's (same scene, same pixels).
+
+STEP 4 - docs + thread wrap
+  - docs/app_platform.txt (the seam's rulings: one clock, event
+    translation ownership, the windowed/live contract) + env.txt entry
+    for AME_APP_BACKEND; the drift gate enforces both.
+  - Short #134 note when slice 2 lands; the Phase 2 scoping note is the
+    design reference.
+
+STANDING ROUTINE (every turn, small turns)
+  1. Poll #134 + open PRs for replies FIRST; act on review before new
+     work. CI verdicts for whatever is in flight.
+  2. Commit + push at the end of every turn (rebase onto the shared
+     branch when it moved; --force-with-lease only for rewritten
+     history on my own topic branches).
+  3. Verify locally before push: the suite that touches the change,
+     with -Werror; timing asserts stay PRINTED, never asserted (native
+     vs valgrind).
+
+OPERATIONAL PLAYBOOK (the sandbox recycles ~hourly; do not re-derive)
+  - After a recycle: sh AME-BOOTSTRAP-TOOLCHAIN.sh (apt + SDL3), then
+    restore the git trio - git config user.name/email,
+    credential.helper store --file=/home/user/.git-credentials (the
+    PAT lives with the operator), remote add origin. Fetch BEFORE any
+    log/diff conclusions: a stale ref silently reports wrong state.
+  - Local verify of a test TU without a full build: clang-19 with the
+    TU + error.c + fs.c (+ audio/backend TUs as needed), -std=c2x or
+    gnu2x if POSIX is wanted, sdl3 via pkg-config.
+  - Long runs go through CI, not this VM (operator directive).
+
+OPEN DECISIONS (not blocking; none of these are mine to close)
+  - #181 closure (superseded; the pointer comment is in #134).
+  - ame_audio_backend_live(): landed; Phase 2 naming may follow it.
+  - The strict-vs-black-box quiescence balance: BOTH now exist; keep
+    the black-box stress as the always-on trap and the gate test as the
+    proof.
