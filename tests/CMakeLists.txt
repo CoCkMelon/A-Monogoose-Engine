@@ -253,8 +253,18 @@ if(_ok_audio_backend)
 # contract item 1 (#134 review): pin miniaudio's null device so the ring
 # path runs deterministically on every runner instead of depending on what
 # the audio stack does - and so libasound probing stays out of the logs
+#
+# RESOURCE_LOCK, because `ctest --parallel` runs suites concurrently and this
+# is one of exactly two binaries in the tree that opens an audio device (the
+# other is benches/bench_audio_backend.c, which takes the same lock). A named
+# lock, not RUN_SERIAL: it must be alone among device users, not alone on the
+# machine. What makes the lock mandatory rather than polite is the strict
+# proof below it - it waits up to 2 s for a callback to reach its gate and
+# SKIPS ITSELF when it does not, so CPU starvation from a neighbour would not
+# turn this red, it would turn it green having tested nothing.
 set_tests_properties(audio_backend PROPERTIES
-    ENVIRONMENT "AME_AUDIO_MINIAUDIO_NULL=1")
+    ENVIRONMENT "AME_AUDIO_MINIAUDIO_NULL=1"
+    RESOURCE_LOCK audio_device)
 endif()
 
 # memory game sim (deterministic golden replay)

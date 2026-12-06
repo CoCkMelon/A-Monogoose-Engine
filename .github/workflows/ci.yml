@@ -61,8 +61,27 @@ jobs:
             exit 1
           fi
 
+      # --parallel 2, and the number is measured rather than "as many as the
+      # box has". Two facts set it:
+      #
+      # 1. WHAT THERE IS TO OVERLAP IS A WAIT, NOT WORK. On 2c1d08e the Debug
+      #    suite is 25.0 s of sum, and 10.4 s of it is mem_net - a forked
+      #    server, a loopback socket and a turn clock. In Release the same
+      #    suite sums to 17.6 s of which mem_net is 10.5 (60%). That time
+      #    hides behind any neighbour at all; it is the reason -j exists here.
+      # 2. WHAT MUST NOT OVERLAP IS A RASTERISER. The GL suites are llvmpipe,
+      #    which is itself multi-threaded: two software rasterisers already
+      #    fill a four-vCPU runner, and a third makes every one of them slower
+      #    without finishing sooner.
+      #
+      # Safety comes from declared properties, not from luck: the only two
+      # binaries that open an audio device carry RESOURCE_LOCK audio_device
+      # (tests/CMakeLists.txt, benches/CMakeLists.txt). mem_net does NOT get
+      # RUN_SERIAL on purpose - its deadlines are 3-5 s per event and 60 s per
+      # game against a 10 s runtime, so a neighbour cannot flake it, while
+      # serialising it would hand back exactly the wall time this buys.
       - name: ctest (logic + geometry + audio + text + sim + golden render)
-        run: ctest --test-dir build --output-on-failure
+        run: ctest --test-dir build --output-on-failure --parallel 2
 
       # ORDER-1: both captures below were UNPINNED. AME_FIXED_FRAME_DT is what puts
       # ame_frame_loop into capture mode at all - without it the simulation advances
@@ -313,7 +332,7 @@ jobs:
           cd build-rel
           SDL_VIDEODRIVER=offscreen SDL_AUDIO_DRIVER=dummy \
           LIBGL_ALWAYS_SOFTWARE=1 \
-            ctest --output-on-failure
+            ctest --output-on-failure --parallel 2
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -367,7 +386,7 @@ jobs:
           cmake --build build
 
       - name: "ctest (criterion 4 - the suite passes with this backend)"
-        run: ctest --test-dir build --output-on-failure
+        run: ctest --test-dir build --output-on-failure --parallel 2
 
       - name: "no SDL3 header reaches the audio component (criterion 6)"
         run: |
@@ -600,7 +619,7 @@ jobs:
           # this is runner-environment specific. Suppressing driver frames keeps
           # engine leaks visible, which ASAN_OPTIONS=detect_leaks=0 would not.
           LSAN_OPTIONS=suppressions=$GITHUB_WORKSPACE/tools/lsan_suppressions.txt \
-            ctest --test-dir build --output-on-failure
+            ctest --test-dir build --output-on-failure --parallel 2
 
   valgrind-uninit:
     name: "linux (valgrind: uninitialised reads)"
@@ -670,6 +689,7 @@ jobs:
               --errors-for-leak-kinds=none --leak-check=no \
               --suppressions=$GITHUB_WORKSPACE/tools/valgrind_suppressions.txt"
           total=0; bad=0
+          : > /tmp/vg_times.txt
           # `set -e` is inherited from the runner's `bash -e {0}`. Inside this
           # loop that is a verdict-honesty bug, not a safety net:
           # `out=$(eval "$VG $cmd" 2>&1)` carries eval's exit status, so a
@@ -688,21 +708,56 @@ jobs:
           ctest --test-dir build --show-only=json-v1 > /tmp/tests.json \
             || { echo "::error::ctest --show-only failed"; exit 1; }
           python3 - > /tmp/cmds.txt <<'PYEOF'
-          import json
+          import json, sys
           d = json.load(open('/tmp/tests.json'))
+
+          def labels(t):
+              for p in t.get('properties', []):
+                  if p.get('name') == 'LABELS':
+                      return p.get('value', [])
+              return []
+
+          # BENCHES ARE EXCLUDED BY LABEL, NOT BY NAME. The previous version
+          # skipped two hardcoded names (bench_core, bench_render_sort) and
+          # swept the other three - bench_toml, bench_audio_backend,
+          # bench_biscuit_persistence - because a list of names cannot notice
+          # a bench it was not told about. benches/CMakeLists.txt already sets
+          # LABELS "bench" on all five, so the label is the thing that stays
+          # true when the sixth is added.
+          #
+          # Why exclude them at all: a benchmark measures throughput and
+          # asserts nothing, and valgrind's 20-50x slowdown buys it no
+          # coverage the tests do not already have - the same binaries'
+          # callees are swept through the suites. What it cost was measured:
+          # in this repo's ASan job the five benches are 38.4 of 59.2 s of
+          # suite time (65%), and bench_toml alone is 24.3 s, a fixed 10 000
+          # parse+free iterations of a 2.5 KB document.
+          skipped = 0
           for t in d['tests']:
-              if t.get('name', '') in ('bench_core', 'bench_render_sort'):
+              if 'bench' in labels(t):
+                  skipped += 1
                   continue
               cmd = ' '.join(t['command']).replace('"', '\\"')
               print('%s\t%s' % (t['name'], cmd))
+          print('excluded %d bench suite(s) by LABELS "bench"' % skipped,
+                file=sys.stderr)
           PYEOF
           [ -s /tmp/cmds.txt ] || { echo "::error::no test commands extracted"; exit 1; }
           set +e
+          # PER-SUITE TIMING, because the sweep's own split was unknown and
+          # therefore arguable: `out=$(eval ...)` captures each suite's output,
+          # so a green sweep printed nothing between "starting" and the
+          # verdict, and "which suite is the 15 minutes" could only be guessed
+          # from other jobs' numbers. GNU date's %N is fine here - this job is
+          # Linux only.
           while IFS=$(printf '\t') read -r name cmd; do
             [ -z "$name" ] && continue
             total=$((total + 1))
+            t0=$(date +%s%N)
             out=$(eval "$VG $cmd" 2>&1)
             rc=$?
+            printf '%s\t%d\n' "$name" $(( ($(date +%s%N) - t0) / 1000000 )) \
+              >> /tmp/vg_times.txt
             if [ $rc -eq 99 ]; then
               bad=$((bad + 1))
               echo "::error::valgrind found uninitialised reads in $name"
@@ -715,6 +770,8 @@ jobs:
           done < /tmp/cmds.txt
           set -e
           echo "valgrind swept $total suites, $bad with problems"
+          echo "--- slowest suites under valgrind (ms) ---"
+          sort -k2 -rn /tmp/vg_times.txt | head -15
           # A suite that silently disappeared must not read as a pass.
           [ "$total" -ge 20 ] || { echo "::error::only $total suites swept"; exit 1; }
           exit $bad
@@ -799,7 +856,7 @@ jobs:
           # byte-identical between them, so it is a driver artifact and not
           # engine code.
           TSAN_OPTIONS=suppressions=$GITHUB_WORKSPACE/tools/tsan_suppressions.txt \
-            ctest --test-dir build --output-on-failure
+            ctest --test-dir build --output-on-failure --parallel 2
 
   clean-smoke:
     name: "linux (CLEAN machine: packaged unit smoke)"
@@ -1011,7 +1068,7 @@ jobs:
           # fails the job with a name instead of stalling it silently.
           # --timeout 300 is ctest's PER-TEST limit, generous against observed
           # times (the slowest suite, mem_net, is ~7s on Linux).
-          ctest --test-dir build --output-on-failure --timeout 300
+          ctest --test-dir build --output-on-failure --timeout 300 --parallel 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $n = (ctest --test-dir build -N | Select-String 'Total Tests: (\d+)').Matches.Groups[1].Value
           Write-Host "Windows ran $n suite(s)"
@@ -1098,7 +1155,7 @@ jobs:
         run: |
           # see the Windows step: a per-test timeout makes a hang a named
           # failure rather than a stalled runner.
-          ctest --test-dir build --output-on-failure --timeout 300
+          ctest --test-dir build --output-on-failure --timeout 300 --parallel 2
           n=$(ctest --test-dir build -N | sed -n 's/.*Total Tests: //p')
           echo "macOS ran $n suite(s)"
           [ "$n" -gt 0 ] || { echo "::error::macOS ran no tests"; exit 1; }
