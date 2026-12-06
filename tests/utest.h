@@ -48,6 +48,57 @@ static const char *ut_case = "";
     UT_ASSERTF(fabsf((float)(a) - (float)(b)) <= (eps), \
                "%s (%.6g) != %s (%.6g) within %g", #a, (double)(a), #b, (double)(b), (double)(eps))
 
+/* WHERE DO TESTS PUT TEMPORARY FILES?
+ *
+ * Not "/tmp/..." (#249): that literal does not exist on Windows, so five
+ * suites failed there DETERMINISTICALLY while the smoke step printed the exit
+ * code and carried on - red on every run, reported by none.
+ *
+ * tmpfile() is the obvious answer and it is the wrong one here: it returns an
+ * anonymous handle, and several of these tests need a NAMED path (the engine
+ * resolves it itself through ame_fs_*, or the test re-opens the same file to
+ * read back what it wrote). So this returns a real path in the platform's temp
+ * directory, which is TMPDIR on POSIX and TEMP/TMP on Windows.
+ *
+ * The name is derived from the caller's tag plus a counter, so a suite that
+ * writes several fixtures needs no bookkeeping, and two concurrently running
+ * test binaries do not collide on a fixed name the way "/tmp/ame_x" did.
+ *
+ * Returns a pointer to the static buffer - copy it if you need two paths alive
+ * at once (ut_temp_path_2 below does that). */
+static inline const char *ut_temp_path(const char *tag) {
+    static char buf[512];
+    static unsigned n = 0;
+    const char *dir = getenv("TMPDIR");
+#if defined(_WIN32)
+    if (!dir || !*dir) dir = getenv("TEMP");
+    if (!dir || !*dir) dir = getenv("TMP");
+#endif
+    if (!dir || !*dir) dir = "/tmp";
+    /* Both separators are legal on Windows; a forward slash keeps the sprintf
+     * form single and works on every platform the engine builds for. */
+    snprintf(buf, sizeof buf, "%s/ame_ut_%s_%u", dir, tag ? tag : "tmp", n++);
+    return buf;
+}
+
+/* Two independent paths alive at once: fill a[] and b[] from two calls before
+ * using either, rather than holding two ut_temp_path() results at the same
+ * time (they would be the same buffer). */
+static inline void ut_temp_path_2(const char *tag1, char *a, size_t na,
+                                 const char *tag2, char *b, size_t nb) {
+    snprintf(a, na, "%s", ut_temp_path(tag1));
+    snprintf(b, nb, "%s", ut_temp_path(tag2));
+}
+
+/* Remove a temp fixture, and on failure SAY SO. A test that silently leaks a
+ * file in $TMPDIR is a test that hides a failed write from itself. */
+static inline void ut_temp_remove(const char *path) {
+    if (path && remove(path) != 0) {
+        printf("    (warning: could not remove temp file %s)\n", path);
+        fflush(stdout);
+    }
+}
+
 static inline int ut_done(const char *suite) {
     if (ut_failures) {
         printf("== %s: %d FAILED check(s), %d total ==\n", suite, ut_failures, ut_checks);
