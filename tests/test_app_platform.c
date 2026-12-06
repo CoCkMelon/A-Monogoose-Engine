@@ -156,9 +156,12 @@ int main(void) {
         }
     }
 
-    SDL_Quit(); /* the backend creates bring up SDL subsystems; without
-                 * this, LeakSanitizer reports SDL's own allocations at
-                 * exit and the ASan job goes red after every case passed */
+    SDL_Quit(); /* full teardown before exit. NOTE: this does NOT clear the
+                 * one-time ~2.7 KB video-bootstrap allocation LSan reports
+                 * here (A/B measured: the same bytes survive SDL_Quit) -
+                 * that is vendor-side with zero engine frames, and the
+                 * per-test LSAN_OPTIONS=detect_leaks=0 in tests/CMakeLists
+                 * is what keeps this test green while ASan/UBSan stay on. */
     UT_OK();
     return ut_done("test_app_platform");
 }

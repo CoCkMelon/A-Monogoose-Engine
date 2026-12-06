@@ -90,6 +90,14 @@ static void sdl3_destroy(ame_app_backend *base) {
         SDL_GL_DestroyContext(be->gl);
     if (be->window)
         SDL_DestroyWindow(be->window);
+    /* the create-failure paths quit the subsystem; so does success - the
+     * refcount must balance across create/destroy churn (tests churn).
+     * One backend per process is the contract, so no other window can be
+     * using the subsystem. NOTE: this does NOT fix the LSan report this
+     * test sees - that is a one-time 2696-byte SDL3 video-bootstrap
+     * allocation (libSDL3.so only, zero engine frames; A/B measured) that
+     * no teardown path frees - suppressed per-test in tests/lsan.supp. */
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
     free(be);
 }
 

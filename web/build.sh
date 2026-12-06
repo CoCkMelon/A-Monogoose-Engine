@@ -105,7 +105,7 @@ INCLUDES="-Iinclude -Igenerated -Iexternal/stb $AUDIO_INC"
 # single-threaded (rAF + fixed-substep accumulator in src/app_web.c).
 EMFLAGS="-sUSE_SDL=3 -Wno-experimental -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 \
     -sMODULARIZE=1 -sSINGLE_FILE=1 -sALLOW_MEMORY_GROWTH=1 -sENVIRONMENT=web \
-    -sEXPORTED_FUNCTIONS=_main,_ame_set_running,_ame_audio_resume"
+    -sEXPORTED_FUNCTIONS=_main,_ame_set_running,_ame_audio_resume,_ame_web_audio_drain,_ame_web_audio_channels,_malloc"
 
 mkdir -p "$OUT"
 

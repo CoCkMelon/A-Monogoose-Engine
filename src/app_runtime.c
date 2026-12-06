@@ -111,39 +111,11 @@ void ame_sleep_seconds(double seconds) {
     ame_app_backend_delay_ns(g_app_be, (uint64_t)(seconds * 1000000000.0));
 }
 
-/* Weak fallbacks: a mode/hook mismatch fails loudly at the first step
- * instead of silently running an empty loop. */
-#if defined(__GNUC__) || defined(__clang__)
-#define AME_WEAK __attribute__((weak))
-#else
-#define AME_WEAK
-#endif
-
-AME_WEAK int app_fixed(float dt) {
-    (void)dt;
-    ame_set_error(AME_ERR_PLATFORM,
-                  "app_loop() declared AME_LOOP_FIXED but app_fixed() is not "
-                  "implemented - did you write app_step() instead? (app.h)");
-    ame_log_last_error();
-    return 1;
-}
-
-AME_WEAK int app_step(float dt) {
-    (void)dt;
-    ame_set_error(AME_ERR_PLATFORM,
-                  "app_loop() declared AME_LOOP_VARIABLE but app_step() is not "
-                  "implemented - did you write app_fixed() instead? (app.h)");
-    ame_log_last_error();
-    return 1;
-}
-
-AME_WEAK int app_event(const ame_ev *event) {
-    (void)event;
-    return 0;
-}
-
-AME_WEAK void app_quit(void) {
-}
+/* The optional game hooks' DEFAULTS live in src/app_hook_defaults/ (one
+ * hook per archive member): a game's own definition always wins over an
+ * archive member on ELF and COFF alike, while __attribute__((weak))
+ * functions do not link on x86_64 MinGW at all (the #251 review proved
+ * it). Nothing to do here - the references below resolve to either. */
 double ame_loop_fixed_dt(void) { return g_time.variable ? 0.0 : g_time.step; }
 uint64_t ame_loop_dropped_steps(void) { return g_time.dropped; }
 double ame_sim_time(void) { return g_time.time; }
@@ -241,33 +213,22 @@ void app_runtime_present(void) {
 }
 
 /* --- bring-up ------------------------------------------------------------ */
-#if defined(__ELF__) || defined(__EMSCRIPTEN__)
-static void ame_weak_app_resize(int w, int h) {
-    (void)w;
-    (void)h;
-}
-
-void app_resize(int w, int h)
-    __attribute__((weak, alias("ame_weak_app_resize")));
-
-static bool app_resize_is_stub(void) {
-    void (*hook)(int, int) = app_resize;
-    void (*stub)(int, int) = ame_weak_app_resize;
-    return hook == stub;
-}
-#else
+/* Whether app_resize's DEFAULT ran (src/app_hook_defaults/resize.c calls
+ * the note below): the runtime must know the game has no resize hook, so
+ * it can apply the aspect sync itself - and a camera app without one
+ * fails loudly at boot instead of rendering stretched. The flag-based
+ * detection replaced BOTH earlier spellings (the ELF weak-alias pointer
+ * compare and the non-ELF weak def): the default is an archive member on
+ * every platform now (README.txt in that directory). */
 static bool g_resize_stub_ran = false;
 
-AME_WEAK void app_resize(int w, int h) {
-    (void)w;
-    (void)h;
+void app_runtime_note_default_resize(void) {
     g_resize_stub_ran = true;
 }
 
 static bool app_resize_is_stub(void) {
     return g_resize_stub_ran;
 }
-#endif
 
 int app_runtime_boot(int argc, char **argv,
                      const ame_app_backend_kind *chain, int chain_len) {
@@ -355,7 +316,12 @@ int app_runtime_boot(int argc, char **argv,
     }
     start_audio(); /* AFTER app_init: opens against the mixer's real format */
 
-#if !defined(__ELF__) && !defined(__EMSCRIPTEN__)
+    /* The resize-hook probe (every platform now): the hook defaults are
+     * archive members, so "is the hook the default?" can only be answered
+     * by running it once and seeing whether the default's note fires (the
+     * ELF weak-alias pointer compare is gone with the weak defs - they
+     * never linked on COFF). A real app_resize gets one extra idempotent
+     * call with the actual size at boot, which is its contract anyway. */
     if (rp_has_camera()) {
         int pw = 0, ph = 0;
         ame_app_backend_window_size_px(g_app_be, &pw, &ph);
@@ -363,7 +329,6 @@ int app_runtime_boot(int argc, char **argv,
         if (pw > 0 && ph > 0)
             app_resize(pw, ph);
     }
-#endif
     if (rp_has_camera() && app_resize_is_stub()) {
         ame_set_error(AME_ERR_PLATFORM,
                       "camera installed (rp_init desc or rp_set_camera) but "

@@ -609,6 +609,10 @@ function(ame_components_for dim)
     if(TARGET ame_comp_app_platform_${dim}d)
         target_link_libraries(ame_comp_app_platform_${dim}d PUBLIC
             ame_core_${dim}d)
+        # its sdl3/sdlpull TU calls app_event/app_resize: the hook defaults
+        # resolve those when the game omits them (src/app_hook_defaults/)
+        target_link_libraries(ame_comp_app_platform_${dim}d PRIVATE
+            ame_hook_defaults)
         target_sources(ame_comp_app_platform_${dim}d PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src/app_platform.c
             ${CMAKE_CURRENT_SOURCE_DIR}/src/app_platform_dummy.c)
@@ -1079,6 +1083,24 @@ endif()
 
 ame_dim_lib(2)
 ame_dim_lib(3)
+# The OPTIONAL game hooks' defaults: one hook per archive member, pulled
+# only for a hook the game does not define (src/app_hook_defaults/README.txt
+# - the __attribute__((weak)) fallbacks this replaces did not link on
+# x86_64 MinGW at all, which is every example but one).
+add_library(ame_hook_defaults STATIC
+    src/app_hook_defaults/event.c src/app_hook_defaults/fixed.c
+    src/app_hook_defaults/step.c src/app_hook_defaults/quit.c
+    src/app_hook_defaults/resize.c)
+target_include_directories(ame_hook_defaults PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>)
+target_compile_options(ame_hook_defaults PRIVATE ${AME_WARN_FLAGS} ${AME_FP_FLAGS})
+# ame.h demands a dim; the hooks are dim-neutral C, and PRIVATE keeps the
+# choice from leaking into consumers (a 2d game links this same archive)
+target_compile_definitions(ame_hook_defaults PRIVATE AME_3D=1)
+set_target_properties(ame_hook_defaults PROPERTIES
+    POSITION_INDEPENDENT_CODE ON EXPORT_NAME hook_defaults)
+
 add_library(ame ALIAS ame_${AME_DIM}d)
 
 # Components are created AFTER the umbrella targets exist, then linked back
@@ -1101,6 +1123,10 @@ foreach(dim 2 3)
             target_link_libraries(ame_${dim}d ${AME_UMBRELLA_LINKKW} ame_comp_${c}_${dim}d)
         endif()
     endforeach()
+    # the hook defaults come LAST in the list on purpose: an archive member
+    # is pulled only for a hook still undefined after the game's objects and
+    # the component archives (src/app_hook_defaults/README.txt)
+    target_link_libraries(ame_${dim}d ${AME_UMBRELLA_LINKKW} ame_hook_defaults)
 endforeach()
 
 # Optional compiled desktop bootstrap for installed/out-of-tree games.  The
@@ -1258,7 +1284,7 @@ if(TARGET asyncinput_static AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     endif()
 endif()
 
-install(TARGETS ame_2d ame_3d ame_font
+install(TARGETS ame_2d ame_3d ame_font ame_hook_defaults
         ame_bootstrap_sdl_2d ame_bootstrap_sdl_3d
         ${AME_COMPONENT_TARGETS} ${AME_MINIAUDIO_TARGET} ${AME_SDLPULL_EXPORT_TARGET}
     EXPORT ameTargets
