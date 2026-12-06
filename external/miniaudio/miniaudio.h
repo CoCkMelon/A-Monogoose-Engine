@@ -54127,7 +54127,27 @@ static ma_thread_result MA_THREADCALL ma_audio_thread(void* pData)
     */
     ma_mutex_lock(&pDevice->startStopLock);
     {
-        ma_device_op_do_uninit(pDevice, pOp->pCompletionEvent);
+        /*
+        AME VENDOR PATCH (see AME-VENDOR.txt, "Vendor patches"): pOp may be NULL
+        here. ma_device_uninit() sets the device status to uninitialized BEFORE
+        pushing MA_DEVICE_OP_UNINIT, and this thread reads that status without
+        holding startStopLock. If it runs inside that window the queue is still
+        empty, ma_device_op_queue_next() returns MA_NO_DATA_AVAILABLE with
+        *ppOp == NULL, the loop breaks, and the unconditional pOp-> dereference
+        below is a read at offsetof(ma_device_op, pCompletionEvent) == 32 from a
+        NULL base - an access violation, not a silent read of a mapped page.
+
+        Both threads are released by one event (ma_device_stop() has already
+        waited for THIS thread to signal stop completion), so the two steps are
+        co-scheduled: this is why the crash is intermittent but recurring rather
+        than vanishingly rare.
+
+        The vendor's own safety comment at the MA_NO_DATA_AVAILABLE branch covers
+        the case where PUSHING MA_DEVICE_OP_UNINIT fails - not the case where it
+        has not been pushed yet. Passing NULL is safe:
+        ma_device_op_completion_event_signal() already NULL-checks its argument.
+        */
+        ma_device_op_do_uninit(pDevice, pOp != NULL ? pOp->pCompletionEvent : NULL);
     }
     ma_mutex_unlock(&pDevice->startStopLock);
 
