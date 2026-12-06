@@ -61,6 +61,23 @@ syncs, reloads, repopulates and checks the restored fields and an untouched
 legacy .tmp. It is a manual
 browser probe, not an automated CTest or a power-loss durability guarantee.
 
+Web drop-coordinate probe (#208 section 4) - the web bootstrap's dropped
+file position must reach the game in WINDOW PIXELS. SDL reports it in
+CSS pixels, and the mouse positions were scaled while the drop was not,
+so on a 2x display the game was told half the truth. The web bootstrap is
+Emscripten-only, so this probe is built with emcc and run under Node:
+
+  sh tests/web/build_drop_scale_test.sh /tmp/ame-drop-scale-web
+  node /tmp/ame-drop-scale-web/drop-scale-web.js
+
+It exits non-zero on failure. The probe INCLUDES src/app_web.c, so it
+drives the real handler with a real SDL event and reads the real ame_ev
+the game would have received; the game's event hook is captured from a
+second translation unit (tests/drop_event_hook.c), because the bootstrap
+defines a weak app_event and a strong one in the same TU would collide.
+The desktop path has its own suite (tests/test_drop_scale.c) that drives
+src/app_sdl.c the same way.
+
 Biscuit adapter browser probe (render/audio are stubbed; this is NOT the full
 Biscuit web app):
 

@@ -112,7 +112,19 @@ static void board_pos(int i, float out[3]) {
 }
 
 static void publish_snapshot(int hover) {
-    mem_snap s;
+    /* ZERO-INITIALISED, and deliberately so. The seqlock copies the WHOLE
+     * struct - sizeof(mem_snap), every byte - into the shared buffer, and
+     * the render thread copies the whole struct back out of it. Only the
+     * first `count` entries of the per-card arrays are filled below, and
+     * the default board is 4x4 = 16 cards against MEM_MAX_CARDS = 64, so
+     * an uninitialised tail published INDETERMINATE stack bytes on every
+     * frame: undefined behaviour (C11 6.2.6.1p5 - reading an indeterminate
+     * float may read a trap representation), and the logic thread's stack
+     * residue handed to the render thread. Nothing reads past `count`
+     * today, so no wrong pixel reaches the screen - which is exactly why
+     * it went unnoticed; the day a reader iterates the arrays to
+     * MEM_MAX_CARDS, the garbage becomes visible. */
+    mem_snap s = { 0 };
     s.count = SIM->count;
     s.score[0] = SIM->score[0];
     s.score[1] = SIM->score[1];

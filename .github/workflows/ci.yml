@@ -1068,6 +1068,17 @@ jobs:
             src/settings.c src/internal/toml_private.c tests/test_settings.c \
             -sENVIRONMENT=node -sSINGLE_FILE=1 -o "$RUNNER_TEMP/settings-data.js"
           node "$RUNNER_TEMP/settings-data.js"
+      # #208 section 4: the web bootstrap hands the game a dropped file's
+      # position in CSS pixels while the engine's contract is window
+      # pixels, so on a 2x display the game was told half the truth. The
+      # web bootstrap is Emscripten-only, so this suite cannot be a ctest
+      # target: it is built with emcc and run under Node, like the other
+      # web probes. It INCLUDES src/app_web.c, so it drives the real
+      # handler with a real SDL event.
+      - name: test the drop coordinate scale in WebAssembly
+        run: |
+          sh tests/web/build_drop_scale_test.sh "$RUNNER_TEMP/drop-scale-web"
+          node "$RUNNER_TEMP/drop-scale-web/drop-scale-web.js"
       - name: test browser runner failure propagation
         run: python3 tests/web/test_biscuit_runner.py
       - name: build instrumented Biscuit browser test
