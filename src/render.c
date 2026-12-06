@@ -3474,8 +3474,16 @@ static void batch_reset_dirty(void) {
     S.batch.draw_order_dirty = 0;
 }
 
-/* Sort a uint32 array (insertion sort: the list is one frame's touched slots,
- * and real frames touch few). */
+/* Sort a uint32 array (insertion sort).
+ *
+ * "Real frames touch few" used to be true here and is not any more: the O(1)
+ * batch_mark_dirty() of #123 means a frame that rewrites every slot puts
+ * every slot in this list. Insertion sort is still the right choice, but for
+ * a different reason - both callers assign q = S.batch.quad_count++, which is
+ * monotonic, so the array arrives already ordered and this is O(n) on the
+ * input that actually reaches it. A frame that reordered quads (none does
+ * today) would make this O(n^2); sort_u32 is the place to look if a profiler
+ * ever points here. */
 static void sort_u32(uint32_t *a, int n) {
     for (int i = 1; i < n; i++) {
         uint32_t v = a[i];
