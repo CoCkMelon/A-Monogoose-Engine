@@ -955,7 +955,7 @@ endfunction()
 #
 #   -DAME_WITH_PLATFORM_BACKEND=sdl3   (default) system SDL3 via find_package;
 #                                      the engine has always built against it
-#   -DAME_WITH_PLATFORM_BACKEND=sdlpull  a prebuilt SDLop tree, located with
+#   -DAME_WITH_PLATFORM_BACKEND=sdlop  a prebuilt SDLop tree, located with
 #                                      AME_SDLOP_ROOT=<prefix> containing
 #                                      lib/libsdlop.a and include/SDL3/
 #
@@ -964,11 +964,11 @@ endfunction()
 # here and no C source has an SDLop branch.
 #
 # AUDIO IS NOT PART OF THIS SWITCH. SDLop does not implement audio by design,
-# so an sdlpull build must also be given a non-SDL3 audio backend; that is
+# so an sdlop build must also be given a non-SDL3 audio backend; that is
 # enforced below rather than discovered at link time.
-if(AME_PLATFORM_BACKEND_CHOICE STREQUAL "sdlpull")
+if(AME_PLATFORM_BACKEND_CHOICE STREQUAL "sdlop")
     if(NOT AME_SDLOP_ROOT)
-        message(FATAL_ERROR "ame: AME_WITH_PLATFORM_BACKEND=sdlpull needs "
+        message(FATAL_ERROR "ame: AME_WITH_PLATFORM_BACKEND=sdlop needs "
                             "-DAME_SDLOP_ROOT=<prefix> (lib/libsdlop.a, include/SDL3)")
     endif()
     if(NOT EXISTS "${AME_SDLOP_ROOT}/lib/libsdlop.a")
@@ -1029,7 +1029,7 @@ if(AME_PLATFORM_BACKEND_CHOICE STREQUAL "sdlpull")
         endif()
     endif()
     set(AME_SDLPULL_IDENTITY "libsdlop.a sha256:${AME_SDLPULL_SHA16} ${AME_SDLPULL_BYTES}B, headers claim SDL ${AME_SDLPULL_VERSION}")
-    message(STATUS "ame: platform backend 'sdlpull' (${AME_SDLOP_ROOT})")
+    message(STATUS "ame: platform backend 'sdlop' (${AME_SDLOP_ROOT})")
     message(STATUS "ame:   ${AME_SDLPULL_IDENTITY}")
 else()
     find_package(SDL3 REQUIRED)
