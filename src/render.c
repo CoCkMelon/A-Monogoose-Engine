@@ -2959,6 +2959,61 @@ static uint8_t layer_clamp(float layer) {
     return (uint8_t)layer;
 }
 
+/* The write half of push_quad_common, after its validation: stamps the
+ * four vertices and the sort bookkeeping of slot q. Shared verbatim by
+ * the single-quad and bulk-run paths so their output cannot drift. */
+static void push_quad_body(int q, int tex,
+                           const float p0[3], const float p1[3],
+                           const float p2[3], const float p3[3],
+                           float u0, float v0, float u1, float v1,
+                           const float tint[4], float layer,
+                           bool dsdf_text) {
+    S.batch.q_gpu[q] = 0;          /* CPU-written: this slot must be uploaded */
+    batch_mark_dirty(q);
+    rp_vertex *v = &S.batch.verts[q * 4];
+    const float *ps[4] = { p0, p1, p2, p3 };
+    float uvs[8] = { u0, v0, u1, v0, u1, v1, u0, v1 };
+    /* per-quad constants, hoisted out of the 4-vertex loop: the packed
+     * tint (4 col_byte clamps instead of 16) and the normal stamp
+     * (one branch instead of four). Same bytes out. */
+    uint8_t cr = col_byte(tint[0]), cg = col_byte(tint[1]);
+    uint8_t cb = col_byte(tint[2]), ca = col_byte(tint[3]);
+    float nn[3];
+    float lit;
+    if (dsdf_text) { /* text-module quad: THE ONLY marker source */
+        nn[0] = 0; nn[1] = 1; nn[2] = 0;
+        lit = 0.0f;
+    } else if (S.stamp_lit >= 0.5f) {
+        nn[0] = S.stamp_nrm[0]; nn[1] = S.stamp_nrm[1]; nn[2] = S.stamp_nrm[2];
+        lit = S.stamp_lit;
+    } else { /* unlit: normals are lighting data - canonical (0,0,1).
+      * Guarantees no unlit quad can ever carry the DSDF marker. */
+        nn[0] = 0; nn[1] = 0; nn[2] = 1;
+        lit = S.stamp_lit;
+    }
+    for (int i = 0; i < 4; i++) {
+        v[i].pos[0] = ps[i][0];
+        v[i].pos[1] = ps[i][1];
+        v[i].pos[2] = ps[i][2];
+        v[i].nrm[0] = nn[0];
+        v[i].nrm[1] = nn[1];
+        v[i].nrm[2] = nn[2];
+        v[i].lit = lit;
+        v[i].uv[0] = uvs[i * 2];
+        v[i].uv[1] = uvs[i * 2 + 1];
+        v[i].col[0] = cr;
+        v[i].col[1] = cg;
+        v[i].col[2] = cb;
+        v[i].col[3] = ca;
+        v[i].layer = layer;
+    }
+    S.batch.q_pass[q] = (uint8_t)S.cur_pass;
+    S.batch.q_tex[q] = (uint16_t)tex;
+    S.batch.q_layer[q] = layer_clamp(layer);
+    S.batch.q_key[q] = (uint32_t)S.cur_pass * (S.pages * S.layer_cap)
+                     + (uint32_t)tex * S.layer_cap + S.batch.q_layer[q];
+}
+
 static bool push_quad_common(int tex,
                              const float p0[3], const float p1[3],
                              const float p2[3], const float p3[3],
@@ -3005,50 +3060,8 @@ static bool push_quad_common(int tex,
     if (tex < 0 || tex >= S.tex_count || !S.tex[tex])
         tex = 0;
     int q = S.batch.quad_count++;
-    S.batch.q_gpu[q] = 0;          /* CPU-written: this slot must be uploaded */
-    batch_mark_dirty(q);
-    rp_vertex *v = &S.batch.verts[q * 4];
-    const float *ps[4] = { p0, p1, p2, p3 };
-    float uvs[8] = { u0, v0, u1, v0, u1, v1, u0, v1 };
-    /* per-quad constants, hoisted out of the 4-vertex loop: the packed
-     * tint (4 col_byte clamps instead of 16) and the normal stamp
-     * (one branch instead of four). Same bytes out. */
-    uint8_t cr = col_byte(tint[0]), cg = col_byte(tint[1]);
-    uint8_t cb = col_byte(tint[2]), ca = col_byte(tint[3]);
-    float nn[3];
-    float lit;
-    if (dsdf_text) { /* text-module quad: THE ONLY marker source */
-        nn[0] = 0; nn[1] = 1; nn[2] = 0;
-        lit = 0.0f;
-    } else if (S.stamp_lit >= 0.5f) {
-        nn[0] = S.stamp_nrm[0]; nn[1] = S.stamp_nrm[1]; nn[2] = S.stamp_nrm[2];
-        lit = S.stamp_lit;
-    } else { /* unlit: normals are lighting data - canonical (0,0,1).
-      * Guarantees no unlit quad can ever carry the DSDF marker. */
-        nn[0] = 0; nn[1] = 0; nn[2] = 1;
-        lit = S.stamp_lit;
-    }
-    for (int i = 0; i < 4; i++) {
-        v[i].pos[0] = ps[i][0];
-        v[i].pos[1] = ps[i][1];
-        v[i].pos[2] = ps[i][2];
-        v[i].nrm[0] = nn[0];
-        v[i].nrm[1] = nn[1];
-        v[i].nrm[2] = nn[2];
-        v[i].lit = lit;
-        v[i].uv[0] = uvs[i * 2];
-        v[i].uv[1] = uvs[i * 2 + 1];
-        v[i].col[0] = cr;
-        v[i].col[1] = cg;
-        v[i].col[2] = cb;
-        v[i].col[3] = ca;
-        v[i].layer = layer;
-    }
-    S.batch.q_pass[q] = (uint8_t)S.cur_pass;
-    S.batch.q_tex[q] = (uint16_t)tex;
-    S.batch.q_layer[q] = layer_clamp(layer);
-    S.batch.q_key[q] = (uint32_t)S.cur_pass * (S.pages * S.layer_cap)
-                     + (uint32_t)tex * S.layer_cap + S.batch.q_layer[q];
+    push_quad_body(q, tex, p0, p1, p2, p3, u0, v0, u1, v1, tint, layer,
+                   dsdf_text);
     return true;
 }
 
@@ -3132,6 +3145,54 @@ void rp_push_sprite(const ame_rp_sprite *s) {
     }
     push_quad_common(s->tex, p0, p1, p2, p3, s->u0, s->v1, s->u1, s->v0,
                      s->tint, s->layer, false);
+}
+
+/* Bulk run: one texture + one sort layer for n rects (tilemap stripes,
+ * sprite-sheet rows). Validation, texture lookup, the sort key and the
+ * lighting stamp are computed ONCE for the run; the per-quad write is the
+ * shared push_quad_body, so the batch output is byte-identical to n
+ * rp_push_sprite calls (rot == 0, constant stamp) in the same order. */
+int rp_push_sprite_run(int tex, float layer, const ame_rp_sprite *rects,
+                       int n) {
+    if (!rects || n <= 0)
+        return 0;
+    if (!S.inited) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "call rp_init before pushing geometry");
+        return 0;
+    }
+    if (!cam_ok_for_draw("render"))
+        return 0;
+    if (tex > 0 && tex < S.target_cap && S.target_fbo[tex]
+        && S.target_kind[tex] == AME_RP_TARGET_DEPTH_ONLY) {
+        ame_set_error(AME_ERR_TEXTURE_FORMAT,
+                      "a DEPTH_ONLY render target cannot be sampled as a "
+                      "sprite texture (bind it as a sampler in a CUSTOM pass)");
+        return 0;
+    }
+    if (tex < 0 || tex >= S.tex_count || !S.tex[tex])
+        tex = 0;
+    const float z_default = layer * 0.001f;
+    int pushed = 0;
+    for (int i = 0; i < n; i++) {
+        if (S.batch.quad_count >= S.batch.quad_cap) {
+            ame_set_error(AME_ERR_BATCH_FULL,
+                          "render quad capacity was exceeded");
+            break;
+        }
+        const ame_rp_sprite *s = &rects[i];
+        float z = (s->z != 0.0f) ? s->z : z_default;
+        float p0[3], p1[3], p2[3], p3[3];
+        p0[0] = s->x;         p0[1] = s->y;         p0[2] = z;
+        p1[0] = s->x + s->w;  p1[1] = s->y;         p1[2] = z;
+        p2[0] = s->x + s->w;  p2[1] = s->y + s->h;  p2[2] = z;
+        p3[0] = s->x;         p3[1] = s->y + s->h;  p3[2] = z;
+        int q = S.batch.quad_count++;
+        push_quad_body(q, tex, p0, p1, p2, p3,
+                       s->u0, s->v1, s->u1, s->v0, s->tint, layer, false);
+        pushed++;
+    }
+    return pushed;
 }
 
 /* px_y_down entry point: the rect is given in WINDOW pixels exactly as a

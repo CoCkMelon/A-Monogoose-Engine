@@ -104,6 +104,12 @@ API SHAPE - ONE STRUCT POINTER
     rp_pass_create(&desc)       -> pass id (LIT/SHADOW/POST/DSDF)
     rp_pass_begin(&frame)       make a pass current for pushes
     rp_push_sprite(&s)  rp_push_quad(&q)  rp_push_tri(&t)
+    rp_push_sprite_run(tex, layer, rects, n)
+                        bulk run: one texture + one sort layer for n
+                        sprite rects (tilemap stripes, sheet rows).
+                        Batch bytes are identical to n x rp_push_sprite
+                        (rot 0, constant stamp) in the same order;
+                        returns quads actually pushed (tilemap.txt)
     rp_push_mesh(&m)            Assimp-baked verts (levels.txt)
     rp_lighting(&l)  rp_point_light(&l)    arm the LIT pass
     rp_shadow(&s)               arm the SHADOW pass for this frame

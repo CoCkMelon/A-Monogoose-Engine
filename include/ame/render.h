@@ -682,6 +682,19 @@ typedef struct {
     float rot;          /* radians CCW about the centre; 0 == axis-aligned */
 } ame_rp_sprite;
 void rp_push_sprite(const ame_rp_sprite *s);
+/* Bulk sprite push for a homogeneous run: ONE texture and ONE sort layer
+ * for the whole run (tilemaps, glyph rows, sprite sheets). rects[i] uses
+ * x, y, w, h, u0, v0, u1, v1, tint and (optionally) z exactly as
+ * rp_push_sprite would; its tex, layer and rot fields are ignored (the
+ * run never rotates). The batch result is BYTE-IDENTICAL to n calls of
+ * rp_push_sprite with those fields filled in, in the same order - the
+ * per-sprite validation, texture lookup and sort-key computation happen
+ * once for the run instead of n times.
+ * Returns the number of quads actually pushed (0..n): if the batch fills
+ * mid-run, the tail is dropped, AME_ERR_BATCH_FULL is set ONCE, and the
+ * return counts what landed. */
+int rp_push_sprite_run(int tex, float layer, const ame_rp_sprite *rects,
+                       int n);
 /* Same struct, but x,y is the px_y_down TOP-LEFT in WINDOW pixels (the
  * natural authoring space for HUD/editor/UI): converted to world_y_up
  * here, once, through the current camera. */
