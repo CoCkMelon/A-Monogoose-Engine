@@ -182,6 +182,23 @@ add_test(NAME geo3d  COMMAND test_geometry_3d)
 add_executable(test_input test_input.c)
 target_link_libraries(test_input PRIVATE ame::3d)
 
+# #208 section 4: a dropped file's position must reach the game in
+# WINDOW PIXELS, like every other position the engine hands over. The
+# test includes the REAL bootstrap (src/app_sdl.c) so it drives the real
+# handler with a real SDL event; the game's event hook is captured from a
+# second translation unit, because the bootstrap's own app_event default
+# is weak and a strong definition in the same TU would collide.
+# Desktop-only: the bootstrap is the SDL3 desktop shell.
+if(NOT EMSCRIPTEN)
+    add_executable(test_drop_scale test_drop_scale.c drop_event_hook.c)
+    target_link_libraries(test_drop_scale PRIVATE ame::2d)
+    target_compile_definitions(test_drop_scale PRIVATE
+        AME_2D=1 AME_INPUT_SDL=1)
+    target_compile_options(test_drop_scale PRIVATE
+        -Wall -Wextra -Werror -ffp-contract=off)
+    add_test(NAME drop_scale COMMAND test_drop_scale)
+endif()
+
 # The asyncinput backend's relative-motion accumulator. It compiles
 # src/input_asyncinput.c DIRECTLY rather than linking the component, so the
 # test can drive the accumulator through its named hook points - those are

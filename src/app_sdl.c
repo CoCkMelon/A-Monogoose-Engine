@@ -691,8 +691,14 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event) {
         return SDL_APP_SUCCESS;
     }
     case SDL_EVENT_DROP_FILE: {
+        /* SDL reports the drop position in WINDOW POINTS, like every other
+         * SDL position, and the engine's contract (ame/app.h) is WINDOW
+         * PIXELS - so it is scaled like the mouse positions above and
+         * below. Without this a drop on a 2x display landed at half the
+         * position the game was told about. */
         const ame_ev ev = { .kind = AME_EV_DROP_FILE,
-                            .x = event->drop.x, .y = event->drop.y,
+                            .x = event->drop.x * g_mouse_scale,
+                            .y = event->drop.y * g_mouse_scale,
                             .path = event->drop.data };
         (void)app_event(&ev);
         return SDL_APP_CONTINUE;
