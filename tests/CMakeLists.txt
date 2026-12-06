@@ -516,6 +516,19 @@ if(UNIX AND NOT APPLE)
         target_compile_options(test_render_2d PRIVATE -Wno-error=implicit-function-declaration)
         add_test(NAME render_2d COMMAND test_render_2d)
 
+        # tilemap drawing through the renderer: the bulk-run seam and the
+        # culled draw, pinned byte-equal against the historical per-tile loop.
+        add_executable(test_tilemap_render test_tilemap_render.c)
+        target_link_libraries(test_tilemap_render PRIVATE ame::2d
+            ${AME_EGL_LIBRARY})
+        target_include_directories(test_tilemap_render PRIVATE
+            ${AME_EGL_INCLUDE_DIR})
+        target_compile_definitions(test_tilemap_render PRIVATE AME_2D=1
+            SDL_MAIN_HANDLED=1)
+        target_compile_options(test_tilemap_render PRIVATE
+            -Wno-error=implicit-function-declaration)
+        add_test(NAME tilemap_render COMMAND test_tilemap_render)
+
         # #208 section 3: the forward-lighting equation must not produce
         # NaN when the point light sits AT the fragment. The regression runs
         # the REAL baked lighting module in a compute kernel and reads the

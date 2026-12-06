@@ -59,6 +59,12 @@ extern int g_drop_seen;
 
 #define SCALE 2.0f /* a 2x display: 1 point is 2 pixels */
 
+/* ONE path for the whole suite, captured once. ut_temp_path() returns a shared
+ * static buffer, so calling it per drop would hand each case a DIFFERENT name
+ * and the "the path still carries the file name" assertions would compare
+ * against a buffer the last call overwrote. */
+static char dropped_path[512];
+
 static void send_drop(float x, float y)
 {
     SDL_Event ev;
@@ -66,7 +72,7 @@ static void send_drop(float x, float y)
     ev.type = SDL_EVENT_DROP_FILE;
     ev.drop.x = x;
     ev.drop.y = y;
-    ev.drop.data = "/tmp/dropped.txt";
+    ev.drop.data = dropped_path;
     g_drop_seen = 0;
     (void)SDL_AppEvent(NULL, &ev);
 }
@@ -75,6 +81,7 @@ int main(void)
 {
     printf("=== test_drop_scale (headless) ===\n");
 
+    snprintf(dropped_path, sizeof dropped_path, "%s", ut_temp_path("dropped.txt"));
     g_mouse_scale = SCALE;
 
     UT_CASE("a dropped file is reported in window pixels");
@@ -89,7 +96,7 @@ int main(void)
                    "drop y is %g, expected %g (points -> pixels)",
                    (double)g_drop_ev.y, (double)(50.0f * SCALE));
         UT_ASSERT(g_drop_ev.path != NULL);
-        UT_ASSERT(strcmp(g_drop_ev.path, "/tmp/dropped.txt") == 0);
+        UT_ASSERT(strcmp(g_drop_ev.path, dropped_path) == 0);
     }
 
     UT_CASE("the drop path still carries the file name");
@@ -97,7 +104,7 @@ int main(void)
         send_drop(0.0f, 0.0f);
         UT_ASSERT(g_drop_seen == 1);
         UT_ASSERT(g_drop_ev.path != NULL);
-        UT_ASSERT(strcmp(g_drop_ev.path, "/tmp/dropped.txt") == 0);
+        UT_ASSERT(strcmp(g_drop_ev.path, dropped_path) == 0);
         /* at the origin the scale makes no visible difference, so this
          * case cannot pass by accident if the conversion were dropped */
         UT_ASSERT(g_drop_ev.x == 0.0f);

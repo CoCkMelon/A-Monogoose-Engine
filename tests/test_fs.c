@@ -3,6 +3,7 @@
 #include "ame/fs.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int g_fail;
@@ -50,9 +51,34 @@ static void sync_seen(int ok, void *user)
 }
 #endif
 
+/* This suite has its own CHECK harness and does not include utest.h, so it
+ * carries its own temp-path helper. Same contract as ut_temp_path() there:
+ * a REAL path in the platform's temp directory, because "/tmp/..." does not
+ * exist on Windows (#249). */
+static const char *fs_temp_path(const char *tag) {
+    static char buf[512];
+    static unsigned n = 0;
+    const char *dir = getenv("TMPDIR");
+#if defined(_WIN32)
+    if (!dir || !*dir) dir = getenv("TEMP");
+    if (!dir || !*dir) dir = getenv("TMP");
+#endif
+    if (!dir || !*dir) dir = "/tmp";
+    snprintf(buf, sizeof buf, "%s/ame_fs_%s_%u", dir, tag, n++);
+    return buf;
+}
+
+/* Both of these must be REAL absolute paths on the platform under test (#249):
+ * the case below deliberately asserts that an absolute path passes through
+ * ame_fs_write_path() untouched, so hard-coding "/tmp/x" would make the test
+ * vacuous on Windows - it would be exercising a RELATIVE path there, and the
+ * pass-through claim would never run. */
+static char fs_pref_dir[512];
+static char fs_abs_probe[512];
+
 static const char *fake_pref(void)
 {
-    return "/tmp/ame_fs_test_pref/";
+    return fs_pref_dir;
 }
 
 static int fake_asset(const char *rel, const char *dst)
@@ -69,6 +95,10 @@ static int fake_asset(const char *rel, const char *dst)
 
 int main(void)
 {
+    /* absolute paths for this platform, resolved BEFORE any case runs */
+    snprintf(fs_abs_probe, sizeof fs_abs_probe, "%s", fs_temp_path("abs"));
+    snprintf(fs_pref_dir, sizeof fs_pref_dir, "%s/", fs_temp_path("pref"));
+
     /* builtin pref path always resolves (env or ./) */
     char builtin[1024];
     const char *pref = ame_fs_pref_path();
@@ -77,16 +107,16 @@ int main(void)
 
     /* absolute paths pass through untouched, both directions */
     char buf[512];
-    CHECK(ame_fs_write_path("/tmp/ame_fs_abs_probe", buf, sizeof(buf)) == buf);
-    CHECK(strcmp(buf, "/tmp/ame_fs_abs_probe") == 0);
-    CHECK(ame_fs_read_path("/tmp/ame_fs_abs_probe", buf, sizeof(buf)) == buf);
-    CHECK(strcmp(buf, "/tmp/ame_fs_abs_probe") == 0);
+    CHECK(ame_fs_write_path(fs_abs_probe, buf, sizeof(buf)) == buf);
+    CHECK(strcmp(buf, fs_abs_probe) == 0);
+    CHECK(ame_fs_read_path(fs_abs_probe, buf, sizeof(buf)) == buf);
+    CHECK(strcmp(buf, fs_abs_probe) == 0);
 
     /* with ops installed: cwd wins over pref for reads */
     const ame_fs_ops ops = { fake_pref, fake_asset };
     ame_fs_set_ops(&ops);
     CHECK(ame_fs_pref_path() != NULL);
-    CHECK(strcmp(ame_fs_pref_path(), "/tmp/ame_fs_test_pref/") == 0);
+    CHECK(strcmp(ame_fs_pref_path(), fs_pref_dir) == 0);
     FILE *cwd = fopen("ame_fs_cwd_probe.txt", "wb");
     CHECK(cwd != NULL);
     if (cwd) {
@@ -96,6 +126,29 @@ int main(void)
     CHECK(ame_fs_read_path("ame_fs_cwd_probe.txt", buf, sizeof(buf)) == buf);
     CHECK(strcmp(buf, "ame_fs_cwd_probe.txt") == 0);
     remove("ame_fs_cwd_probe.txt");
+
+    /* mkpath() must create EVERY missing segment, not give up at the first
+     * one it cannot make (#249). The pref below does not exist and is three
+     * levels deep; on Windows the walk used to stop at the bare drive letter
+     * ("C:"), fail, and return -1 having created nothing - so the very first
+     * nested write after an absolute pref was ENOENT while Linux passed the
+     * same code. */
+    {
+        char deep[1024];
+        snprintf(deep, sizeof deep, "%s/a/b/c", fs_pref_dir);
+        char file[1200];
+        snprintf(file, sizeof file, "%s/probe.bin", deep);
+        FILE *d = fopen(file, "wb");
+        CHECK(d == NULL); /* sanity: the directory truly does not exist yet */
+        CHECK(ame_fs_write_path("a/b/c/probe.bin", buf, sizeof buf) == buf);
+        d = fopen(file, "wb");
+        CHECK(d != NULL);
+        if (d)
+            fclose(d);
+        CHECK(file_exists(file));
+        remove(file);
+        remove(deep);
+    }
 
     /* relative writes land under pref and read back through the wrap */
     FILE *w = ame_fs_fopen("sub/ame_fs_probe.bin", "wb");
@@ -114,7 +167,7 @@ int main(void)
     }
     /* the resolved write path really is under the pref dir */
     CHECK(ame_fs_write_path("sub/ame_fs_probe.bin", buf, sizeof(buf)) == buf);
-    CHECK(strstr(buf, "/tmp/ame_fs_test_pref/") == buf);
+    CHECK(strstr(buf, fs_pref_dir) == buf);
     remove(buf);
 
     /* packaged-asset fallback: miss in cwd AND pref -> ops extract */
@@ -127,7 +180,7 @@ int main(void)
         fclose(a);
     }
     CHECK(ame_fs_read_path("virtual.txt", buf, sizeof(buf)) == buf);
-    CHECK(strstr(buf, "/tmp/ame_fs_test_pref/assets/") == buf);
+    CHECK(strstr(buf, fs_pref_dir) == buf);
     remove(buf);
 
     /* A complete sibling temp file replaces a destination under pref, even

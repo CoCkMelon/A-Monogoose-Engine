@@ -359,19 +359,64 @@ static void gid_tint(int32_t gid, float tint[4]) {
     tint[3] = 1.0f;
 }
 
+/* One run per visible row span, flushed through rp_push_sprite_run.
+ * Static capacity: the run buffer is 512 rects and the function is not
+ * re-entrant (same contract as the singleton renderer). */
+static ame_rp_sprite tile_runbuf[512];
+
+/* floor (ceil_up) with the result clamped to a safe int range BEFORE the
+ * cast: the view span may be huge (or +-INFINITY), and (int)floor(huge)
+ * is undefined behaviour. Clamped well past any legal map extent. */
+static int tile_ibound(float v, bool ceil_up) {
+    double f = ceil_up ? ceil((double)v) : floor((double)v);
+    if (f < -1048576.0) return -1048576;
+    if (f > 1048576.0) return 1048576;
+    return (int)f;
+}
+
 int ame_tilemap_draw(const ame_tilemap *tm, int tex, float ox, float oy,
                      float layer_z) {
-    if (!tm)
+    /* The historical entry point: everything is visible. INFINITY would
+     * do, but the culled bounds math guards non-finite explicitly, so the
+     * wrapper just passes the widest finite span fp32 can hold. */
+    return ame_tilemap_draw_culled(tm, tex, ox, oy, layer_z,
+                                   -3.4e38f, -3.4e38f, 3.4e38f, 3.4e38f);
+}
+
+int ame_tilemap_draw_culled(const ame_tilemap *tm, int tex, float ox,
+                            float oy, float layer_z, float vx0, float vy0,
+                            float vx1, float vy1) {
+    if (!tm || !(vx1 > vx0) || !(vy1 > vy0))
         return 0;
     bool atlas = tm->tileset.tilecount > 0 && tm->tileset.columns > 0
                  && tex > 0;
     float tw = (float)tm->tile_width;
     float th = (float)tm->tile_height;
+    if (!(tw > 0) || !(th > 0))
+        return 0;
     int pushed = 0;
     for (int l = 0; l < tm->layer_count; l++) {
-        for (int y = 0; y < tm->layer[l].height; y++) {
-            for (int x = 0; x < tm->layer[l].width; x++) {
-                int32_t gid = tm->layer[l].data[y * tm->layer[l].width + x];
+        int h = tm->layer[l].height;
+        int w = tm->layer[l].width;
+        /* STRICT overlap: the cell rect is half-open [px, px+tw) x
+         * [py, py+th); a cell that merely touches a view edge from the
+         * outside is skipped (header contract, pinned by tests). Rows run
+         * DOWN from row 0 at oy: row y sits in [oy-(y+1)*th, oy-y*th).
+         * floor/ceil give the exact integer span for these inequalities. */
+        int y_start = 0, y_end = h, x_lo = 0, x_hi = w;
+        y_start = tile_ibound((oy - vy1) / th, false);
+        if (y_start < 0) y_start = 0;
+        y_end = tile_ibound((oy - vy0) / th, true);
+        if (y_end > h) y_end = h;
+        x_lo = tile_ibound((vx0 - ox) / tw, false);
+        if (x_lo < 0) x_lo = 0;
+        x_hi = tile_ibound((vx1 - ox) / tw, true);
+        if (x_hi > w) x_hi = w;
+        for (int y = y_start; y < y_end; y++) {
+            float y0 = oy - (float)(y + 1) * th;
+            int run = 0;
+            for (int x = x_lo; x < x_hi; x++) {
+                int32_t gid = tm->layer[l].data[y * w + x];
                 if (gid == 0)
                     continue; /* empty cell */
                 float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
@@ -389,44 +434,32 @@ int ame_tilemap_draw(const ame_tilemap *tm, int tex, float ox, float oy,
                     u1 = (float)(cx + 1) / tm->tileset.columns;
                     v0 = 1.0f - (float)(cy + 1) / rows; /* v down */
                     v1 = 1.0f - (float)cy / rows;
-                    tex = tm->tileset.firstgid >= 0 ? tex : tex;
                 } else {
                     gid_tint(gid, tint);
                 }
-                /* DESIGNATED INIT, not field-by-field assignment. This used
-                 * to be `ame_rp_sprite sp;` with every field assigned EXCEPT
-                 * .z and .rot, which were added to the struct later - so a
-                 * tile sprite carried two uninitialised floats into
-                 * rp_push_sprite. rot is read as `s->rot != 0.0f`, so random
-                 * stack bytes silently sent the quad down the ROTATION path
-                 * and the tilemap rendered rotated by garbage.
-                 *
-                 * It cost a Release-only failure in test_render_2d: -O2 and
-                 * up vectorised the caller and put non-zero bytes there, -O1
-                 * and -Og happened to leave zeros, and Debug passed because
-                 * its stack layout differed. The symptom was "the snapped
-                 * camera moves pixels", which is nowhere near the cause.
-                 *
-                 * `= { ... }` zero-fills every field this line does not name,
-                 * so the NEXT field added to ame_rp_sprite defaults to 0 here
-                 * instead of becoming the next mystery. */
-                ame_rp_sprite sp = {
+                /* DESIGNATED INIT: zero-fills z and rot so the NEXT field
+                 * added to ame_rp_sprite defaults to 0 here instead of
+                 * becoming uninitialised stack garbage (the -O2-only
+                 * rotated-tilemap failure; see the history in docs/tilemap.txt). */
+                tile_runbuf[run++] = (ame_rp_sprite){
                     .tex = tex,
                     .x = ox + (float)x * tw,
-                    /* ingest: Tiled rows run DOWN from row 0 (the top row as
-                     * authored); world is world_y_up, so a row's rect sits
-                     * BELOW oy and its y anchor (lower-left) is the row's LOW
-                     * edge. */
-                    .y = oy - (float)(y + 1) * th,
+                    .y = y0,
                     .w = tw,
                     .h = th,
                     .u0 = u0, .v0 = v0, .u1 = u1, .v1 = v1,
                     .tint = { tint[0], tint[1], tint[2], tint[3] },
                     .layer = layer_z + (float)l,
                 };
-                rp_push_sprite(&sp);
-                pushed++;
+                if (run == (int)(sizeof tile_runbuf / sizeof tile_runbuf[0])) {
+                    pushed += rp_push_sprite_run(tex, layer_z + (float)l,
+                                                 tile_runbuf, run);
+                    run = 0;
+                }
             }
+            if (run > 0)
+                pushed += rp_push_sprite_run(tex, layer_z + (float)l,
+                                             tile_runbuf, run);
         }
     }
     return pushed;

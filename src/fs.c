@@ -187,8 +187,17 @@ static int mkpath(const char *dir)
         return -1;
     char *start = tmp;
 #ifdef _WIN32
-    if (start[0] && start[1] == ':')
+    if (start[0] && start[1] == ':') {
         start += 2;
+        /* "C:" is a VOLUME, not a directory: skip the separator that follows
+         * the drive too. Otherwise the walk below stops at the bare "C:",
+         * mkdir fails there, and we return -1 having created NOTHING (#249).
+         * Invisible until now because every caller's first segment was a
+         * directory that already existed - on Linux /tmp, on Windows the
+         * hand-written fixtures' own shallow dirs. */ 
+        if (*start == '/' || *start == '\\')
+            start++;
+    }
 #endif
     for (char *s = start; *s; s++) {
 #ifdef _WIN32

@@ -163,16 +163,39 @@ jobs:
             # video device" on a headless runner - which is exactly what the
             # first version of this loop did, and why it reported NO CAPTURE
             # three times while the same binaries worked locally.
+            # THE EXIT CODE IS PART OF THE CHECK (see the gate below): keep it
+            # instead of discarding it, and keep the app's output in a file so
+            # a failure can be reported with its reason rather than a tail.
+            set +e
             SDL_VIDEODRIVER=offscreen SDL_AUDIO_DRIVER=dummy \
             AME_FIXED_FRAME_DT=0.0166667 AME_SEED=1 \
             AME_WINDOW_W=320 AME_WINDOW_H=180 AME_SHOT_FRAMES=8 AME_SHOT_NOFLIP=1 \
             AME_LINE_DEMO=1 \
             AME_SHOT_PPM="app_$e.ppm" \
-              timeout -s KILL 60 "./examples/$e/$e" 2>&1 | tail -5 || true
+              timeout -s KILL 60 "./examples/$e/$e" > "out_$e.log" 2>&1
+            rc=$?
+            set -e
+            tail -5 "out_$e.log" || true
             if [ -s "app_$e.ppm" ]; then
               echo "app_$e.ppm $(md5sum < "app_$e.ppm")"
             else
               echo "app_$e.ppm NO CAPTURE (see the app output above)"
+            fi
+            if [ "$rc" -ne 0 ]; then
+              # THIS USED TO BE `|| true`, AND THAT WAS THE BUG. The engine
+              # exits DELIBERATELY after writing a capture (app_sdl.c: AME_SHOT_PPM
+              # "IS an exit", SDL_APP_SUCCESS), so a non-zero status is never how
+              # a successful capture ends - it means the app died or the timeout
+              # killed it. Discarding it meant a crashing app and a healthy app
+              # were indistinguishable, and the job only stayed red by luck of
+              # the md5 comparison below.
+              #
+              # 124 IS the timeout, and it is reported as such: the engine
+              # cannot be relied on to exit, so being killed is a failure here.
+              echo "::error::$e exited $rc (not 0) after its capture attempt"
+              echo "--- full output ---"
+              cat "out_$e.log" || true
+              exit 1
             fi
           done
           # --- the pipeline sort must draw the SAME pinned capture -----------
@@ -196,13 +219,33 @@ jobs:
           for e in line_draw text_pad biscuit; do
             [ -x "./examples/$e/$e" ] || { echo "$e: no binary, skipped"; continue; }
             [ -s "app_$e.ppm" ] || { echo "$e: no reference capture, skipped"; continue; }
-            if AME_SORT_PIPELINE=1 SDL_VIDEODRIVER=offscreen \
+            # `if ...; then :; fi` over a PIPELINE was a `|| true` in
+            # disguise: the status being tested was tail's, never the app's.
+            set +e
+            AME_SORT_PIPELINE=1 SDL_VIDEODRIVER=offscreen \
                SDL_AUDIO_DRIVER=dummy AME_FIXED_FRAME_DT=0.0166667 AME_SEED=1 \
                AME_LINE_DEMO=1 AME_WINDOW_W=320 AME_WINDOW_H=180 \
                AME_SHOT_FRAMES=8 AME_SHOT_NOFLIP=1 \
                AME_SHOT_PPM="app_${e}_pipeline.ppm" \
-                 timeout -s KILL 60 "./examples/$e/$e" 2>&1 | tail -3
-            then :; fi
+                 timeout -s KILL 60 "./examples/$e/$e" > "out_${e}_pipeline.log" 2>&1
+            rc=$?
+            set -e
+            tail -3 "out_${e}_pipeline.log" || true
+            # A REFUSAL IS NOT A CRASH. rp_init refuses RP_SORT_PIPELINE where
+            # compute is absent, and it exits 1 to do it - the same status a
+            # segfault gives. It announces itself, so the difference is
+            # readable rather than guessed: only a named, deliberate refusal is
+            # allowed to be non-zero, and it is reported, never called green.
+            if [ "$rc" -ne 0 ]; then
+              if grep -q "AME_ERR_UNSUPPORTED" "out_${e}_pipeline.log"; then
+                echo "$e: pipeline sort REFUSED by the engine (rc=$rc):"
+                grep -m1 "AME_ERR_UNSUPPORTED" "out_${e}_pipeline.log" | tail -c 300
+              else
+                echo "::error::$e died running the pipeline sort (rc=$rc)"
+                cat "out_${e}_pipeline.log" || true
+                exit 1
+              fi
+            fi
             if [ -s "app_${e}_pipeline.ppm" ]; then
               if cmp -s "app_$e.ppm" "app_${e}_pipeline.ppm"; then
                 echo "$e: pipeline sort reproduces the pinned capture exactly"
@@ -228,12 +271,22 @@ jobs:
           # runner. AME_NO_COMPUTE=1 forces the capability false at the source,
           # and the CPU sort must still draw the SAME pinned capture.
           if [ -x ./examples/line_draw/line_draw ]; then
-            if AME_NO_COMPUTE=1 AME_LINE_DEMO=1 SDL_VIDEODRIVER=offscreen \
+            # Same `if ... then :; fi`-over-a-pipeline problem as above: this
+            # must report the APP's status, not tail's.
+            set +e
+            AME_NO_COMPUTE=1 AME_LINE_DEMO=1 SDL_VIDEODRIVER=offscreen \
                SDL_AUDIO_DRIVER=dummy AME_WINDOW_W=320 AME_WINDOW_H=180 \
                AME_SHOT_FRAMES=8 AME_SHOT_NOFLIP=1 \
                AME_SHOT_PPM=app_line_draw_nocompute.ppm \
-                 timeout -s KILL 60 ./examples/line_draw/line_draw 2>&1 | tail -3
-            then :; fi
+                 timeout -s KILL 60 ./examples/line_draw/line_draw > out_nocompute.log 2>&1
+            rc=$?
+            set -e
+            tail -3 out_nocompute.log || true
+            if [ "$rc" -ne 0 ]; then
+              echo "::error::line_draw died on the forced CPU path (rc=$rc)"
+              cat out_nocompute.log || true
+              exit 1
+            fi
             if [ -s app_line_draw_nocompute.ppm ]; then
               if cmp -s app_line_draw.ppm app_line_draw_nocompute.ppm; then
                 echo "cpu fallback (AME_NO_COMPUTE=1): reproduces byte-identically"
@@ -273,7 +326,15 @@ jobs:
           # is the evidence needed to pin them; until then they stay ungated and
           # this line is what makes collecting that evidence possible at all.
           echo "game_shot.png $(md5sum < game_shot.png)"
-          [ -f render_golden.png ] && echo "render_golden.png $(md5sum < render_golden.png)"
+          # NOT `[ -f X ] && echo` AS THE LAST LINE: the runner's shell is
+          # `bash -e`, so an ABSENT optional artifact made the whole step fail
+          # on this line - a missing optional output reported as a broken smoke
+          # run. Optional means optional; say so and move on.
+          if [ -f render_golden.png ]; then
+            echo "render_golden.png $(md5sum < render_golden.png)"
+          else
+            echo "render_golden.png absent (optional: not produced by this run)"
+          fi
 
       - name: headless biscuit shot (runtime OBJ level + rp_push_* + text)
         run: |
@@ -1101,7 +1162,15 @@ jobs:
       - name: pre-flight (capture suite output even when the suite hangs)
         shell: pwsh
         timeout-minutes: 8
-        continue-on-error: true
+        # NOT continue-on-error. This step used to carry it, which is how a
+        # failing suite stayed green: run 47653823231's Windows job printed
+        # "--- exit: 1 ---" for test_audio_ray.exe (assert failed: f != NULL
+        # at test_audio_ray.c:153, because the hardcoded "/tmp/ame_list.wav"
+        # resolved to the current drive's \tmp, which did not exist yet) and
+        # the job still reported success. A diagnostic that cannot fail the
+        # job is a diagnostic nobody reads. The suites now run against a
+        # scratch path that is created on demand (tests/utest.h), so a
+        # non-zero exit here is a real defect and must stop the job.
         run: |
           # WHICH DLL IS MISSING, asked rather than guessed. snap and audio_ray
           # exit 0xC0000135 (STATUS_DLL_NOT_FOUND) with no output at all, which
@@ -1125,22 +1194,42 @@ jobs:
           New-Item -ItemType Directory -Force -Path pre | Out-Null
           Push-Location build
           $suites = @("tests/test_snap.exe", "tests/test_audio_ray.exe", "tests/test_particles.exe", "tests/test_math.exe")
+          $failed = @()
           foreach ($s in $suites) {
             $log = "../pre/" + ((Split-Path $s -Leaf) -replace '\.exe$','') + ".out"
             Write-Host "=== $s ==="
             $p = Start-Process -FilePath $s -NoNewWindow -PassThru `
                    -RedirectStandardOutput $log -RedirectStandardError ($log + ".err")
+            $timedout = $false
             if (-not $p.WaitForExit(240000)) {
               Write-Host "TIMED OUT after 240s - killing"
               $p.Kill()
+              # reap the process, or ExitCode is not readable afterwards
+              $p.WaitForExit()
+              $timedout = $true
             }
             Write-Host "--- stdout ---"
             if (Test-Path $log) { Get-Content $log }
             Write-Host "--- stderr ---"
             if (Test-Path ($log + ".err")) { Get-Content ($log + ".err") }
-            Write-Host "--- exit: $($p.ExitCode) ---"
+            $code = $null
+            try { $code = $p.ExitCode } catch { $code = "unknown" }
+            Write-Host "--- exit: $code ---"
+            # Every suite is counted, not just the first failure: the point
+            # of the pre-flight is to name ALL of them in one run, so the
+            # log says which suites are broken instead of making the next
+            # run discover the second one.
+            if ($timedout) {
+              $failed += "$s (timed out)"
+            } elseif ($code -ne 0) {
+              $failed += "$s (exit $code)"
+            }
           }
           Pop-Location
+          if ($failed.Count -gt 0) {
+            Write-Error "::error::pre-flight suite(s) failed: $($failed -join ', ')"
+            exit 1
+          }
       - name: ctest (portable suites; GL suites are Linux-EGL only)
         shell: pwsh
         # Bounded on purpose. A hanging job on a runner is unreadable: GitHub

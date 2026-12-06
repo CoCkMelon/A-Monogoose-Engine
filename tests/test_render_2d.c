@@ -16,8 +16,13 @@
 #include "ame/tilemap.h"
 #include "utest.h"
 
+/* Filled in main() from ut_temp_path(); the directory must be NAMED because
+ * the engine resolves these paths itself through ame_fs_* (#249). */
+static char pref_dir[512];
+static char map_path[512];
+
 static const char *tex_test_pref(void) {
-    return "/tmp/ame_tex_pref_test/";
+    return pref_dir;
 }
 
 #define W 320
@@ -108,6 +113,10 @@ static bool write_test_map(const char *path) {
 
 int main(void) {
     printf("=== test_render_2d (headless GL, 2D build) ===\n");
+    /* pref_dir keeps its trailing slash: the engine joins it with a relative
+     * name, and the fixtures the test writes then land inside it. */
+    snprintf(pref_dir, sizeof pref_dir, "%s/", ut_temp_path("r2d_pref"));
+    snprintf(map_path, sizeof map_path, "%s", ut_temp_path("r2d_map.tmj"));
 
     UT_CASE("EGL surfaceless context");
     EGLDisplay dpy = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA,
@@ -131,10 +140,10 @@ int main(void) {
     UT_ASSERT(make_fbo(W, H));
 
     UT_CASE("tilemap .tmj parses (Tiled parity subset)");
-    UT_ASSERT(write_test_map("/tmp/ame_test_map.tmj"));
+    UT_ASSERT(write_test_map(map_path));
     static ame_tilemap tm;
     char err[128];
-    UT_ASSERTF(ame_tilemap_load_tmj("/tmp/ame_test_map.tmj", &tm, err,
+    UT_ASSERTF(ame_tilemap_load_tmj(map_path, &tm, err,
                                     sizeof err),
                "load failed: %s", err);
     UT_ASSERT(tm.width == 8 && tm.height == 6);

@@ -625,7 +625,7 @@ ame_rp_desc d = {
         printf("    hires mass=%ld (a8 %ld, %.2fx) ink=%d aa=%d\n",
                mass, a8_mass, (double)mass / (double)a8_mass, ink, aa);
         if (getenv("AME_HIRES_DUMP")) { /* visual QA hook */
-            FILE *f = fopen("/tmp/hires_case.ppm", "wb");
+            FILE *f = fopen(ut_temp_path("hires.ppm"), "wb");
             fprintf(f, "P6\n%d %d\n255\n", W, H);
             for (int i = 0; i < W * H * 4; i += 4)
                 { fputc(px[i], f); fputc(px[i+1], f); fputc(px[i+2], f); }

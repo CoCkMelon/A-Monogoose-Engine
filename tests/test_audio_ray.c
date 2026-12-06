@@ -149,7 +149,8 @@ int main(void) {
     UT_CASE("wav with a LIST chunk still parses (RIFF walk)");
     {
         /* non-canonical layout: LIST/INFO chunk between fmt and data */
-        FILE *f = fopen("/tmp/ame_list.wav", "wb");
+        const char *list_wav = ut_temp_path("list");
+        FILE *f = fopen(list_wav, "wb");
         UT_ASSERT(f != NULL);
         unsigned char fmt[] = {
             1, 0, 2, 0, 0x80, 0xbb, 0, 0, 0x00, 0xee, 0x02, 0, 4, 0,
@@ -178,7 +179,7 @@ int main(void) {
         }
         fclose(f);
         int frames = 0;
-        float *pcm = audio_load_wav("/tmp/ame_list.wav", &frames);
+        float *pcm = audio_load_wav(list_wav, &frames);
         UT_ASSERTF(pcm != NULL, "LIST-chunk wav failed to parse");
         UT_ASSERTF(frames == 4, "frames=%d (want 4)", frames);
         if (pcm) {
@@ -208,7 +209,8 @@ int main(void) {
     {
         /* write a tiny 16-bit stereo wav: 100 frames of a ramp */
         const int FRAMES = 100;
-        FILE *f = fopen("/tmp/ame_par_test.wav", "wb");
+        const char *par_wav = ut_temp_path("par");
+        FILE *f = fopen(par_wav, "wb");
         UT_ASSERT(f != NULL);
         uint32_t data_bytes = (uint32_t)FRAMES * 4;
         uint8_t hdr[44] = { 0 };
@@ -235,7 +237,7 @@ int main(void) {
         fclose(f);
 
         int frames = 0;
-        float *pcm = audio_load_wav("/tmp/ame_par_test.wav", &frames);
+        float *pcm = audio_load_wav(par_wav, &frames);
         UT_ASSERTF(pcm != NULL, "wav load failed");
         UT_ASSERT(frames == FRAMES);
         UT_ASSERT_NEAR(pcm[0], 0.0f, 0.0001f);
