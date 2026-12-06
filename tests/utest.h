@@ -8,6 +8,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* For the process id used to name temp fixtures - see ut_temp_path below. */
+#if defined(_WIN32)
+#include <process.h>
+#define UT_PID ((long)_getpid())
+#else
+#include <unistd.h>
+#define UT_PID ((long)getpid())
+#endif
+
 static int ut_failures = 0;
 static int ut_checks = 0;
 static const char *ut_case = "";
@@ -60,9 +69,27 @@ static const char *ut_case = "";
  * read back what it wrote). So this returns a real path in the platform's temp
  * directory, which is TMPDIR on POSIX and TEMP/TMP on Windows.
  *
- * The name is derived from the caller's tag plus a counter, so a suite that
- * writes several fixtures needs no bookkeeping, and two concurrently running
- * test binaries do not collide on a fixed name the way "/tmp/ame_x" did.
+ * THE NAME ALSO CARRIES THE PROCESS ID, and that is not belt-and-braces - the
+ * previous version's claim that "two concurrently running test binaries do not
+ * collide" was FALSE, and the way it was false is the reason this comment is
+ * long. The tag plus a counter is unique within a process; the counter starts
+ * at 0 in every process. Two binaries built from the SAME SOURCE (`test_audio_ray`
+ * and `test_audio_ray_3d` are exactly that, one source registered twice) both
+ * begin at n = 0, both ask for the first fixture of the same tag, and both get
+ * .../ame_ut_list_0 - one truncating the file while the other reads it back.
+ *
+ * It was latent until the suites were run concurrently (ctest --parallel,
+ * and the valgrind sweep's pool): measured on trunk at 242b6407, 60 concurrent
+ * pairs of that one pair failed 4 times, always as "a wav with a LIST chunk
+ * still parses" reading a truncated file, and which process failed moved from
+ * run to run. With the pid in the name the same 100-pair trial is 0 failures.
+ *
+ * Cheap where it is not needed (a suite run alone sees the same behaviour, just
+ * with a different name) and load-bearing where it is, so it is not conditional
+ * on anything.
+ *
+ * The rest of the name is the caller's tag plus a counter, so a suite that
+ * writes several fixtures needs no bookkeeping.
  *
  * Returns a pointer to the static buffer - copy it if you need two paths alive
  * at once (ut_temp_path_2 below does that). */
@@ -77,7 +104,8 @@ static inline const char *ut_temp_path(const char *tag) {
     if (!dir || !*dir) dir = "/tmp";
     /* Both separators are legal on Windows; a forward slash keeps the sprintf
      * form single and works on every platform the engine builds for. */
-    snprintf(buf, sizeof buf, "%s/ame_ut_%s_%u", dir, tag ? tag : "tmp", n++);
+    snprintf(buf, sizeof buf, "%s/ame_ut_%s_%ld_%u", dir, tag ? tag : "tmp",
+             UT_PID, n++);
     return buf;
 }
 
