@@ -4,13 +4,20 @@
  * no platform events - but a REAL timer, so loop policies and the audio
  * pump keep their cadence without any platform dependency. Compiled into
  * EVERY build (the CI fallback must never be absent, like dummy audio). */
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L /* nanosleep under strict C2x; must
+                                 * precede EVERY include */
+#endif
+
 #include <ame/error.h>
 
 #include "internal/app_platform_impl.h"
 
 #include <stdlib.h>
-#include <threads.h>
 #include <time.h>
+#if defined(_WIN32)
+#include <windows.h> /* Sleep: the fs.c-style _WIN32 shim price */
+#endif
 
 typedef struct {
     ame_app_backend base; /* MUST be first: destroy casts back through it */
@@ -53,9 +60,16 @@ static uint64_t dummy_perf_freq(const ame_app_backend *base) {
 
 static void dummy_delay_ns(ame_app_backend *base, uint64_t ns) {
     (void)base;
+    /* C11 threads.h is not portable (Apple Clang ships no such header),
+     * so the sleep is the two-spelling shim every platform-agnostic TU
+     * here carries - best-effort either way (#251 review fallout). */
+#if defined(_WIN32)
+    Sleep((DWORD)((ns + 999999u) / 1000000u));
+#else
     struct timespec ts = { (time_t)(ns / 1000000000u),
                            (long)(ns % 1000000000u) };
-    (void)thrd_sleep(&ts, NULL); /* ISO C11; best-effort */
+    (void)nanosleep(&ts, NULL);
+#endif
 }
 
 static ame_gl_getproc_fn dummy_gl_loader(const ame_app_backend *base) {

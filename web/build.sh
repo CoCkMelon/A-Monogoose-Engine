@@ -63,7 +63,10 @@ fi
 # audio_attach_sdl() keeps attaching the SDL3 device through the #134
 # dispatcher (without AME_AUDIO_HAVE_SDL3 the dispatcher returns
 # AME_ERR_UNSUPPORTED and web audio would die silently).
-WEB_EXCLUDE="app_sdl.c app_web.c input_asyncinput.c dialogue.c"
+# app_runtime.c / app_sdlpull.c: the shared runtime and the pull glue
+# belong to the desktop bootstraps - app_web.c carries its own loop
+# accessors and main, so sweeping them in duplicates symbols
+WEB_EXCLUDE="app_sdl.c app_web.c app_sdlpull.c app_runtime.c input_asyncinput.c dialogue.c"
 if [ "$AME_WEB_AUDIO" = "miniaudio" ]; then
     # the sdl3 audio TU out (it is the whole SDL audio surface); the
     # miniaudio TU joins via AUDIO_SRC below

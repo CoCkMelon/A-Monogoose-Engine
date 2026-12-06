@@ -293,12 +293,12 @@ message(STATUS "ame: audio backend '${AME_AUDIO_BACKEND_CHOICE}' "
 # to find_package(SDL3) below; the NAME and its validation live here so the
 # audio cross-check can see it (the audio block runs first).
 set(AME_WITH_PLATFORM_BACKEND "sdl3" CACHE STRING
-    "windowing/input provider: sdl3 (default) | sdlpull")
-set_property(CACHE AME_WITH_PLATFORM_BACKEND PROPERTY STRINGS sdl3 sdlpull)
+    "windowing/input provider: sdl3 (default) | sdlop")
+set_property(CACHE AME_WITH_PLATFORM_BACKEND PROPERTY STRINGS sdl3 sdlop)
 string(TOLOWER "${AME_WITH_PLATFORM_BACKEND}" AME_PLATFORM_BACKEND_CHOICE)
-if(NOT AME_PLATFORM_BACKEND_CHOICE MATCHES "^(sdl3|sdlpull)$")
+if(NOT AME_PLATFORM_BACKEND_CHOICE MATCHES "^(sdl3|sdlop)$")
     message(FATAL_ERROR "ame: AME_WITH_PLATFORM_BACKEND=${AME_WITH_PLATFORM_BACKEND}"
-                        " - expected sdl3 or sdlpull")
+                        " - expected sdl3 or sdlop")
 endif()
 
 # TWO NAMES, ONE QUESTION - refuse a contradiction rather than pick silently.
@@ -320,16 +320,25 @@ endif()
 # actively using is its author's call, not a merge-conflict resolution.
 if(DEFINED AME_WITH_APP_BACKEND)
     string(TOLOWER "${AME_WITH_APP_BACKEND}" AME_APP_BACKEND_CHOICE_XCHECK)
+    # The two switches name the same axis differently on purpose: the app
+    # kind is sdlpull (the PULL bootstrap), the platform library is sdlop
+    # (the SodoMita/SDLop project). One mapping here - not a string
+    # comparison across vocabularies (#251 review).
+    set(_expected_platform "${AME_APP_BACKEND_CHOICE_XCHECK}")
+    if(AME_APP_BACKEND_CHOICE_XCHECK STREQUAL "sdlpull")
+        set(_expected_platform "sdlop")
+    endif()
     # 'dummy' ships a headless app TU only and makes no claim about the
     # windowing library, so it cannot contradict this option.
     if(NOT AME_APP_BACKEND_CHOICE_XCHECK STREQUAL "dummy"
-       AND NOT AME_APP_BACKEND_CHOICE_XCHECK STREQUAL AME_PLATFORM_BACKEND_CHOICE)
+       AND NOT _expected_platform STREQUAL AME_PLATFORM_BACKEND_CHOICE)
         message(FATAL_ERROR
             "ame: AME_WITH_APP_BACKEND=${AME_WITH_APP_BACKEND} contradicts "
             "AME_WITH_PLATFORM_BACKEND=${AME_WITH_PLATFORM_BACKEND}.\n"
             "  The app backend selects which platform TU ships; the platform "
             "backend selects which library it links.\n"
-            "  They must agree (or use app backend 'dummy').")
+            "  They must agree (app sdlpull pairs with platform sdlop; "
+            "or use app backend 'dummy').")
     endif()
     message(STATUS "ame: app backend '${AME_APP_BACKEND_CHOICE_XCHECK}' agrees "
                    "with platform backend '${AME_PLATFORM_BACKEND_CHOICE}'")
@@ -338,8 +347,8 @@ endif()
 # SDLop implements no audio (README: out of scope by design), so the pairing is
 # wrong by construction - refuse it here instead of failing at link time with
 # undefined audio symbols.
-if(AME_PLATFORM_BACKEND_CHOICE STREQUAL "sdlpull" AND AME_AUDIO_BACKEND_SDL3)
-    message(FATAL_ERROR "ame: AME_WITH_PLATFORM_BACKEND=sdlpull cannot use the sdl3 "
+if(AME_PLATFORM_BACKEND_CHOICE STREQUAL "sdlop" AND AME_AUDIO_BACKEND_SDL3)
+    message(FATAL_ERROR "ame: AME_WITH_PLATFORM_BACKEND=sdlop cannot use the sdl3 "
                         "audio backend (SDLop has no audio). Pass "
                         "-DAME_WITH_AUDIO_BACKEND=miniaudio (or dummy).")
 endif()
