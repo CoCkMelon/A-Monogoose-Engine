@@ -52,6 +52,18 @@ RULES
 7. One pump, one pull: an app feeds a backend from the frame pump OR the
    backend pulls from audio_render() - never both.
 
+TEARDOWN
+   Destroy joins the device thread before the ring is freed. The vendored
+   teardown also must not dereference a NULL op: ma_device_uninit() flips the
+   device status to uninitialized BEFORE pushing MA_DEVICE_OP_UNINIT, and
+   ma_audio_thread reads that status without startStopLock, so a reader inside
+   the window breaks out with pOp == NULL. miniaudio.h carries one local patch
+   for it (AME-VENDOR.txt, VENDOR PATCHES). Proven load-bearing rather than
+   inferred: tools/probes/ma_uninit_window_probe.sh holds the window open and
+   the unguarded line faults at round 0 (SEGV at offset 32) while the guarded
+   line faults 0 times in 50 rounds. The Windows occurrence is a rate (~1 in 20
+   CI runs) and is not proof; neither is a clean re-run.
+
 SEE ALSO
    audio.txt (mixer, determinism), env.txt (AME_AUDIO_BACKEND),
    external/miniaudio/AME-VENDOR.txt (vendored copy provenance).
