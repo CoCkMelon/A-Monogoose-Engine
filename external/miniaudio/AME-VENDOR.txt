@@ -34,6 +34,54 @@ failure (the null-fallback re-inits into the same ma_device storage);
 ma_device_uninit() still joins the device thread synchronously (the
 quiescence test proves this BY BEHAVIOR every ctest run).
 
+VENDOR PATCHES (ours, not upstream's)
+=====================================
+These are LOCAL changes in miniaudio.h. A version bump is not just a
+re-vendor: the diffs below must be re-applied or confirmed fixed
+upstream, and `git diff --stat external/miniaudio` after a bump should
+show EXACTLY these and nothing else.
+
+1. ma_audio_thread: NULL pOp dereference in the uninit path (#247)
+
+   Site:      ma_device_op_do_uninit(pDevice, pOp->pCompletionEvent)
+              in the epilogue of ma_audio_thread.
+
+   Defect:    ma_device_uninit() sets the device status to
+              ma_device_status_uninitialized BEFORE pushing
+              MA_DEVICE_OP_UNINIT. The audio thread reads that status
+              WITHOUT holding startStopLock. If it observes the new
+              status inside that window, the queue is still empty,
+              ma_device_op_queue_next() returns MA_NO_DATA_AVAILABLE
+              with *ppOp == NULL, the loop breaks, and the
+              unconditional pOp-> dereference faults. It is a read at
+              offsetof(ma_device_op, pCompletionEvent) == 32 from a
+              NULL base: an access violation, not a benign bad read.
+
+   Why intermittent: both threads are released by the same event
+              (ma_device_stop() has already waited for THIS thread to
+              signal stop completion), so the two steps are
+              co-scheduled - not a wide random window.
+
+   Why upstream missed it: the safety comment at the
+              MA_NO_DATA_AVAILABLE branch covers the case where
+              PUSHING the uninit op FAILS, not the case where it has
+              not been pushed YET. The dead code below that comment is
+              unreachable precisely when the NULL is produced.
+
+   Fix:       pass NULL when pOp is NULL. Safe because
+              ma_device_op_completion_event_signal() NULL-checks its
+              argument. One line, no behaviour change on the normal
+              path.
+
+   Upstream:  reported to mackron/miniaudio (dev-0.12 line). Remove
+              this patch when upstream ships a fix, and say so here.
+
+   Note:      this defect is platform-neutral, but it does NOT by
+              itself explain the Windows-only presentation in #247 -
+              the same loop passes on Linux in the same run. So a
+              green Windows run after this patch is evidence, and a
+              red one still points at the platform asymmetry.
+
 Used only by the audio backend abstraction (#134): the device API
 (ma_device_init, ma_device_start, the data callback). Threading:
 miniaudio owns its device thread(s); platform link libraries

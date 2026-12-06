@@ -225,19 +225,47 @@ int main(void) {
          * AME_AUDIO_MINIAUDIO_NULL from C would need a per-platform env
          * shim (SDL3 dropped SDL_setenv); the env var stays an operator
          * knob (env.txt), not test plumbing. */
+        /* PHASE LETTERS, because "which line died" was unknowable (#247).
+         * The first version printed nothing per round, so a Windows SEGFAULT
+         * left six case banners and no attribution at all. Then a bare
+         * "r<N>:CSD" landed, which resolved submit and destroy but NOT create -
+         * and create is where the two-attempt init, the failed-WASAPI residue
+         * and the start failure all live, i.e. the entire subject of #247.
+         *
+         * So each step leaves its own trace, flushed, and the last letter in
+         * the log names the phase that did not return:
+         *
+         *   P  primary ma_device_init returned (or fell back) and create()
+         *      handed back a handle   - printed BY create returning
+         *   S  all 64 submits returned
+         *   T  ame_audio_backend_destroy() returned
+         *
+         * stderr is UNBUFFERED, so these need no fflush - the previous comment
+         * claimed flushing was load-bearing, which was wrong. The flush that
+         * matters is on stdout (UT_CASE), not here.
+         *
+         * The letter is printed AFTER the call it names, so the absence of S is
+         * "died inside submit", and the absence of T is "died inside destroy".
+         * A crash inside create leaves only the round number, which is correct:
+         * create never returned. */
         for (int round = 0; round < 50; round++) {
+            fprintf(stderr, "r%d:", round);
             ame_audio_backend *be = ame_audio_backend_create(
                 AME_AUDIO_BACKEND_MINIAUDIO, RATE, CH, 256); /* short
                     period: the callback wakes often around the destroy */
             if (!be) {
-                fprintf(stderr, "  miniaudio not compiled in - skipped\n");
+                fprintf(stderr, "C(silent)\n"
+                        "  miniaudio not compiled in - skipped\n");
                 break;
             }
+            fprintf(stderr, "C ");
             static float buf[512 * CH];
             fill_pattern(buf, 512, round);
             for (int i = 0; i < 64; i++)
                 (void)ame_audio_backend_submit(be, buf, 512);
+            fprintf(stderr, "S ");
             ame_audio_backend_destroy(be);
+            fprintf(stderr, "D\n");
         }
     }
 

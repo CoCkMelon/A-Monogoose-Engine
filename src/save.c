@@ -146,9 +146,15 @@ static bool version_of(toml_datum_t *root, int64_t *version) {
 int ame_save_write_file(const char *path, const ame_save_desc *desc, void *user) {
     if (!path || !*path || !desc || desc->version < 1 || !desc->write || file_limit(desc) > INT_MAX)
         return fail("invalid write arguments");
-    char raw[1024], tmp[1024], dst[1024];
-    if (!ame_fs_write_path(path, dst, sizeof dst))
-        return fail("invalid output path");
+    char raw[1024], tmp[1024];
+    /* NO ame_fs_write_path() HERE. It used to resolve `path` into a `dst` that
+     * was then never read - but the call is not inert: it also runs mkpath()
+     * on the parent, so "remove the unused variable" and "remove the call"
+     * are not the same change. It is safe to drop only because
+     * ame_persist_open_temp() resolves the same path itself (persist.h:124
+     * calls ame_fs_write_path on the temp name, which has the same parent and
+     * therefore creates the same directory). The validation still happens, it
+     * just happens once, where the file is actually opened. */
     FILE *f = ame_persist_open_temp(path, raw, sizeof raw, tmp, sizeof tmp);
     if (!f) {
         int err = errno;

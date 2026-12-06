@@ -312,7 +312,9 @@ index, expanded on the GPU and compared byte for byte against an INDEPENDENT C
 expansion that shares no helper with the engine; two identical passes memcmp
 equal; each refusal asserted with its own error code; and the compute-absent
 branch requiring AME_ERR_UNSUPPORTED. All five goldens unchanged, so the pass is
-opt-in and moves no pixels.
+opt-in and moves no pixels. The same test also carries the LARGE-EXTENT case
+described at the end of this document, where the rotation multiply overflows
+int32 on both sides.
 
 --------------------------------------------------------------------------------
 AUDIT: WHAT THE FIRST VERSION GOT WRONG
@@ -442,3 +444,80 @@ GL_INVALID_FRAMEBUFFER_OPERATION (0x0506) even though the binding takes effect
 rp_push_gpu_geometry drains immediately BEFORE the copy and polices only what
 follows it: the error belongs to the bind, not to the transfer, and reporting it
 as a transfer failure made a working path look broken.
+
+--------------------------------------------------------------------------------
+THE 16.16 ROTATION MULTIPLY IS NOW EXACT (the large-extent overflow)
+--------------------------------------------------------------------------------
+
+The rotation is 16.16 fixed point: c and s are 16-bit magnitudes (|c|,|s| <=
+65536) and the corner coordinates are int32 1/256-px values, so c*p.x reaches
+2^47 and the SUM of two such products reaches 2^48. The kernel wrote those
+products in an int:
+
+    ivec2 r = ivec2((c * p.x - s * p.y) >> 16,
+                    (s * p.x + c * p.y) >> 16);
+
+Two things are wrong with that line, and they are different things.
+
+The MULTIPLY overflows. 65536 * 32768 = 2147483648, which is one more than
+INT32_MAX, so a quad with half extents of 128 px already overflows the
+multiply itself. The ADDITION overflows too: the two products sum to as much
+as 3980754944, and a 32-bit sum cannot hold that either.
+
+And the OVERFLOW WAS UNDEFINED, not wrapping. GLSL 4.30 leaves signed integer
+overflow undefined - it does not promise a two's-complement wrap - so the
+kernel's answer for a large quad was whatever the driver chose to do. The C
+reference had the same defect as signed-overflow UB, so the reference could
+not referee a kernel that overflowed the same way: the test compared two
+undefined behaviours and called it agreement. The existing 64 quads could not
+see it because their half extents were 40..231 units, far below the 32768
+where the product leaves int32.
+
+THE FIX. On the GPU, imulExtended gives the exact 64-bit product as a signed
+high word and an unsigned low word, and the add and subtract carry between
+the two words by hand (mul64/sub64/add64 in shaders/geom_expand.comp). The
+shift by 16 is then done on the 64-bit value and narrowed once, at the end.
+Every intermediate stays inside the range of its own type, and the only
+wraparound used is on UNSIGNED values, which GLSL defines as modulo 2^32.
+imulExtended has been core GLSL since 1.30, so this needs no extension and no
+new capability: the engine's floor is still GL 4.3.
+
+On the C side the reference now uses int64_t for the products and the sum.
+Two details are spelled out rather than left to the implementation: the
+floor division (C23 6.5.7p5 still leaves the right shift of a negative
+signed integer implementation-defined, and the rotation needs the FLOOR, not
+the truncation towards zero), and the narrowing to int32 (the low 32 bits,
+stated rather than left to the implementation's choice).
+
+THE API STILL OWNS THE OUTPUT RANGE. The rotated corner has to fit in the
+signed 32-bit the output slot holds, and the position is added to it in int32
+exactly as before. That is a precondition on the caller, not something this
+change alters: the kernel used to compute the same value, it just did not
+compute it in a defined way.
+
+THE REGRESSION. tests/test_compute_geometry.c gained a case with four large
+quads (half extents 32768 and 32767 = 128 px, at angles 0, 16, 32 and 8, two
+of them off-origin). The expected corners are written out BY HAND, from the
+two table entries those quads use (CS[0] = 65536 and CS[48] = 55947) and the
+half extents - they are not produced by the code under test. The case asserts
+the hand-written corners against BOTH sides: the C reference and the GPU. That
+matters, because "GPU == reference" on its own would only be saying that two
+wrong implementations agree, which is exactly what the overflowing pair used
+to do.
+
+MEASURED, so the gate is known to be able to fail. With the old shader and
+the new int64_t reference, the large quad's bottom-left corner came back as
+4794/256 px where the exact value is -60742/256 px: the pre-fix kernel
+wrapped the overflowing sum and produced the wrong corner. With the fix, the
+four large quads expand to the hand-written corners exactly, on Mesa/llvmpipe
+under a surfaceless EGL context. (llvmpipe is a software rasteriser, so this
+is a measurement of the arithmetic, not of any particular GPU's behaviour on
+overflow - which is the point: the old code's answer was the driver's choice,
+and the new code's answer is the same everywhere.)
+
+WHAT THIS DOES NOT TOUCH. The 64-entry sin/cos table is a separate defect and
+is left exactly as it is; the expected corners above are derived from the
+current table's entries, and the test asserts those entries before comparing,
+so a future fix to the table says so instead of failing as a mystery. The
+reachable zero-normal normalize(nrm) hazard is also separate and also
+untouched.
