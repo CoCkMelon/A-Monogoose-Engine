@@ -88,6 +88,75 @@ const int CS[64] = int[64](
 int sin6(int i) { return CS[(i + 48) & 63]; }   /* i - 16 mod 64 */
 int cos6(int i) { return CS[i & 63]; }
 
+/* ---- EXACT 64-BIT ROTATION ----------------------------------------------
+ *
+ * The rotation is 16.16 fixed point: c and s are 16-bit magnitudes
+ * (|c|,|s| <= 65536) and the corner coordinates are int32 1/256-px
+ * values, so c*p.x reaches 2^47 and the sum of two such products reaches
+ * 2^48. Both are outside int32.
+ *
+ * The first version wrote those products in an int. GLSL leaves signed
+ * integer overflow UNDEFINED - it does not promise wraparound - so the
+ * kernel's answer for a large quad was whatever the driver happened to
+ * do, and the C reference had the same defect as signed-overflow UB.
+ * Neither side was wrong on purpose; neither was defined either.
+ *
+ * imulExtended gives the exact 64-bit product as a signed high word and
+ * an unsigned low word, and the add and subtract below carry between
+ * the two words by hand. Every intermediate stays inside the range of
+ * its own type, and the only wraparound used is on UNSIGNED values,
+ * which GLSL defines as modulo 2^32.
+ */
+
+/* A signed 64-bit value as a pair of words: the value is
+ *     hi * 2^32 + lo
+ * with hi the sign-extended high word (int) and lo the low 32 bits
+ * (uint). imulExtended writes exactly that pair. */
+void mul64(int a, int b, out int hi, out uint lo) {
+    int msb; uint lsb;
+    imulExtended(a, b, msb, lsb);
+    hi = msb;
+    lo = lsb;
+}
+
+/* a - b. The low word is unsigned, so its borrow is a COMPARISON and not
+ * an overflow; the high word then takes the borrow off. */
+void sub64(int ahi, uint alo, int bhi, uint blo, out int hi, out uint lo) {
+    lo = alo - blo;
+    hi = ahi - bhi - (alo < blo ? 1 : 0);
+}
+
+/* a + b. The low word's carry is detected the same way. */
+void add64(int ahi, uint alo, int bhi, uint blo, out int hi, out uint lo) {
+    uint sum = alo + blo;
+    lo = sum;
+    hi = ahi + bhi + (sum < alo ? 1 : 0);
+}
+
+/* floor(v / 65536) for the 64-bit value v = hi * 2^32 + lo, narrowed to
+ * the int32 the API's output slot holds.
+ *
+ * floor(v / 2^16) = hi * 2^16 + floor(lo / 2^16) EXACTLY: hi * 2^16 is a
+ * whole multiple of 2^16, so it can be taken out before the division
+ * without moving the floor. The two terms are then added without ever
+ * leaving int32.
+ *
+ * The bound this relies on: hi is the high word of a sum of two products
+ * of a 16.16 factor with an int32 coordinate, so |hi| <= 65537. That is
+ * what lets the two branches below stay in range. When the exact value
+ * fits in int32 - which is what the API's output range asks for - the
+ * result IS that value; when it does not fit, the low 32 bits are kept,
+ * so the kernel and the C reference still agree there too. */
+int shr16_64(int hi, uint lo) {
+    int b = int(lo >> 16);                 /* 0 .. 65535 */
+    int h;
+    if (hi >= 0)
+        h = (hi <= 32767) ? hi : hi - 65536;
+    else
+        h = (hi >= -32768) ? hi : hi + 65536;
+    return h * 65536 + b;
+}
+
 void main() {
     uint i = gl_GlobalInvocationID.x;
     /* A uniform, so the bound is known only at dispatch time - the test is the
@@ -124,9 +193,22 @@ void main() {
     uint base = i * 4u;
     for (int k = 0; k < 4; k++) {
         ivec2 p = corner[k];
-        /* 16.16 rotate, then undo the scale: (c*p.x - s*p.y) / 65536 */
-        ivec2 r = ivec2((c * p.x - s * p.y) >> 16,
-                        (s * p.x + c * p.y) >> 16);
+        /* 16.16 rotate, then undo the scale: (c*p.x - s*p.y) / 65536.
+         * The products are EXACT 64-bit - imulExtended gives the whole
+         * product, and the words are combined by hand - so the only
+         * narrowing left is the final shift, which is the same narrowing
+         * the C reference makes. */
+        int cpx_hi, spy_hi, spx_hi, cpy_hi;
+        uint cpx_lo, spy_lo, spx_lo, cpy_lo;
+        mul64(c, p.x, cpx_hi, cpx_lo);
+        mul64(s, p.y, spy_hi, spy_lo);
+        mul64(s, p.x, spx_hi, spx_lo);
+        mul64(c, p.y, cpy_hi, cpy_lo);
+        int rx_hi, ry_hi;
+        uint rx_lo, ry_lo;
+        sub64(cpx_hi, cpx_lo, spy_hi, spy_lo, rx_hi, rx_lo);
+        add64(spx_hi, spx_lo, cpy_hi, cpy_lo, ry_hi, ry_lo);
+        ivec2 r = ivec2(shr16_64(rx_hi, rx_lo), shr16_64(ry_hi, ry_lo));
         ivec2 world = qpos + r;             /* still 1/256 px */
         if (PACKED != 0) {
             /* batch layout: 11 four-byte slots per vertex, colour packed */
