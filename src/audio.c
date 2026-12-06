@@ -213,21 +213,19 @@ void audio_attach_sdl(void) {
         AME_AUDIO_BACKEND_WEB, AME_AUDIO_BACKEND_MINIAUDIO,
         AME_AUDIO_BACKEND_DUMMY,
     };
-#elif defined(__EMSCRIPTEN__)
-    /* the LEGACY emscripten bundles: sdl3 leads (the SDL port's audio is
-     * what drains today - attaching the web sink here would go silent,
-     * nothing calls its drain until the zig loader lands) */
-    const ame_audio_backend_kind chain[3] = {
-        AME_AUDIO_BACKEND_SDL3, AME_AUDIO_BACKEND_WEB,
-        AME_AUDIO_BACKEND_DUMMY,
-    };
 #else
-    const ame_audio_backend_kind chain[3] = {
+    /* Compiled-in-ness picks, order breaks ties (#266): every kind is
+     * tried and an absent TU falls through (AME_ERR_UNSUPPORTED), so a
+     * build that compiles miniaudio actually USES miniaudio. On the
+     * legacy Emscripten target sdl3 still leads - its SDL port drains
+     * today - but AME_WEB_AUDIO=miniaudio builds exclude the sdl3 TU and
+     * land on miniaudio instead of falling past it to the web sink. */
+    const ame_audio_backend_kind chain[4] = {
         AME_AUDIO_BACKEND_SDL3, AME_AUDIO_BACKEND_MINIAUDIO,
-        AME_AUDIO_BACKEND_DUMMY,
+        AME_AUDIO_BACKEND_WEB, AME_AUDIO_BACKEND_DUMMY,
     };
 #endif
-    for (int i = 0; i < 3 && !S.be; i++)
+    for (int i = 0; i < (int)(sizeof chain / sizeof chain[0]) && !S.be; i++)
         S.be = ame_audio_backend_create(chain[i], S.rate, S.channels, 0);
     S.attached = S.be != NULL;
     if (S.attached)

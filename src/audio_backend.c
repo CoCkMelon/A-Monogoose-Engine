@@ -40,7 +40,13 @@ void ame_audio_backend_set_test_gate(ame_audio_backend *be,
 ame_audio_backend *ame_audio_backend_create(ame_audio_backend_kind kind,
                                              int sample_rate, int channels,
                                              int buffer_frames) {
-    if (sample_rate <= 0 || (channels != 1 && channels != 2)) {
+    /* The MUXER produces 1 or 2 channels (audio_init); the web sink is
+     * for any host, so its create accepts 1..8 (#266: the ring must be
+     * right for 5.1/6.1/7.1 too - the mask bug was latent only because
+     * this check refused the case). Every other kind keeps the mixer's
+     * contract. */
+    int max_channels = kind == AME_AUDIO_BACKEND_WEB ? 8 : 2;
+    if (sample_rate <= 0 || channels < 1 || channels > max_channels) {
         ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
                        "ame_audio_backend_create: %d Hz / %d channels is not a "
                        "device request", sample_rate, channels);

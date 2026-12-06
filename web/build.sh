@@ -31,6 +31,17 @@ if [ "$AME_WEB_AUDIO" = "miniaudio" ]; then
     # double-compiled it (duplicate symbol: ame_audio_backend_miniaudio_create)
     AUDIO_SRC="external/miniaudio/miniaudio.c"
     AUDIO_INC="-Iexternal/miniaudio"
+    # SELECTION ASSERTION (#266): node --check cannot see which backend
+    # the bundle attaches, so the build asserts its own wiring - the
+    # miniaudio TU must be in the compiled set and the sdl3 TU must not.
+    # (The runtime chain picks from what is compiled; see audio.c.)
+    case " $ENGINE " in *" audio_backend_miniaudio.c "*) : ;;
+        *) echo "build.sh: miniaudio variant missing its TU" >&2; exit 1;;
+    esac
+    case " $ENGINE $AUDIO_SRC " in *" audio_backend_sdl3.c "*)
+        echo "build.sh: miniaudio variant must not compile the sdl3 TU" >&2
+        exit 1;;
+    esac ;;
     OUT="${AME_WEB_OUT:-$ROOT/web/build-miniaudio}"
 else
     AUDIO_DEFS="-DAME_AUDIO_HAVE_SDL3=1"
