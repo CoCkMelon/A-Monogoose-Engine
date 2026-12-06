@@ -444,6 +444,119 @@ int main(void) {
         }
     }
 
+    UT_CASE("the chunk walk STOPS where it refuses, on every ABI (#208)");
+    {
+        /* THE DECISIVE CASE. The test above asserts that a corrupt size
+         * makes the loader return NULL - but that assertion is VACUOUS on
+         * LP64, because the OLD code also returned NULL there:
+         *
+         *   - on LP64 the old skip was `(long)0xFFFFFFF8u` = 4294967288, a
+         *     FORWARD seek that fseek accepts; the next fread returns 0
+         *     bytes, the walk breaks, and the loader returns NULL - the
+         *     same result the fix produces;
+         *   - on a 32-bit `long` (LLP64 Windows, ILP32) the same value is
+         *     -8, so the old seek moved BACKWARD onto the header just
+         *     read and the walk never ended.
+         *
+         * So "returns NULL" cannot tell the two apart on the platform
+         * every CI runner uses. What CAN is WHERE THE WALK STOPPED: the
+         * fixed walk leaves the file position at the end of the refused
+         * chunk's 8-byte header, while the old one left it ~4 GB past EOF
+         * on LP64 (and rewound on ILP32).
+         *
+         * The walk is driven through ame_wav_scan(), which takes the
+         * FILE*, so the test owns the file and can ask where it ended
+         * up. One assertion, true on every ABI, that fails for the old
+         * code on every ABI. */
+        const uint8_t wav_bad_size[60] = {
+            'R','I','F','F', 52,0,0,0, 'W','A','V','E',
+            'f','m','t',' ', 16,0,0,0,
+            1,0, 2,0, 0x80,0xbb,0,0, 0x00,0xee,2,0, 4,0, 16,0,
+            'J','U','N','K', 0xF8,0xFF,0xFF,0xFF,
+            'd','a','t','a', 4,0,0,0, 0,0, 0,0x40
+        };
+        /* Where the walk must STOP: the RIFF header (12) + the fmt chunk
+         * header (8) + the fmt body (16) + the JUNK chunk header (8). The
+         * refused chunk's PAYLOAD is never entered. */
+        const long expected_stop = 12 + 8 + 16 + 8;
+
+        const char *tmp = "tmp_wav_walk_stop_test.wav";
+        FILE *fp = fopen(tmp, "wb");
+        UT_ASSERT(fp != NULL);
+        if (fp) {
+            fwrite(wav_bad_size, 1, sizeof wav_bad_size, fp);
+            fclose(fp);
+
+            fp = fopen(tmp, "rb");
+            UT_ASSERT(fp != NULL);
+            if (fp) {
+                ame_wav_info w;
+                memset(&w, 0, sizeof w);
+                int found = ame_wav_scan(fp, &w);
+                long pos = ftell(fp);
+
+                UT_ASSERTF(!found, "a refused chunk size must not yield a data chunk");
+                UT_ASSERTF(pos == expected_stop,
+                           "the walk stopped at byte %ld, expected %ld: a refused "
+                           "size must stop the walk at the chunk header, not seek "
+                           "past EOF and not rewind",
+                           pos, expected_stop);
+                /* The position must not have gone BACKWARD either: on a
+                 * 32-bit `long` the old seek did exactly that. */
+                UT_ASSERTF(pos >= expected_stop,
+                           "the walk rewound to byte %ld (it must never move "
+                           "backward)", pos);
+                fclose(fp);
+            }
+            remove(tmp);
+        }
+    }
+
+    UT_CASE("the chunk walk skips an unknown chunk and lands on the data");
+    {
+        /* The same walk, on a file whose unknown chunk has a LEGAL size:
+         * the position must move forward by exactly that chunk's size
+         * and the data chunk must be found. This pins the OTHER direction
+         * of the contract - the walk advances when it may. */
+        const uint8_t wav_with_list[60] = {
+            'R','I','F','F', 52,0,0,0, 'W','A','V','E',
+            'f','m','t',' ', 16,0,0,0,
+            1,0, 2,0, 0x80,0xbb,0,0, 0x00,0xee,2,0, 4,0, 16,0,
+            'L','I','S','T', 4,0,0,0,
+            1,2,3,4,
+            'd','a','t','a', 4,0,0,0, 0,0, 0,0x40
+        };
+        const char *tmp = "tmp_wav_walk_skip_test.wav";
+        FILE *fp = fopen(tmp, "wb");
+        UT_ASSERT(fp != NULL);
+        if (fp) {
+            fwrite(wav_with_list, 1, sizeof wav_with_list, fp);
+            fclose(fp);
+
+            fp = fopen(tmp, "rb");
+            UT_ASSERT(fp != NULL);
+            if (fp) {
+                ame_wav_info w;
+                memset(&w, 0, sizeof w);
+                int found = ame_wav_scan(fp, &w);
+                long pos = ftell(fp);
+
+                UT_ASSERTF(found, "the data chunk must be found past a LIST chunk");
+                /* RIFF(12) + fmt hdr(8) + fmt body(16) + LIST hdr(8) +
+                 * LIST body(4) + data hdr(8) = 56: the data payload starts
+                 * there, and ftell() is taken AFTER the 8-byte data
+                 * header was read. */
+                UT_ASSERTF(pos == 56, "the data chunk is at byte %ld, expected 56", pos);
+                UT_ASSERT(w.data_at == 56);
+                UT_ASSERT(w.data_bytes == 4);
+                UT_ASSERT(w.fmt == 1 && w.channels == 2 && w.bits == 16);
+                UT_ASSERT(w.rate == 48000);
+                fclose(fp);
+            }
+            remove(tmp);
+        }
+    }
+
     UT_OK();
     return ut_done("test_audio");
 }
