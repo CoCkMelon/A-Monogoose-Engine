@@ -126,6 +126,13 @@ OPERATIONAL PLAYBOOK (the sandbox recycles ~hourly; do not re-derive)
     gnu2x if POSIX is wanted, sdl3 via pkg-config.
   - Long runs go through CI, not this VM (operator directive).
 
+STEP 5 - miniaudio on web (the #241 decision 2 answer)   [CLAIMED: this
+  session, operator-directed 2026-12-06] WebAudio via miniaudio instead
+  of the SDL3 Emscripten port - the #134 Phase 3/4 note. Coordinate
+  with #241's owner: the zig/wasi target needs the host-import half
+  (SDLop web has no audio, #7's table); this lane delivers the miniaudio
+  audio path + the Emscripten proof.
+
 OPEN DECISIONS (not blocking; none of these are mine to close)
   - #181 closure (superseded; the pointer comment is in #134).
   - ame_audio_backend_live(): landed; Phase 2 naming may follow it.
