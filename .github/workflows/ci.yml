@@ -956,12 +956,20 @@ jobs:
             fi
           done
 
-          # HOW MANY SUITES ASSERTED NOTHING. Ten of the fifteen GL suites print
-          # SKIP and return 0 when they cannot get a context (four assert
-          # instead), and between them the class has 39 such sites: no display,
-          # eglInitialize, no config, no context, makeCurrent, no FBO, rp_init.
-          # ctest counts every one of those as a pass, and so did this verdict -
-          # the only way to notice was to read 55 logs by hand.
+          # HOW MANY SUITES ASSERTED NOTHING. The GL class prints SKIP and
+          # returns 0 when it cannot get a context: 39 such sites when this was
+          # written (2026-12-06) - four of them a capability gap, the rest
+          # context acquisition (no display, eglInitialize, no config, no
+          # context, makeCurrent, no FBO, rp_init). Four other suites assert
+          # instead, and render_micro fails unless AME_ALLOW_NO_EGL=1 is set.
+          #
+          # That 39 is a TIMESTAMP, not a promise: nothing in this file can
+          # recompute it, and a hand-counted constant in a tree where suites
+          # change is exactly how a comment starts lying. What the code below
+          # computes - and recomputes every run - is the count of SUITES that
+          # skipped, which is the number that matters. ctest counts each of them
+          # as a pass, and so did this verdict; the only other way to notice was
+          # to read every log by hand.
           #
           # So count them and name them, every run. This does not decide the
           # policy (which skips are legitimate environment gaps and which are a
