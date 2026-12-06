@@ -1390,33 +1390,11 @@ jobs:
       # would let one variant die while the other prints its last line and the
       # step still looks fine - the false-PASS shape this series keeps finding -
       # so the failure path is exercised locally before this lands.
-      - name: compile bundles (sdl3 + miniaudio variants, concurrently)
-        shell: bash
+      - name: compile bundles
+        run: sh web/build.sh
+      - name: build the miniaudio audio variant (#241 decision 2)
         run: |
-          set -uo pipefail
-          LOG="${RUNNER_TEMP:-/tmp}"
-
-          sh web/build.sh >"$LOG/web-sdl3.log" 2>&1 &
-          pid_sdl3=$!
-          AME_WEB_AUDIO=miniaudio sh web/build.sh >"$LOG/web-miniaudio.log" 2>&1 &
-          pid_mini=$!
-
-          rc_sdl3=0; rc_mini=0
-          wait "$pid_sdl3" || rc_sdl3=$?
-          wait "$pid_mini" || rc_mini=$?
-
-          echo "=== sdl3 variant (rc=$rc_sdl3) ==="
-          cat "$LOG/web-sdl3.log"
-          echo "=== miniaudio variant (rc=$rc_mini) ==="
-          cat "$LOG/web-miniaudio.log"
-
-          [ "$rc_sdl3" -eq 0 ] || echo "::error::sdl3 bundle build failed (rc=$rc_sdl3)"
-          [ "$rc_mini" -eq 0 ] || echo "::error::miniaudio bundle build failed (rc=$rc_mini)"
-          if [ "$rc_sdl3" -ne 0 ] || [ "$rc_mini" -ne 0 ]; then
-            echo "one or both bundle builds failed; the other variant's output is above"
-            exit 1
-          fi
-
+          AME_WEB_AUDIO=miniaudio sh web/build.sh
           for f in web/build-miniaudio/*.js; do node --check "$f"; done
       - name: verify JavaScript bundles
         run: |
