@@ -156,6 +156,9 @@ int main(void) {
         }
     }
 
+    SDL_Quit(); /* the backend creates bring up SDL subsystems; without
+                 * this, LeakSanitizer reports SDL's own allocations at
+                 * exit and the ASan job goes red after every case passed */
     UT_OK();
     return ut_done("test_app_platform");
 }

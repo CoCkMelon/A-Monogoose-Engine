@@ -306,7 +306,7 @@ endif()
 # (sdl3 | sdlpull | dummy) for which app-platform TU ships; this option chooses
 # which windowing/input library is LINKED. They are different axes - the seam
 # branch has src/app_sdlpull.c but no way to locate a SDLop prefix, which is what
-# AME_SDLPULL_ROOT supplies here - so both are legitimate and they will coexist.
+# AME_SDLOP_ROOT supplies here - so both are legitimate and they will coexist.
 #
 # But two switches that can disagree is a trap: `-DAME_WITH_APP_BACKEND=sdlpull
 # -DAME_WITH_PLATFORM_BACKEND=sdl3` compiles the SDLop pull bootstrap against
@@ -952,8 +952,8 @@ endfunction()
 #   -DAME_WITH_PLATFORM_BACKEND=sdl3   (default) system SDL3 via find_package;
 #                                      the engine has always built against it
 #   -DAME_WITH_PLATFORM_BACKEND=sdlpull  a prebuilt SDLop tree, located with
-#                                      AME_SDLPULL_ROOT=<prefix> containing
-#                                      lib/libsdlpull.a and include/SDL3/
+#                                      AME_SDLOP_ROOT=<prefix> containing
+#                                      lib/libsdlop.a and include/SDL3/
 #
 # SDLop is API/ABI-compatible with SDL3 3.4.x for windowing and input, so the
 # whole tree compiles unchanged against it: it presents a SDL3::SDL3 target
@@ -963,35 +963,35 @@ endfunction()
 # so an sdlpull build must also be given a non-SDL3 audio backend; that is
 # enforced below rather than discovered at link time.
 if(AME_PLATFORM_BACKEND_CHOICE STREQUAL "sdlpull")
-    if(NOT AME_SDLPULL_ROOT)
+    if(NOT AME_SDLOP_ROOT)
         message(FATAL_ERROR "ame: AME_WITH_PLATFORM_BACKEND=sdlpull needs "
-                            "-DAME_SDLPULL_ROOT=<prefix> (lib/libsdlpull.a, include/SDL3)")
+                            "-DAME_SDLOP_ROOT=<prefix> (lib/libsdlop.a, include/SDL3)")
     endif()
-    if(NOT EXISTS "${AME_SDLPULL_ROOT}/lib/libsdlpull.a")
-        message(FATAL_ERROR "ame: ${AME_SDLPULL_ROOT}/lib/libsdlpull.a not found")
+    if(NOT EXISTS "${AME_SDLOP_ROOT}/lib/libsdlop.a")
+        message(FATAL_ERROR "ame: ${AME_SDLOP_ROOT}/lib/libsdlop.a not found")
     endif()
     # NOT add_library(... IMPORTED): an imported target is not exported, and
-    # ameTargets.cmake would then record a bare "-lame_sdlpull" with no -L, so a
+    # ameTargets.cmake would then record a bare "-lame_sdlop" with no -L, so a
     # downstream find_package(ame) could not link. An INTERFACE target with
     # BUILD/INSTALL interfaces is exported properly: the build tree links the
-    # archive from AME_SDLPULL_ROOT, the install tree links the copy installed
+    # archive from AME_SDLOP_ROOT, the install tree links the copy installed
     # beside our own libraries, both by full path.
-    add_library(ame_sdlpull INTERFACE)
-    target_include_directories(ame_sdlpull INTERFACE
-        "$<BUILD_INTERFACE:${AME_SDLPULL_ROOT}/include>")
-    target_link_libraries(ame_sdlpull INTERFACE
-        "$<BUILD_INTERFACE:${AME_SDLPULL_ROOT}/lib/libsdlpull.a>"
-        "$<INSTALL_INTERFACE:$<INSTALL_PREFIX>/${CMAKE_INSTALL_LIBDIR}/libame_sdlpull.a>")
-    add_library(SDL3::SDL3 ALIAS ame_sdlpull)
+    add_library(ame_sdlop INTERFACE)
+    target_include_directories(ame_sdlop INTERFACE
+        "$<BUILD_INTERFACE:${AME_SDLOP_ROOT}/include>")
+    target_link_libraries(ame_sdlop INTERFACE
+        "$<BUILD_INTERFACE:${AME_SDLOP_ROOT}/lib/libsdlop.a>"
+        "$<INSTALL_INTERFACE:$<INSTALL_PREFIX>/${CMAKE_INSTALL_LIBDIR}/libame_sdlop.a>")
+    add_library(SDL3::SDL3 ALIAS ame_sdlop)
     # the INTERFACE provider must JOIN the export set: an exported target cannot
     # require a target that is not exported (CMake refuses to generate)
-    set(AME_SDLPULL_EXPORT_TARGET ame_sdlpull)
+    set(AME_SDLPULL_EXPORT_TARGET ame_sdlop)
     # Versioned SDL3 is NOT installed: no public ame/ header includes SDL3, so a
     # consumer never needs the headers.
-    install(FILES "${AME_SDLPULL_ROOT}/lib/libsdlpull.a"
-            DESTINATION "${CMAKE_INSTALL_LIBDIR}" RENAME "libame_sdlpull.a")
-    if(EXISTS "${AME_SDLPULL_ROOT}/LICENSE")
-        install(FILES "${AME_SDLPULL_ROOT}/LICENSE"
+    install(FILES "${AME_SDLOP_ROOT}/lib/libsdlop.a"
+            DESTINATION "${CMAKE_INSTALL_LIBDIR}" RENAME "libame_sdlop.a")
+    if(EXISTS "${AME_SDLOP_ROOT}/LICENSE")
+        install(FILES "${AME_SDLOP_ROOT}/LICENSE"
                 DESTINATION "${CMAKE_INSTALL_DATADIR}/ame/licenses" RENAME "sdlpull-LICENSE")
     endif()
     # WHICH SDLPULL WAS THIS? Nothing else in this tree pins one: the archive is
@@ -1004,16 +1004,16 @@ if(AME_PLATFORM_BACKEND_CHOICE STREQUAL "sdlpull")
     # Record the archive's identity in the configure output instead of pinning a
     # revision we do not vendor. The size + a hash of the bytes is enough to tell
     # two builds apart and to say which one a crash came from.
-    file(SIZE "${AME_SDLPULL_ROOT}/lib/libsdlpull.a" AME_SDLPULL_BYTES)
-    file(SHA256 "${AME_SDLPULL_ROOT}/lib/libsdlpull.a" AME_SDLPULL_SHA)
+    file(SIZE "${AME_SDLOP_ROOT}/lib/libsdlop.a" AME_SDLPULL_BYTES)
+    file(SHA256 "${AME_SDLOP_ROOT}/lib/libsdlop.a" AME_SDLPULL_SHA)
     string(SUBSTRING "${AME_SDLPULL_SHA}" 0 16 AME_SDLPULL_SHA16)
     # ...and the version the archive CLAIMS, read from the headers it shipped
     # with. A mismatch between the two is not this build's problem to fix, but it
     # is worth seeing, because a prefix assembled from two different checkouts
     # links and then misbehaves in ways no test here would attribute correctly.
     set(AME_SDLPULL_VERSION "unknown")
-    if(EXISTS "${AME_SDLPULL_ROOT}/include/SDL3/SDL_version.h")
-        file(STRINGS "${AME_SDLPULL_ROOT}/include/SDL3/SDL_version.h" _ver
+    if(EXISTS "${AME_SDLOP_ROOT}/include/SDL3/SDL_version.h")
+        file(STRINGS "${AME_SDLOP_ROOT}/include/SDL3/SDL_version.h" _ver
              REGEX "#define SDL_(MAJOR|MINOR|MICRO)_VERSION[ \t]+[0-9]+")
         foreach(_v MAJOR MINOR MICRO)
             if(_ver MATCHES "#define SDL_${_v}_VERSION[ \t]+([0-9]+)")
@@ -1024,8 +1024,8 @@ if(AME_PLATFORM_BACKEND_CHOICE STREQUAL "sdlpull")
             set(AME_SDLPULL_VERSION "${_MAJOR}.${_MINOR}.${_MICRO}")
         endif()
     endif()
-    set(AME_SDLPULL_IDENTITY "libsdlpull.a sha256:${AME_SDLPULL_SHA16} ${AME_SDLPULL_BYTES}B, headers claim SDL ${AME_SDLPULL_VERSION}")
-    message(STATUS "ame: platform backend 'sdlpull' (${AME_SDLPULL_ROOT})")
+    set(AME_SDLPULL_IDENTITY "libsdlop.a sha256:${AME_SDLPULL_SHA16} ${AME_SDLPULL_BYTES}B, headers claim SDL ${AME_SDLPULL_VERSION}")
+    message(STATUS "ame: platform backend 'sdlpull' (${AME_SDLOP_ROOT})")
     message(STATUS "ame:   ${AME_SDLPULL_IDENTITY}")
 else()
     find_package(SDL3 REQUIRED)
