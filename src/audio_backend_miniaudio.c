@@ -244,7 +244,9 @@ ame_audio_backend *ame_audio_backend_miniaudio_create(int sample_rate,
     uint32_t cap_frames = ma_pow2_at_least(request * 4u);
     if (cap_frames < 4096u)
         cap_frames = 4096u;
-    be->cap_samples = cap_frames * (uint32_t)channels;
+    /* round in SAMPLES, not frames (#266 review): pow2-frames * channels
+     * is not a power of two for 3+ channels, breaking the mask arithmetic */
+    be->cap_samples = ma_pow2_at_least(cap_frames * (uint32_t)channels);
     be->ring = malloc((size_t)be->cap_samples * sizeof(float));
     if (!be->ring) {
         ame_set_errorf(AME_ERR_OUT_OF_MEMORY,

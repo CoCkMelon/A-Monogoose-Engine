@@ -48,14 +48,29 @@ static float dummy_window_scale(const ame_app_backend *base) {
 
 static uint64_t dummy_perf_now(const ame_app_backend *base) {
     (void)base;
+    /* timespec_get is C11-optional: bionic (Android) and MinGW do not
+     * ship it (#266 review). The clock is the platform pair instead -
+     * the same two-spelling shim as the sleep above. */
+#if defined(_WIN32)
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (uint64_t)c.QuadPart;
+#else
     struct timespec ts;
-    timespec_get(&ts, TIME_UTC); /* ISO C: this TU needs no platform SDK */
+    clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+#endif
 }
 
 static uint64_t dummy_perf_freq(const ame_app_backend *base) {
     (void)base;
+#if defined(_WIN32)
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    return (uint64_t)f.QuadPart;
+#else
     return 1000000000u; /* the clock above is nanoseconds */
+#endif
 }
 
 static void dummy_delay_ns(ame_app_backend *base, uint64_t ns) {

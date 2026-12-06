@@ -61,6 +61,10 @@ bool ame_audio_backend_submit(ame_audio_backend *backend,
 #define AME_WEB_AUDIO_EXPORT
 #endif
 AME_WEB_AUDIO_EXPORT int ame_web_audio_drain(float *out, int frames);
+/* The sink's channel count (0 with no sink) - the HOST asks instead of
+ * assuming, so a 2-channel AudioContext cannot drain a 6-channel mixer
+ * (#266 review: the contract was a comment, not a check). */
+AME_WEB_AUDIO_EXPORT int ame_web_audio_channels(void);
 
 /* Query */
 ame_audio_backend_kind ame_audio_backend_active(const ame_audio_backend *backend);

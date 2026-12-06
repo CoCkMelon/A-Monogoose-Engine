@@ -27,7 +27,9 @@ OUT="$ROOT/docs/games"
 AME_WEB_AUDIO="${AME_WEB_AUDIO:-sdl3}"
 if [ "$AME_WEB_AUDIO" = "miniaudio" ]; then
     AUDIO_DEFS="-DAME_AUDIO_HAVE_MINIAUDIO=1"
-    AUDIO_SRC="src/audio_backend_miniaudio.c external/miniaudio/miniaudio.c"
+    # the miniaudio TU comes from the src/*.c glob - listing it here too
+    # double-compiled it (duplicate symbol: ame_audio_backend_miniaudio_create)
+    AUDIO_SRC="external/miniaudio/miniaudio.c"
     AUDIO_INC="-Iexternal/miniaudio"
     OUT="${AME_WEB_OUT:-$ROOT/web/build-miniaudio}"
 else

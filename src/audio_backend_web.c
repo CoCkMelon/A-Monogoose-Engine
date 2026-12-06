@@ -88,6 +88,10 @@ int ame_web_audio_drain(float *out, int frames) {
     return (int)(take / (uint32_t)be->channels);
 }
 
+int ame_web_audio_channels(void) {
+    return g_web_be ? g_web_be->channels : 0;
+}
+
 static void web_destroy(ame_audio_backend *base) {
     web_backend *be = (web_backend *)base;
     g_web_be = NULL;
@@ -115,10 +119,14 @@ ame_audio_backend *ame_audio_backend_web_create(int sample_rate, int channels,
                        "audio backend (web): no memory for the handle");
         return NULL;
     }
+    /* power-of-two in SAMPLES, rounded AFTER the multiply (#266 review:
+     * pow2(frames) * channels is not a power of two for 3+ channels, and
+     * the mask arithmetic below would corrupt - 5.1/6.1/7.1 were traps) */
     uint32_t request = buffer_frames > 0 ? (uint32_t)buffer_frames : 4096u;
-    be->cap_samples = web_pow2_at_least(request * 2u) * (uint32_t)channels;
-    if (be->cap_samples < 4096u * (uint32_t)channels)
-        be->cap_samples = 4096u * (uint32_t)channels;
+    uint32_t want = request * 2u * (uint32_t)channels;
+    if (want < 4096u * (uint32_t)channels)
+        want = 4096u * (uint32_t)channels;
+    be->cap_samples = web_pow2_at_least(want);
     be->ring = calloc(be->cap_samples, sizeof(float));
     if (!be->ring) {
         ame_set_errorf(AME_ERR_OUT_OF_MEMORY,
