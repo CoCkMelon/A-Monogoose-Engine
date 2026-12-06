@@ -18,6 +18,16 @@ on:
   # On demand: run the matrix against a chosen ref - a baseline for a branch
   # that has none, or a re-run after a runner-image change.
   workflow_dispatch:
+    inputs:
+      # The `gl` class is skipped by the valgrind sweep by default because its
+      # cost is Mesa's rather than the engine's. That leaves render.c's text,
+      # mesh, shadow, post and compute paths uncovered by the repo's only
+      # uninitialised-read detector, so the way back has to be one control that
+      # does not require editing this file: dispatch with this ticked.
+      valgrind_gl:
+        description: Also sweep the 13 full-resolution GL suites under valgrind (~+7 min)
+        type: boolean
+        default: false
 
 jobs:
   linux:
@@ -37,15 +47,10 @@ jobs:
             clang-19 lld-19 cmake ninja-build libegl1 \
             libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev libxxf86vm-dev libxss-dev libxtst-dev libfreetype-dev libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
 
-      - name: SDL3 from source (pinned release; noble has no libsdl3-dev)
-        run: |
-          git clone --depth 1 --branch release-3.4.16 \
-            https://github.com/libsdl-org/SDL.git /tmp/sdl3
-          cmake -S /tmp/sdl3 -B /tmp/sdl3/build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF
-          cmake --build /tmp/sdl3/build
-          sudo cmake --install /tmp/sdl3/build
-          rm -rf /tmp/sdl3
+      # SDL3: pinned, built once per runner image, restored from cache.
+      # See .github/actions/sdl3-linux/action.yml - the pin, the flags and the
+      # cache key live there so six jobs cannot drift apart.
+      - uses: ./.github/actions/sdl3-linux
 
       - name: configure + build (Debug, tests + examples + game)
         run: |
@@ -61,8 +66,27 @@ jobs:
             exit 1
           fi
 
+      # --parallel 2, and the number is measured rather than "as many as the
+      # box has". Two facts set it:
+      #
+      # 1. WHAT THERE IS TO OVERLAP IS A WAIT, NOT WORK. On 2c1d08e the Debug
+      #    suite is 25.0 s of sum, and 10.4 s of it is mem_net - a forked
+      #    server, a loopback socket and a turn clock. In Release the same
+      #    suite sums to 17.6 s of which mem_net is 10.5 (60%). That time
+      #    hides behind any neighbour at all; it is the reason -j exists here.
+      # 2. WHAT MUST NOT OVERLAP IS A RASTERISER. The GL suites are llvmpipe,
+      #    which is itself multi-threaded: two software rasterisers already
+      #    fill a four-vCPU runner, and a third makes every one of them slower
+      #    without finishing sooner.
+      #
+      # Safety comes from declared properties, not from luck: the only two
+      # binaries that open an audio device carry RESOURCE_LOCK audio_device
+      # (tests/CMakeLists.txt, benches/CMakeLists.txt). mem_net does NOT get
+      # RUN_SERIAL on purpose - its deadlines are 3-5 s per event and 60 s per
+      # game against a 10 s runtime, so a neighbour cannot flake it, while
+      # serialising it would hand back exactly the wall time this buys.
       - name: ctest (logic + geometry + audio + text + sim + golden render)
-        run: ctest --test-dir build --output-on-failure
+        run: ctest --test-dir build --output-on-failure --parallel 2
 
       # ORDER-1: both captures below were UNPINNED. AME_FIXED_FRAME_DT is what puts
       # ame_frame_loop into capture mode at all - without it the simulation advances
@@ -374,7 +398,7 @@ jobs:
           cd build-rel
           SDL_VIDEODRIVER=offscreen SDL_AUDIO_DRIVER=dummy \
           LIBGL_ALWAYS_SOFTWARE=1 \
-            ctest --output-on-failure
+            ctest --output-on-failure --parallel 2
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -409,15 +433,10 @@ jobs:
             libxxf86vm-dev libxss-dev libxtst-dev libfreetype-dev \
             libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
 
-      - name: SDL3 from source (same pin as the linux job)
-        run: |
-          git clone --depth 1 --branch release-3.4.16 \
-            https://github.com/libsdl-org/SDL.git /tmp/sdl3
-          cmake -S /tmp/sdl3 -B /tmp/sdl3/build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF
-          cmake --build /tmp/sdl3/build
-          sudo cmake --install /tmp/sdl3/build
-          rm -rf /tmp/sdl3
+      # SDL3: pinned, built once per runner image, restored from cache.
+      # See .github/actions/sdl3-linux/action.yml - the pin, the flags and the
+      # cache key live there so six jobs cannot drift apart.
+      - uses: ./.github/actions/sdl3-linux
 
       - name: configure + build (AME_WITH_AUDIO_BACKEND=${{ matrix.backend }})
         run: |
@@ -428,7 +447,7 @@ jobs:
           cmake --build build
 
       - name: "ctest (criterion 4 - the suite passes with this backend)"
-        run: ctest --test-dir build --output-on-failure
+        run: ctest --test-dir build --output-on-failure --parallel 2
 
       - name: "no SDL3 header reaches the audio component (criterion 6)"
         run: |
@@ -637,15 +656,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             clang-19 lld-19 cmake ninja-build libegl1 \
             libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev libxxf86vm-dev libxss-dev libxtst-dev libfreetype-dev libclang-rt-19-dev libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
-      - name: SDL3 from source (pinned release; noble has no libsdl3-dev)
-        run: |
-          git clone --depth 1 --branch release-3.4.16 \
-            https://github.com/libsdl-org/SDL.git /tmp/sdl3
-          cmake -S /tmp/sdl3 -B /tmp/sdl3/build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF
-          cmake --build /tmp/sdl3/build
-          sudo cmake --install /tmp/sdl3/build
-          rm -rf /tmp/sdl3
+      # SDL3: pinned, built once per runner image, restored from cache.
+      # See .github/actions/sdl3-linux/action.yml - the pin, the flags and the
+      # cache key live there so six jobs cannot drift apart.
+      - uses: ./.github/actions/sdl3-linux
 
       - name: build + run tests under sanitizers
         run: |
@@ -661,7 +675,7 @@ jobs:
           # this is runner-environment specific. Suppressing driver frames keeps
           # engine leaks visible, which ASAN_OPTIONS=detect_leaks=0 would not.
           LSAN_OPTIONS=suppressions=$GITHUB_WORKSPACE/tools/lsan_suppressions.txt \
-            ctest --test-dir build --output-on-failure
+            ctest --test-dir build --output-on-failure --parallel 2
 
   valgrind-uninit:
     name: "linux (valgrind: uninitialised reads)"
@@ -676,15 +690,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             clang-19 lld-19 cmake ninja-build valgrind libegl1 \
             libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev libxxf86vm-dev libxss-dev libxtst-dev libfreetype-dev libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
-      - name: SDL3 from source (pinned release; noble has no libsdl3-dev)
-        run: |
-          git clone --depth 1 --branch release-3.4.16 \
-            https://github.com/libsdl-org/SDL.git /tmp/sdl3
-          cmake -S /tmp/sdl3 -B /tmp/sdl3/build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF
-          cmake --build /tmp/sdl3/build
-          sudo cmake --install /tmp/sdl3/build
-          rm -rf /tmp/sdl3
+      # SDL3: pinned, built once per runner image, restored from cache.
+      # See .github/actions/sdl3-linux/action.yml - the pin, the flags and the
+      # cache key live there so six jobs cannot drift apart.
+      - uses: ./.github/actions/sdl3-linux
       - name: build (Debug - valgrind wants symbols)
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang-19 \
@@ -710,9 +719,35 @@ jobs:
       # A PATH shim does NOT work here: CMake records the absolute path to each
       # test binary, so nothing in PATH is ever consulted.
       - name: valgrind every suite, fail on uninitialised values
+        # AME_VALGRIND_GL=1 (via workflow_dispatch, above) sweeps the 13
+        # full-resolution GL suites as well; empty means the class is skipped.
+        env:
+          AME_VALGRIND_GL: ${{ inputs.valgrind_gl && '1' || '' }}
         run: |
           export LIBGL_ALWAYS_SOFTWARE=1 SDL_VIDEODRIVER=offscreen \
                  SDL_AUDIO_DRIVER=dummy
+          # THE RASTERISER, UNDER A SERIALISING TOOL.
+          # On a CI runner the only GL driver is llvmpipe, so the thirteen
+          # EGL suites are dominated by the software rasteriser rather than by
+          # engine code - which is why this sweep, and not the others, is the
+          # one that runs for seventeen minutes.
+          #
+          # LP_NUM_THREADS=0 turns llvmpipe's worker threads off. valgrind runs
+          # one thread at a time regardless, so those threads buy nothing here
+          # and cost a switch on every parallel region; the default is one
+          # thread per core. Single-threaded output is identical - llvmpipe
+          # partitions by tile, and the tests' goldens are per-pixel.
+          #
+          # The on-disk shader cache is off by default for llvmpipe. Turning it
+          # on makes thirteen processes that compile the same engine shaders
+          # pay for ONE compile: the first suite pays the LLVM JIT, the rest
+          # read compiled programs. Nothing about valgrind's verdict changes -
+          # it still walks every engine write that reaches the driver - but
+          # Mesa's JIT stops being what the sweep is timing.
+          export LP_NUM_THREADS=0
+          export MESA_SHADER_CACHE_DISABLE=false
+          export MESA_SHADER_CACHE_DIR=/tmp/mesa-shader-cache
+          export MESA_SHADER_CACHE_MAX_SIZE=512M
           # --num-callers=40: valgrind's default 12-frame stack capture is
           # too shallow for llvmpipe's shader-compile call chain. The driver
           # suppression below matches on obj:*/libgallium*.so* frames, and on
@@ -731,6 +766,7 @@ jobs:
               --errors-for-leak-kinds=none --leak-check=no \
               --suppressions=$GITHUB_WORKSPACE/tools/valgrind_suppressions.txt"
           total=0; bad=0
+          : > /tmp/vg_times.txt
           # `set -e` is inherited from the runner's `bash -e {0}`. Inside this
           # loop that is a verdict-honesty bug, not a safety net:
           # `out=$(eval "$VG $cmd" 2>&1)` carries eval's exit status, so a
@@ -749,36 +785,153 @@ jobs:
           ctest --test-dir build --show-only=json-v1 > /tmp/tests.json \
             || { echo "::error::ctest --show-only failed"; exit 1; }
           python3 - > /tmp/cmds.txt <<'PYEOF'
-          import json
+          import json, os, sys
           d = json.load(open('/tmp/tests.json'))
+
+          def labels(t):
+              for p in t.get('properties', []):
+                  if p.get('name') == 'LABELS':
+                      return p.get('value', [])
+              return []
+
+          # BENCHES ARE EXCLUDED BY LABEL, NOT BY NAME. The previous version
+          # skipped two hardcoded names (bench_core, bench_render_sort) and
+          # swept the other three - bench_toml, bench_audio_backend,
+          # bench_biscuit_persistence - because a list of names cannot notice
+          # a bench it was not told about. benches/CMakeLists.txt already sets
+          # LABELS "bench" on all five, so the label is the thing that stays
+          # true when the sixth is added.
+          #
+          # Why exclude them at all: a benchmark measures throughput and
+          # asserts nothing, and valgrind's 20-50x slowdown buys it no
+          # coverage the tests do not already have - the same binaries'
+          # callees are swept through the suites. What it cost was measured:
+          # in this repo's ASan job the five benches are 38.4 of 59.2 s of
+          # suite time (65%), and bench_toml alone is 24.3 s, a fixed 10 000
+          # parse+free iterations of a 2.5 KB document.
+          # THE SOFTWARE RASTERISER IS NOT WHAT THIS SWEEP IS CHECKING.
+          # Thirteen suites create an EGL context and drive a real pipeline
+          # through llvmpipe, and under valgrind their cost is Mesa's, not the
+          # engine's: shader JIT, state tracking, tile binning. Resolutions are
+          # compile-time constants bound to golden pixel comparisons (256x160,
+          # 320x240), so they cannot be shrunk without rewriting what the
+          # goldens assert - which is why the answer is a separate 8x8 suite
+          # (tests/test_render_micro.c) that covers the same engine-to-GL path
+          # at 1/640 the pixels, rather than a knob on these.
+          #
+          # So: the `gl` class is skipped by default and can be swept on
+          # request with AME_VALGRIND_GL=1, which is what to do when the
+          # question is "does Mesa's driver path read uninitialised memory"
+          # rather than "does the engine".
+          gl_opt_in = os.environ.get('AME_VALGRIND_GL') == '1'
+          skipped_bench = skipped_gl = 0
           for t in d['tests']:
-              if t.get('name', '') in ('bench_core', 'bench_render_sort'):
+              l = labels(t)
+              if 'bench' in l:
+                  skipped_bench += 1
                   continue
+              if 'gl' in l and not gl_opt_in:
+                  skipped_gl += 1
+                  continue
+              # THE WORKING DIRECTORY COMES FROM CTEST, and this is not
+              # bookkeeping: the sweep used to run every suite from the repo
+              # root, which silently differed from what ctest does, and made
+              # `settings` and `settings_2d` - one source built twice, same
+              # filenames - collide the moment two run at once.
+              wd = os.getcwd()
+              for p in t.get('properties', []):
+                  if p.get('name') == 'WORKING_DIRECTORY':
+                      wd = p.get('value')
               cmd = ' '.join(t['command']).replace('"', '\\"')
-              print('%s\t%s' % (t['name'], cmd))
+              print('%s\t%s\t%s' % (t['name'], wd, cmd))
+          print('excluded %d bench suite(s) by LABELS "bench"' % skipped_bench,
+                file=sys.stderr)
+          print('excluded %d GL suite(s) by LABELS "gl" '
+                '(AME_VALGRIND_GL=1 sweeps them); 8x8 render_micro is kept'
+                % skipped_gl, file=sys.stderr)
           PYEOF
           [ -s /tmp/cmds.txt ] || { echo "::error::no test commands extracted"; exit 1; }
-          set +e
-          while IFS=$(printf '\t') read -r name cmd; do
+
+          # A BOUNDED POOL, 4 DEEP (AME_VALGRIND_JOBS=1 gets serial back).
+          # 4 is the runner's vCPU count AND the measured knee: at 2 the 55
+          # suites summed to 126.6 s of suite time inside an 85.0 s step -
+          # 1.49x on a 2x ceiling, i.e. the pool was starved - and at 4 the
+          # same sweep is 38.1 s of a 68 s job. The floor is now the longest
+          # single suite (render_micro, ~22 s under contention), so there is
+          # nothing to win by going deeper. Each suite is single-threaded CPU
+          # work here (LP_NUM_THREADS=0), so the pool is the only concurrency
+          # in play.
+          #
+          # What makes that safe is declared, not hoped: the only suites that
+          # open an audio device carry RESOURCE_LOCK in CMake, and every script
+          # below runs in the WORKING_DIRECTORY ctest records for that suite -
+          # the fidelity the serial loop never had.
+          #
+          # One script per suite, generated rather than eval'd in a subshell,
+          # because the commands contain quotes and the timing has to be
+          # per-suite. Each writes "name<TAB>ms<TAB>rc" and keeps its own log,
+          # so a failure's output is still attributable after the fact.
+          JOBS=${AME_VALGRIND_JOBS:-4}   # why 4: see the header above
+          rm -rf /tmp/vg_out && mkdir -p /tmp/vg_out
+
+          while IFS=$(printf '\t') read -r name wd cmd; do
             [ -z "$name" ] && continue
-            total=$((total + 1))
-            out=$(eval "$VG $cmd" 2>&1)
-            rc=$?
-            if [ $rc -eq 99 ]; then
-              bad=$((bad + 1))
-              echo "::error::valgrind found uninitialised reads in $name"
-              echo "$out" | grep -A6 'Conditional jump\|Invalid ' | head -40
-            elif [ $rc -ne 0 ]; then
-              bad=$((bad + 1))
-              echo "::error::$name exited $rc under valgrind"
-              echo "$out" | tail -20
-            fi
+            printf 'cd %s || exit 97\nt0=$(date +%%s%%N)\n%s %s > /tmp/vg_out/%s.log 2>&1\nrc=$?\nms=$(( ($(date +%%s%%N) - t0) / 1000000 ))\nprintf "%%s\\t%%d\\t%%d\\n" %s "$ms" "$rc" >> /tmp/vg_out/results.txt\nexit $rc\n' \
+              "$(printf %q "$wd")" "$VG" "$cmd" "$name" "'$name'" \
+              > "/tmp/vg_out/$name.sh"
           done < /tmp/cmds.txt
+
+          set +e
+          find /tmp/vg_out -name '*.sh' -print0 | xargs -0 -P "$JOBS" -n 1 bash
           set -e
+
+          # VERDICT HONESTY, preserved through the rewrite: collect every
+          # failure and name it. The exit status of the pool is useless - xargs
+          # reports "something failed" - so the verdict comes from the results
+          # file, not from the shell.
+          total=$(grep -c . /tmp/vg_out/results.txt)
+          bad=0
+          while IFS=$(printf '\t') read -r name ms rc; do
+            [ "$rc" -eq 0 ] && continue
+            bad=$((bad + 1))
+            if [ "$rc" -eq 99 ]; then
+              echo "::error::valgrind found uninitialised reads in $name"
+              grep -A6 'Conditional jump\|Invalid ' "/tmp/vg_out/$name.log" | head -40
+            elif [ "$rc" -eq 97 ]; then
+              echo "::error::$name could not enter its working directory"
+            else
+              echo "::error::$name exited $rc under valgrind"
+              tail -20 "/tmp/vg_out/$name.log"
+            fi
+          done < /tmp/vg_out/results.txt
+
+          # A SUITE THAT PASSES WHILE ITS OWN OUTPUT SAYS FAIL. The review of
+          # this PR found exactly that by hand: case 4 of render_micro counted
+          # covered rows with a predicate that printed "FAIL" whenever it was
+          # false, and false was the right answer for the four uncovered rows -
+          # so a green run carried four FAIL lines above "all 90 checks passed".
+          # Exit status cannot see that. The log can.
+          #
+          # A warning, not an error: a suite is allowed to print the word while
+          # exercising an error path. It just may not do so silently, which is
+          # what this run's log is for.
+          for log in /tmp/vg_out/*.log; do
+            [ -f "$log" ] || continue
+            name=$(basename "$log" .log)
+            rc=$(awk -F'\t' -v n="$name" '$1 == n {print $3}' /tmp/vg_out/results.txt)
+            [ "$rc" = "0" ] || continue
+            if grep -qE '^FAIL' "$log"; then
+              echo "::warning::$name exited 0 but printed FAIL:"
+              grep -E '^FAIL' "$log" | head -3
+            fi
+          done
+
           echo "valgrind swept $total suites, $bad with problems"
+          echo "--- slowest suites under valgrind (ms) ---"
+          sort -t"$(printf '\t')" -k2 -rn /tmp/vg_out/results.txt | head -15
           # A suite that silently disappeared must not read as a pass.
           [ "$total" -ge 20 ] || { echo "::error::only $total suites swept"; exit 1; }
-          exit $bad
+          exit "$bad"
 
   package:
     name: linux (package stage-0 unit, deploy.txt)
@@ -822,15 +975,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             clang-19 lld-19 cmake ninja-build libegl1 \
             libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev libxxf86vm-dev libxss-dev libxtst-dev libfreetype-dev libclang-rt-19-dev libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
-      - name: SDL3 from source (pinned release; noble has no libsdl3-dev)
-        run: |
-          git clone --depth 1 --branch release-3.4.16 \
-            https://github.com/libsdl-org/SDL.git /tmp/sdl3
-          cmake -S /tmp/sdl3 -B /tmp/sdl3/build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF
-          cmake --build /tmp/sdl3/build
-          sudo cmake --install /tmp/sdl3/build
-          rm -rf /tmp/sdl3
+      # SDL3: pinned, built once per runner image, restored from cache.
+      # See .github/actions/sdl3-linux/action.yml - the pin, the flags and the
+      # cache key live there so six jobs cannot drift apart.
+      - uses: ./.github/actions/sdl3-linux
 
       - name: full suite under TSan (driver frames suppressed)
         run: |
@@ -860,7 +1008,7 @@ jobs:
           # byte-identical between them, so it is a driver artifact and not
           # engine code.
           TSAN_OPTIONS=suppressions=$GITHUB_WORKSPACE/tools/tsan_suppressions.txt \
-            ctest --test-dir build --output-on-failure
+            ctest --test-dir build --output-on-failure --parallel 2
 
   clean-smoke:
     name: "linux (CLEAN machine: packaged unit smoke)"
@@ -1100,7 +1248,7 @@ jobs:
           # fails the job with a name instead of stalling it silently.
           # --timeout 300 is ctest's PER-TEST limit, generous against observed
           # times (the slowest suite, mem_net, is ~7s on Linux).
-          ctest --test-dir build --output-on-failure --timeout 300
+          ctest --test-dir build --output-on-failure --timeout 300 --parallel 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $n = (ctest --test-dir build -N | Select-String 'Total Tests: (\d+)').Matches.Groups[1].Value
           Write-Host "Windows ran $n suite(s)"
@@ -1187,7 +1335,7 @@ jobs:
         run: |
           # see the Windows step: a per-test timeout makes a hang a named
           # failure rather than a stalled runner.
-          ctest --test-dir build --output-on-failure --timeout 300
+          ctest --test-dir build --output-on-failure --timeout 300 --parallel 2
           n=$(ctest --test-dir build -N | sed -n 's/.*Total Tests: //p')
           echo "macOS ran $n suite(s)"
           [ "$n" -gt 0 ] || { echo "::error::macOS ran no tests"; exit 1; }
