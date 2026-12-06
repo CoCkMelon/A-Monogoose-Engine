@@ -20,14 +20,14 @@ RULINGS
 
 2. EVENT TRANSLATION OWNS ITS DRIVE. sdl3 is PUSH-driven: SDL delivers
    to SDL_AppEvent in the bootstrap, where the window policy (redraw on
-   expose, focus handling, the click contract) lives. sdlop is PULL:
+   expose, focus handling, the click contract) lives. sdlpull is PULL:
    pump_events() drains the queue, owning the same window policy.
    The INPUT half in both drives is ONE translation - in_sdl_event
    (input_sdl.c), so keys/mouse/gamepads/IME cannot diverge. A pull loop
    redraws every frame by construction; the push bootstrap needs the
    synchronous WM-expose redraw (and gets it).
 
-3. ABSENCE, NOT STUBS. AME_WITH_APP_BACKEND = sdl3 | sdlop | dummy picks
+3. ABSENCE, NOT STUBS. AME_WITH_APP_BACKEND = sdl3 | sdlpull | dummy picks
    which TUs compile; AME_APP_BACKEND picks the kind at startup (env.txt).
    A kind whose TU is absent fails create() with AME_ERR_UNSUPPORTED
    naming the option. The dummy is compiled into EVERY build: window-less
@@ -55,6 +55,6 @@ THE BOOTSTRAPS
                  machinery, the audio pump, the capture shots, the weak
                  hook fallbacks. ONE C implementation.
   app_sdl.c      thin push glue: SDL main callbacks + window event policy.
-  app_sdlop.c    thin pull glue: own main() + own loop; SDL for the GL
+  app_sdlpull.c    thin pull glue: own main() + own loop; SDL for the GL
                  window only.
 AME_BOOTSTRAP_SRC selects between the glues for game targets.

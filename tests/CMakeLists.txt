@@ -190,7 +190,8 @@ target_link_libraries(test_input PRIVATE ame::3d)
 # is weak and a strong definition in the same TU would collide.
 # Desktop-only: the bootstrap is the SDL3 desktop shell.
 if(NOT EMSCRIPTEN)
-    add_executable(test_drop_scale test_drop_scale.c drop_event_hook.c)
+    add_executable(test_drop_scale test_drop_scale.c drop_event_hook.c
+        ${CMAKE_SOURCE_DIR}/src/app_runtime.c)
     target_link_libraries(test_drop_scale PRIVATE ame::2d)
     target_compile_definitions(test_drop_scale PRIVATE
         AME_2D=1 AME_INPUT_SDL=1)

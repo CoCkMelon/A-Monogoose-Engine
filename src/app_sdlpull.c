@@ -1,7 +1,7 @@
-/* ame-next — the sdlop pull bootstrap (#134 Phase 2).
+/* ame-next — the sdlpull pull bootstrap (#134 Phase 2).
  *
  * The thin per-target bootstrap (build.txt rule 7) for the PULL loop:
- * SDL brings up the GL window and the input devices (the sdlop platform
+ * SDL brings up the GL window and the input devices (the sdlpull platform
  * backend), and this main() drives the shared runtime itself - no
  * SDL_App* callbacks, no push delivery. app_runtime_frame() drains
  * pump_events() internally, so the loop is literally "run frames".
@@ -32,7 +32,7 @@ int main(int argc, char *argv[]) {
     /* the pull glue needs a PULL-event backend: sdl3 pushes to an
      * SDL_AppEvent this bootstrap does not have */
     const ame_app_backend_kind chain[] = {
-        AME_APP_BACKEND_SDLOP, AME_APP_BACKEND_DUMMY,
+        AME_APP_BACKEND_SDLPULL, AME_APP_BACKEND_DUMMY,
     };
     if (app_runtime_boot(argc, argv, chain, 2) != 0) {
         app_runtime_shutdown(); /* the teardown contract holds either way */

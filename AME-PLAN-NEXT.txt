@@ -32,9 +32,9 @@ STEP 1 - finish slice 1: make it part of the build        [DONE 2026-12-05]
   (redraw handling, IME adapter, gamepad slots), not platform
   primitives - moving it into the seam was the wrong boundary. sdl3 is
   push-driven (SDL_AppEvent in the bootstrap); pump_events() is the pull
-  entry for sdlop/dummy. Slice 2 = app_sdl.c delegating the PRIMITIVES;
-  the event policy moves only when sdlop forces a common shape.
-  - CMake: AME_WITH_APP_BACKEND = sdl3 | sdlop | dummy next to the
+  entry for sdlpull/dummy. Slice 2 = app_sdl.c delegating the PRIMITIVES;
+  the event policy moves only when sdlpull forces a common shape.
+  - CMake: AME_WITH_APP_BACKEND = sdl3 | sdlpull | dummy next to the
     audio option block; app_platform becomes a component
     (AME_COMPONENT_SRC + the AME_WITH_* toggle list), dummy TU always,
     sdl3 TU only when sdl3 is selected, same AME_APP_HAVE_* defines as
@@ -57,7 +57,7 @@ STEP 2 - slice 2: the sdl3 move (pure code motion)      [DONE 2026-12-05]
   bootstrap, as the slice-1 refinement decided. AME_APP_BACKEND selects
   the platform path (env.txt, same change set).
   REMAINING of the old step 2 scope: nothing - the gamepad/sensor move
-  to in_set_backend is step 3's companion (it is what sdlop needs).
+  to in_set_backend is step 3's companion (it is what sdlpull needs).
   - src/app_platform_sdl3.c takes app_sdl.c's platform code verbatim:
     window + GL attrs/context/swap/loader, the event switch -> in_on_*
     translation, the perf-counter timer. NO behavior edits; the
@@ -72,26 +72,26 @@ STEP 2 - slice 2: the sdl3 move (pure code motion)      [DONE 2026-12-05]
   - CHECK: windows/macos/android/web compile jobs green (the file they
     compile moves, so their source lists may need the new TU).
 
-STEP 3 - slice 3: the sdlop backend (the point of the exercise)  [DONE 2026-12-05]
+STEP 3 - slice 3: the sdlpull backend (the point of the exercise)  [DONE 2026-12-05]
   Checks run: memory_game + line_draw captures BYTE-IDENTICAL under BOTH
-  bootstraps (sdl3 push + sdlop pull) in BOTH build configs; suites 10/10
-  in both. app_sdlop.c is the thin pull bootstrap over the shared
+  bootstraps (sdl3 push + sdlpull pull) in BOTH build configs; suites 10/10
+  in both. app_sdlpull.c is the thin pull bootstrap over the shared
   app_runtime frame body.
-  DONE: app_platform_sdlop - the pull pump (window policy + shared
+  DONE: app_platform_sdlpull - the pull pump (window policy + shared
   in_sdl_event) on the same SDL window/GL (one TU serves both SDL
-  kinds). Checks run: AME_WITH_APP_BACKEND=sdlop build 31/31 incl. the
+  kinds). Checks run: AME_WITH_APP_BACKEND=sdlpull build 31/31 incl. the
   synthetic-event pump test; default build 26/26 with correct absence.
   Also landed earlier: the input_sdl adapter extraction (step 3's
   companion).
-  REMAINING: app_sdlop.c - the thin pull bootstrap (own loop: pump ->
+  REMAINING: app_sdlpull.c - the thin pull bootstrap (own loop: pump ->
   app_render -> swap, loop policy, audio pump, shot capture) so
-  AME_WITH_APP_BACKEND=sdlop RUNS THE GAME and the goldens compare
+  AME_WITH_APP_BACKEND=sdlpull RUNS THE GAME and the goldens compare
   against the sdl3 backend's.        [CLAIMED: this session, next up]
-  - src/app_platform_sdlop.c: platform window + own event loop feeding
+  - src/app_platform_sdlpull.c: platform window + own event loop feeding
     the same seam; SDL stays for GL only (or drops entirely per the
     issue's phase plan). Input rides in_set_backend() - asyncinput is
     the precedent.
-  - CHECK: AME_WITH_APP_BACKEND=sdlop runs the game; capture goldens
+  - CHECK: AME_WITH_APP_BACKEND=sdlpull runs the game; capture goldens
     match the sdl3 backend's (same scene, same pixels).
 
 STEP 4 - docs + thread wrap                          [DONE 2026-12-05]

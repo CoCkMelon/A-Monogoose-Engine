@@ -31,7 +31,7 @@ struct ame_app_backend {
 
 /* one constructor per backend TU (title/w/h: the window to open) */
 ame_app_backend *ame_app_backend_sdl3_create(const char *title, int w, int h);
-ame_app_backend *ame_app_backend_sdlop_create(const char *title, int w, int h);
+ame_app_backend *ame_app_backend_sdlpull_create(const char *title, int w, int h);
 ame_app_backend *ame_app_backend_dummy_create(const char *title, int w, int h);
 
 #endif /* AME_APP_PLATFORM_IMPL_H */

@@ -11,7 +11,7 @@
 #include <SDL3/SDL.h>
 #include <string.h>
 
-/* minimal game hooks: the sdlop pump routes window events into the app
+/* minimal game hooks: the sdlpull pump routes window events into the app
  * layer (app.h), so the test records what arrives */
 static int g_ev_seen[4];
 static int g_ev_count;
@@ -28,9 +28,9 @@ void app_resize(int w, int h) {
 }
 
 static const ame_app_backend_kind KINDS[3] = {
-    AME_APP_BACKEND_SDL3, AME_APP_BACKEND_SDLOP, AME_APP_BACKEND_DUMMY,
+    AME_APP_BACKEND_SDL3, AME_APP_BACKEND_SDLPULL, AME_APP_BACKEND_DUMMY,
 };
-static const char *KIND_NAMES[3] = { "sdl3", "sdlop", "dummy" };
+static const char *KIND_NAMES[3] = { "sdl3", "sdlpull", "dummy" };
 
 int main(void) {
     printf("=== test_app_platform ===\n");
@@ -117,14 +117,14 @@ int main(void) {
         UT_ASSERT(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
     }
 
-    UT_CASE("sdlop: the pull pump translates window + input events");
+    UT_CASE("sdlpull: the pull pump translates window + input events");
     {
         ame_app_backend *be =
-            ame_app_backend_create(AME_APP_BACKEND_SDLOP, "test", 320, 240);
+            ame_app_backend_create(AME_APP_BACKEND_SDLPULL, "test", 320, 240);
         if (!be) {
-            fprintf(stderr, "  sdlop %s - skipped\n",
+            fprintf(stderr, "  sdlpull %s - skipped\n",
                     ame_last_error_code() == AME_ERR_UNSUPPORTED
-                        ? "not compiled in (build with AME_WITH_APP_BACKEND=sdlop)"
+                        ? "not compiled in (build with AME_WITH_APP_BACKEND=sdlpull)"
                         : "cannot open a window here");
         } else {
             UT_ASSERT(ame_app_backend_windowed(be));

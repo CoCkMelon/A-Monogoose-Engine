@@ -3,7 +3,7 @@
  * Moved verbatim from app_sdl.c: loop policy (loop.txt), the step
  * machinery, the audio device pump (#134), the capture-mode shots, and
  * the platform/audio/input bring-up. The bootstraps stay thin: app_sdl.c
- * pushes (SDL main callbacks), app_sdlop.c pulls (its own loop); both
+ * pushes (SDL main callbacks), app_sdlpull.c pulls (its own loop); both
  * call the same frame body, so a capture under either is the same
  * simulation. */
 #include <ame/app.h>
@@ -303,13 +303,13 @@ int app_runtime_boot(int argc, char **argv,
         ame_app_backend_kind appkind;
         if (SDL_strcasecmp(abk, "sdl3") == 0)
             appkind = AME_APP_BACKEND_SDL3;
-        else if (SDL_strcasecmp(abk, "sdlop") == 0)
-            appkind = AME_APP_BACKEND_SDLOP;
+        else if (SDL_strcasecmp(abk, "sdlpull") == 0)
+            appkind = AME_APP_BACKEND_SDLPULL;
         else if (SDL_strcasecmp(abk, "dummy") == 0)
             appkind = AME_APP_BACKEND_DUMMY;
         else {
             ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
-                           "AME_APP_BACKEND=%s: expected sdl3, sdlop or dummy",
+                           "AME_APP_BACKEND=%s: expected sdl3, sdlpull or dummy",
                            abk);
             ame_log_last_error();
             return -1;
@@ -518,6 +518,13 @@ static bool capture_shot_if_due(int w, int h) {
             }
             fclose(f);
             ame_log(AME_LOG_INFO, "engine shot -> %s", g_shot_path);
+        } else {
+            /* a capture that silently fails is the audit's worst case:
+             * the run looked done and the artifact was never there */
+            ame_set_errorf(AME_ERR_FILE_OPEN,
+                           "engine shot: cannot open '%s' for writing",
+                           g_shot_path);
+            ame_log_last_error();
         }
     }
     free(rgba);

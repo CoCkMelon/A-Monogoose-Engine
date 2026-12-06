@@ -8,7 +8,7 @@
  * SDL_AppEvent in the bootstrap feeds the input and window callbacks
  * (in_on_* and app_resize) alongside the IME adapter and the input
  * producers. pump_events() is the PULL entry
- * for backends without a push loop (sdlop); on sdl3 it drains nothing
+ * for backends without a push loop (sdlpull); on sdl3 it drains nothing
  * because nothing is queued for it. Slice 2 moves app_sdl.c onto these
  * primitives; the event policy stays at the app layer where its state
  * (redraw policy, IME, gamepad slots) already lives. */
@@ -105,14 +105,14 @@ static const ame_app_backend_ops SDL3_APP_OPS = {
     .destroy = sdl3_destroy,
 };
 
-/* --- sdlop: the same SDL window/GL, PULLED events (#134 P2) ------------- *
+/* --- sdlpull: the same SDL window/GL, PULLED events (#134 P2) ------------- *
  * SDL stays for the GL window only; the event queue is drained here
  * instead of pushed through SDL_AppEvent. The window half of the
  * translation is this pump's policy (quit/drop/resize/focus), the input
  * half is the shared adapter (in_sdl_event). A pull loop redraws every
  * frame by construction, so the WM-expose synchronous redraw that the
  * push bootstrap needs does not apply here. */
-static int sdlop_pump_events(ame_app_backend *base) {
+static int sdlpull_pump_events(ame_app_backend *base) {
     SDL_Event event;
     int n = 0;
     while (SDL_PollEvent(&event)) {
@@ -157,11 +157,11 @@ static int sdlop_pump_events(ame_app_backend *base) {
     return n;
 }
 
-static const ame_app_backend_ops SDLOP_APP_OPS = {
+static const ame_app_backend_ops SDLPULL_APP_OPS = {
     .swap = sdl3_swap,
     .window_size_px = sdl3_window_size_px,
     .window_scale = sdl3_window_scale,
-    .pump_events = sdlop_pump_events,
+    .pump_events = sdlpull_pump_events,
     .perf_now = sdl3_perf_now,
     .perf_freq = sdl3_perf_freq,
     .delay_ns = sdl3_delay_ns,
@@ -229,15 +229,15 @@ ame_app_backend *ame_app_backend_sdl3_create(const char *title, int w, int h) {
     return &be->base;
 }
 
-ame_app_backend *ame_app_backend_sdlop_create(const char *title, int w, int h) {
+ame_app_backend *ame_app_backend_sdlpull_create(const char *title, int w, int h) {
     /* same window/GL construction; the ops table swaps the event drive */
     sdl3_app_backend *be =
         (sdl3_app_backend *)ame_app_backend_sdl3_create(title, w, h);
     if (!be)
         return NULL;
-    be->base.ops = &SDLOP_APP_OPS;
-    be->base.kind = AME_APP_BACKEND_SDLOP;
-    be->base.name = "sdlop";
+    be->base.ops = &SDLPULL_APP_OPS;
+    be->base.kind = AME_APP_BACKEND_SDLPULL;
+    be->base.name = "sdlpull";
     be->base.pulls_events = true; /* its pump_events is the real drainer */
     return &be->base;
 }

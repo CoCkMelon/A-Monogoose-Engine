@@ -18,7 +18,7 @@ extern "C" {
 
 typedef enum {
     AME_APP_BACKEND_SDL3,
-    AME_APP_BACKEND_SDLOP,
+    AME_APP_BACKEND_SDLPULL,
     AME_APP_BACKEND_DUMMY  /* headless: no window, no GL; timer + events only */
 } ame_app_backend_kind;
 
@@ -59,7 +59,7 @@ float ame_app_backend_window_scale(const ame_app_backend *backend);
 /* Pull-mode event entry: drain the platform queue and return how many
  * events were handled. The pump owns the window-half translation (quit,
  * drop, resize -> rp_viewport/app_resize, focus loss -> clear down state)
- * and routes the input half to the shared adapter (in_on_*). The sdlop
+ * and routes the input half to the shared adapter (in_on_*). The sdlpull
  * backend drives events through this; the sdl3 backend is PUSH-driven -
  * SDL delivers to SDL_AppEvent in the bootstrap - and its pump_events()
  * therefore drains nothing, by architecture. */

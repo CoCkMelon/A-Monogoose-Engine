@@ -1,7 +1,7 @@
 /* ame-next — app platform dispatcher (#134 Phase 2, slice 1).
  *
  * The audio_backend.c shape: one place that answers "which platform
- * backends exist in THIS build" (AME_WITH_APP_BACKEND: sdl3 | sdlop |
+ * backends exist in THIS build" (AME_WITH_APP_BACKEND: sdl3 | sdlpull |
  * dummy). A kind whose TU is absent fails with AME_ERR_UNSUPPORTED
  * naming the option - absence, not a stub. */
 #include <ame/app_platform.h>
@@ -23,15 +23,15 @@ ame_app_backend *ame_app_backend_create(ame_app_backend_kind kind,
     if (kind == AME_APP_BACKEND_SDL3)
         return ame_app_backend_sdl3_create(title, w, h);
 #endif
-#ifdef AME_APP_HAVE_SDLOP
-    if (kind == AME_APP_BACKEND_SDLOP)
-        return ame_app_backend_sdlop_create(title, w, h);
+#ifdef AME_APP_HAVE_SDLPULL
+    if (kind == AME_APP_BACKEND_SDLPULL)
+        return ame_app_backend_sdlpull_create(title, w, h);
 #endif
     if (kind == AME_APP_BACKEND_DUMMY)
         return ame_app_backend_dummy_create(title, w, h);
     ame_set_errorf(AME_ERR_UNSUPPORTED,
                    "ame_app_backend_create: backend %d is not compiled into "
-                   "this build (AME_WITH_APP_BACKEND selects sdl3, sdlop "
+                   "this build (AME_WITH_APP_BACKEND selects sdl3, sdlpull "
                    "or dummy)", (int)kind);
     return NULL;
 }

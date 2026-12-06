@@ -3,7 +3,7 @@
  * The "one C implementation" behind the thin per-target bootstraps
  * (build.txt rule): loop policy + step machinery, the audio pump, the
  * platform-backend selection, the capture-mode shots. app_sdl.c drives
- * it push-style (SDL_AppIterate), app_sdlop.c pull-style (its own loop);
+ * it push-style (SDL_AppIterate), app_sdlpull.c pull-style (its own loop);
  * the frame body is identical either way.
  */
 #ifndef AME_APP_RUNTIME_H
