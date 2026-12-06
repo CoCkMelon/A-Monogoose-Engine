@@ -1014,7 +1014,15 @@ jobs:
       - name: pre-flight (capture suite output even when the suite hangs)
         shell: pwsh
         timeout-minutes: 8
-        continue-on-error: true
+        # NOT continue-on-error. This step used to carry it, which is how a
+        # failing suite stayed green: run 47653823231's Windows job printed
+        # "--- exit: 1 ---" for test_audio_ray.exe (assert failed: f != NULL
+        # at test_audio_ray.c:153, because the hardcoded "/tmp/ame_list.wav"
+        # resolved to the current drive's \tmp, which did not exist yet) and
+        # the job still reported success. A diagnostic that cannot fail the
+        # job is a diagnostic nobody reads. The suites now run against a
+        # scratch path that is created on demand (tests/utest.h), so a
+        # non-zero exit here is a real defect and must stop the job.
         run: |
           # WHICH DLL IS MISSING, asked rather than guessed. snap and audio_ray
           # exit 0xC0000135 (STATUS_DLL_NOT_FOUND) with no output at all, which
@@ -1038,22 +1046,42 @@ jobs:
           New-Item -ItemType Directory -Force -Path pre | Out-Null
           Push-Location build
           $suites = @("tests/test_snap.exe", "tests/test_audio_ray.exe", "tests/test_particles.exe", "tests/test_math.exe")
+          $failed = @()
           foreach ($s in $suites) {
             $log = "../pre/" + ((Split-Path $s -Leaf) -replace '\.exe$','') + ".out"
             Write-Host "=== $s ==="
             $p = Start-Process -FilePath $s -NoNewWindow -PassThru `
                    -RedirectStandardOutput $log -RedirectStandardError ($log + ".err")
+            $timedout = $false
             if (-not $p.WaitForExit(240000)) {
               Write-Host "TIMED OUT after 240s - killing"
               $p.Kill()
+              # reap the process, or ExitCode is not readable afterwards
+              $p.WaitForExit()
+              $timedout = $true
             }
             Write-Host "--- stdout ---"
             if (Test-Path $log) { Get-Content $log }
             Write-Host "--- stderr ---"
             if (Test-Path ($log + ".err")) { Get-Content ($log + ".err") }
-            Write-Host "--- exit: $($p.ExitCode) ---"
+            $code = $null
+            try { $code = $p.ExitCode } catch { $code = "unknown" }
+            Write-Host "--- exit: $code ---"
+            # Every suite is counted, not just the first failure: the point
+            # of the pre-flight is to name ALL of them in one run, so the
+            # log says which suites are broken instead of making the next
+            # run discover the second one.
+            if ($timedout) {
+              $failed += "$s (timed out)"
+            } elseif ($code -ne 0) {
+              $failed += "$s (exit $code)"
+            }
           }
           Pop-Location
+          if ($failed.Count -gt 0) {
+            Write-Error "::error::pre-flight suite(s) failed: $($failed -join ', ')"
+            exit 1
+          }
       - name: ctest (portable suites; GL suites are Linux-EGL only)
         shell: pwsh
         # Bounded on purpose. A hanging job on a runner is unreadable: GitHub
