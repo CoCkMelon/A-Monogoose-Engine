@@ -1401,6 +1401,8 @@ jobs:
       - name: verify JavaScript bundles
         run: |
           for f in docs/games/*.js; do node --check "$f"; done
+          node --check web/ame_audio.mjs
+          node tests/web/test_ame_audio.mjs
           test -s docs/index.html
       - name: run settings data and profile export in WebAssembly
         run: |
