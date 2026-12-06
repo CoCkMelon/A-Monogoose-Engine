@@ -572,7 +572,8 @@ function(ame_components_for dim)
         # create() reports AME_ERR_UNSUPPORTED for its kind, never a stub.
         target_sources(ame_comp_audio_${dim}d PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src/audio_backend.c
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/audio_backend_dummy.c)
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/audio_backend_dummy.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/audio_backend_web.c)
         if(AME_AUDIO_BACKEND_SDL3)
             target_sources(ame_comp_audio_${dim}d PRIVATE
                 ${CMAKE_CURRENT_SOURCE_DIR}/src/audio_backend_sdl3.c)
