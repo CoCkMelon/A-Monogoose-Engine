@@ -74,8 +74,8 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event) {
          * below. Without this a drop on a 2x display landed at half the
          * position the game was told about. */
         const ame_ev ev = { .kind = AME_EV_DROP_FILE,
-                            .x = event->drop.x * g_mouse_scale,
-                            .y = event->drop.y * g_mouse_scale,
+                            .x = event->drop.x * app_runtime_mouse_scale(),
+                            .y = event->drop.y * app_runtime_mouse_scale(),
                             .path = event->drop.data };
         (void)app_event(&ev);
         return SDL_APP_CONTINUE;
