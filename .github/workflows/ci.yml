@@ -25,7 +25,7 @@ on:
       # uninitialised-read detector, so the way back has to be one control that
       # does not require editing this file: dispatch with this ticked.
       valgrind_gl:
-        description: Also sweep the 13 full-resolution GL suites under valgrind (~+7 min)
+        description: Also sweep the 14 GL suites under valgrind (~+7 min)
         type: boolean
         default: false
 
@@ -844,6 +844,36 @@ jobs:
                       wd = p.get('value')
               cmd = ' '.join(t['command']).replace('"', '\\"')
               print('%s\t%s\t%s' % (t['name'], wd, cmd))
+          # THE LABEL LIST IS STILL A LIST OF NAMES, so check it against the binaries
+          # themselves: a suite whose executable links libEGL creates a context and
+          # drives llvmpipe, which is the whole definition of the `gl` class.
+          # render_micro is the documented exception - the cheap substitute that stays
+          # in the sweep. This is not hypothetical tidiness: tilemap_render was added on
+          # trunk after the labels were written, and the sweep kept paying 14.5 s for it
+          # while the comment above claimed the class was complete. A warning, not a
+          # failure: a suite may link EGL without being a render test, but it may not do
+          # so silently.
+          import subprocess
+
+
+          def links_egl(exe):
+              try:
+                  done = subprocess.run(['ldd', exe], capture_output=True, text=True,
+                                        timeout=30)
+              except Exception:
+                  return None            # cannot tell -> say nothing rather than guess
+              return 'libEGL' in done.stdout
+
+
+          # benches are skipped by the sweep, so a bench that links EGL costs
+          # this run nothing and is not this check's business.
+          for t in d['tests']:
+              if t['name'] == 'render_micro' or set(labels(t)) & {'gl', 'bench'}:
+                  continue
+              exe = t['command'][0] if t.get('command') else ''
+              if exe and links_egl(exe):
+                  print('::warning::%s links libEGL and is not labelled gl - the sweep '
+                        'pays the software rasteriser for it' % t['name'], file=sys.stderr)
           print('excluded %d bench suite(s) by LABELS "bench"' % skipped_bench,
                 file=sys.stderr)
           print('excluded %d GL suite(s) by LABELS "gl" '
