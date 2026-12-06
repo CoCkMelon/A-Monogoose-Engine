@@ -28,6 +28,8 @@ typedef struct {
     ame_audio_backend base;    /* MUST be first: ops cast back through it */
     SDL_AudioStream *stream;   /* NULL = no device (CI): submit discards */
     int channels;
+    float mixbuf[4096];        /* per-handle: two live sdl3 backends must
+                                * never share mix storage (#208 §15) */
 } sdl3_backend;
 
 /* the legacy callback: byte-identical to the old au_sdl_callback */
@@ -40,7 +42,7 @@ static void sdl3_callback(void *userdata, SDL_AudioStream *stream,
     int frames = additional_amount / (int)(sizeof(float) * (size_t)be->channels);
     if (frames <= 0)
         return;
-    static float buf[4096]; /* mix in chunks; callback never allocates */
+    float *buf = be->mixbuf; /* per-handle; the callback never allocates */
     while (frames > 0) {
         int n = frames > 1024 ? 1024 : frames;
         audio_render(buf, n);
@@ -95,8 +97,19 @@ ame_audio_backend *ame_audio_backend_sdl3_create(int sample_rate, int channels,
                                            &spec, sdl3_callback, be);
     if (!be->stream)
         return &be->base; /* keep running silent (CI dummy audio) */
-    SDL_ResumeAudioStreamDevice(be->stream);
-    be->base.live = true; /* stream open: the callback drains audio_render */
+    /* register the puller BEFORE the device starts (#208 §15): the
+     * callback may be inside au_pop() the instant resume returns, and
+     * audio_init_cap must never observe puller_live() == false in that
+     * window. Resume failure rolls the registration back to a silent
+     * handle - same contract as a failed open. */
+    be->base.live = true;
     ame_audio_backend_puller_enter();
+    if (!SDL_ResumeAudioStreamDevice(be->stream)) {
+        ame_audio_backend_puller_leave();
+        be->base.live = false;
+        SDL_DestroyAudioStream(be->stream);
+        be->stream = NULL;
+        return &be->base; /* keep running silent (CI dummy audio) */
+    }
     return &be->base;
 }

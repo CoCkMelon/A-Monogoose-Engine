@@ -60,5 +60,7 @@ ame_audio_backend *ame_audio_backend_miniaudio_create(int sample_rate,
                                                        int buffer_frames);
 ame_audio_backend *ame_audio_backend_dummy_create(int sample_rate, int channels,
                                                    int buffer_frames);
+ame_audio_backend *ame_audio_backend_web_create(int sample_rate, int channels,
+                                                 int buffer_frames);
 
 #endif /* AME_AUDIO_BACKEND_IMPL_H */
