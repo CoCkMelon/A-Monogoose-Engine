@@ -57,9 +57,23 @@ int32_t ame_tilemap_gid(const ame_tilemap *tm, int layer, int x, int y);
  * (ox, oy) on `layer_z`. When tm->tileset.tilecount > 0 and tex is a
  * real atlas, gids map to atlas UVs (tileset.columns wide); else each
  * gid gets a stable flat tint on the white texture. Returns quads
- * pushed. */
+ * pushed. Top-down maps put world row y in [oy-(y+1)*th, oy-y*th).
+ *
+ * The draw pushes ROW STRIPES through rp_push_sprite_run (one run per
+ * visible row span), in row-major order: for a full view the batch is
+ * identical to the historical per-tile loop. */
 int ame_tilemap_draw(const ame_tilemap *tm, int tex, float ox, float oy,
                      float layer_z);
+
+/* Same as ame_tilemap_draw, but only cells whose world rect intersects
+ * the view [vx0, vx1] x [vy0, vy1] are pushed. Boundary rule (pinned by
+ * tests): a cell is HALF-OPEN [px, px+tw) x [py, py+th) - a cell that
+ * merely touches a view edge from the outside is skipped, one that
+ * overlaps even partially is drawn. ame_tilemap_draw == the infinite
+ * view. Returns quads pushed. */
+int ame_tilemap_draw_culled(const ame_tilemap *tm, int tex, float ox,
+                            float oy, float layer_z, float vx0, float vy0,
+                            float vx1, float vy1);
 
 #ifdef __cplusplus
 }

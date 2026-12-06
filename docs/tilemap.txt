@@ -1,0 +1,67 @@
+ame/tilemap.h - TMJ maps: load, query, draw. Spec per docs/agents.txt.
+
+  COMPONENT. ame::tilemap_2d (components.txt). One header, one .c; the
+  draw half renders through the rp batch (render.txt) - the tilemap
+  owns NO GPU state.
+
+  1. THE DATA MODEL IS A PLAIN STRUCT.
+     ame_tilemap is fixed-capacity (4 layers, 16384 tiles per layer,
+     one tileset - the parity scope). No malloc, no handles: a map is
+     just data the caller owns (data.txt rule). Fill it from a .tmj
+     file (ame_tilemap_load_tmj) or from code (the tests do).
+
+  2. LOADER CONTRACT. ame_tilemap_load_tmj accepts orthogonal Tiled
+     exports with integer (uncompressed) layer data and one tileset.
+     It returns false + a reason in err on ANY malformed input and
+     never crashes; the tests pin the rejection list (bad JSON, wrong
+     orientation, compression, more than one tileset, oversized maps).
+     Tile flips (H/V/D bits in gids) are rejected at load - parity
+     scope, not silently ignored.
+
+  3. COORDINATES (coords.txt). Tiled rows run DOWN from row 0; world
+     is world_y_up. A cell's world rect is HALF-OPEN and anchored:
+       x cell: [ox + x*tw,  ox + (x+1)*tw)
+       y row : [oy - (y+1)*th, oy - y*th)      (row 0 sits BELOW oy)
+     The half-open rule is load-bearing for culling (section 5).
+
+  4. DRAW CONTRACT. ame_tilemap_draw pushes ONE QUAD per non-zero gid
+     into the rp batch on layer_z + map-layer, in row-major order.
+     gid -> appearance: with a real atlas (tileset.tilecount > 0 and
+     tex > 0) gids map to atlas UVs (tileset.columns wide); otherwise
+     each gid gets a stable flat tint on the white texture.
+     THE RETURN COUNT IS THE QUADS ACTUALLY PUSHED. It used to count
+     the cells the loop ATTEMPTED: when the batch filled mid-map the
+     count claimed tiles that were never drawn (and every failed push
+     re-set AME_ERR_BATCH_FULL). The count is now the batch truth.
+
+  5. VIEW CULLING. ame_tilemap_draw_culled is the same draw restricted
+     to cells that STRICTLY OVERLAP the view [vx0,vx1] x [vy0,vy1]:
+     the cell is half-open (section 3) and a cell that merely TOUCHES
+     a view edge from the outside is skipped; one that overlaps even
+     partially is drawn. ame_tilemap_draw == the infinite view.
+     Culling never changes what is drawn INSIDE the view - pinned
+     byte-equal against a map with the outside cells removed.
+
+  6. THE BULK PATH (render.txt, rp_push_sprite_run). The draw pushes
+     one run per visible row span: texture + sort layer are constant
+     per run, the per-tile cost is a rect write. For a full view the
+     batch is BYTE-IDENTICAL to the historical per-tile rp_push_sprite
+     loop - the tests pin this with the old algorithm kept verbatim as
+     the oracle (flat tint AND atlas UVs).
+
+  7. PERFORMANCE CONTRACT (measured, Debug, Mesa llvmpipe; the test
+     machine is the baseline, not a promise):
+       128x128 map, one layer, 16px tiles, full view:  ~2.2 ms/frame
+       the same map, 320x206 px view (a ~20x11-cell camera):
+                                                  ~0.03 ms/frame
+     A tilemap draw is O(cells in view), not O(map): a camera-sized
+     view of an arbitrarily large map costs what its visible cells
+     cost. Callers drawing a big map every frame SHOULD pass the view;
+     ame_tilemap_draw stays for full-screen maps and tools.
+
+  8. NOT YET / NOT THIS. Per-chunk static vertex caching (draw a
+     frozen map without re-pushing its cells at all) needs the CPU
+     sort to understand GPU-resident slots - docs/compute_geometry.txt
+     item 2. Multi-tileset maps, compressed layer data and tile flips
+     are Tiled features outside the parity scope. This spec does not
+     license a second tile map format.
