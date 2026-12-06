@@ -199,9 +199,30 @@ void audio_attach_sdl(void) {
                       "rate or channel count yet");
         return;
     }
-    S.be = ame_audio_backend_create(AME_AUDIO_BACKEND_SDL3, S.rate, S.channels,
-                                     0);
+    /* The wrapper means ATTACH THE DEVICE, whatever this build ships:
+     * sdl3 first (the legacy path, byte-identical), then miniaudio, then
+     * dummy. On wasm the WEB sink leads (#241: no Emscripten, no
+     * miniaudio) - it is pure C and compiled everywhere, so the chain
+     * order is what puts it first there. The fallback only fires when a
+     * kind's TU is absent (AME_ERR_UNSUPPORTED), so a default sdl3 build
+     * behaves exactly as before. */
+#if defined(__wasi__) || defined(__EMSCRIPTEN__)
+    const ame_audio_backend_kind chain[3] = {
+        AME_AUDIO_BACKEND_WEB, AME_AUDIO_BACKEND_MINIAUDIO,
+        AME_AUDIO_BACKEND_DUMMY,
+    };
+#else
+    const ame_audio_backend_kind chain[3] = {
+        AME_AUDIO_BACKEND_SDL3, AME_AUDIO_BACKEND_MINIAUDIO,
+        AME_AUDIO_BACKEND_DUMMY,
+    };
+#endif
+    for (int i = 0; i < 3 && !S.be; i++)
+        S.be = ame_audio_backend_create(chain[i], S.rate, S.channels, 0);
     S.attached = S.be != NULL;
+    if (S.attached)
+        ame_log(AME_LOG_INFO, "audio_attach_sdl: device path %s",
+                ame_audio_backend_name(S.be));
 }
 
 void audio_detach_sdl(void) {

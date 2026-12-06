@@ -190,7 +190,8 @@ target_link_libraries(test_input PRIVATE ame::3d)
 # is weak and a strong definition in the same TU would collide.
 # Desktop-only: the bootstrap is the SDL3 desktop shell.
 if(NOT EMSCRIPTEN)
-    add_executable(test_drop_scale test_drop_scale.c drop_event_hook.c)
+    add_executable(test_drop_scale test_drop_scale.c drop_event_hook.c
+        ${CMAKE_SOURCE_DIR}/src/app_runtime.c)
     target_link_libraries(test_drop_scale PRIVATE ame::2d)
     target_compile_definitions(test_drop_scale PRIVATE
         AME_2D=1 AME_INPUT_SDL=1)
@@ -250,6 +251,11 @@ if(_ok_audio)
 endif()
 if(_ok_audio_backend)
     add_test(NAME audio_backend COMMAND test_audio_backend)
+add_executable(test_app_platform test_app_platform.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/app_services_stub.c)
+target_compile_definitions(test_app_platform PRIVATE AME_INPUT_SDL=1)
+target_link_libraries(test_app_platform PRIVATE ame::3d)
+add_test(NAME app_platform COMMAND test_app_platform)
 # contract item 1 (#134 review): pin miniaudio's null device so the ring
 # path runs deterministically on every runner instead of depending on what
 # the audio stack does - and so libasound probing stays out of the logs
@@ -644,7 +650,8 @@ if(UNIX AND NOT APPLE)
         ame_test_needs(_ok_app_probe audio)
         if(_ok_app_probe)
         add_executable(app_probe_optional app_probe_optional.c
-            ${CMAKE_SOURCE_DIR}/src/app_sdl.c)
+            ${CMAKE_SOURCE_DIR}/src/app_sdl.c
+            ${CMAKE_SOURCE_DIR}/src/app_runtime.c)
         target_link_libraries(app_probe_optional PRIVATE ame::2d)
         target_compile_definitions(app_probe_optional PRIVATE
             AME_2D=1 AME_INPUT_SDL=1)
@@ -652,7 +659,8 @@ if(UNIX AND NOT APPLE)
             -Wall -Wextra -Werror -ffp-contract=off)
 
         add_executable(app_probe_missing_resize app_probe_missing_resize.c
-            ${CMAKE_SOURCE_DIR}/src/app_sdl.c)
+            ${CMAKE_SOURCE_DIR}/src/app_sdl.c
+            ${CMAKE_SOURCE_DIR}/src/app_runtime.c)
         target_link_libraries(app_probe_missing_resize PRIVATE ame::2d)
         target_compile_definitions(app_probe_missing_resize PRIVATE
             AME_2D=1 AME_INPUT_SDL=1)

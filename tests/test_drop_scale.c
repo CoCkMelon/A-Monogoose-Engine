@@ -82,7 +82,7 @@ int main(void)
     printf("=== test_drop_scale (headless) ===\n");
 
     snprintf(dropped_path, sizeof dropped_path, "%s", ut_temp_path("dropped.txt"));
-    g_mouse_scale = SCALE;
+    app_runtime_set_mouse_scale(SCALE);
 
     UT_CASE("a dropped file is reported in window pixels");
     {
@@ -133,11 +133,11 @@ int main(void)
 
     UT_CASE("a scale of 1 leaves the position alone");
     {
-        g_mouse_scale = 1.0f;
+        app_runtime_set_mouse_scale(1.0f);
         send_drop(100.0f, 50.0f);
         UT_ASSERT(g_drop_ev.x == 100.0f);
         UT_ASSERT(g_drop_ev.y == 50.0f);
-        g_mouse_scale = SCALE;
+        app_runtime_set_mouse_scale(SCALE);
     }
 
     return ut_done("test_drop_scale");

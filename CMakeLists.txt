@@ -148,10 +148,19 @@ file(GLOB AME_ENGINE_SRC CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.c"
 # the SDL bootstrap is THIN PER-TARGET glue (input backend is a target
 # choice, build.txt rule 7): games compile it themselves via AME_BOOTSTRAP_SRC
 list(FILTER AME_ENGINE_SRC EXCLUDE REGEX ".*/app_sdl\.c$")
+# the pull bootstrap is the OTHER thin glue (#134 P2): per-target mains
+# are never umbrella sources
+list(FILTER AME_ENGINE_SRC EXCLUDE REGEX ".*/app_sdlpull\.c$")
 # the Emscripten bootstrap is web-only (needs <emscripten/*>, built by
 # web/build.sh, never by desktop CMake): keep it out of the glob too
 list(FILTER AME_ENGINE_SRC EXCLUDE REGEX ".*/app_web\.c$")
-set(AME_BOOTSTRAP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/app_sdl.c")
+# The bootstrap a game compiles (build.txt rule 7) follows the app
+# backend choice - selected BELOW, after AME_WITH_APP_BACKEND is parsed
+# (a condition on a variable set later in the file is always false: that
+# cost one capture-parity hunt). Both bootstraps share app_runtime.c -
+# one frame body, so captures match across bootstraps (#134 P2).
+set(AME_BOOTSTRAP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/app_sdl.c"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/src/app_runtime.c")
 
 # ---------------------------------------------------------------------------
 # AME_WITH_*: DECLARING A FACILITY ABSENT ON PURPOSE.
@@ -181,6 +190,7 @@ set(AME_BOOTSTRAP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/app_sdl.c")
 set(AME_ABSENT_COMPONENTS "" CACHE STRING
     "components absent from this build (AME_WITH_*=OFF, or a dependency is off)")
 set(AME_WITH_COMPONENTS render audio dialogue audio_ray text mesh input prefab
+                        app_platform
                         particles tilemap obj debug_watch events time camera settings save)
 foreach(_c ${AME_WITH_COMPONENTS})
     string(TOUPPER "${_c}" _C)
@@ -283,22 +293,22 @@ message(STATUS "ame: audio backend '${AME_AUDIO_BACKEND_CHOICE}' "
 # to find_package(SDL3) below; the NAME and its validation live here so the
 # audio cross-check can see it (the audio block runs first).
 set(AME_WITH_PLATFORM_BACKEND "sdl3" CACHE STRING
-    "windowing/input provider: sdl3 (default) | sdlop")
-set_property(CACHE AME_WITH_PLATFORM_BACKEND PROPERTY STRINGS sdl3 sdlop)
+    "windowing/input provider: sdl3 (default) | sdlpull")
+set_property(CACHE AME_WITH_PLATFORM_BACKEND PROPERTY STRINGS sdl3 sdlpull)
 string(TOLOWER "${AME_WITH_PLATFORM_BACKEND}" AME_PLATFORM_BACKEND_CHOICE)
-if(NOT AME_PLATFORM_BACKEND_CHOICE MATCHES "^(sdl3|sdlop)$")
+if(NOT AME_PLATFORM_BACKEND_CHOICE MATCHES "^(sdl3|sdlpull)$")
     message(FATAL_ERROR "ame: AME_WITH_PLATFORM_BACKEND=${AME_WITH_PLATFORM_BACKEND}"
-                        " - expected sdl3 or sdlop")
+                        " - expected sdl3 or sdlpull")
 endif()
 
 # TWO NAMES, ONE QUESTION - refuse a contradiction rather than pick silently.
 # `feature/app-platform-seam` (#134 Phase 2) carries AME_WITH_APP_BACKEND
-# (sdl3 | sdlop | dummy) for which app-platform TU ships; this option chooses
+# (sdl3 | sdlpull | dummy) for which app-platform TU ships; this option chooses
 # which windowing/input library is LINKED. They are different axes - the seam
-# branch has src/app_sdlop.c but no way to locate a SDLop prefix, which is what
-# AME_SDLOP_ROOT supplies here - so both are legitimate and they will coexist.
+# branch has src/app_sdlpull.c but no way to locate a SDLop prefix, which is what
+# AME_SDLPULL_ROOT supplies here - so both are legitimate and they will coexist.
 #
-# But two switches that can disagree is a trap: `-DAME_WITH_APP_BACKEND=sdlop
+# But two switches that can disagree is a trap: `-DAME_WITH_APP_BACKEND=sdlpull
 # -DAME_WITH_PLATFORM_BACKEND=sdl3` compiles the SDLop pull bootstrap against
 # stock SDL3, and it BUILDS. Nothing downstream would say why the window
 # behaves unlike either.
@@ -328,8 +338,8 @@ endif()
 # SDLop implements no audio (README: out of scope by design), so the pairing is
 # wrong by construction - refuse it here instead of failing at link time with
 # undefined audio symbols.
-if(AME_PLATFORM_BACKEND_CHOICE STREQUAL "sdlop" AND AME_AUDIO_BACKEND_SDL3)
-    message(FATAL_ERROR "ame: AME_WITH_PLATFORM_BACKEND=sdlop cannot use the sdl3 "
+if(AME_PLATFORM_BACKEND_CHOICE STREQUAL "sdlpull" AND AME_AUDIO_BACKEND_SDL3)
+    message(FATAL_ERROR "ame: AME_WITH_PLATFORM_BACKEND=sdlpull cannot use the sdl3 "
                         "audio backend (SDLop has no audio). Pass "
                         "-DAME_WITH_AUDIO_BACKEND=miniaudio (or dummy).")
 endif()
@@ -408,8 +418,51 @@ ame_require_dep("${FYAML_FOUND}" "libfyaml"
 # both are needed the moment audio leaves the umbrella (undefined ame_set_errorf
 # / ame_fs_fopen in a game that linked audio alone).
 set(AME_CORE_SRC error fs)
+# ---------------------------------------------------------------------------
+# AME_WITH_APP_BACKEND: which PLATFORM path the app layer ships (#134 P2).
+# The audio option's twin: sdl3 (default) | sdlpull | dummy. The dummy TU is
+# in every build (headless fallback), sdl3/sdlpull TUs follow the choice, and
+# a kind this build lacks fails create() with AME_ERR_UNSUPPORTED naming
+# the option - absence, not stubs.
+set(AME_WITH_APP_BACKEND "sdl3" CACHE STRING
+    "app platform backend: sdl3 (default) | sdlpull | dummy")
+set_property(CACHE AME_WITH_APP_BACKEND PROPERTY STRINGS sdl3 sdlpull dummy)
+string(TOLOWER "${AME_WITH_APP_BACKEND}" AME_APP_BACKEND_CHOICE)
+if(NOT AME_APP_BACKEND_CHOICE MATCHES "^(sdl3|sdlpull|dummy)$")
+    message(FATAL_ERROR "ame: AME_WITH_APP_BACKEND=${AME_WITH_APP_BACKEND} "
+                        "- expected sdl3, sdlpull or dummy")
+endif()
+set(AME_APP_BACKEND_SDL3 FALSE)
+set(AME_APP_BACKEND_SDLPULL FALSE)
+if(AME_APP_BACKEND_CHOICE STREQUAL "sdl3")
+    set(AME_APP_BACKEND_SDL3 TRUE)
+elseif(AME_APP_BACKEND_CHOICE STREQUAL "sdlpull")
+    set(AME_APP_BACKEND_SDLPULL TRUE)
+endif()
+message(STATUS "ame: app backend '${AME_APP_BACKEND_CHOICE}' "
+               "(sdl3=${AME_APP_BACKEND_SDL3} "
+               "sdlpull=${AME_APP_BACKEND_SDLPULL} dummy=always)")
+
+# The bootstrap swap lives HERE, after the parse - a condition on a
+# variable defined later is always false (the review caught it; the
+# capture-parity hunt before was the same bug's cost).
+if(AME_APP_BACKEND_SDLPULL)
+    set(AME_BOOTSTRAP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/app_sdlpull.c"
+                         "${CMAKE_CURRENT_SOURCE_DIR}/src/app_runtime.c")
+endif()
+
+# The bootstrap selection needs the parsed choice (see the AME_BOOTSTRAP_SRC
+# note above): sdlpull builds compile the PULL bootstrap, everything else the
+# SDL main-callback one.
+if(AME_APP_BACKEND_CHOICE STREQUAL "sdlpull")
+    set(AME_BOOTSTRAP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/app_sdlpull.c"
+                         "${CMAKE_CURRENT_SOURCE_DIR}/src/app_runtime.c")
+endif()
+
 set(AME_COMPONENT_SRC audio audio_ray geometry camera render text
-                       time events prefab input input_asyncinput app_ime mesh
+                      app_platform
+                       time events prefab input input_asyncinput input_sdl
+                       app_ime mesh
                        particles tilemap debug_watch dialogue obj settings save
                        net)
 
@@ -429,7 +482,8 @@ function(ame_component name dim)
     # SDL3 is the app shell's dependency, not a component's (#134): the audio
     # component keeps it only when the sdl3 backend is in the build. A
     # miniaudio/dummy build then compiles NO SDL3 header from audio at all.
-    if(NOT ("${name}" STREQUAL "audio" AND NOT AME_AUDIO_BACKEND_SDL3))
+    if(NOT (("${name}" STREQUAL "audio" AND NOT AME_AUDIO_BACKEND_SDL3)
+            OR ("${name}" STREQUAL "app_platform" AND NOT AME_APP_BACKEND_SDL3)))
         target_link_libraries(${tgt} PUBLIC ${AME_SDL3_LINK})
     endif()
     if(UNIX AND NOT APPLE)
@@ -518,7 +572,8 @@ function(ame_components_for dim)
         # create() reports AME_ERR_UNSUPPORTED for its kind, never a stub.
         target_sources(ame_comp_audio_${dim}d PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src/audio_backend.c
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/audio_backend_dummy.c)
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/audio_backend_dummy.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/audio_backend_web.c)
         if(AME_AUDIO_BACKEND_SDL3)
             target_sources(ame_comp_audio_${dim}d PRIVATE
                 ${CMAKE_CURRENT_SOURCE_DIR}/src/audio_backend_sdl3.c)
@@ -537,6 +592,31 @@ function(ame_components_for dim)
         target_compile_definitions(ame_comp_audio_${dim}d PRIVATE AME_HAVE_OPUSFILE=1)
         target_include_directories(ame_comp_audio_${dim}d PRIVATE ${OPUSFILE_INCLUDE_DIRS})
         target_link_libraries(ame_comp_audio_${dim}d PRIVATE ${OPUSFILE_LIBRARIES})
+    endif()
+    # app_platform: the bootstrap seam (#134 Phase 2). Dispatcher + dummy
+    # in every build; the sdl3/sdlpull TUs follow AME_WITH_APP_BACKEND, same
+    # absence rule as the audio backends above.
+    ame_component(app_platform ${dim})
+    if(TARGET ame_comp_app_platform_${dim}d)
+        target_link_libraries(ame_comp_app_platform_${dim}d PUBLIC
+            ame_core_${dim}d)
+        target_sources(ame_comp_app_platform_${dim}d PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/app_platform.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/app_platform_dummy.c)
+        # one TU serves both SDL-window kinds: sdlpull = the same window/GL
+        # with a PULL event pump (#134 P2)
+        if(AME_APP_BACKEND_SDL3 OR AME_APP_BACKEND_SDLPULL)
+            target_sources(ame_comp_app_platform_${dim}d PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/app_platform_sdl3.c)
+        endif()
+        if(AME_APP_BACKEND_SDL3)
+            target_compile_definitions(ame_comp_app_platform_${dim}d PRIVATE
+                AME_APP_HAVE_SDL3=1)
+        endif()
+        if(AME_APP_BACKEND_SDLPULL)
+            target_compile_definitions(ame_comp_app_platform_${dim}d PRIVATE
+                AME_APP_HAVE_SDLPULL=1)
+        endif()
     endif()
     # geometry: shapes, broadphase, queries. Needs core (its refusals set a
     # diagnostic) and NOTHING else - it does not touch fs, render or input.
@@ -682,6 +762,14 @@ function(ame_components_for dim)
     # component. On non-Linux targets the TU compiles empty and asyncinput is
     # not linked so macOS/Windows/Android builds never pull evdev/platform code.
     ame_component(input_asyncinput ${dim})
+    # input_sdl (#134 P2): the SDL input adapter, extracted from app_sdl.c
+    # so pull-mode backends drive the same translation. Needs core + input.
+    ame_component(input_sdl ${dim})
+    if(TARGET ame_comp_input_sdl_${dim}d)
+        target_link_libraries(ame_comp_input_sdl_${dim}d PUBLIC
+                              ame_core_${dim}d ame_comp_input_${dim}d)
+        target_link_libraries(ame_comp_input_sdl_${dim}d PUBLIC ${AME_SDL3_LINK})
+    endif()
     if(TARGET ame_comp_input_asyncinput_${dim}d)
         target_link_libraries(ame_comp_input_asyncinput_${dim}d PUBLIC
                               ame_core_${dim}d ame_comp_input_${dim}d)
@@ -770,6 +858,12 @@ function(ame_dim_lib dim)
     # copy and break the EMPTY-umbrella goal state below.
     list(FILTER AME_UMBRELLA_SRC EXCLUDE REGEX
          ".*/audio_backend(_[a-z0-9]+)?\\.c$")
+    # same reason, same shape for the app platform seam (#134 Phase 2).
+    list(FILTER AME_UMBRELLA_SRC EXCLUDE REGEX
+         ".*/app_platform(_[a-z0-9]+)?\\.c$")
+    # app_runtime.c is the shared BOOTSTRAP runtime (#134 P2): it belongs
+    # to the bootstrap libs and the app fixtures, never the umbrella.
+    list(FILTER AME_UMBRELLA_SRC EXCLUDE REGEX ".*/app_runtime\\.c$")
     # app_ime.c is a COMPONENT TU, not an umbrella source, for the same
     # reason: the umbrella's goal state is EMPTY.
     list(FILTER AME_UMBRELLA_SRC EXCLUDE REGEX ".*/app_ime\\.c$")
@@ -848,50 +942,50 @@ endfunction()
 #
 #   -DAME_WITH_PLATFORM_BACKEND=sdl3   (default) system SDL3 via find_package;
 #                                      the engine has always built against it
-#   -DAME_WITH_PLATFORM_BACKEND=sdlop  a prebuilt SDLop tree, located with
-#                                      AME_SDLOP_ROOT=<prefix> containing
-#                                      lib/libsdlop.a and include/SDL3/
+#   -DAME_WITH_PLATFORM_BACKEND=sdlpull  a prebuilt SDLop tree, located with
+#                                      AME_SDLPULL_ROOT=<prefix> containing
+#                                      lib/libsdlpull.a and include/SDL3/
 #
 # SDLop is API/ABI-compatible with SDL3 3.4.x for windowing and input, so the
 # whole tree compiles unchanged against it: it presents a SDL3::SDL3 target
 # here and no C source has an SDLop branch.
 #
 # AUDIO IS NOT PART OF THIS SWITCH. SDLop does not implement audio by design,
-# so an sdlop build must also be given a non-SDL3 audio backend; that is
+# so an sdlpull build must also be given a non-SDL3 audio backend; that is
 # enforced below rather than discovered at link time.
-if(AME_PLATFORM_BACKEND_CHOICE STREQUAL "sdlop")
-    if(NOT AME_SDLOP_ROOT)
-        message(FATAL_ERROR "ame: AME_WITH_PLATFORM_BACKEND=sdlop needs "
-                            "-DAME_SDLOP_ROOT=<prefix> (lib/libsdlop.a, include/SDL3)")
+if(AME_PLATFORM_BACKEND_CHOICE STREQUAL "sdlpull")
+    if(NOT AME_SDLPULL_ROOT)
+        message(FATAL_ERROR "ame: AME_WITH_PLATFORM_BACKEND=sdlpull needs "
+                            "-DAME_SDLPULL_ROOT=<prefix> (lib/libsdlpull.a, include/SDL3)")
     endif()
-    if(NOT EXISTS "${AME_SDLOP_ROOT}/lib/libsdlop.a")
-        message(FATAL_ERROR "ame: ${AME_SDLOP_ROOT}/lib/libsdlop.a not found")
+    if(NOT EXISTS "${AME_SDLPULL_ROOT}/lib/libsdlpull.a")
+        message(FATAL_ERROR "ame: ${AME_SDLPULL_ROOT}/lib/libsdlpull.a not found")
     endif()
     # NOT add_library(... IMPORTED): an imported target is not exported, and
-    # ameTargets.cmake would then record a bare "-lame_sdlop" with no -L, so a
+    # ameTargets.cmake would then record a bare "-lame_sdlpull" with no -L, so a
     # downstream find_package(ame) could not link. An INTERFACE target with
     # BUILD/INSTALL interfaces is exported properly: the build tree links the
-    # archive from AME_SDLOP_ROOT, the install tree links the copy installed
+    # archive from AME_SDLPULL_ROOT, the install tree links the copy installed
     # beside our own libraries, both by full path.
-    add_library(ame_sdlop INTERFACE)
-    target_include_directories(ame_sdlop INTERFACE
-        "$<BUILD_INTERFACE:${AME_SDLOP_ROOT}/include>")
-    target_link_libraries(ame_sdlop INTERFACE
-        "$<BUILD_INTERFACE:${AME_SDLOP_ROOT}/lib/libsdlop.a>"
-        "$<INSTALL_INTERFACE:$<INSTALL_PREFIX>/${CMAKE_INSTALL_LIBDIR}/libame_sdlop.a>")
-    add_library(SDL3::SDL3 ALIAS ame_sdlop)
+    add_library(ame_sdlpull INTERFACE)
+    target_include_directories(ame_sdlpull INTERFACE
+        "$<BUILD_INTERFACE:${AME_SDLPULL_ROOT}/include>")
+    target_link_libraries(ame_sdlpull INTERFACE
+        "$<BUILD_INTERFACE:${AME_SDLPULL_ROOT}/lib/libsdlpull.a>"
+        "$<INSTALL_INTERFACE:$<INSTALL_PREFIX>/${CMAKE_INSTALL_LIBDIR}/libame_sdlpull.a>")
+    add_library(SDL3::SDL3 ALIAS ame_sdlpull)
     # the INTERFACE provider must JOIN the export set: an exported target cannot
     # require a target that is not exported (CMake refuses to generate)
-    set(AME_SDLOP_EXPORT_TARGET ame_sdlop)
+    set(AME_SDLPULL_EXPORT_TARGET ame_sdlpull)
     # Versioned SDL3 is NOT installed: no public ame/ header includes SDL3, so a
     # consumer never needs the headers.
-    install(FILES "${AME_SDLOP_ROOT}/lib/libsdlop.a"
-            DESTINATION "${CMAKE_INSTALL_LIBDIR}" RENAME "libame_sdlop.a")
-    if(EXISTS "${AME_SDLOP_ROOT}/LICENSE")
-        install(FILES "${AME_SDLOP_ROOT}/LICENSE"
-                DESTINATION "${CMAKE_INSTALL_DATADIR}/ame/licenses" RENAME "sdlop-LICENSE")
+    install(FILES "${AME_SDLPULL_ROOT}/lib/libsdlpull.a"
+            DESTINATION "${CMAKE_INSTALL_LIBDIR}" RENAME "libame_sdlpull.a")
+    if(EXISTS "${AME_SDLPULL_ROOT}/LICENSE")
+        install(FILES "${AME_SDLPULL_ROOT}/LICENSE"
+                DESTINATION "${CMAKE_INSTALL_DATADIR}/ame/licenses" RENAME "sdlpull-LICENSE")
     endif()
-    # WHICH SDLOP WAS THIS? Nothing else in this tree pins one: the archive is
+    # WHICH SDLPULL WAS THIS? Nothing else in this tree pins one: the archive is
     # taken from a prefix the caller built, and SDLop is a live upstream another
     # agent may be changing concurrently (issue #3). So the same source tree
     # against two different SDLop commits produces two different binaries and no
@@ -901,16 +995,16 @@ if(AME_PLATFORM_BACKEND_CHOICE STREQUAL "sdlop")
     # Record the archive's identity in the configure output instead of pinning a
     # revision we do not vendor. The size + a hash of the bytes is enough to tell
     # two builds apart and to say which one a crash came from.
-    file(SIZE "${AME_SDLOP_ROOT}/lib/libsdlop.a" AME_SDLOP_BYTES)
-    file(SHA256 "${AME_SDLOP_ROOT}/lib/libsdlop.a" AME_SDLOP_SHA)
-    string(SUBSTRING "${AME_SDLOP_SHA}" 0 16 AME_SDLOP_SHA16)
+    file(SIZE "${AME_SDLPULL_ROOT}/lib/libsdlpull.a" AME_SDLPULL_BYTES)
+    file(SHA256 "${AME_SDLPULL_ROOT}/lib/libsdlpull.a" AME_SDLPULL_SHA)
+    string(SUBSTRING "${AME_SDLPULL_SHA}" 0 16 AME_SDLPULL_SHA16)
     # ...and the version the archive CLAIMS, read from the headers it shipped
     # with. A mismatch between the two is not this build's problem to fix, but it
     # is worth seeing, because a prefix assembled from two different checkouts
     # links and then misbehaves in ways no test here would attribute correctly.
-    set(AME_SDLOP_VERSION "unknown")
-    if(EXISTS "${AME_SDLOP_ROOT}/include/SDL3/SDL_version.h")
-        file(STRINGS "${AME_SDLOP_ROOT}/include/SDL3/SDL_version.h" _ver
+    set(AME_SDLPULL_VERSION "unknown")
+    if(EXISTS "${AME_SDLPULL_ROOT}/include/SDL3/SDL_version.h")
+        file(STRINGS "${AME_SDLPULL_ROOT}/include/SDL3/SDL_version.h" _ver
              REGEX "#define SDL_(MAJOR|MINOR|MICRO)_VERSION[ \t]+[0-9]+")
         foreach(_v MAJOR MINOR MICRO)
             if(_ver MATCHES "#define SDL_${_v}_VERSION[ \t]+([0-9]+)")
@@ -918,12 +1012,12 @@ if(AME_PLATFORM_BACKEND_CHOICE STREQUAL "sdlop")
             endif()
         endforeach()
         if(DEFINED _MAJOR AND DEFINED _MINOR AND DEFINED _MICRO)
-            set(AME_SDLOP_VERSION "${_MAJOR}.${_MINOR}.${_MICRO}")
+            set(AME_SDLPULL_VERSION "${_MAJOR}.${_MINOR}.${_MICRO}")
         endif()
     endif()
-    set(AME_SDLOP_IDENTITY "libsdlop.a sha256:${AME_SDLOP_SHA16} ${AME_SDLOP_BYTES}B, headers claim SDL ${AME_SDLOP_VERSION}")
-    message(STATUS "ame: platform backend 'sdlop' (${AME_SDLOP_ROOT})")
-    message(STATUS "ame:   ${AME_SDLOP_IDENTITY}")
+    set(AME_SDLPULL_IDENTITY "libsdlpull.a sha256:${AME_SDLPULL_SHA16} ${AME_SDLPULL_BYTES}B, headers claim SDL ${AME_SDLPULL_VERSION}")
+    message(STATUS "ame: platform backend 'sdlpull' (${AME_SDLPULL_ROOT})")
+    message(STATUS "ame:   ${AME_SDLPULL_IDENTITY}")
 else()
     find_package(SDL3 REQUIRED)
     message(STATUS "ame: platform backend 'sdl3' (${SDL3_VERSION})")
@@ -1004,7 +1098,7 @@ endforeach()
 # in-tree examples still compile the thin source directly so their existing
 # build shape remains unchanged.
 function(ame_bootstrap_lib dim)
-    add_library(ame_bootstrap_sdl_${dim}d STATIC src/app_sdl.c)
+    add_library(ame_bootstrap_sdl_${dim}d STATIC ${AME_BOOTSTRAP_SRC})
     target_include_directories(ame_bootstrap_sdl_${dim}d PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>)
@@ -1157,7 +1251,7 @@ endif()
 
 install(TARGETS ame_2d ame_3d ame_font
         ame_bootstrap_sdl_2d ame_bootstrap_sdl_3d
-        ${AME_COMPONENT_TARGETS} ${AME_MINIAUDIO_TARGET} ${AME_SDLOP_EXPORT_TARGET}
+        ${AME_COMPONENT_TARGETS} ${AME_MINIAUDIO_TARGET} ${AME_SDLPULL_EXPORT_TARGET}
     EXPORT ameTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"

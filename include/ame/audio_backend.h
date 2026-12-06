@@ -22,6 +22,7 @@ extern "C" {
 typedef enum {
     AME_AUDIO_BACKEND_SDL3,
     AME_AUDIO_BACKEND_MINIAUDIO,
+    AME_AUDIO_BACKEND_WEB,   /* wasm host sink: no Emscripten, no miniaudio */
     AME_AUDIO_BACKEND_DUMMY  /* headless CI, no output */
 } ame_audio_backend_kind;
 
@@ -46,6 +47,20 @@ void ame_audio_backend_destroy(ame_audio_backend *backend);
  * report false) when a bounded internal queue is full. */
 bool ame_audio_backend_submit(ame_audio_backend *backend,
                                const float *pcm, int frames);
+
+/* The web sink's host boundary (#241): the HOST drains PCM from its audio
+ * scheduler (AudioWorklet or timer - the host's choice) by calling this
+ * exported function. Atomics + memcpys only, callable from an audio
+ * callback; returns frames filled (short + zero tail on underrun).
+ * Meaningful only while an AME_AUDIO_BACKEND_WEB handle exists. The
+ * visibility attribute makes it a wasm export on wasi/Emscripten (the
+ * linker flag alone works too - this keeps both honest). */
+#if defined(__wasi__) || defined(__EMSCRIPTEN__)
+#define AME_WEB_AUDIO_EXPORT __attribute__((visibility("default")))
+#else
+#define AME_WEB_AUDIO_EXPORT
+#endif
+AME_WEB_AUDIO_EXPORT int ame_web_audio_drain(float *out, int frames);
 
 /* Query */
 ame_audio_backend_kind ame_audio_backend_active(const ame_audio_backend *backend);

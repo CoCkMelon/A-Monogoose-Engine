@@ -66,6 +66,15 @@ static void au_jack_quiet(const char *msg) { (void)msg; }
  * setenv+setdefault, not overwrite: an operator debugging PipeWire sets
  * PIPEWIRE_DEBUG themselves and must keep it. Only the default is ours. */
 static void au_silence_pipewire_chatter(void) {
+    /* Once, at FIRST create, and only when the operator has not set the
+     * variable (env.txt: an existing value is theirs). setenv mutates
+     * environ and is not thread-safe against concurrent getenv - the
+     * once-gate keeps it before any device thread of ours exists
+     * (#208 §16: the fix for "every create" was the gate, not a safer
+     * setenv - there is no safe setenv). */
+    static _Atomic int done;
+    if (atomic_exchange_explicit(&done, 1, memory_order_relaxed))
+        return;
     if (!getenv("PIPEWIRE_DEBUG"))
         setenv("PIPEWIRE_DEBUG", "0", 0);
 }
@@ -111,8 +120,13 @@ static void au_silence_probe_chatter(void) {
 
 typedef struct {
     ame_audio_backend base;  /* MUST be first: ops cast back through it */
-    ma_device device;
-    bool device_live;        /* ma_device_init succeeded (else silent handle) */
+    /* TWO device structs: the null-device retry NEVER reuses storage a
+     * failed init touched (#247 - a partially-cleaned failure on the
+     * Windows path is the leading crash suspect under init churn) */
+    ma_device device_primary;
+    ma_device device_fallback;
+    ma_device *device;       /* whichever init succeeded */
+    bool device_live;        /* a device started (else silent handle) */
     int channels;
     /* SPSC sample ring. Counters are in SAMPLES (frames * channels) and run
      * free; the uint32 subtraction below is the distance, wrap-safe. */
@@ -192,7 +206,7 @@ static bool miniaudio_submit(ame_audio_backend *base, const float *pcm,
 static void miniaudio_destroy(ame_audio_backend *base) {
     miniaudio_backend *be = (miniaudio_backend *)base;
     if (be->device_live)
-        ma_device_uninit(&be->device); /* stops the device thread first */
+        ma_device_uninit(be->device); /* stops the device thread first */
     free(be->ring);
     free(be);
 }
@@ -262,24 +276,28 @@ ame_audio_backend *ame_audio_backend_miniaudio_create(int sample_rate,
     au_silence_probe_chatter();
 #endif
     const char *force_null = getenv("AME_AUDIO_MINIAUDIO_NULL");
+    be->device = &be->device_primary;
     if (force_null && force_null[0] && force_null[0] != '0') {
         cfg.contextConfig.pBackends = null_only;
         cfg.contextConfig.backendCount = 1;
-        if (ma_device_init(&cfg, &be->device) != MA_SUCCESS)
+        if (ma_device_init(&cfg, be->device) != MA_SUCCESS)
             return &be->base; /* keep running silent (CI dummy audio) */
-    } else if (ma_device_init(&cfg, &be->device) != MA_SUCCESS) {
+    } else if (ma_device_init(&cfg, be->device) != MA_SUCCESS) {
         /* CI has no audio hardware: fall back to miniaudio's null device so
-         * the ring path still RUNS (and gets ASan coverage), then to a silent
-         * handle if even that is unavailable. The fallback reuses be->device
-         * after the failed init - safe only because miniaudio's init cleans
-         * up on failure; re-verify on a version bump. */
+         * the ring path still RUNS (and gets ASan coverage), then to a
+         * silent handle if even that is unavailable. The retry gets a FRESH
+         * ma_device (#247): a second init never reuses storage a failed one
+         * touched, so the vendor's failure-cleanup contract is not
+         * load-bearing - the earlier "re-verify on a version bump" note
+         * resolved by removing the dependency. */
+        be->device = &be->device_fallback;
         cfg.contextConfig.pBackends = null_only;
         cfg.contextConfig.backendCount = 1;
-        if (ma_device_init(&cfg, &be->device) != MA_SUCCESS)
+        if (ma_device_init(&cfg, be->device) != MA_SUCCESS)
             return &be->base; /* keep running silent (CI dummy audio) */
     }
-    if (ma_device_start(&be->device) != MA_SUCCESS) {
-        ma_device_uninit(&be->device);
+    if (ma_device_start(be->device) != MA_SUCCESS) {
+        ma_device_uninit(be->device);
         return &be->base; /* silent handle, same contract as a failed open */
     }
     be->device_live = true;
