@@ -16,15 +16,18 @@ function check(cond, msg) {
 }
 
 // ---- mock wasm: the drain writes a known interleaved ramp -------------
-const MEM = new ArrayBuffer(1 << 20);
+// A REAL growable WebAssembly.Memory, not a plain ArrayBuffer: only real
+// growth detaches existing views (reads become undefined -> NaN in the
+// planes), which is the defect case (e) below pins (review 7458891949 #3).
+const mem = new WebAssembly.Memory({ initial: 16, maximum: 256 });
 const scratchState = { lastPtr: 0, calls: [], underrun: false };
 const mockWasm = {
-    memory: { buffer: MEM },
+    memory: mem,
     malloc(bytes) { const p = scratchState.lastPtr; scratchState.lastPtr += bytes; return p; },
     free() {},
     ame_web_audio_drain(ptr, frames) {
         const ch = mockWasm.channels;
-        const view = new Float32Array(MEM, ptr, frames * ch);
+        const view = new Float32Array(mem.buffer, ptr, frames * ch);
         const got = scratchState.underrun ? Math.floor(frames / 2) : frames;
         for (let i = 0; i < got * ch; i++)
             view[i] = i; // known ramp: value == index
@@ -49,7 +52,11 @@ class MockSource {
     start(t) { this.startedAt = t; scheduled.push(this); }
 }
 globalThis.AudioContext = class {
-    constructor() { this.currentTime = mockNow; this.destination = {}; this.closed = false; }
+    constructor() { this.destination = {}; this.closed = false; }
+    // a getter: the pump reads currentTime on every tick, and the test
+    // advances mockNow to simulate time passing (a value captured at
+    // construction would freeze the timeline and starve the lookahead)
+    get currentTime() { return mockNow; }
     createBuffer(ch, frames, rate) { return new MockBuffer(ch, frames); }
     createBufferSource() { return new MockSource(); }
     resume() { return Promise.resolve(); }
@@ -105,6 +112,28 @@ const last = scheduled[scheduled.length - 1];
 const lp = last.buffer.planes[0];
 check(lp[o.framesPerChunk - 1] === 0,
       "underrun tail is silence (zero-filled), not stale samples");
+
+// (e) memory growth: chunks must stay SILENCE-AND-RAMP, never NaN
+// (review 7458891949 item 3: a grown wasm memory detaches the scratch
+// view; the old code kept reading it and produced NaN chunks)
+scratchState.underrun = false;
+const handle3 = attachAudio(mockWasm, { ...o, chunksAhead: 2, pumpMs: 2 });
+mockNow += 0.01; await sleep(8); // pre-growth: chunks flow normally
+mem.grow(1); // the old scratch view is detached from here on
+const afterGrowth = scheduled.length;
+mockNow += 0.01; // time passes after the growth: the pump must refill
+await sleep(15);
+handle3.stop();
+await sleep(5);
+const grown = scheduled.slice(afterGrowth);
+check(grown.length > 0,
+      `chunks keep scheduling after memory growth (${grown.length})`);
+const anyNaN = grown.some((s) =>
+    s.buffer.planes.some((p) => Array.from(p).some((v) => Number.isNaN(v))));
+check(!anyNaN, "no NaN in chunks scheduled after the growth");
+const gr = grown.length ? grown[0].buffer.planes[0] : null;
+check(gr && gr[1] === 2,
+      "post-growth chunk carries the fresh ramp (the view was re-created)");
 
 console.log(failures === 0 ? "PASS test_ame_audio" : `FAIL test_ame_audio (${failures})`);
 process.exit(failures === 0 ? 0 : 1);

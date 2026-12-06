@@ -40,7 +40,13 @@ export function attachAudio(wasm, opts = {}) {
     });
     const floats = o.framesPerChunk * o.channels;
     const scratchPtr = wasm.malloc(floats * 4);
-    const scratch = new Float32Array(wasm.memory.buffer, scratchPtr, floats);
+    // The scratch is a VIEW over wasm memory, and the web build uses
+    // -sALLOW_MEMORY_GROWTH=1: a growth detaches every existing view, so
+    // the drain would write the NEW buffer while toPlanar read the old,
+    // detached one - undefined lands in the planes as NaN (audible noise,
+    // review 7458891949 item 3). The view is re-created in pump() whenever
+    // it no longer covers the live buffer.
+    let scratch = new Float32Array(wasm.memory.buffer, scratchPtr, floats);
     const chunkSec = o.framesPerChunk / o.sampleRate;
 
     let nextTime = 0;
@@ -63,6 +69,9 @@ export function attachAudio(wasm, opts = {}) {
         if (stopped) return;
         // schedule chunks until the timeline is filled `chunksAhead` deep
         while (nextTime < ctx.currentTime + chunkSec * o.chunksAhead) {
+            // memory growth since the last chunk detaches the view
+            if (scratch.buffer !== wasm.memory.buffer || scratch.byteLength === 0)
+                scratch = new Float32Array(wasm.memory.buffer, scratchPtr, floats);
             drain(scratchPtr, o.framesPerChunk); // framesFilled ignored:
             // a short read is an underrun and the C side already zeroed the
             // tail - the scheduled chunk is silence, which is exactly right
