@@ -84,26 +84,29 @@ show EXACTLY these and nothing else.
               argument. One line, no behaviour change on the normal
               path.
 
-   Upstream:  NOT YET REPORTED. This said "reported to mackron/miniaudio"
-              before anything had been filed, which is the kind of claim
-              that stops an action instead of recording it: anyone reading
-              it would reasonably conclude the report was someone else's
-              remaining work. The write-up is ready and the intended route
-              is a fork PR against mackron/miniaudio (dev-0.12 line,
-              pinned c2fe41bd) quoting upstream's own comment at
-              miniaudio.h:54058-62 - that comment covers the push FAILING,
-              not the push not having arrived yet, and the nil-check below
-              it is unreachable in precisely the case that produces NULL.
+   Upstream:  REPORTED as mackron/miniaudio#1207 (2026-12-06), on the
+              dev-0.12 line at pin c2fe41bd. Remove this patch when
+              upstream ships a fix, and say so here.
 
-              The evidence for the patch is no longer a rate argument:
-              tools/probes/ma_uninit_window_probe.sh reproduces the fault
-              deterministically (widened race, 3/3 runs, SEGV at address
-              0x20 == offsetof(ma_device_op, pCompletionEvent)) and asserts
-              that its own instrument fired before claiming anything.
+              The report cites the vendor's own comment at
+              miniaudio.h:54058-62, which covers the push FAILING, not the
+              push not having arrived yet - and the nil-check below it is
+              unreachable in precisely the case that produces NULL.
 
-              When the report is actually filed, replace this paragraph
-              with its URL. Remove the patch when upstream ships a fix, and
-              say so here.
+              A previous version of this file said "reported" while nothing
+              had been filed. It is now true, but the lesson is worth
+              keeping: that sentence stopped an action instead of recording
+              one.
+
+              Evidence is no longer a rate argument (tools/probes/
+              ma_uninit_window_probe.sh): the fault reproduces on a stock
+              Windows build with no test hooks and nothing widened - 2 of 3
+              runs of 20000, page fault reading 0x20 from a NULL base,
+              faulting instruction `mov 0x20(%rax),%rdx` in ma_audio_thread
+              - while the guarded build survives 20000/20000. The same
+              unguarded binary under Linux survived 40000 rounds, which is
+              the platform asymmetry #247 asked about: the window is
+              effectively reachable on Windows and effectively not on Linux.
 
    Note:      this defect is platform-neutral, but it does NOT by
               itself explain the Windows-only presentation in #247 -
