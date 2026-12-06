@@ -36,6 +36,24 @@ SOURCE KINDS
   DECODED   a PCM buffer loaded once (decode opus, or read wav).
             Streaming is out of scope for v0.
 
+THE WAV LOADER WALKS THE CHUNKS
+  audio_load_wav() does not trust a canonical 44-byte layout: it walks
+  the RIFF chunk list, because a LIST/INFO chunk between fmt and data
+  used to parse garbage (wrong length, wrong samples).
+
+  Walking means seeking OVER chunks the loader does not know, and the
+  chunk size is a 32-bit field while `fseek`'s offset is a `long` - 32
+  bits on LLP64 (Windows) and ILP32 (32-bit Linux/Android), 64 on LP64.
+  A corrupt size of 0xFFFFFFF8u cast to a 32-bit `long` is NEGATIVE, so
+  the seek moved BACKWARD onto the header it had just read and the walk
+  never ended. On LP64 the same size is a harmless 4 GB forward seek,
+  which is why this only ever hung on 32-bit `long` targets.
+
+  So a chunk size is either rejected outright or yields a skip that is
+  a small non-negative value, representable in a 32-bit `long` on every
+  ABI. The ceiling is 64 MiB, the same one the data chunk already uses.
+  A file with a corrupt chunk size is refused (NULL), not half-read.
+
 SUPPORT
 Mono + optional stereo with constant-power pan. Add plain helper
 functions for spatial volume/pan from listener to source distance.

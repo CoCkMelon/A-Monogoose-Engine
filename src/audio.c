@@ -10,6 +10,7 @@
 #include <ame/audio_backend.h>
 #include "ame/fs.h"
 #include "internal/audio_backend_impl.h"
+#include "internal/audio_wav.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -526,57 +527,30 @@ float *audio_load_wav(const char *path, int *frames_out) {
     FILE *f = ame_fs_fopen(path, "rb");
     if (!f)
         return NULL;
-    uint8_t rhdr[12];
-    if (fread(rhdr, 1, sizeof rhdr, f) != sizeof rhdr
-        || memcmp(rhdr, "RIFF", 4) != 0 || memcmp(rhdr + 8, "WAVE", 4) != 0) {
+    /* audit fix: WALK the RIFF chunks instead of trusting a canonical
+     * 44-byte layout - files with a LIST/INFO chunk between fmt and
+     * data parsed garbage before (wrong length, wrong samples).
+     *
+     * The walk itself lives in src/internal/audio_wav.h, because its
+     * contract is about where it STOPS: a chunk size the loader refuses
+     * ends the walk with the file position exactly at that chunk's
+     * header, never past EOF and never rewound. See the header for why
+     * that has to be observable from a test. */
+    ame_wav_info w;
+    if (!ame_wav_scan(f, &w)) {
         fclose(f);
         return NULL;
     }
-    /* audit fix: WALK the RIFF chunks instead of trusting a canonical
-     * 44-byte layout - files with a LIST/INFO chunk between fmt and
-     * data parsed garbage before (wrong length, wrong samples) */
-    uint16_t fmt = 0, channels = 0, bits = 0;
-    uint32_t rate = 0, data_bytes = 0;
-    long data_at = -1;
-    for (;;) {
-        uint8_t ch[8];
-        size_t got = fread(ch, 1, sizeof ch, f);
-        if (got != sizeof ch)
-            break;
-        uint32_t sz = (uint32_t)(ch[4] | (ch[5] << 8) | (ch[6] << 16)
-                                 | ((uint32_t)ch[7] << 24));
-        if (!memcmp(ch, "fmt ", 4) && sz >= 16 && sz <= 64) {
-            uint8_t fmtb[64] = { 0 };
-            if (fread(fmtb, 1, sz, f) != sz) {
-                fclose(f);
-                return NULL;
-            }
-            fmt = (uint16_t)(fmtb[0] | (fmtb[1] << 8));
-            channels = (uint16_t)(fmtb[2] | (fmtb[3] << 8));
-            rate = (uint32_t)(fmtb[4] | (fmtb[5] << 8) | (fmtb[6] << 16)
-                              | ((uint32_t)fmtb[7] << 24));
-            bits = (uint16_t)(fmtb[14] | (fmtb[15] << 8));
-            if (sz & 1) {
-                int pad = fgetc(f); /* chunks are word-aligned */
-                (void)pad; /* clang -Wunused-result: consume explicitly */
-            }
-            continue;
-        }
-        if (!memcmp(ch, "data", 4)) {
-            data_bytes = sz;
-            data_at = ftell(f);
-            break;
-        }
-        /* skip unknown chunk (word-aligned) */
-        if (fseek(f, (long)sz + (sz & 1), SEEK_CUR) != 0)
-            break;
-    }
-    if (fmt != 1 /* PCM */ || (channels != 1 && channels != 2)
-        || bits != 16 || rate == 0 || data_at < 0 || data_bytes == 0
-        || data_bytes > (64u << 20)) {
+    if (w.fmt != 1 /* PCM */ || (w.channels != 1 && w.channels != 2)
+        || w.bits != 16 || w.rate == 0 || w.data_bytes == 0
+        || w.data_bytes > (64u << 20)) {
         fclose(f);
         return NULL; /* only plain 16-bit PCM mono/stereo, like v0 needs */
     }
+    uint32_t data_bytes = w.data_bytes;
+    long data_at = w.data_at;
+    uint16_t channels = w.channels;
+    uint32_t rate = w.rate;
     if (fseek(f, data_at, SEEK_SET) != 0) {
         fclose(f);
         return NULL;
