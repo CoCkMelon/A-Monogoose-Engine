@@ -401,6 +401,76 @@ jobs:
               || { echo "NO CAPTURE for $e under ${{ matrix.backend }}"; exit 1; }
           done
 
+  sdlop-platform:
+    name: "linux (platform backend sdlop: build + consume the installed package)"
+    runs-on: ubuntu-latest
+    # WHY THIS JOB EXISTS. AME_WITH_PLATFORM_BACKEND=sdlop (#238) selects
+    # SDLop - a lean, SDL3-compatible windowing/input library - instead of
+    # stock SDL3. Until this job existed, NO CI job ever built that
+    # configuration: the option was validated by hand, on one machine,
+    # against a prefix that existed only in that sandbox. Every other
+    # platform claim in this file is covered by a job; the sdlop path was
+    # covered by a claim in a commit message.
+    #
+    # What it actually proves, and why each half is separate:
+    #
+    #   BUILD    the engine compiles and LINKS against libsdlop.a. SDLop
+    #            implements windowing and input only, so the audio backend
+    #            must be something else - #238 refuses the sdlop+sdl3
+    #            pairing at configure time so the contradiction is named
+    #            there rather than surfacing as undefined audio symbols.
+    #   TEST     the suite passes with the OTHER windowing library. The
+    #            backend is not cosmetic: it changes which implementation
+    #            of SDL_CreateWindow/SDL_PollEvent the engine talks to.
+    #   CONSUME  a downstream project still builds against the INSTALLED
+    #            package. This is the half a build-tree-only check cannot
+    #            do, and the easiest to get wrong: the export set has to
+    #            carry the SDLop archive with it. #238 deliberately does not
+    #            use an IMPORTED target for it (an imported target is not
+    #            exported, so ameTargets.cmake would record a bare
+    #            "-lame_sdlop" with no -L, and a downstream find_package(ame)
+    #            could not link) - it uses an INTERFACE target with
+    #            BUILD/INSTALL interfaces, and this job is what proves that
+    #            works.
+    #
+    # The gate also asserts the engine does NOT link stock SDL3 in this
+    # configuration. A build that silently fell back to find_package(SDL3)
+    # would satisfy "the engine builds" while testing nothing this job
+    # claims to test.
+    #
+    # SDLop is pinned by COMMIT SHA, not by branch: it is a live upstream
+    # that changes under us, and a branch pin would make this job test a
+    # different library on every run. The configure output additionally
+    # records the archive's own sha256 and the version its headers claim,
+    # so a run says exactly which library it proved something about.
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: toolchain (same pin as the linux job)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 cmake ninja-build git pkg-config \
+            libegl1 libgl1-mesa-dri libgles-dev libx11-dev libxext-dev \
+            libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev \
+            libxinerama-dev libxxf86vm-dev libxss-dev libxtst-dev \
+            libfreetype-dev libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
+
+      # SDLop's own build dependencies. It is a windowing/input library, so
+      # it needs the Wayland/XKB/GBM headers it dlopen()s its drivers from -
+      # and, unlike stock SDL3, it needs them at BUILD time, not just at
+      # run time.
+      - name: SDLop build dependencies
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev wayland-protocols libxkbcommon-dev \
+            libgbm-dev libdrm-dev libegl1-mesa-dev
+
+      - name: build + test + consume the sdlop platform backend
+        run: sh tools/sdlop_platform_check.sh
+
   android-cross:
     name: android (NDK cross, build-only coverage)
     runs-on: ubuntu-latest
