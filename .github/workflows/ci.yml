@@ -956,6 +956,36 @@ jobs:
             fi
           done
 
+          # HOW MANY SUITES ASSERTED NOTHING. Ten of the fifteen GL suites print
+          # SKIP and return 0 when they cannot get a context (four assert
+          # instead), and between them the class has 39 such sites: no display,
+          # eglInitialize, no config, no context, makeCurrent, no FBO, rp_init.
+          # ctest counts every one of those as a pass, and so did this verdict -
+          # the only way to notice was to read 55 logs by hand.
+          #
+          # So count them and name them, every run. This does not decide the
+          # policy (which skips are legitimate environment gaps and which are a
+          # broken driver stack is a judgement for the suite, not for CI); it
+          # makes the number part of the record, so a run where the whole class
+          # silently covered nothing cannot look like a clean sweep.
+          nskip=0
+          skips=""
+          for log in /tmp/vg_out/*.log; do
+            [ -f "$log" ] || continue
+            name=$(basename "$log" .log)
+            rc=$(awk -F'\t' -v n="$name" '$1 == n {print $3}' /tmp/vg_out/results.txt)
+            [ "$rc" = "0" ] || continue
+            if grep -q '^SKIP' "$log"; then
+              nskip=$((nskip + 1))
+              skips="$skips $name"
+            fi
+          done
+          if [ "$nskip" -gt 0 ]; then
+            echo "::warning::$nskip of $total swept suites printed SKIP and asserted nothing:$skips"
+          else
+            echo "every one of $total swept suites ran its assertions"
+          fi
+
           echo "valgrind swept $total suites, $bad with problems"
           echo "--- slowest suites under valgrind (ms) ---"
           sort -t"$(printf '\t')" -k2 -rn /tmp/vg_out/results.txt | head -15
