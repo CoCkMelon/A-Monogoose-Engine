@@ -48,9 +48,9 @@ jobs:
             libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev libxxf86vm-dev libxss-dev libxtst-dev libfreetype-dev libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
 
       # SDL3: pinned, built once per runner image, restored from cache.
-      # See .github/actions/sdl3-linux/action.yml - the pin, the flags and the
+      # See .github/actions/sdl3-unix/action.yml - the pin, the flags and the
       # cache key live there so six jobs cannot drift apart.
-      - uses: ./.github/actions/sdl3-linux
+      - uses: ./.github/actions/sdl3-unix
 
       - name: configure + build (Debug, tests + examples + game)
         run: |
@@ -434,9 +434,9 @@ jobs:
             libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
 
       # SDL3: pinned, built once per runner image, restored from cache.
-      # See .github/actions/sdl3-linux/action.yml - the pin, the flags and the
+      # See .github/actions/sdl3-unix/action.yml - the pin, the flags and the
       # cache key live there so six jobs cannot drift apart.
-      - uses: ./.github/actions/sdl3-linux
+      - uses: ./.github/actions/sdl3-unix
 
       - name: configure + build (AME_WITH_AUDIO_BACKEND=${{ matrix.backend }})
         run: |
@@ -568,8 +568,8 @@ jobs:
         run: |
           git clone --depth 1 --branch release-3.4.16 \
             https://github.com/libsdl-org/SDL.git /tmp/sdl3
-          # Build dir NESTED under the source dir, like the three recipes that
-          # already work (the linux, asan and tsan jobs all use /tmp/sdl3/build).
+          # Build dir NESTED under the source dir, like the recipe in
+          # .github/actions/sdl3-unix (used by every non-cross job here).
           # SDL3 passes its GENERATED include-revision/SDL3/SDL_revision.h to
           # sdl_source_group(), which requires every file to sit under the source
           # prefix; a sibling build dir fails configure with
@@ -657,9 +657,9 @@ jobs:
             clang-19 lld-19 cmake ninja-build libegl1 \
             libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev libxxf86vm-dev libxss-dev libxtst-dev libfreetype-dev libclang-rt-19-dev libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
       # SDL3: pinned, built once per runner image, restored from cache.
-      # See .github/actions/sdl3-linux/action.yml - the pin, the flags and the
+      # See .github/actions/sdl3-unix/action.yml - the pin, the flags and the
       # cache key live there so six jobs cannot drift apart.
-      - uses: ./.github/actions/sdl3-linux
+      - uses: ./.github/actions/sdl3-unix
 
       - name: build + run tests under sanitizers
         run: |
@@ -691,9 +691,9 @@ jobs:
             clang-19 lld-19 cmake ninja-build valgrind libegl1 \
             libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev libxxf86vm-dev libxss-dev libxtst-dev libfreetype-dev libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
       # SDL3: pinned, built once per runner image, restored from cache.
-      # See .github/actions/sdl3-linux/action.yml - the pin, the flags and the
+      # See .github/actions/sdl3-unix/action.yml - the pin, the flags and the
       # cache key live there so six jobs cannot drift apart.
-      - uses: ./.github/actions/sdl3-linux
+      - uses: ./.github/actions/sdl3-unix
       - name: build (Debug - valgrind wants symbols)
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang-19 \
@@ -975,15 +975,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build libegl1 libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev libxxf86vm-dev libxss-dev libxtst-dev libfyaml-dev libfreetype-dev libassimp-dev
-      - name: SDL3 from source (pinned release; noble has no libsdl3-dev)
-        run: |
-          git clone --depth 1 --branch release-3.4.16 \
-            https://github.com/libsdl-org/SDL.git /tmp/sdl3
-          cmake -S /tmp/sdl3 -B /tmp/sdl3/build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF
-          cmake --build /tmp/sdl3/build
-          sudo cmake --install /tmp/sdl3/build
-          rm -rf /tmp/sdl3
+      # SDL3 from cache. This job was the last one still building it from
+      # source, on the argument that its prefix ends up inside the shipped
+      # tarball - which is not true: pack.sh copies the SHARED LIBRARY FILE into
+      # lib/ beside the binary, and finds SDL3 through CMAKE_PREFIX_PATH, which
+      # this action exports. The prefix never ships.
+      - uses: ./.github/actions/sdl3-unix
 
       - name: pack (release; static SDL3 where available, else $ORIGIN bundle)
         run: tools/pack.sh
@@ -1006,9 +1003,9 @@ jobs:
             clang-19 lld-19 cmake ninja-build libegl1 \
             libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev libxxf86vm-dev libxss-dev libxtst-dev libfreetype-dev libclang-rt-19-dev libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
       # SDL3: pinned, built once per runner image, restored from cache.
-      # See .github/actions/sdl3-linux/action.yml - the pin, the flags and the
+      # See .github/actions/sdl3-unix/action.yml - the pin, the flags and the
       # cache key live there so six jobs cannot drift apart.
-      - uses: ./.github/actions/sdl3-linux
+      - uses: ./.github/actions/sdl3-unix
 
       - name: full suite under TSan (driver frames suppressed)
         run: |
@@ -1093,15 +1090,12 @@ jobs:
         # at all: "freetype not installed. The package was not found with the
         # source(s) listed.", so the obvious fix is not available.)
         run: choco install llvm ninja -y --no-progress
-      - name: SDL3 from source
-        shell: pwsh
-        run: |
-          git clone --depth 1 --branch release-3.4.16 https://github.com/libsdl-org/SDL.git $env:RUNNER_TEMP/sdl3
-          # nested build dir: see the android-cross job for why a sibling dir fails
-          cmake -S $env:RUNNER_TEMP/sdl3 -B $env:RUNNER_TEMP/sdl3/build -G Ninja `
-            -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
-          cmake --build $env:RUNNER_TEMP/sdl3/build
-          cmake --install $env:RUNNER_TEMP/sdl3/build --prefix $env:RUNNER_TEMP/sdl-prefix
+      # SDL3 from cache. The prefix is still a WINDOWS path under RUNNER_TEMP,
+      # and the two -D flags in the configure step below still name it directly
+      # (SDL3's MSVC-style install puts its config in <prefix>/cmake) - this
+      # action moved where the prefix comes FROM, not where its files live. It
+      # exports SDL3_PREFIX so those flags stop repeating the path by hand.
+      - uses: ./.github/actions/sdl3-windows
       - name: configure + compile engine
         shell: pwsh
         run: |
@@ -1159,7 +1153,7 @@ jobs:
           # has no compiler or ABI guard). The runner answered it in one pass
           # once the step printed the resolved paths, ran Test-Path, listed the
           # prefix and passed --debug-find.
-          cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang "-DCMAKE_PREFIX_PATH=$env:RUNNER_TEMP/sdl-prefix" "-DSDL3_DIR=$env:RUNNER_TEMP/sdl-prefix/cmake" -DAME_BUILD_EXAMPLES=OFF -DAME_BUILD_TESTS=ON -DAME_BUILD_BENCHES=OFF -DAME_BUILD_ASYNCINPUT_GAME=OFF -DAME_FONT_FROM_COMMITTED=ON -DCMAKE_BUILD_TYPE=Debug
+          cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang "-DCMAKE_PREFIX_PATH=$env:SDL3_PREFIX" "-DSDL3_DIR=$env:SDL3_PREFIX/cmake" -DAME_BUILD_EXAMPLES=OFF -DAME_BUILD_TESTS=ON -DAME_BUILD_BENCHES=OFF -DAME_BUILD_ASYNCINPUT_GAME=OFF -DAME_FONT_FROM_COMMITTED=ON -DCMAKE_BUILD_TYPE=Debug
           cmake --build build
       # Tests were OFF here while the job was only claiming "the C23 sources
       # compile under MSVC's clang". That claim is kept, and the portable
@@ -1186,7 +1180,7 @@ jobs:
       - name: SDL3 runtime on PATH
         shell: pwsh
         run: |
-          $bin = "$env:RUNNER_TEMP/sdl-prefix/bin"
+          $bin = "$env:SDL3_PREFIX/bin"
           Add-Content -Path $env:GITHUB_PATH -Value $bin
           Copy-Item "$bin/SDL3.dll" -Destination build/ -Force
       - name: pre-flight (capture suite output even when the suite hangs)
@@ -1327,25 +1321,18 @@ jobs:
           submodules: recursive
       - name: toolchain
         run: brew install cmake ninja
-      - name: SDL3 from source
-        run: |
-          git clone --depth 1 --branch release-3.4.16 https://github.com/libsdl-org/SDL.git "$RUNNER_TEMP/sdl3"
-          # nested build dir, same defect and same fix as android-cross and
-          # the windows job: SDL3's generated SDL_revision.h must sit under the
-          # source prefix or sdl_source_group() fails configure. This was the
-          # THIRD recipe with a sibling dir; it only became visible once the
-          # other two were fixed, because this job died at configure and never
-          # compiled a single engine file.
-          cmake -S "$RUNNER_TEMP/sdl3" -B "$RUNNER_TEMP/sdl3/build" -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF \
-            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdl-prefix"
-          cmake --build "$RUNNER_TEMP/sdl3/build"
-          cmake --install "$RUNNER_TEMP/sdl3/build"
+      # SDL3 from cache - the same action the Linux jobs use. It checks for
+      # libSDL3.dylib on Darwin and libSDL3.so elsewhere, which is the only
+      # platform difference in the prefix.
+      - uses: ./.github/actions/sdl3-unix
       - name: configure + compile engine (+ tests)
         run: |
+          # No -DCMAKE_PREFIX_PATH here any more: the sdl3-unix action exports
+          # it, which is what the five Linux jobs already do. A flag would win
+          # over the environment variable and point at a prefix that no longer
+          # exists.
           cmake -S . -B build -G Ninja \
             -DCMAKE_C_COMPILER=clang \
-            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/sdl-prefix" \
             -DAME_BUILD_EXAMPLES=OFF -DAME_BUILD_TESTS=ON \
             -DAME_BUILD_BENCHES=OFF -DAME_BUILD_ASYNCINPUT_GAME=OFF \
             -DCMAKE_BUILD_TYPE=Debug
