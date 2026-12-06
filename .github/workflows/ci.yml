@@ -844,6 +844,27 @@ jobs:
             fi
           done < /tmp/vg_out/results.txt
 
+          # A SUITE THAT PASSES WHILE ITS OWN OUTPUT SAYS FAIL. The review of
+          # this PR found exactly that by hand: case 4 of render_micro counted
+          # covered rows with a predicate that printed "FAIL" whenever it was
+          # false, and false was the right answer for the four uncovered rows -
+          # so a green run carried four FAIL lines above "all 90 checks passed".
+          # Exit status cannot see that. The log can.
+          #
+          # A warning, not an error: a suite is allowed to print the word while
+          # exercising an error path. It just may not do so silently, which is
+          # what this run's log is for.
+          for log in /tmp/vg_out/*.log; do
+            [ -f "$log" ] || continue
+            name=$(basename "$log" .log)
+            rc=$(awk -F'\t' -v n="$name" '$1 == n {print $3}' /tmp/vg_out/results.txt)
+            [ "$rc" = "0" ] || continue
+            if grep -qE '^FAIL' "$log"; then
+              echo "::warning::$name exited 0 but printed FAIL:"
+              grep -E '^FAIL' "$log" | head -3
+            fi
+          done
+
           echo "valgrind swept $total suites, $bad with problems"
           echo "--- slowest suites under valgrind (ms) ---"
           sort -t"$(printf '\t')" -k2 -rn /tmp/vg_out/results.txt | head -15
