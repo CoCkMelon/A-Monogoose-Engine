@@ -16,6 +16,28 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 OUT="$ROOT/docs/games"
 
+# Audio device path (#241 decision 2 / #134 phases 3-4): AME_WEB_AUDIO=miniaudio
+# swaps the SDL3 audio port for miniaudio's WebAudio backend - the shape the
+# zig/wasi migration needs (SDLop's web backend ships no audio at all, #7).
+# The miniaudio TU is NOT desktop-only: its webaudio backend runs on
+# Emscripten's AudioWorklet, and miniaudio auto-disables threading there
+# (no pthreads needed). Default = sdl3, byte-identical to today's bundles;
+# the miniaudio variant writes OUT to a scratch dir so the #224
+# reproduce-the-committed-bundles gate is never confused by it.
+AME_WEB_AUDIO="${AME_WEB_AUDIO:-sdl3}"
+if [ "$AME_WEB_AUDIO" = "miniaudio" ]; then
+    AUDIO_DEFS="-DAME_AUDIO_HAVE_MINIAUDIO=1"
+    # the miniaudio TU comes from the src/*.c glob - listing it here too
+    # double-compiled it (duplicate symbol: ame_audio_backend_miniaudio_create)
+    AUDIO_SRC="external/miniaudio/miniaudio.c"
+    AUDIO_INC="-Iexternal/miniaudio"
+    OUT="${AME_WEB_OUT:-$ROOT/web/build-miniaudio}"
+else
+    AUDIO_DEFS="-DAME_AUDIO_HAVE_SDL3=1"
+    AUDIO_SRC=""
+    AUDIO_INC=""
+fi
+
 if ! command -v emcc >/dev/null 2>&1; then
     echo "web/build.sh: emcc not found (install emsdk: https://emscripten.org/docs/getting_started/downloads.html)" >&2
     exit 1
@@ -43,7 +65,17 @@ fi
 # audio_attach_sdl() keeps attaching the SDL3 device through the #134
 # dispatcher (without AME_AUDIO_HAVE_SDL3 the dispatcher returns
 # AME_ERR_UNSUPPORTED and web audio would die silently).
-WEB_EXCLUDE="app_sdl.c app_web.c input_asyncinput.c dialogue.c audio_backend_miniaudio.c"
+# app_runtime.c / app_sdlpull.c: the shared runtime and the pull glue
+# belong to the desktop bootstraps - app_web.c carries its own loop
+# accessors and main, so sweeping them in duplicates symbols
+WEB_EXCLUDE="app_sdl.c app_web.c app_sdlpull.c app_runtime.c input_asyncinput.c dialogue.c"
+if [ "$AME_WEB_AUDIO" = "miniaudio" ]; then
+    # the sdl3 audio TU out (it is the whole SDL audio surface); the
+    # miniaudio TU joins via AUDIO_SRC below
+    WEB_EXCLUDE="$WEB_EXCLUDE audio_backend_sdl3.c"
+else
+    WEB_EXCLUDE="$WEB_EXCLUDE audio_backend_miniaudio.c"
+fi
 ENGINE=""
 for _f in src/*.c; do
     _b=${_f#src/}
@@ -58,13 +90,14 @@ done
 ENGINE="$ENGINE src/internal/toml_private.c"
 ENGINE="$ENGINE generated/font_atlas.c generated/font_atlas_dsdf.c
     generated/font_atlas_hires.c generated/shaders_gen.c"
+ENGINE="$ENGINE $AUDIO_SRC"
 
 # Engine's OWN code stays warnings-as-errors; FP contraction stays off
 # (per-binary determinism, same as desktop).
 # gnu23, not c23: EM_ASM (canvas selector lookup in app_web.c) needs it;
 # the SOURCES stay strictly-conforming C23, same files as desktop.
-CFLAGS="-std=gnu23 -O3 -ffp-contract=off -Wall -Wextra -Werror -DAME_AUDIO_HAVE_SDL3=1"
-INCLUDES="-Iinclude -Igenerated -Iexternal/stb"
+CFLAGS="-std=gnu23 -O3 -ffp-contract=off -Wall -Wextra -Werror $AUDIO_DEFS"
+INCLUDES="-Iinclude -Igenerated -Iexternal/stb $AUDIO_INC"
 # -sUSE_SDL=3: the Emscripten SDL3 port (window/events/audio/WebGL2).
 # SINGLE_FILE: one .js per game (wasm inlined) so the static host needs
 # no extra MIME/routes; MODULARIZE: factory boots on OUR canvas.
@@ -72,7 +105,7 @@ INCLUDES="-Iinclude -Igenerated -Iexternal/stb"
 # single-threaded (rAF + fixed-substep accumulator in src/app_web.c).
 EMFLAGS="-sUSE_SDL=3 -Wno-experimental -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 \
     -sMODULARIZE=1 -sSINGLE_FILE=1 -sALLOW_MEMORY_GROWTH=1 -sENVIRONMENT=web \
-    -sEXPORTED_FUNCTIONS=_main,_ame_set_running,_ame_audio_resume"
+    -sEXPORTED_FUNCTIONS=_main,_ame_set_running,_ame_audio_resume,_ame_web_audio_drain,_ame_web_audio_channels,_malloc"
 
 mkdir -p "$OUT"
 
@@ -81,7 +114,7 @@ build_game() { # name dim title w h factory -- sources...
     echo "web: $name ($dim, ${w}x${h})"
     # shellcheck disable=SC2086
     emcc $CFLAGS $INCLUDES \
-        -DAME_"$dim"=1 -DAME_INPUT_SDL=1 -DAME_AUDIO_HAVE_SDL3=1 \
+        -DAME_"$dim"=1 -DAME_INPUT_SDL=1 \
         "-DAME_WEB_TITLE=\"$title\"" -DAME_WEB_W="$w" -DAME_WEB_H="$h" \
         $EMFLAGS "-sEXPORT_NAME=$factory" \
         "$@" -o "$OUT/$name.js"

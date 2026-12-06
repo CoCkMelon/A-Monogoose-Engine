@@ -67,6 +67,9 @@ ame_audio_backend *ame_audio_backend_create(ame_audio_backend_kind kind,
         return ame_audio_backend_miniaudio_create(sample_rate, channels,
                                                   buffer_frames);
 #endif
+    if (kind == AME_AUDIO_BACKEND_WEB)
+        return ame_audio_backend_web_create(sample_rate, channels,
+                                             buffer_frames);
     if (kind == AME_AUDIO_BACKEND_DUMMY)
         return ame_audio_backend_dummy_create(sample_rate, channels,
                                               buffer_frames);

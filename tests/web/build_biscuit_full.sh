@@ -13,7 +13,12 @@ OUT=$(CDPATH= cd -- "$1" && pwd)
 cd "$ROOT"
 ENGINE=''
 for f in src/*.c; do
-    case "${f#src/}" in app_sdl.c|app_web.c|input_asyncinput.c|dialogue.c|audio_backend_miniaudio.c) ;;
+    # app_runtime.c / app_sdlpull.c are the desktop bootstraps' runtime and
+    # pull glue - src/app_web.c (passed explicitly below) carries its own
+    # loop and runtime surface (ame_sim_time etc.), so pulling either in
+    # duplicates those symbols at link time (web/build.sh's WEB_EXCLUDE
+    # documents the same split).
+    case "${f#src/}" in app_sdl.c|app_web.c|app_sdlpull.c|app_runtime.c|input_asyncinput.c|dialogue.c|audio_backend_miniaudio.c) ;;
         *) ENGINE="$ENGINE $f";; esac
 done
 ENGINE="$ENGINE src/internal/toml_private.c generated/font_atlas.c generated/font_atlas_dsdf.c generated/font_atlas_hires.c generated/shaders_gen.c"

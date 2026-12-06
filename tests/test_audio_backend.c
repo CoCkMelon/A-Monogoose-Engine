@@ -22,10 +22,11 @@
 #define RATE 48000
 #define CH 2
 
-static const ame_audio_backend_kind KINDS[3] = {
-    AME_AUDIO_BACKEND_SDL3, AME_AUDIO_BACKEND_MINIAUDIO, AME_AUDIO_BACKEND_DUMMY,
+static const ame_audio_backend_kind KINDS[4] = {
+    AME_AUDIO_BACKEND_SDL3, AME_AUDIO_BACKEND_MINIAUDIO,
+    AME_AUDIO_BACKEND_WEB, AME_AUDIO_BACKEND_DUMMY,
 };
-static const char *KIND_NAMES[3] = { "sdl3", "miniaudio", "dummy" };
+static const char *KIND_NAMES[4] = { "sdl3", "miniaudio", "web", "dummy" };
 
 static void fill_pattern(float *buf, int frames, int gen) {
     for (int f = 0; f < frames; f++)
@@ -420,6 +421,33 @@ int main(void) {
                 UT_ASSERT(atomic_load(&a.done) == 1);
             }
         }
+    }
+
+    UT_CASE("web sink: submit -> host drain round-trips (no Emscripten)");
+    {
+        /* The web device sink is pure C over one exported function - so
+         * the whole wasm audio path is verifiable natively: whatever the
+         * host would do with the drained PCM, this test does. */
+        ame_audio_backend *be =
+            ame_audio_backend_create(AME_AUDIO_BACKEND_WEB, RATE, CH, 0);
+        UT_ASSERT(be != NULL);
+        static float in[256 * CH], out[512 * CH];
+        fill_pattern(in, 256, 3);
+        UT_ASSERT(ame_audio_backend_submit(be, in, 256));
+        int got = ame_web_audio_drain(out, 256);
+        UT_ASSERTF(got == 256, "drain returned %d of 256 frames", got);
+        UT_ASSERT(memcmp(in, out, sizeof in) == 0); /* bit-identical */
+        /* underrun: the host gets zeros, not stale samples */
+        memset(out, 0x7f, sizeof out);
+        got = ame_web_audio_drain(out, 512);
+        UT_ASSERT(got == 0);
+        for (int i = 0; i < 512 * CH; i++)
+            UT_ASSERT(out[i] == 0.0f);
+        /* one sink per process (#241 contract) */
+        UT_ASSERT(ame_audio_backend_create(AME_AUDIO_BACKEND_WEB, RATE, CH, 0)
+                  == NULL);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_ALREADY_INITIALIZED);
+        ame_audio_backend_destroy(be);
     }
 
     UT_OK();

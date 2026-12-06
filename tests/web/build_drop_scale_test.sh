@@ -28,7 +28,11 @@ command -v emcc >/dev/null 2>&1 || {
     exit 2
 }
 
-EXCLUDE="app_sdl.c app_web.c input_asyncinput.c dialogue.c audio_backend_miniaudio.c"
+# Desktop-only TUs stay OUT: app_web.c (included by the test TU itself)
+# carries its own loop and runtime surface (ame_sim_time etc.), so
+# app_runtime.c / app_sdlpull.c here would duplicate every one of those
+# symbols at link time - the same split web/build.sh's WEB_EXCLUDE makes.
+EXCLUDE="app_sdl.c app_web.c app_sdlpull.c app_runtime.c input_asyncinput.c dialogue.c audio_backend_miniaudio.c"
 ENGINE=""
 for _f in src/*.c; do
     _b=${_f#src/}
