@@ -38,8 +38,13 @@ static size_t read_file(const char *path, char *buf, size_t cap) {
     return n;
 }
 
+/* The log file must be a NAMED path: the test captures stderr into it and then
+ * reads it back by name (#249 - "/tmp/..." does not exist on Windows). */
+static char err_log[512];
+
 int main(void) {
     printf("=== test_error ===\n");
+    snprintf(err_log, sizeof err_log, "%s", ut_temp_path("error.log"));
 
     UT_CASE("X-macro table has stable success entry");
     UT_ASSERT(AME_ERR_OK == 0);
@@ -73,12 +78,12 @@ int main(void) {
         UT_ASSERT(ame_last_error_code() == AME_ERR_OK); /* my slot untouched */
 
         static char log[4096];
-        capture_begin("/tmp/ame_test_error.log");
+        capture_begin(err_log);
         int reported = ame_error_drain();
         capture_end();
         UT_ASSERTF(reported == 1, "step-thread error not reported (%d)",
                    reported);
-        read_file("/tmp/ame_test_error.log", log, sizeof log);
+        read_file(err_log, log, sizeof log);
         UT_ASSERTF(strstr(log, "hud atlas 0x0") != NULL,
                    "detail lost crossing threads: '%s'", log);
         UT_ASSERTF(strstr(log, "AME_ERR_TEXT_ATLAS") != NULL,
@@ -87,7 +92,7 @@ int main(void) {
                    "origin thread not named: '%s'", log);
 
         /* draining twice must not re-report: this is an inbox, not a log */
-        capture_begin("/tmp/ame_test_error.log");
+        capture_begin(err_log);
         int again = ame_error_drain();
         capture_end();
         UT_ASSERTF(again == 0, "drain re-reported drained entries (%d)", again);
@@ -101,12 +106,12 @@ int main(void) {
         UT_ASSERT(ame_last_error_code() == AME_ERR_OK);
 
         static char log[4096];
-        capture_begin("/tmp/ame_test_error.log");
+        capture_begin(err_log);
         int reported = ame_error_drain();
         capture_end();
         UT_ASSERTF(reported == 1, "plain step error not reported (%d)",
                    reported);
-        read_file("/tmp/ame_test_error.log", log, sizeof log);
+        read_file(err_log, log, sizeof log);
         UT_ASSERTF(strstr(log, "plain detail from step thread") != NULL,
                    "detail lost crossing threads: '%s'", log);
         UT_ASSERTF(strstr(log, "AME_ERR_TEXTURE_DECODE") != NULL,
@@ -117,12 +122,12 @@ int main(void) {
     {
         ame_set_error(AME_ERR_TEXTURE_DECODE, "main-thread failure");
         UT_ASSERT(ame_last_error_code() == AME_ERR_TEXTURE_DECODE);
-        capture_begin("/tmp/ame_test_error.log");
+        capture_begin(err_log);
         int reported = ame_error_drain();
         capture_end();
         UT_ASSERTF(reported == 0, "own error was re-reported (%d)", reported);
         static char log[1024];
-        read_file("/tmp/ame_test_error.log", log, sizeof log);
+        read_file(err_log, log, sizeof log);
         UT_ASSERTF(strstr(log, "main-thread failure") == NULL,
                    "own error text re-logged: '%s'", log);
         UT_ASSERT(strcmp(ame_last_error_detail(), "main-thread failure") == 0);
