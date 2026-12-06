@@ -758,8 +758,17 @@ jobs:
               if 'gl' in l and not gl_opt_in:
                   skipped_gl += 1
                   continue
+              # THE WORKING DIRECTORY COMES FROM CTEST, and this is not
+              # bookkeeping: the sweep used to run every suite from the repo
+              # root, which silently differed from what ctest does, and made
+              # `settings` and `settings_2d` - one source built twice, same
+              # filenames - collide the moment two run at once.
+              wd = os.getcwd()
+              for p in t.get('properties', []):
+                  if p.get('name') == 'WORKING_DIRECTORY':
+                      wd = p.get('value')
               cmd = ' '.join(t['command']).replace('"', '\\"')
-              print('%s\t%s' % (t['name'], cmd))
+              print('%s\t%s\t%s' % (t['name'], wd, cmd))
           print('excluded %d bench suite(s) by LABELS "bench"' % skipped_bench,
                 file=sys.stderr)
           print('excluded %d GL suite(s) by LABELS "gl" '
@@ -767,38 +776,59 @@ jobs:
                 % skipped_gl, file=sys.stderr)
           PYEOF
           [ -s /tmp/cmds.txt ] || { echo "::error::no test commands extracted"; exit 1; }
-          set +e
-          # PER-SUITE TIMING, because the sweep's own split was unknown and
-          # therefore arguable: `out=$(eval ...)` captures each suite's output,
-          # so a green sweep printed nothing between "starting" and the
-          # verdict, and "which suite is the 15 minutes" could only be guessed
-          # from other jobs' numbers. GNU date's %N is fine here - this job is
-          # Linux only.
-          while IFS=$(printf '\t') read -r name cmd; do
+
+          # A BOUNDED POOL, 2 DEEP. The number is the same number --parallel 2
+          # uses in ctest and for the same reason: valgrind already costs
+          # 20-50x, the suites are single-threaded CPU work, and two in flight
+          # fill a four-vCPU runner. What makes it safe is declared, not hoped:
+          # the only suites that open an audio device carry RESOURCE_LOCK in
+          # CMake, and every script below runs in the WORKING_DIRECTORY ctest
+          # records for that suite - the fidelity the serial loop never had.
+          #
+          # One script per suite, generated rather than eval'd in a subshell,
+          # because the commands contain quotes and the timing has to be
+          # per-suite. Each writes "name<TAB>ms<TAB>rc" and keeps its own log,
+          # so a failure's output is still attributable after the fact.
+          JOBS=${AME_VALGRIND_JOBS:-2}
+          rm -rf /tmp/vg_out && mkdir -p /tmp/vg_out
+
+          while IFS=$(printf '\t') read -r name wd cmd; do
             [ -z "$name" ] && continue
-            total=$((total + 1))
-            t0=$(date +%s%N)
-            out=$(eval "$VG $cmd" 2>&1)
-            rc=$?
-            printf '%s\t%d\n' "$name" $(( ($(date +%s%N) - t0) / 1000000 )) \
-              >> /tmp/vg_times.txt
-            if [ $rc -eq 99 ]; then
-              bad=$((bad + 1))
-              echo "::error::valgrind found uninitialised reads in $name"
-              echo "$out" | grep -A6 'Conditional jump\|Invalid ' | head -40
-            elif [ $rc -ne 0 ]; then
-              bad=$((bad + 1))
-              echo "::error::$name exited $rc under valgrind"
-              echo "$out" | tail -20
-            fi
+            printf 'cd %s || exit 97\nt0=$(date +%%s%%N)\n%s %s > /tmp/vg_out/%s.log 2>&1\nrc=$?\nms=$(( ($(date +%%s%%N) - t0) / 1000000 ))\nprintf "%%s\\t%%d\\t%%d\\n" %s "$ms" "$rc" >> /tmp/vg_out/results.txt\nexit $rc\n' \
+              "$(printf %q "$wd")" "$VG" "$cmd" "$name" "'$name'" \
+              > "/tmp/vg_out/$name.sh"
           done < /tmp/cmds.txt
+
+          set +e
+          find /tmp/vg_out -name '*.sh' -print0 | xargs -0 -P "$JOBS" -n 1 bash
           set -e
+
+          # VERDICT HONESTY, preserved through the rewrite: collect every
+          # failure and name it. The exit status of the pool is useless - xargs
+          # reports "something failed" - so the verdict comes from the results
+          # file, not from the shell.
+          total=$(grep -c . /tmp/vg_out/results.txt)
+          bad=0
+          while IFS=$(printf '\t') read -r name ms rc; do
+            [ "$rc" -eq 0 ] && continue
+            bad=$((bad + 1))
+            if [ "$rc" -eq 99 ]; then
+              echo "::error::valgrind found uninitialised reads in $name"
+              grep -A6 'Conditional jump\|Invalid ' "/tmp/vg_out/$name.log" | head -40
+            elif [ "$rc" -eq 97 ]; then
+              echo "::error::$name could not enter its working directory"
+            else
+              echo "::error::$name exited $rc under valgrind"
+              tail -20 "/tmp/vg_out/$name.log"
+            fi
+          done < /tmp/vg_out/results.txt
+
           echo "valgrind swept $total suites, $bad with problems"
           echo "--- slowest suites under valgrind (ms) ---"
-          sort -k2 -rn /tmp/vg_times.txt | head -15
+          sort -t"$(printf '\t')" -k2 -rn /tmp/vg_out/results.txt | head -15
           # A suite that silently disappeared must not read as a pass.
           [ "$total" -ge 20 ] || { echo "::error::only $total suites swept"; exit 1; }
-          exit $bad
+          exit "$bad"
 
   package:
     name: linux (package stage-0 unit, deploy.txt)
