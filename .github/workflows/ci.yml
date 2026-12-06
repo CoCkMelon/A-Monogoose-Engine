@@ -789,7 +789,15 @@ jobs:
           # because the commands contain quotes and the timing has to be
           # per-suite. Each writes "name<TAB>ms<TAB>rc" and keeps its own log,
           # so a failure's output is still attributable after the fact.
-          JOBS=${AME_VALGRIND_JOBS:-2}
+          # 4, not 2, and the number comes from the run that measured 2: the
+          # 55 suites summed to 126.6 s of suite time inside an 85.0 s step
+          # (1.49x), so the pool was still starved - the ceiling at 2 is
+          # 2x and the floor is the longest suite, render_micro at 27.4 s.
+          # 4 matches the runner's vCPU count; llvmpipe is single-threaded
+          # here (LP_NUM_THREADS=0), so nothing inside a suite can contend
+          # with the pool. The override stays: AME_VALGRIND_JOBS=1 is how to
+          # get serial timing back when a number looks wrong.
+          JOBS=${AME_VALGRIND_JOBS:-4}
           rm -rf /tmp/vg_out && mkdir -p /tmp/vg_out
 
           while IFS=$(printf '\t') read -r name wd cmd; do
