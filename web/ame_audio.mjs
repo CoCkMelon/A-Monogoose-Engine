@@ -82,6 +82,10 @@ export function attachAudio(wasm, opts = {}) {
         timer = setTimeout(pump, o.pumpMs);
     }
 
+    pump(); // start the scheduler: the loop reschedules itself from here
+            // (the first P1 run caught this - pump was defined but never
+            // kicked, so nothing was ever scheduled)
+
     // AudioContexts start suspended until a user gesture on most browsers;
     // resume() is the app's to call from its gesture handler.
     return {
