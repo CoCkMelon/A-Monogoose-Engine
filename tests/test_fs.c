@@ -127,6 +127,29 @@ int main(void)
     CHECK(strcmp(buf, "ame_fs_cwd_probe.txt") == 0);
     remove("ame_fs_cwd_probe.txt");
 
+    /* mkpath() must create EVERY missing segment, not give up at the first
+     * one it cannot make (#249). The pref below does not exist and is three
+     * levels deep; on Windows the walk used to stop at the bare drive letter
+     * ("C:"), fail, and return -1 having created nothing - so the very first
+     * nested write after an absolute pref was ENOENT while Linux passed the
+     * same code. */
+    {
+        char deep[1024];
+        snprintf(deep, sizeof deep, "%s/a/b/c", fs_pref_dir);
+        char file[1200];
+        snprintf(file, sizeof file, "%s/probe.bin", deep);
+        FILE *d = fopen(file, "wb");
+        CHECK(d == NULL); /* sanity: the directory truly does not exist yet */
+        CHECK(ame_fs_write_path("a/b/c/probe.bin", buf, sizeof buf) == buf);
+        d = fopen(file, "wb");
+        CHECK(d != NULL);
+        if (d)
+            fclose(d);
+        CHECK(file_exists(file));
+        remove(file);
+        remove(deep);
+    }
+
     /* relative writes land under pref and read back through the wrap */
     FILE *w = ame_fs_fopen("sub/ame_fs_probe.bin", "wb");
     CHECK(w != NULL);
