@@ -7,6 +7,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+/* ut_temp_path names its fixtures with the process id (see the comment
+ * there): the platform's getpid. */
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 static int ut_failures = 0;
 static int ut_checks = 0;
@@ -60,9 +67,15 @@ static const char *ut_case = "";
  * read back what it wrote). So this returns a real path in the platform's temp
  * directory, which is TMPDIR on POSIX and TEMP/TMP on Windows.
  *
- * The name is derived from the caller's tag plus a counter, so a suite that
- * writes several fixtures needs no bookkeeping, and two concurrently running
- * test binaries do not collide on a fixed name the way "/tmp/ame_x" did.
+ * The name is derived from the caller's tag, the PROCESS ID and a counter, so
+ * a suite that writes several fixtures needs no bookkeeping. The pid is not
+ * decoration: with a counter alone, two test binaries built from the SAME
+ * source (test_audio_ray / test_audio_ray_3d, settings / settings_2d) both
+ * start at counter 0 and pick the same fixture name - one truncates the
+ * other's file mid-read. Measured on trunk 242b6407 with the pair run
+ * concurrently: 1 in 100 pairs died on "LIST-chunk wav failed to parse"
+ * (reported rate 4 in 60 on another machine). The pid closes exactly that
+ * hole; the counter stays for a single suite's own files.
  *
  * Returns a pointer to the static buffer - copy it if you need two paths alive
  * at once (ut_temp_path_2 below does that). */
@@ -71,13 +84,17 @@ static inline const char *ut_temp_path(const char *tag) {
     static unsigned n = 0;
     const char *dir = getenv("TMPDIR");
 #if defined(_WIN32)
+    unsigned long pid = (unsigned long)_getpid();
     if (!dir || !*dir) dir = getenv("TEMP");
     if (!dir || !*dir) dir = getenv("TMP");
+#else
+    unsigned long pid = (unsigned long)getpid();
 #endif
     if (!dir || !*dir) dir = "/tmp";
     /* Both separators are legal on Windows; a forward slash keeps the sprintf
      * form single and works on every platform the engine builds for. */
-    snprintf(buf, sizeof buf, "%s/ame_ut_%s_%u", dir, tag ? tag : "tmp", n++);
+    snprintf(buf, sizeof buf, "%s/ame_ut_%s_%lu_%u", dir, tag ? tag : "tmp",
+             pid, n++);
     return buf;
 }
 
