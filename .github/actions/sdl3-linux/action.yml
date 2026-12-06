@@ -33,12 +33,25 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: runner image identity
+      id: image
+      shell: bash
+      run: |
+        # The key carries the image because the cached bytes are a compiled
+        # library: a prefix built on an older image restores fine on a newer one
+        # (glibc is forward-compatible) but the reverse is the direction that
+        # breaks, and `ubuntu-latest` is a moving label. ImageOS/ImageVersion are
+        # set by the hosted runner; the fallback keeps this working on a
+        # self-hosted runner rather than silently collapsing every entry into
+        # one key.
+        echo "id=${ImageOS:-selfhosted}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+
     - name: cache /tmp/sdl3-prefix
       id: cache
       uses: actions/cache@v4
       with:
         path: /tmp/sdl3-prefix
-        key: sdl3-linux-${{ inputs.version }}-rev${{ inputs.cache-rev }}
+        key: sdl3-linux-${{ steps.image.outputs.id }}-${{ inputs.version }}-rev${{ inputs.cache-rev }}
 
     - name: build (cache miss only)
       if: steps.cache.outputs.cache-hit != 'true'

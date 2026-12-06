@@ -178,8 +178,29 @@ int main(void)
     EGLDisplay dpy = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA,
                                            EGL_DEFAULT_DISPLAY, NULL);
     if (dpy == EGL_NO_DISPLAY) {
-        printf("SKIP: no surfaceless EGL display\n");
-        return 0;
+        /* A SKIP HERE IS A FALSE GREEN, and this suite is the one place it
+         * matters most: it exists to be the GL coverage a run keeps when it
+         * drops the `gl` class, so a run that cannot create a context has
+         * covered NO engine-to-driver path at all - and an uninit-read sweep
+         * that reports it as success is vacuous, which is the failure mode the
+         * audio_backend skip note in this repo already calls out.
+         *
+         * Configure-time gating means we only get here when EGL headers and
+         * library were present, so this is a machine with EGL but no surfaceless
+         * display - rare, and a failure rather than a shrug.
+         *
+         * The opt-out is deliberate and spelled out: a developer box with no
+         * software rasteriser should not be unable to run `ctest`, but accepting
+         * zero coverage in CI has to be something someone typed. */
+        if (getenv("AME_ALLOW_NO_EGL")) {
+            printf("SKIP: no surfaceless EGL display (AME_ALLOW_NO_EGL=1)\n");
+            return 0;
+        }
+        printf("FAIL: no surfaceless EGL display, so this suite asserted "
+               "nothing - set AME_ALLOW_NO_EGL=1 to accept that on a machine "
+               "with no software rasteriser\n");
+        fflush(stdout);
+        return 1;
     }
     UT_ASSERT(eglInitialize(dpy, NULL, NULL));
     eglBindAPI(EGL_OPENGL_API);
@@ -296,7 +317,18 @@ int main(void)
         read_frame();
         int green = 0;
         for (int y = 0; y < H; y++) {
-            if (near_byte(at(0, y)[1], 255, "green row") == 0)
+            /* COUNT SILENTLY. near_byte() prints "FAIL ... got 64, want 255"
+             * whenever its predicate is false, and for the four clear-gray rows
+             * false is the CORRECT answer - so calling it here made a green run
+             * print four FAIL lines directly above "all 90 checks passed", exit
+             * 0. The assertion was always right; the log was lying. A threshold
+             * that also complains when it is not met is not a predicate, and
+             * this suite exists to be trusted under valgrind where a stray FAIL
+             * is the only thing anyone reads.
+             *
+             * Same tolerance as near_byte (one LSB for the byte store, one for
+             * driver rounding); only the printing is gone. */
+            if (abs((int)at(0, y)[1] - 255) <= 2)
                 green++;
         }
         UT_ASSERTF(green == H / 2,

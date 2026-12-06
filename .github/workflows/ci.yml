@@ -18,6 +18,16 @@ on:
   # On demand: run the matrix against a chosen ref - a baseline for a branch
   # that has none, or a re-run after a runner-image change.
   workflow_dispatch:
+    inputs:
+      # The `gl` class is skipped by the valgrind sweep by default because its
+      # cost is Mesa's rather than the engine's. That leaves render.c's text,
+      # mesh, shadow, post and compute paths uncovered by the repo's only
+      # uninitialised-read detector, so the way back has to be one control that
+      # does not require editing this file: dispatch with this ticked.
+      valgrind_gl:
+        description: Also sweep the 13 full-resolution GL suites under valgrind (~+7 min)
+        type: boolean
+        default: false
 
 jobs:
   linux:
@@ -648,6 +658,10 @@ jobs:
       # A PATH shim does NOT work here: CMake records the absolute path to each
       # test binary, so nothing in PATH is ever consulted.
       - name: valgrind every suite, fail on uninitialised values
+        # AME_VALGRIND_GL=1 (via workflow_dispatch, above) sweeps the 13
+        # full-resolution GL suites as well; empty means the class is skipped.
+        env:
+          AME_VALGRIND_GL: ${{ inputs.valgrind_gl && '1' || '' }}
         run: |
           export LIBGL_ALWAYS_SOFTWARE=1 SDL_VIDEODRIVER=offscreen \
                  SDL_AUDIO_DRIVER=dummy
@@ -777,27 +791,26 @@ jobs:
           PYEOF
           [ -s /tmp/cmds.txt ] || { echo "::error::no test commands extracted"; exit 1; }
 
-          # A BOUNDED POOL, 2 DEEP. The number is the same number --parallel 2
-          # uses in ctest and for the same reason: valgrind already costs
-          # 20-50x, the suites are single-threaded CPU work, and two in flight
-          # fill a four-vCPU runner. What makes it safe is declared, not hoped:
-          # the only suites that open an audio device carry RESOURCE_LOCK in
-          # CMake, and every script below runs in the WORKING_DIRECTORY ctest
-          # records for that suite - the fidelity the serial loop never had.
+          # A BOUNDED POOL, 4 DEEP (AME_VALGRIND_JOBS=1 gets serial back).
+          # 4 is the runner's vCPU count AND the measured knee: at 2 the 55
+          # suites summed to 126.6 s of suite time inside an 85.0 s step -
+          # 1.49x on a 2x ceiling, i.e. the pool was starved - and at 4 the
+          # same sweep is 38.1 s of a 68 s job. The floor is now the longest
+          # single suite (render_micro, ~22 s under contention), so there is
+          # nothing to win by going deeper. Each suite is single-threaded CPU
+          # work here (LP_NUM_THREADS=0), so the pool is the only concurrency
+          # in play.
+          #
+          # What makes that safe is declared, not hoped: the only suites that
+          # open an audio device carry RESOURCE_LOCK in CMake, and every script
+          # below runs in the WORKING_DIRECTORY ctest records for that suite -
+          # the fidelity the serial loop never had.
           #
           # One script per suite, generated rather than eval'd in a subshell,
           # because the commands contain quotes and the timing has to be
           # per-suite. Each writes "name<TAB>ms<TAB>rc" and keeps its own log,
           # so a failure's output is still attributable after the fact.
-          # 4, not 2, and the number comes from the run that measured 2: the
-          # 55 suites summed to 126.6 s of suite time inside an 85.0 s step
-          # (1.49x), so the pool was still starved - the ceiling at 2 is
-          # 2x and the floor is the longest suite, render_micro at 27.4 s.
-          # 4 matches the runner's vCPU count; llvmpipe is single-threaded
-          # here (LP_NUM_THREADS=0), so nothing inside a suite can contend
-          # with the pool. The override stays: AME_VALGRIND_JOBS=1 is how to
-          # get serial timing back when a number looks wrong.
-          JOBS=${AME_VALGRIND_JOBS:-4}
+          JOBS=${AME_VALGRIND_JOBS:-4}   # why 4: see the header above
           rm -rf /tmp/vg_out && mkdir -p /tmp/vg_out
 
           while IFS=$(printf '\t') read -r name wd cmd; do
