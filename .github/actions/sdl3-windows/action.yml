@@ -1,0 +1,96 @@
+name: SDL3 for Windows (pinned release, cached)
+description: >
+  The Windows flavour of .github/actions/sdl3-unix: same pin, same build
+  directory shape, same cache idea, written in PowerShell because the Windows
+  job's steps are pwsh and a bash action would drag a second shell into a job
+  that has a documented history of quoting bugs.
+
+  THE ONE THING THAT IS NOT PORTABLE, and why the prefix path is a Windows path
+  rather than the /tmp path its unix sibling uses: SDL3's MSVC-style install
+  puts SDL3Config.cmake in <prefix>/cmake, not <prefix>/lib/cmake/SDL3, so the
+  consuming configure step names the directory directly with -DSDL3_DIR. That
+  is unchanged by this action - it is the same layout at a different prefix -
+  but it is why the path is quoted everywhere and written on one line. The
+  windows job in ci.yml records that history; this action does not reset it.
+
+inputs:
+  version:
+    description: SDL git ref to build (the pinned release tag)
+    required: false
+    default: release-3.4.16
+  cache-rev:
+    description: Bump to invalidate every cache entry (the key does not hash the recipe).
+    required: false
+    default: "1"
+
+outputs:
+  prefix:
+    description: The install prefix, forward-slashed for cmake.
+    value: ${{ steps.paths.outputs.prefix }}
+
+runs:
+  using: composite
+  steps:
+    - name: prefix
+      id: paths
+      shell: pwsh
+      run: |
+        # RUNNER_TEMP is D:\a\_temp on this runner. Forward slashes are
+        # accepted by cmake on Windows and keep the value identical in the
+        # cache key, the install and the -D flags.
+        $prefix = "$env:RUNNER_TEMP\sdl3-prefix"
+        "prefix=$prefix" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        "SDL3_PREFIX=$($prefix -replace '\\','/')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+    - name: runner image identity
+      id: image
+      shell: pwsh
+      run: |
+        # Same reasoning as the unix action: the cached bytes are a compiled
+        # library, and `windows-latest` is a moving label.
+        "id=$env:ImageOS-$env:ImageVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+    - name: cache the prefix
+      id: cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.paths.outputs.prefix }}
+        key: sdl3-windows-${{ steps.image.outputs.id }}-${{ inputs.version }}-rev${{ inputs.cache-rev }}
+
+    - name: build (cache miss only)
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+        $prefix = "${{ steps.paths.outputs.prefix }}"
+        $src = "$env:RUNNER_TEMP\sdl3-src"
+        # nested build dir: SDL3's generated SDL_revision.h must sit under the
+        # source prefix or its own sdl_source_group() fails configure.
+        if (Test-Path $src) { Remove-Item -Recurse -Force $src }
+        git clone --depth 1 --branch "${{ inputs.version }}" https://github.com/libsdl-org/SDL.git $src
+        if ($LASTEXITCODE -ne 0) { throw "clone failed" }
+        cmake -S $src -B "$src/build" -G Ninja `
+          -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
+        if ($LASTEXITCODE -ne 0) { throw "configure failed" }
+        cmake --build "$src/build"
+        if ($LASTEXITCODE -ne 0) { throw "build failed" }
+        cmake --install "$src/build" --prefix $prefix
+        if ($LASTEXITCODE -ne 0) { throw "install failed" }
+        Remove-Item -Recurse -Force $src
+
+    - name: verify the prefix
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+        $prefix = "${{ steps.paths.outputs.prefix }}"
+        # The config file is in <prefix>/cmake on Windows - see the note at the
+        # top; checking the wrong subdirectory here would make this step fail on
+        # a perfectly good prefix.
+        $required = @("$prefix\cmake\SDL3Config.cmake", "$prefix\include\SDL3\SDL.h", "$prefix\bin\SDL3.dll")
+        foreach ($f in $required) {
+          if (-not (Test-Path $f)) {
+            Write-Host "::error::SDL3 prefix is incomplete: $f is missing"
+            exit 1
+          }
+        }
+        Write-Host "SDL3 ${{ inputs.version }} ready at $prefix"

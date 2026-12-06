@@ -1,8 +1,10 @@
-name: SDL3 for Linux (pinned release, cached)
+name: SDL3 for Linux and macOS (pinned release, cached)
 description: >
   SDL3 compiled from the pinned release, installed to /tmp/sdl3-prefix and
-  reused from the Actions cache. The pin lives here and nowhere else, which is
-  the point: before this, six jobs each carried their own copy of the clone and
+  reused from the Actions cache. Used by every UNIX job in ci.yml (five Linux,
+  one macOS); Windows has .github/actions/sdl3-windows, which needs PowerShell.
+
+  The pin lives here and nowhere else, which is the point: before this, six jobs each carried their own copy of the clone and
   build, so "same pin as the linux job" was a comment that had to be kept true
   by hand in five other places.
 
@@ -74,10 +76,19 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        # The shared library's NAME is the one thing that differs between the
+        # platforms this action serves: macOS installs libSDL3.dylib (plus a
+        # versioned file and the symlink), Linux libSDL3.so. Asking the kernel
+        # which one to expect is cheaper than a CI failure that says
+        # "SDL3 prefix is incomplete" about a file the platform never produces.
+        case "$(uname -s)" in
+          Darwin) libfile="lib/libSDL3.dylib" ;;
+          *)      libfile="lib/libSDL3.so" ;;
+        esac
         # A cache that restored half a tree would otherwise surface as a
         # confusing find_package failure twenty seconds later in a different
         # step. Fail here, where the reason is obvious.
-        for f in lib/cmake/SDL3/SDL3Config.cmake lib/libSDL3.so include/SDL3/SDL.h; do
+        for f in lib/cmake/SDL3/SDL3Config.cmake "$libfile" include/SDL3/SDL.h; do
           if [ ! -e "/tmp/sdl3-prefix/$f" ]; then
             echo "::error::SDL3 prefix is incomplete: /tmp/sdl3-prefix/$f is missing"
             exit 1
