@@ -62,6 +62,22 @@ if(_ok_settings)
     target_link_libraries(test_settings_2d PRIVATE ame::settings_2d)
     target_compile_options(test_settings_2d PRIVATE -Wall -Wextra -Werror)
     add_test(NAME settings_2d COMMAND test_settings_2d)
+    # WORKING_DIRECTORY, because `ctest --parallel` runs suites concurrently and
+    # these two are the SAME SOURCE built twice (ame::settings_3d and _2d):
+    # both write "settings-combined-main.toml" and "settings-combined-copy.toml"
+    # into their working directory, so one working directory made them race.
+    # That is how it actually failed - 137a5da, the first commit with
+    # --parallel 2: settings_2d red on the TSan and Windows jobs, settings red
+    # on the miniaudio job, i.e. whichever pair ctest happened to start
+    # together. A directory per suite, not a lock: the two need not be alone on
+    # the machine, only out of each other's files, and the repo already does
+    # this for settings_crash, save_crash and biscuit_settings.
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/settings_3d_work"
+                        "${CMAKE_CURRENT_BINARY_DIR}/settings_2d_work")
+    set_tests_properties(settings PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/settings_3d_work")
+    set_tests_properties(settings_2d PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/settings_2d_work")
     foreach(dim 2 3)
         add_executable(test_settings_export_${dim}d test_settings_export.c)
         target_link_libraries(test_settings_export_${dim}d PRIVATE ame::settings_${dim}d)

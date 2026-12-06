@@ -24,6 +24,14 @@
  * the determinism check, and it is compared against ITSELF across two frames,
  * never against a constant - the same discipline test_render.c uses.
  *
+ * AND WHAT THE FIRST VERSION GOT WRONG, because it is the interesting part:
+ * it pushed world-space quads whose edges sat exactly on the frame boundary,
+ * and CI failed the full-frame case with gaps at the edges. Two assumptions
+ * were doing the work and neither was the engine's to promise - where the ortho
+ * camera maps the world, and which pixel owns a boundary edge. Every rect here
+ * is now pushed in SCREEN space and outset past the frame, so both questions
+ * disappear and what is left is only what the suite is about.
+ *
  * WHAT IT DELIBERATELY DOES NOT PIN. Readback row order. rp_read_pixels' row 0
  * may be the top or the bottom of the frame depending on driver convention, and
  * a test that hardcodes one convention is a test that breaks on the other.
@@ -120,15 +128,38 @@ static const uint8_t *at(int x, int y)
     return &px[(y * W + x) * 4];
 }
 
-static void push_quad(float x0, float y0, float x1, float y1,
-                      float r, float g, float b, float a, int layer)
+#define OUT 1.0f /* the frame-edge outset, see rect() */
+
+/* A screen-space rect (px_y_down, top-left origin) - the same push the HUD
+ * uses, converted through the camera exactly once, in the engine.
+ *
+ * WHY SCREEN SPACE AND NOT rp_push_quad: rp_push_quad takes world-space
+ * corners, and a world-space rect that "looks like the whole frame" depends on
+ * which way the ortho camera maps the world into the window - an assumption
+ * this suite has no business making and no way to check on a driver-less
+ * machine. It made exactly that assumption in the first version, and the
+ * full-frame case failed on CI with gaps at the edges.
+ *
+ * WHY THE OUTSET: x=-1,w=W+2 puts the rect's edges outside the frame instead of
+ * exactly on its boundary pixels. Where a quad's edge lands precisely on a
+ * pixel boundary, which pixel gets it is the rasteriser's FILL RULE - not
+ * something the engine promises. Every case here is about where the engine puts
+ * geometry, so the geometry is placed where the answer does not depend on that
+ * convention. */
+static void rect(float x, float y, float w, float h,
+                 float r, float g, float b, float a, int layer)
 {
-    rp_push_quad(&(ame_rp_quad){
+    rp_push_sprite_screen(&(ame_rp_sprite){
         .tex = rp_white_texture(),
-        .p0 = { x0, y0, 0 }, .p1 = { x1, y0, 0 },
-        .p2 = { x1, y1, 0 }, .p3 = { x0, y1, 0 },
+        .x = x, .y = y, .w = w, .h = h,
         .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
         .tint = { r, g, b, a }, .layer = layer });
+}
+
+/* the whole frame, edges outside it */
+static void rect_frame(float r, float g, float b, float a, int layer)
+{
+    rect(-OUT, -OUT, W + 2 * OUT, H + 2 * OUT, r, g, b, a, layer);
 }
 
 static bool frame_is_uniform(void)
@@ -210,7 +241,7 @@ int main(void)
     {
         UT_ASSERT(make_fbo(W, H));
         rp_begin_frame();
-        push_quad(0, 0, W, H, 1, 1, 1, 1, 0);
+        rect_frame(1, 1, 1, 1, 0);
         rp_end_frame();
         read_frame();
         UT_ASSERTF(frame_is_uniform(), "a full-frame quad left gaps");
@@ -229,8 +260,8 @@ int main(void)
     {
         UT_ASSERT(make_fbo(W, H));
         rp_begin_frame();
-        push_quad(0, 0, W / 2, H, 1, 0, 0, 1, 0);
-        push_quad(W / 2, 0, W, H, 0, 0, 1, 1, 0);
+        rect(-OUT, -OUT, W / 2 + OUT, H + 2 * OUT, 1, 0, 0, 1, 0);
+        rect(W / 2, -OUT, W / 2 + OUT, H + 2 * OUT, 0, 0, 1, 1, 0);
         rp_end_frame();
         read_frame();
         /* every row must be the SAME row: this is the assertion that is
@@ -260,7 +291,7 @@ int main(void)
     {
         UT_ASSERT(make_fbo(W, H));
         rp_begin_frame();
-        push_quad(0, 0, W, H / 2, 0, 1, 0, 1, 0);
+        rect(-OUT, -OUT, W + 2 * OUT, H / 2 + OUT, 0, 1, 0, 1, 0);
         rp_end_frame();
         read_frame();
         int green = 0;
@@ -285,14 +316,14 @@ int main(void)
         static uint8_t low[NPX * 4], high[NPX * 4];
         UT_ASSERT(make_fbo(W, H));
         rp_begin_frame();
-        push_quad(0, 0, W, H / 2, 0, 1, 0, 1, 0);
+        rect(-OUT, -OUT, W + 2 * OUT, H / 2 + OUT, 0, 1, 0, 1, 0);
         rp_end_frame();
         read_frame();
         memcpy(low, px, sizeof low);
 
         UT_ASSERT(make_fbo(W, H));
         rp_begin_frame();
-        push_quad(0, H / 2, W, H, 0, 1, 0, 1, 0);
+        rect(-OUT, H / 2, W + 2 * OUT, H / 2 + OUT, 0, 1, 0, 1, 0);
         rp_end_frame();
         read_frame();
         memcpy(high, px, sizeof high);
@@ -308,8 +339,8 @@ int main(void)
     {
         UT_ASSERT(make_fbo(W, H));
         rp_begin_frame();
-        push_quad(0, 0, W, H, 1, 1, 1, 1, 0);
-        push_quad(0, 0, W, H, 0, 0, 0, 0.5f, 1);
+        rect_frame(1, 1, 1, 1, 0);
+        rect_frame(0, 0, 0, 0.5f, 1);
         rp_end_frame();
         read_frame();
         UT_ASSERTF(frame_is_uniform(), "the blend left a ragged frame");
@@ -326,8 +357,8 @@ int main(void)
     {
         UT_ASSERT(make_fbo(W, H));
         rp_begin_frame();
-        push_quad(0, 0, W, H, 1, 1, 0, 1, 1); /* yellow, layer 1 */
-        push_quad(0, 0, W, H, 0, 1, 1, 1, 0); /* cyan,   layer 0 */
+        rect_frame(1, 1, 0, 1, 1); /* yellow, layer 1 */
+        rect_frame(0, 1, 1, 1, 0); /* cyan,   layer 0 */
         rp_end_frame();
         read_frame();
         UT_ASSERTF(frame_is_uniform(), "layer case left a ragged frame");
@@ -346,9 +377,9 @@ int main(void)
 
         UT_ASSERT(make_fbo(W, H));
         rp_begin_frame();
-        push_quad(0, 0, W / 2, H, 1, 0, 0, 1, 0);
-        push_quad(W / 2, 0, W, H, 0, 0, 1, 1, 0);
-        push_quad(0, 0, W, H / 2, 0, 1, 0, 0.5f, 2);
+        rect(-OUT, -OUT, W / 2 + OUT, H + 2 * OUT, 1, 0, 0, 1, 0);
+        rect(W / 2, -OUT, W / 2 + OUT, H + 2 * OUT, 0, 0, 1, 1, 0);
+        rect(-OUT, -OUT, W + 2 * OUT, H / 2 + OUT, 0, 1, 0, 0.5f, 2);
         rp_end_frame();
         read_frame();
         memcpy(first, px, sizeof first);
@@ -356,9 +387,9 @@ int main(void)
 
         UT_ASSERT(make_fbo(W, H));
         rp_begin_frame();
-        push_quad(0, 0, W / 2, H, 1, 0, 0, 1, 0);
-        push_quad(W / 2, 0, W, H, 0, 0, 1, 1, 0);
-        push_quad(0, 0, W, H / 2, 0, 1, 0, 0.5f, 2);
+        rect(-OUT, -OUT, W / 2 + OUT, H + 2 * OUT, 1, 0, 0, 1, 0);
+        rect(W / 2, -OUT, W / 2 + OUT, H + 2 * OUT, 0, 0, 1, 1, 0);
+        rect(-OUT, -OUT, W + 2 * OUT, H / 2 + OUT, 0, 1, 0, 0.5f, 2);
         rp_end_frame();
         read_frame();
         h2 = ame_fnv1a(2166136261u, px, sizeof first);
