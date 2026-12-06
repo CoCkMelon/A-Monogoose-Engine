@@ -667,6 +667,30 @@ if(UNIX AND NOT APPLE)
             $<TARGET_FILE:app_probe_missing_resize>)
         set_tests_properties(app_hooks PROPERTIES TIMEOUT 30)
         endif()  # _ok_app_probe
+        # 8x8 MICRO GOLDEN. The same engine-to-GL path as `render` - vertex
+        # transform, tint, blend, layer order, readback - at 1/640 the pixels.
+        # It exists for runs where the RASTERISER is the cost rather than the
+        # engine: under valgrind the only driver is llvmpipe, and a 256x160
+        # golden spends its minutes inside Mesa. At 8x8 every quadrant is an
+        # exact 4x4 block of whole pixels, so coverage is integer and the
+        # expected colour of each pixel is computed in C from the same
+        # constants the scene is built from - no baked blob, so a failure
+        # names the stage instead of saying "the image changed".
+        #
+        # NOT labelled "gl": this is the suite a run should keep when it drops
+        # the class, and it is cheap enough to run everywhere.
+        add_executable(test_render_micro test_render_micro.c)
+        target_link_libraries(test_render_micro PRIVATE ame::2d ame_font
+            ${AME_EGL_LIBRARY})
+        target_include_directories(test_render_micro PRIVATE
+            ${AME_EGL_INCLUDE_DIR})
+        target_compile_definitions(test_render_micro PRIVATE
+            AME_2D=1 SDL_MAIN_HANDLED=1)
+        target_compile_options(test_render_micro PRIVATE
+            -Wno-error=implicit-function-declaration)
+        add_test(NAME render_micro COMMAND test_render_micro)
+        set_tests_properties(render_micro PROPERTIES LABELS "micro")
+
         # LABELS "gl": every suite between here and the gate above creates a
         # surfaceless EGL context and drives a real GL pipeline through
         # llvmpipe. That makes their cost a property of the SOFTWARE RASTERISER

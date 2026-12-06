@@ -730,7 +730,7 @@ jobs:
           ctest --test-dir build --show-only=json-v1 > /tmp/tests.json \
             || { echo "::error::ctest --show-only failed"; exit 1; }
           python3 - > /tmp/cmds.txt <<'PYEOF'
-          import json, sys
+          import json, os, sys
           d = json.load(open('/tmp/tests.json'))
 
           def labels(t):
@@ -754,15 +754,37 @@ jobs:
           # in this repo's ASan job the five benches are 38.4 of 59.2 s of
           # suite time (65%), and bench_toml alone is 24.3 s, a fixed 10 000
           # parse+free iterations of a 2.5 KB document.
-          skipped = 0
+          # THE SOFTWARE RASTERISER IS NOT WHAT THIS SWEEP IS CHECKING.
+          # Thirteen suites create an EGL context and drive a real pipeline
+          # through llvmpipe, and under valgrind their cost is Mesa's, not the
+          # engine's: shader JIT, state tracking, tile binning. Resolutions are
+          # compile-time constants bound to golden pixel comparisons (256x160,
+          # 320x240), so they cannot be shrunk without rewriting what the
+          # goldens assert - which is why the answer is a separate 8x8 suite
+          # (tests/test_render_micro.c) that covers the same engine-to-GL path
+          # at 1/640 the pixels, rather than a knob on these.
+          #
+          # So: the `gl` class is skipped by default and can be swept on
+          # request with AME_VALGRIND_GL=1, which is what to do when the
+          # question is "does Mesa's driver path read uninitialised memory"
+          # rather than "does the engine".
+          gl_opt_in = os.environ.get('AME_VALGRIND_GL') == '1'
+          skipped_bench = skipped_gl = 0
           for t in d['tests']:
-              if 'bench' in labels(t):
-                  skipped += 1
+              l = labels(t)
+              if 'bench' in l:
+                  skipped_bench += 1
+                  continue
+              if 'gl' in l and not gl_opt_in:
+                  skipped_gl += 1
                   continue
               cmd = ' '.join(t['command']).replace('"', '\\"')
               print('%s\t%s' % (t['name'], cmd))
-          print('excluded %d bench suite(s) by LABELS "bench"' % skipped,
+          print('excluded %d bench suite(s) by LABELS "bench"' % skipped_bench,
                 file=sys.stderr)
+          print('excluded %d GL suite(s) by LABELS "gl" '
+                '(AME_VALGRIND_GL=1 sweeps them); 8x8 render_micro is kept'
+                % skipped_gl, file=sys.stderr)
           PYEOF
           [ -s /tmp/cmds.txt ] || { echo "::error::no test commands extracted"; exit 1; }
           set +e
