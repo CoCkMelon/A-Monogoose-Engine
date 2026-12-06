@@ -52,8 +52,15 @@ bool ame_audio_backend_submit(ame_audio_backend *backend,
  * scheduler (AudioWorklet or timer - the host's choice) by calling this
  * exported function. Atomics + memcpys only, callable from an audio
  * callback; returns frames filled (short + zero tail on underrun).
- * Meaningful only while an AME_AUDIO_BACKEND_WEB handle exists. */
-int ame_web_audio_drain(float *out, int frames);
+ * Meaningful only while an AME_AUDIO_BACKEND_WEB handle exists. The
+ * visibility attribute makes it a wasm export on wasi/Emscripten (the
+ * linker flag alone works too - this keeps both honest). */
+#if defined(__wasi__) || defined(__EMSCRIPTEN__)
+#define AME_WEB_AUDIO_EXPORT __attribute__((visibility("default")))
+#else
+#define AME_WEB_AUDIO_EXPORT
+#endif
+AME_WEB_AUDIO_EXPORT int ame_web_audio_drain(float *out, int frames);
 
 /* Query */
 ame_audio_backend_kind ame_audio_backend_active(const ame_audio_backend *backend);
