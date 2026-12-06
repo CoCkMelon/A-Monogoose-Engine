@@ -41,7 +41,13 @@ if(NOT "audio" IN_LIST AME_ABSENT_COMPONENTS)
     target_compile_options(bench_audio_backend PRIVATE
         -O3 -ffp-contract=off -Wall -Wextra -Werror)
     add_test(NAME bench_audio_backend COMMAND bench_audio_backend)
-    set_tests_properties(bench_audio_backend PROPERTIES LABELS "bench")
+    # RESOURCE_LOCK audio_device: the other device opener in the tree is
+    # tests/test_audio_backend.c, which takes the same lock. Only matters for
+    # a run that includes benches (`ctest -LE bench` excludes this one) and
+    # has another device user beside it, which is exactly what `--parallel`
+    # creates.
+    set_tests_properties(bench_audio_backend PROPERTIES
+        LABELS "bench" RESOURCE_LOCK audio_device)
 endif()
 
 # `ctest -R bench` runs them (they always "pass"; output is the table).

@@ -62,6 +62,22 @@ if(_ok_settings)
     target_link_libraries(test_settings_2d PRIVATE ame::settings_2d)
     target_compile_options(test_settings_2d PRIVATE -Wall -Wextra -Werror)
     add_test(NAME settings_2d COMMAND test_settings_2d)
+    # WORKING_DIRECTORY, because `ctest --parallel` runs suites concurrently and
+    # these two are the SAME SOURCE built twice (ame::settings_3d and _2d):
+    # both write "settings-combined-main.toml" and "settings-combined-copy.toml"
+    # into their working directory, so one working directory made them race.
+    # That is how it actually failed - 137a5da, the first commit with
+    # --parallel 2: settings_2d red on the TSan and Windows jobs, settings red
+    # on the miniaudio job, i.e. whichever pair ctest happened to start
+    # together. A directory per suite, not a lock: the two need not be alone on
+    # the machine, only out of each other's files, and the repo already does
+    # this for settings_crash, save_crash and biscuit_settings.
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/settings_3d_work"
+                        "${CMAKE_CURRENT_BINARY_DIR}/settings_2d_work")
+    set_tests_properties(settings PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/settings_3d_work")
+    set_tests_properties(settings_2d PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/settings_2d_work")
     foreach(dim 2 3)
         add_executable(test_settings_export_${dim}d test_settings_export.c)
         target_link_libraries(test_settings_export_${dim}d PRIVATE ame::settings_${dim}d)
@@ -253,8 +269,18 @@ if(_ok_audio_backend)
 # contract item 1 (#134 review): pin miniaudio's null device so the ring
 # path runs deterministically on every runner instead of depending on what
 # the audio stack does - and so libasound probing stays out of the logs
+#
+# RESOURCE_LOCK, because `ctest --parallel` runs suites concurrently and this
+# is one of exactly two binaries in the tree that opens an audio device (the
+# other is benches/bench_audio_backend.c, which takes the same lock). A named
+# lock, not RUN_SERIAL: it must be alone among device users, not alone on the
+# machine. What makes the lock mandatory rather than polite is the strict
+# proof below it - it waits up to 2 s for a callback to reach its gate and
+# SKIPS ITSELF when it does not, so CPU starvation from a neighbour would not
+# turn this red, it would turn it green having tested nothing.
 set_tests_properties(audio_backend PROPERTIES
-    ENVIRONMENT "AME_AUDIO_MINIAUDIO_NULL=1")
+    ENVIRONMENT "AME_AUDIO_MINIAUDIO_NULL=1"
+    RESOURCE_LOCK audio_device)
 endif()
 
 # memory game sim (deterministic golden replay)
@@ -670,6 +696,54 @@ if(UNIX AND NOT APPLE)
             $<TARGET_FILE:app_probe_missing_resize>)
         set_tests_properties(app_hooks PROPERTIES TIMEOUT 30)
         endif()  # _ok_app_probe
+        # 8x8 MICRO GOLDEN. The same engine-to-GL path as `render` - vertex
+        # transform, tint, blend, layer order, readback - at 1/640 the pixels.
+        # It exists for runs where the RASTERISER is the cost rather than the
+        # engine: under valgrind the only driver is llvmpipe, and a 256x160
+        # golden spends its minutes inside Mesa. At 8x8 every quadrant is an
+        # exact 4x4 block of whole pixels, so coverage is integer and the
+        # expected colour of each pixel is computed in C from the same
+        # constants the scene is built from - no baked blob, so a failure
+        # names the stage instead of saying "the image changed".
+        #
+        # NOT labelled "gl": this is the suite a run should keep when it drops
+        # the class, and it is cheap enough to run everywhere.
+        add_executable(test_render_micro test_render_micro.c)
+        target_link_libraries(test_render_micro PRIVATE ame::2d ame_font
+            ${AME_EGL_LIBRARY})
+        target_include_directories(test_render_micro PRIVATE
+            ${AME_EGL_INCLUDE_DIR})
+        target_compile_definitions(test_render_micro PRIVATE
+            AME_2D=1 SDL_MAIN_HANDLED=1)
+        target_compile_options(test_render_micro PRIVATE
+            -Wno-error=implicit-function-declaration)
+        add_test(NAME render_micro COMMAND test_render_micro)
+        set_tests_properties(render_micro PROPERTIES LABELS "micro")
+
+        # LABELS "gl": every suite between here and the gate above creates a
+        # surfaceless EGL context and drives a real GL pipeline through
+        # llvmpipe. That makes their cost a property of the SOFTWARE RASTERISER
+        # rather than of engine code, which is the distinction a run needs to
+        # be able to act on: `ctest -LE gl` for a run that wants the engine
+        # without Mesa, `ctest -L gl` for the reverse.
+        #
+        # FOURTEEN, and the count is the point: the first version of this list
+        # said thirteen and left tilemap_render out, so the valgrind sweep kept
+        # paying 14.5 s for it - the fourth most expensive suite in the sweep,
+        # at 64x64, i.e. llvmpipe's startup and not its pixels. The list is
+        # still names, so the doc sentence that used to be here ("named as a
+        # class, not as names kept in step by hand") was describing an intention
+        # rather than the file. The sweep now checks it mechanically: any suite
+        # whose binary links libEGL and is neither labelled gl nor render_micro
+        # is reported by name in the valgrind job.
+        #
+        # app_hooks is deliberately NOT here: it drives the app probes, and its
+        # GL use is incidental to what it asserts.
+        set_tests_properties(render render_2d light_nan srgb shadow_albedo
+            compute_caps compute_transform compute_geometry compute_sim
+            sort_pipeline sort_switch sort_scan vbo_storage tilemap_render
+            PROPERTIES LABELS "gl")
+
     else()
         message(STATUS "tests: EGL render tests skipped (need EGL headers and library)")
     endif()
