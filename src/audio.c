@@ -206,9 +206,19 @@ void audio_attach_sdl(void) {
      * order is what puts it first there. The fallback only fires when a
      * kind's TU is absent (AME_ERR_UNSUPPORTED), so a default sdl3 build
      * behaves exactly as before. */
-#if defined(__wasi__) || defined(__EMSCRIPTEN__)
+#if defined(__wasi__)
+    /* the wasm target: the web sink leads - its host drains via
+     * ame_web_audio_drain (no Emscripten, no miniaudio, #241) */
     const ame_audio_backend_kind chain[3] = {
         AME_AUDIO_BACKEND_WEB, AME_AUDIO_BACKEND_MINIAUDIO,
+        AME_AUDIO_BACKEND_DUMMY,
+    };
+#elif defined(__EMSCRIPTEN__)
+    /* the LEGACY emscripten bundles: sdl3 leads (the SDL port's audio is
+     * what drains today - attaching the web sink here would go silent,
+     * nothing calls its drain until the zig loader lands) */
+    const ame_audio_backend_kind chain[3] = {
+        AME_AUDIO_BACKEND_SDL3, AME_AUDIO_BACKEND_WEB,
         AME_AUDIO_BACKEND_DUMMY,
     };
 #else
