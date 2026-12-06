@@ -671,6 +671,28 @@ jobs:
         run: |
           export LIBGL_ALWAYS_SOFTWARE=1 SDL_VIDEODRIVER=offscreen \
                  SDL_AUDIO_DRIVER=dummy
+          # THE RASTERISER, UNDER A SERIALISING TOOL.
+          # On a CI runner the only GL driver is llvmpipe, so the thirteen
+          # EGL suites are dominated by the software rasteriser rather than by
+          # engine code - which is why this sweep, and not the others, is the
+          # one that runs for seventeen minutes.
+          #
+          # LP_NUM_THREADS=0 turns llvmpipe's worker threads off. valgrind runs
+          # one thread at a time regardless, so those threads buy nothing here
+          # and cost a switch on every parallel region; the default is one
+          # thread per core. Single-threaded output is identical - llvmpipe
+          # partitions by tile, and the tests' goldens are per-pixel.
+          #
+          # The on-disk shader cache is off by default for llvmpipe. Turning it
+          # on makes thirteen processes that compile the same engine shaders
+          # pay for ONE compile: the first suite pays the LLVM JIT, the rest
+          # read compiled programs. Nothing about valgrind's verdict changes -
+          # it still walks every engine write that reaches the driver - but
+          # Mesa's JIT stops being what the sweep is timing.
+          export LP_NUM_THREADS=0
+          export MESA_SHADER_CACHE_DISABLE=false
+          export MESA_SHADER_CACHE_DIR=/tmp/mesa-shader-cache
+          export MESA_SHADER_CACHE_MAX_SIZE=512M
           # --num-callers=40: valgrind's default 12-frame stack capture is
           # too shallow for llvmpipe's shader-compile call chain. The driver
           # suppression below matches on obj:*/libgallium*.so* frames, and on

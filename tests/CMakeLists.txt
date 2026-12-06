@@ -667,6 +667,21 @@ if(UNIX AND NOT APPLE)
             $<TARGET_FILE:app_probe_missing_resize>)
         set_tests_properties(app_hooks PROPERTIES TIMEOUT 30)
         endif()  # _ok_app_probe
+        # LABELS "gl": every suite between here and the gate above creates a
+        # surfaceless EGL context and drives a real GL pipeline through
+        # llvmpipe. That makes their cost a property of the SOFTWARE RASTERISER
+        # rather than of engine code, which is the distinction a run needs to
+        # be able to act on: `ctest -LE gl` for a run that wants the engine
+        # without Mesa, `ctest -L gl` for the reverse. Named as a class, not as
+        # thirteen names kept in step by hand from another file.
+        #
+        # app_hooks is deliberately NOT here: it drives the app probes, and its
+        # GL use is incidental to what it asserts.
+        set_tests_properties(render render_2d light_nan srgb shadow_albedo
+            compute_caps compute_transform compute_geometry compute_sim
+            sort_pipeline sort_switch sort_scan vbo_storage
+            PROPERTIES LABELS "gl")
+
     else()
         message(STATUS "tests: EGL render tests skipped (need EGL headers and library)")
     endif()
