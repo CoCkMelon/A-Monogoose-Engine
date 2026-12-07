@@ -89,7 +89,10 @@ void rhi_program_destroy(int p);
 /* uniform lookup by NAME; the location is the backend's token (GL: the
  * location, wgpu: the //ame-reflect binding), opaque to the core */
 int rhi_uniform_loc(int program, const char *name);
-void rhi_uniform_set(int loc, const void *data, size_t bytes);
+/* typed on purpose: the core's call sites know their shape and a
+ * size-inferred setter cannot tell a mat4 from a vec4 pair */
+enum { RHI_U_1F, RHI_U_1I, RHI_U_2F, RHI_U_3FV, RHI_U_M4 };
+void rhi_uniform_set(int loc, int kind, const void *data, int count);
 
 /* --- frame ------------------------------------------------------------ */
 int rhi_init(void);
@@ -104,14 +107,15 @@ void rhi_end(void);
 enum { RHI_CLEAR_COLOR = 1, RHI_CLEAR_DEPTH = 2 };
 void rhi_clear(int mask, const float rgba[4], float depth);
 void rhi_viewport(int x, int y, int w, int h);
-void rhi_scissor(bool on, int x, int y, int w, int h);
 
 /* state is SET-WHEN-CHANGED at pass granularity; the GL backend folds
  * it into glEnable/glBlendFunc calls, the wgpu backend keys its
- * pipeline cache on it */
+ * pipeline cache on it. The shapes are the CORE's today (2-factor
+ * blend, one cull face, no scissor, no front-face override - the
+ * renderer never asked for more; the interface grows when it does) */
 void rhi_depth(bool test, int func, bool write);
-void rhi_blend(bool on, int src_rgb, int dst_rgb, int src_a, int dst_a);
-void rhi_cull(bool on, int front_face, int back_face);
+void rhi_blend(bool on, int src, int dst);
+void rhi_cull(bool on, int face);
 void rhi_color_mask(bool r, bool g, bool b, bool a);
 
 /* --- binding + draws -------------------------------------------------- */
@@ -144,5 +148,30 @@ bool rhi_read_pixels(int target, int x, int y, int w, int h, void *out);
 int rhi_fence(void);
 void rhi_wait(int fence);
 void rhi_fence_destroy(int fence);
+
+/* --- state queries + errors ------------------------------------------- */
+/* The core's save/restore idioms query state around its target work
+ * (GL_FRAMEBUFFER_BINDING, GL_ACTIVE_TEXTURE, ...). W3a keeps those
+ * idioms verbatim - the backends answer the queries. A later cleanup
+ * may drop them once both backends own their state model; until then
+ * "zero behavior change" means the questions stay askable. */
+enum { RHI_Q_FRAMEBUFFER = 0, RHI_Q_ACTIVE_TEXTURE, RHI_Q_TEXTURE_BINDING,
+       RHI_Q_RENDERBUFFER_BINDING, RHI_Q_DEPTH_WRITEMASK, RHI_Q_DEPTH_CLEAR,
+       RHI_Q_DEPTH_FUNC, RHI_Q_GL_MAJOR, RHI_Q_GL_MINOR, RHI_Q_MAX_TEXTURE,
+       RHI_Q_SSBO_MAX, RHI_Q_WORKGROUP_MAX };
+int rhi_query_int(int what);
+bool rhi_query_bool(int what);
+float rhi_query_float(int what);
+/* GL error semantics: 0 = GL_NO_ERROR; the core's drain/verify paths
+ * keep working unchanged */
+unsigned rhi_error(void);
+void rhi_finish(void);
+enum { RHI_STR_VERSION = 0, RHI_STR_RENDERER = 1 };
+const char *rhi_string(int which);
+
+/* --- loader injection (GL backends only) ------------------------------ */
+/* rp_set_gl_loader() is the public entry; render.c forwards here. A
+ * backend that needs no external proc source ignores it. */
+void rhi_set_loader(void *(*getproc)(const char *name));
 
 #endif /* rhi_h_ */

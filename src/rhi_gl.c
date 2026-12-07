@@ -1,0 +1,623 @@
+/* src/rhi_gl.c - the GL backend of the renderer's GPU interface (W3a of
+ * the WebGPU pivot, #241; contract in src/internal/rhi.h).
+ *
+ * WHAT THIS FILE IS: today's GL code paths behind rhi_*, moved, not
+ * re-modelled. Every op issues the same GL calls the render.c call
+ * sites issued - the #134 Phase-2 discipline: pure code motion first
+ * (capture parity proves it), behaviour changes later if at all.
+ *
+ * The proc table is the SAME list (src/internal/rp_gl_funcs.h, the X
+ * macro) render.c declared before the split; tools/gl_abi_check.sh
+ * keeps guarding it. Optional extensions (glClearDepth, glGetBufferSubData,
+ * the sync trio, the compute set, the buffer-storage set) resolve
+ * best-effort exactly as before and NULL means "absent" - the core's
+ * documented fallbacks apply.
+ *
+ * Handles are 1-based indices into small tables; 0 is none (rhi.h).
+ * The GL object name behind a handle never leaves this file. */
+#include "internal/rhi.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <ame/error.h>
+
+/* --- the GL header + the loader table ---------------------------------
+ * The header split is render.c's old one, moved with the table: direct
+ * bind on the targets that link GL, the vendored registry + loader
+ * everywhere else (wasm32-wasi included: nothing links GL there). */
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__) \
+    || defined(AME_GL_TARGET_CHECK)
+#if defined(AME_GL_TARGET_CHECK)
+#include "gl_target_check_stub.h"
+#else
+#include <GLES3/gl3.h>
+#endif
+#define AME_GL_DIRECT 1
+#elif defined(__APPLE__)
+#define GL_SILENCE_DEPRECATION 1
+#define AME_GL_DIRECT 1
+#include <OpenGL/gl3.h>
+#elif defined(_WIN32) && !defined(__MINGW32__)
+#include "../external/khronos/GL/glcorearb.h"
+#else
+#include <GL/glcorearb.h>
+#endif
+
+#include "internal/rp_gl_funcs.h"
+
+#ifdef AME_GL_DIRECT
+#define AME_GL_DECL(NAME, fn) /* direct bind: nothing to declare */
+#else
+#define AME_GL_DECL(NAME, fn) static PFNGL##NAME##PROC gl##fn;
+#endif
+AME_GL_FUNCS(AME_GL_DECL)
+
+#ifndef AME_GL_DIRECT
+typedef void (*rp_get_buffer_sub_data_fn)(unsigned, long long, long long,
+                                          void *);
+typedef void (*rp_buffer_storage_fn)(unsigned, long long, const void *,
+                                     unsigned);
+typedef void (*rp_flush_mapped_fn)(unsigned, long long, long long);
+typedef void (*rp_dispatch_compute_fn)(unsigned, unsigned, unsigned);
+typedef void (*rp_memory_barrier_fn)(unsigned);
+static void *(*g_getproc)(const char *) = NULL;
+static PFNGLCLEARDEPTHPROC glClearDepthD;
+static rp_get_buffer_sub_data_fn glGetBufferSubData_;
+static rp_buffer_storage_fn glBufferStorage_;
+static void *(*glMapBufferRange_)(unsigned, long long, long long, unsigned);
+static rp_flush_mapped_fn glFlushMappedBufferRange_;
+static PFNGLFENCESYNCPROC glFenceSync_;
+static PFNGLCLIENTWAITSYNCPROC glClientWaitSync_;
+static PFNGLDELETESYNCPROC glDeleteSync_;
+static rp_dispatch_compute_fn glDispatchCompute_;
+static rp_memory_barrier_fn glMemoryBarrier_;
+static void (*glBindBufferBase_)(unsigned, unsigned, unsigned);
+static void (*glCopyBufferSubData_)(unsigned, unsigned, long long, long long,
+                                    long long);
+static void (*glBindImageTexture_)(unsigned, unsigned, int, int, int, unsigned,
+                                   unsigned);
+static void (*glShaderStorageBlockBinding_)(unsigned, unsigned, unsigned);
+static void (*glDispatchComputeIndirect_)(long long);
+static void (*glGetIntegeri_v_)(unsigned, unsigned, int *);
+
+void rhi_set_loader(void *(*getproc)(const char *name)) {
+    g_getproc = getproc;
+}
+
+static bool load_gl(void) {
+    if (!g_getproc) {
+        ame_set_error(AME_ERR_GL_LOADER,
+                      "no OpenGL procedure loader was installed");
+        return false;
+    }
+#define AME_GL_LOAD(NAME, fn)                                                 \
+    gl##fn = (PFNGL##NAME##PROC)g_getproc("gl" #fn);                          \
+    if (!gl##fn) {                                                            \
+        ame_set_errorf(AME_ERR_GL_LOADER, "missing gl" #fn);                  \
+        return false;                                                         \
+    }
+    AME_GL_FUNCS(AME_GL_LOAD)
+#undef AME_GL_LOAD
+    /* best effort: absent on GLES3-style contexts, which is not an error */
+    glClearDepthD = (PFNGLCLEARDEPTHPROC)g_getproc("glClearDepth");
+    glGetBufferSubData_ = (rp_get_buffer_sub_data_fn)
+        g_getproc("glGetBufferSubData");
+    /* compute: ALL-OR-NOTHING and never fatal (the core's capability
+     * system depends on that), buffer storage is NOT a compute feature */
+    glDispatchCompute_ = (rp_dispatch_compute_fn)g_getproc("glDispatchCompute");
+    glMemoryBarrier_ = (rp_memory_barrier_fn)g_getproc("glMemoryBarrier");
+    glBindBufferBase_ = (void (*)(unsigned, unsigned, unsigned))
+        g_getproc("glBindBufferBase");
+    glCopyBufferSubData_ = (void (*)(unsigned, unsigned, long long, long long,
+                                     long long))
+        g_getproc("glCopyBufferSubData");
+    glBindImageTexture_ = (void (*)(unsigned, unsigned, int, int, int,
+                                    unsigned, unsigned))
+        g_getproc("glBindImageTexture");
+    glShaderStorageBlockBinding_ = (void (*)(unsigned, unsigned, unsigned))
+        g_getproc("glShaderStorageBlockBinding");
+    glDispatchComputeIndirect_ = (void (*)(long long))
+        g_getproc("glDispatchComputeIndirect");
+    glGetIntegeri_v_ = (void (*)(unsigned, unsigned, int *))
+        g_getproc("glGetIntegeri_v");
+    glBufferStorage_ = (rp_buffer_storage_fn)g_getproc("glBufferStorage");
+    glMapBufferRange_ = (void *(*)(unsigned, long long, long long, unsigned))
+        g_getproc("glMapBufferRange");
+    glFlushMappedBufferRange_ = (rp_flush_mapped_fn)
+        g_getproc("glFlushMappedBufferRange");
+    glFenceSync_ = (PFNGLFENCESYNCPROC)g_getproc("glFenceSync");
+    glClientWaitSync_ = (PFNGLCLIENTWAITSYNCPROC)g_getproc("glClientWaitSync");
+    glDeleteSync_ = (PFNGLDELETESYNCPROC)g_getproc("glDeleteSync");
+    return true;
+}
+#else /* AME_GL_DIRECT */
+void rhi_set_loader(void *(*getproc)(const char *name)) {
+    (void)getproc; /* entry points are linked; nothing to resolve */
+}
+
+static bool load_gl(void) {
+    return true;
+}
+#endif
+
+/* --- handle tables ---------------------------------------------------- */
+enum { RH_MAX_BUF = 512, RH_MAX_TEX = 512, RH_MAX_TGT = 64, RH_MAX_SHD = 64,
+       RH_MAX_PRG = 32, RH_MAX_FENCE = 16, RH_MAX_ATTRIB = 16 };
+
+static struct { unsigned id; size_t bytes; int usage; } bufs[RH_MAX_BUF];
+static struct { unsigned id; int w, h, format; } texs[RH_MAX_TEX];
+static struct { unsigned fbo, depth; int w, h, color; } tgts[RH_MAX_TGT];
+static struct { unsigned id; int stage; } shds[RH_MAX_SHD];
+static struct { unsigned id; int vs, fs; } prgs[RH_MAX_PRG];
+static struct { void *sync; } fences[RH_MAX_FENCE];
+
+static int alloc_slot(void *tbl, int stride, int max) {
+    char *p = tbl;
+    for (int i = 1; i < max; i++)
+        if (!*(unsigned *)(p + (size_t)i * stride))
+            return i;
+    return 0;
+}
+
+static rhi_caps caps;
+
+/* --- init/shutdown ---------------------------------------------------- */
+const rhi_caps *rhi_get_caps(void) { return &caps; }
+
+int rhi_init(void) {
+    if (!load_gl())
+        return 0;
+    memset(bufs, 0, sizeof bufs);
+    memset(texs, 0, sizeof texs);
+    memset(tgts, 0, sizeof tgts);
+    memset(shds, 0, sizeof shds);
+    memset(prgs, 0, sizeof prgs);
+    memset(fences, 0, sizeof fences);
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &caps.max_texture);
+    caps.npot = true; /* GL 2.0+ / ES 2.0+ core */
+    caps.vbo_storage_mode = 0;
+    caps.compute = false;
+#ifndef AME_GL_DIRECT
+    if (glDispatchCompute_ && glMemoryBarrier_ && glBindBufferBase_ &&
+        glCopyBufferSubData_ && glBindImageTexture_) {
+        GLint wg = 0;
+        while (glGetError() != GL_NO_ERROR) { }
+        glGetIntegeri_v_(0x90EB /* GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS */,
+                         0, &wg);
+        if (glGetError() == GL_NO_ERROR && wg > 0)
+            caps.compute = true;
+    }
+    caps.vbo_storage_mode = (glBufferStorage_ && glMapBufferRange_ &&
+                             glFlushMappedBufferRange_) ? 1 : 0;
+#endif
+    return 1;
+}
+
+void rhi_shutdown(void) {
+    for (int i = 1; i < RH_MAX_BUF; i++)
+        if (bufs[i].id) glDeleteBuffers(1, &bufs[i].id);
+    for (int i = 1; i < RH_MAX_TEX; i++)
+        if (texs[i].id) glDeleteTextures(1, &texs[i].id);
+    for (int i = 1; i < RH_MAX_TGT; i++) {
+        if (tgts[i].fbo) glDeleteFramebuffers(1, &tgts[i].fbo);
+        if (tgts[i].depth) glDeleteTextures(1, &tgts[i].depth);
+    }
+    for (int i = 1; i < RH_MAX_SHD; i++)
+        if (shds[i].id) glDeleteShader(shds[i].id);
+    for (int i = 1; i < RH_MAX_PRG; i++)
+        if (prgs[i].id) glDeleteProgram(prgs[i].id);
+}
+
+/* --- resources --------------------------------------------------------- */
+int rhi_buffer_create(size_t bytes, int usage) {
+    int h = alloc_slot(bufs, sizeof bufs[0], RH_MAX_BUF);
+    if (!h) return 0;
+    glGenBuffers(1, &bufs[h].id);
+    unsigned target = (usage & RHI_USAGE_INDEX) ? GL_ELEMENT_ARRAY_BUFFER
+                                                : GL_ARRAY_BUFFER;
+    glBindBuffer(target, bufs[h].id);
+    glBufferData(target, (long long)bytes, NULL,
+                 (usage & RHI_USAGE_DYNAMIC) ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW);
+    bufs[h].bytes = bytes;
+    bufs[h].usage = usage;
+    return h;
+}
+
+void rhi_buffer_update(int buf, size_t offset, const void *data, size_t bytes) {
+    if (!buf) return;
+    unsigned target = (bufs[buf].usage & RHI_USAGE_INDEX)
+                          ? GL_ELEMENT_ARRAY_BUFFER : GL_ARRAY_BUFFER;
+    glBindBuffer(target, bufs[buf].id);
+    glBufferSubData(target, (long long)offset, (long long)bytes, data);
+}
+
+void rhi_buffer_destroy(int buf) {
+    if (!buf) return;
+    glDeleteBuffers(1, &bufs[buf].id);
+    bufs[buf].id = 0;
+}
+
+int rhi_texture_create(int w, int h, int format) {
+    int hnd = alloc_slot(texs, sizeof texs[0], RH_MAX_TEX);
+    if (!hnd) return 0;
+    glGenTextures(1, &texs[hnd].id);
+    glBindTexture(GL_TEXTURE_2D, texs[hnd].id);
+    if (format == RHI_TEX_DEPTH32)
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, w, h, 0,
+                     GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+    else
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, NULL);
+    texs[hnd].w = w;
+    texs[hnd].h = h;
+    texs[hnd].format = format;
+    return hnd;
+}
+
+void rhi_texture_upload(int tex, int x, int y, int w, int h,
+                        const void *pixels, int stride) {
+    if (!tex) return;
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    (void)stride; /* the core uploads tightly packed rows */
+    glBindTexture(GL_TEXTURE_2D, texs[tex].id);
+    if (x == 0 && y == 0 && w == texs[tex].w && h == texs[tex].h)
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, pixels);
+    else
+        glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, GL_RGBA,
+                        GL_UNSIGNED_BYTE, pixels);
+}
+
+void rhi_texture_params(int tex, bool linear, bool clamp) {
+    if (!tex) return;
+    glBindTexture(GL_TEXTURE_2D, texs[tex].id);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                    linear ? GL_LINEAR : GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
+                    linear ? GL_LINEAR : GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
+                    clamp ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
+                    clamp ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+}
+
+void rhi_texture_destroy(int tex) {
+    if (!tex) return;
+    glDeleteTextures(1, &texs[tex].id);
+    texs[tex].id = 0;
+}
+
+int rhi_target_create(int w, int h, int color_tex, bool with_depth) {
+    int t = alloc_slot(tgts, sizeof tgts[0], RH_MAX_TGT);
+    if (!t) return 0;
+    glGenFramebuffers(1, &tgts[t].fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, tgts[t].fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                           texs[color_tex].id, 0);
+    if (with_depth) {
+        glGenTextures(1, &tgts[t].depth);
+        glBindTexture(GL_TEXTURE_2D, tgts[t].depth);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, w, h, 0,
+                     GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                               GL_TEXTURE_2D, tgts[t].depth, 0);
+    }
+    tgts[t].w = w;
+    tgts[t].h = h;
+    tgts[t].color = color_tex;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    return t;
+}
+
+void rhi_target_destroy(int t) {
+    if (!t) return;
+    if (tgts[t].fbo) glDeleteFramebuffers(1, &tgts[t].fbo);
+    if (tgts[t].depth) glDeleteTextures(1, &tgts[t].depth);
+    tgts[t].fbo = tgts[t].depth = 0;
+}
+
+/* --- shaders/programs -------------------------------------------------- */
+int rhi_shader_create(int stage, const char *source) {
+    int h = alloc_slot(shds, sizeof shds[0], RH_MAX_SHD);
+    if (!h) return 0;
+    unsigned st;
+    switch (stage) {
+    case RHI_STAGE_VERTEX: st = GL_VERTEX_SHADER; break;
+    case RHI_STAGE_FRAGMENT: st = GL_FRAGMENT_SHADER; break;
+#ifdef AME_GL_DIRECT
+    default: return 0; /* no compute on the direct-bind targets - the
+                        * caps say so and the core refuses first */
+#else
+    default: st = GL_COMPUTE_SHADER; break;
+#endif
+    }
+    shds[h].id = glCreateShader(st);
+    if (!shds[h].id) return 0;
+    glShaderSource(shds[h].id, 1, &source, NULL);
+    glCompileShader(shds[h].id);
+    shds[h].stage = stage;
+    return h;
+}
+
+void rhi_shader_destroy(int s) {
+    if (!s) return;
+    glDeleteShader(shds[s].id);
+    shds[s].id = 0;
+}
+
+int rhi_program_create(int vs, int fs) {
+    int p = alloc_slot(prgs, sizeof prgs[0], RH_MAX_PRG);
+    if (!p) return 0;
+    prgs[p].id = glCreateProgram();
+    if (!prgs[p].id) return 0;
+    glAttachShader(prgs[p].id, shds[vs].id);
+    if (fs) glAttachShader(prgs[p].id, shds[fs].id);
+    glLinkProgram(prgs[p].id);
+    prgs[p].vs = vs;
+    prgs[p].fs = fs;
+    return p;
+}
+
+void rhi_program_destroy(int p) {
+    if (!p) return;
+    glDeleteProgram(prgs[p].id);
+    prgs[p].id = 0;
+}
+
+int rhi_uniform_loc(int program, const char *name) {
+    return program ? glGetUniformLocation(prgs[program].id, name) : -1;
+}
+
+void rhi_uniform_set(int loc, int kind, const void *data, int count) {
+    switch (kind) {
+    case RHI_U_1F: glUniform1f(loc, *(const float *)data); break;
+    case RHI_U_1I: glUniform1i(loc, *(const int *)data); break;
+    case RHI_U_2F: glUniform2f(loc, ((const float *)data)[0],
+                               ((const float *)data)[1]); break;
+    case RHI_U_3FV: glUniform3fv(loc, count, (const float *)data); break;
+    case RHI_U_M4: glUniformMatrix4fv(loc, count, GL_FALSE,
+                                      (const float *)data); break;
+    default: break;
+    }
+}
+
+void rhi_use(int program) {
+    glUseProgram(program ? prgs[program].id : 0);
+}
+
+void rhi_bind_texture(int unit, int tex) {
+    glActiveTexture(GL_TEXTURE0 + unit);
+    glBindTexture(GL_TEXTURE_2D, tex ? texs[tex].id : 0);
+}
+
+void rhi_bind_vertex(int stream, int buf, size_t offset, size_t stride) {
+    (void)stream;
+    glBindBuffer(GL_ARRAY_BUFFER, buf ? bufs[buf].id : 0);
+    (void)offset; (void)stride;
+}
+
+void rhi_attrib(int index, int size, int type, bool normalized,
+                size_t stride, size_t offset) {
+    static const unsigned types[] = { GL_FLOAT, GL_UNSIGNED_BYTE,
+                                      GL_UNSIGNED_SHORT, GL_UNSIGNED_INT,
+                                      GL_INT, GL_BYTE };
+    glEnableVertexAttribArray(index);
+    glVertexAttribPointer(index, size, types[type], normalized,
+                          (int)stride, (void *)offset);
+}
+
+static unsigned g_index_type = GL_UNSIGNED_INT;
+
+void rhi_bind_index(int buf, int type) {
+    static const unsigned types[] = { GL_FLOAT, GL_UNSIGNED_BYTE,
+                                      GL_UNSIGNED_SHORT, GL_UNSIGNED_INT,
+                                      GL_INT, GL_BYTE };
+    g_index_type = types[type & 7];
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buf ? bufs[buf].id : 0);
+}
+
+void rhi_draw_indexed(size_t count, size_t first_index) {
+    size_t sz = g_index_type == GL_UNSIGNED_INT ? 4
+              : g_index_type == GL_UNSIGNED_SHORT ? 2 : 1;
+    glDrawElements(GL_TRIANGLES, (int)count, g_index_type,
+                   (void *)(sz * first_index));
+}
+
+void rhi_draw(size_t count, size_t first) {
+    glDrawArrays(GL_TRIANGLES, (int)first, (int)count);
+}
+
+void rhi_draw_fullscreen(void) {
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+/* --- frame ------------------------------------------------------------- */
+void rhi_frame_begin(void) { }
+void rhi_frame_end(void) {
+    glFinish();
+}
+
+void rhi_begin(int target) {
+    glBindFramebuffer(GL_FRAMEBUFFER, target ? tgts[target].fbo : 0);
+}
+
+void rhi_end(void) {
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+static void clear_depth_value(double d) {
+    /* render.c's measured workaround, moved VERBATIM: resolving
+     * "glClearDepthf" through eglGetProcAddress on a desktop EGL/
+     * llvmpipe context returns a NON-NULL pointer that silently does
+     * nothing - no GL error, and glGetFloatv(GL_DEPTH_CLEAR_VALUE)
+     * still reports the old value. glClearDepth (double) is the
+     * spelling that works there; GLES3/WebGL2 keep only the f form. */
+#ifdef AME_GL_DIRECT
+    glClearDepthf((float)d);
+#else
+    if (glClearDepthD)
+        glClearDepthD(d);
+    else
+        glClearDepthf((float)d);
+#endif
+}
+
+void rhi_clear(int mask, const float rgba[4], float depth) {
+    GLbitfield bits = 0;
+    if (mask & RHI_CLEAR_COLOR) {
+        glClearColor(rgba[0], rgba[1], rgba[2], rgba[3]);
+        bits |= GL_COLOR_BUFFER_BIT;
+    }
+    if (mask & RHI_CLEAR_DEPTH) {
+        clear_depth_value(depth);
+        bits |= GL_DEPTH_BUFFER_BIT;
+    }
+    glClear(bits);
+}
+
+void rhi_viewport(int x, int y, int w, int h) { glViewport(x, y, w, h); }
+
+void rhi_depth(bool test, int func, bool write) {
+    if (test) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+    static const unsigned fns[] = { GL_NEVER, GL_LESS, GL_EQUAL, GL_LEQUAL,
+                                    GL_GREATER, GL_NOTEQUAL, GL_GEQUAL,
+                                    GL_ALWAYS };
+    glDepthFunc(fns[func & 7]);
+    glDepthMask(write ? GL_TRUE : GL_FALSE);
+}
+
+void rhi_blend(bool on, int src, int dst) {
+    if (on) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+    glBlendFunc(src, dst);
+}
+
+void rhi_cull(bool on, int face) {
+    if (on) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
+    glCullFace(face);
+}
+
+void rhi_color_mask(bool r, bool g, bool b, bool a) {
+    glColorMask(r, g, b, a);
+}
+
+/* --- compute ----------------------------------------------------------- */
+void rhi_bind_storage(int slot, int buf) {
+#ifndef AME_GL_DIRECT
+    if (glBindBufferBase_)
+        glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, slot,
+                          buf ? bufs[buf].id : 0);
+#else
+    (void)slot; (void)buf;
+#endif
+}
+
+void rhi_bind_image(int slot, int tex, bool write) {
+#ifndef AME_GL_DIRECT
+    if (glBindImageTexture_)
+        glBindImageTexture_(slot, tex ? texs[tex].id : 0, 0, GL_FALSE, 0,
+                            write ? GL_READ_WRITE : GL_READ_ONLY, GL_RGBA8);
+#else
+    (void)slot; (void)tex; (void)write;
+#endif
+}
+
+void rhi_dispatch(unsigned gx, unsigned gy, unsigned gz) {
+#ifndef AME_GL_DIRECT
+    if (glDispatchCompute_) glDispatchCompute_(gx, gy, gz);
+#else
+    (void)gx; (void)gy; (void)gz;
+#endif
+}
+
+void rhi_barrier(void) {
+#ifndef AME_GL_DIRECT
+    if (glMemoryBarrier_)
+        glMemoryBarrier_(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT |
+                         GL_SHADER_STORAGE_BARRIER_BIT);
+#endif
+}
+
+/* --- readback + sync --------------------------------------------------- */
+bool rhi_read_pixels(int target, int x, int y, int w, int h, void *out) {
+    glBindFramebuffer(GL_FRAMEBUFFER, target ? tgts[target].fbo : 0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, out);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    return true;
+}
+
+int rhi_fence(void) {
+#ifndef AME_GL_DIRECT
+    if (!glFenceSync_) return 0;
+    int f = alloc_slot(fences, sizeof fences[0], RH_MAX_FENCE);
+    if (!f) return 0;
+    fences[f].sync = glFenceSync_(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    return f;
+#else
+    return 0;
+#endif
+}
+
+void rhi_wait(int fence) {
+#ifndef AME_GL_DIRECT
+    if (!fence || !fences[fence].sync || !glClientWaitSync_) return;
+    glClientWaitSync_(fences[fence].sync, GL_SYNC_FLUSH_COMMANDS_BIT,
+                      1000000000ull);
+#else
+    (void)fence;
+#endif
+}
+
+void rhi_fence_destroy(int fence) {
+#ifndef AME_GL_DIRECT
+    if (!fence || !fences[fence].sync) return;
+    if (glDeleteSync_) glDeleteSync_(fences[fence].sync);
+    fences[fence].sync = NULL;
+#else
+    (void)fence;
+#endif
+}
+
+/* --- queries + errors --------------------------------------------------- */
+int rhi_query_int(int what) {
+    int v = 0;
+    switch (what) {
+    case RHI_Q_FRAMEBUFFER: glGetIntegerv(GL_FRAMEBUFFER_BINDING, &v); break;
+    case RHI_Q_ACTIVE_TEXTURE: glGetIntegerv(GL_ACTIVE_TEXTURE, &v); break;
+    case RHI_Q_TEXTURE_BINDING: glGetIntegerv(GL_TEXTURE_BINDING_2D, &v); break;
+    case RHI_Q_RENDERBUFFER_BINDING:
+        glGetIntegerv(GL_RENDERBUFFER_BINDING, &v); break;
+    case RHI_Q_DEPTH_FUNC: glGetIntegerv(GL_DEPTH_FUNC, &v); break;
+    case RHI_Q_GL_MAJOR: glGetIntegerv(GL_MAJOR_VERSION, &v); break;
+    case RHI_Q_GL_MINOR: glGetIntegerv(GL_MINOR_VERSION, &v); break;
+    case RHI_Q_MAX_TEXTURE: glGetIntegerv(GL_MAX_TEXTURE_SIZE, &v); break;
+    case RHI_Q_SSBO_MAX: glGetIntegerv(0x90DC /* MAX_SHADER_STORAGE_BLOCKS */,
+                                       &v); break;
+    case RHI_Q_WORKGROUP_MAX:
+        glGetIntegerv(0x90EB /* MAX_COMPUTE_WORK_GROUP_INVOCATIONS */, &v);
+        break;
+    default: v = 0; break;
+    }
+    return v;
+}
+
+bool rhi_query_bool(int what) {
+    GLboolean b = GL_FALSE;
+    if (what == RHI_Q_DEPTH_WRITEMASK) glGetBooleanv(GL_DEPTH_WRITEMASK, &b);
+    return b == GL_TRUE;
+}
+
+float rhi_query_float(int what) {
+    float v = 0.0f;
+    if (what == RHI_Q_DEPTH_CLEAR) glGetFloatv(GL_DEPTH_CLEAR_VALUE, &v);
+    return v;
+}
+
+unsigned rhi_error(void) { return glGetError(); }
+void rhi_finish(void) { glFinish(); }
+const char *rhi_string(int which) {
+    return (const char *)glGetString(which == RHI_STR_VERSION ? GL_VERSION
+                                                             : GL_RENDERER);
+}

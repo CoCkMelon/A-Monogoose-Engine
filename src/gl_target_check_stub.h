@@ -55,6 +55,13 @@ typedef double        GLdouble;
 #define GL_OUT_OF_MEMORY             0x0505
 #define GL_TRIANGLES                 0x0004
 #define GL_UNSIGNED_BYTE             0x1401
+#define GL_UNSIGNED_SHORT            0x1403
+#define GL_INT                       0x1404
+#define GL_BYTE                      0x1400
+#define GL_NEVER                     0x0200
+#define GL_EQUAL                     0x0202
+#define GL_NOTEQUAL                  0x0205
+#define GL_GEQUAL                    0x0206
 #define GL_UNSIGNED_INT              0x1405
 #define GL_FLOAT                     0x1406
 #define GL_DEPTH_COMPONENT           0x1902
@@ -156,6 +163,7 @@ void            glBindRenderbuffer(GLenum target, GLuint renderbuffer);
 void            glBindTexture(GLenum target, GLuint texture);
 void            glBindVertexArray(GLuint array);
 void            glBlendFunc(GLenum sfactor, GLenum dfactor);
+void            glFinish(void);
 void            glBlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1,
                                   GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1,
                                   GLbitfield mask, GLenum filter);
