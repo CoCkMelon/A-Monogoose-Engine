@@ -150,6 +150,23 @@ EXAMPLE API (level.h, extern "C")
   level_load(def)    build static phys world + render draw list
   level_unload()
 
+SOURCES OF TRUTH (per example, #220)
+  Every example names ONE authoritative authoring source; every other
+  file carrying the same content is GENERATED from it and must never be
+  edited by hand. biscuit: assets/level/biscuit.json (the cubic Bezier
+  curve description) is the authoring source. tools/level_to_c.py
+  derives examples/biscuit/level_gen.c and level_gen.h (the tessellated
+  rows the game links) and assets/level/biscuit.obj (the dev-path mesh)
+  from it. The .blend participates by exporting, never by being linked
+  or read live (see STATIC GEOMETRY). When the three disagree, the JSON
+  is right and the others are stale: regenerate with
+  tools/level_to_c.py and commit the result together.
+  tools/generated_check.sh enforces this in CI - byte-identity against
+  a fresh generate, plus the drift rule that an input change must carry
+  its regenerated outputs in the same change set. The same table covers
+  generated/shaders_gen.c (tools/shader_bake_check.sh) and the font
+  bakes (tools/bake_font*).
+
 BANNED
   - Parsing YAML/JSON at runtime to build a scene graph.
   - A registry where components are added by string at runtime.
