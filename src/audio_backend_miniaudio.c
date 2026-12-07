@@ -11,6 +11,42 @@
  * stall). Overflow: drop-NEWEST, whole chunk, submit() returns false (the
  * audio.txt overflow policy). Only create/destroy allocate.
  */
+/* THIS TU IS NOT A WEB BACKEND. miniaudio's WebAudio backend IS the
+ * Emscripten API (external/miniaudio's ma_device_backend_webaudio), and
+ * miniaudio has NO wasm32-wasi backend at all - the vendored header knows
+ * neither MA_BACKEND_WASI nor __wasi__, so on the zig/wasi target miniaudio
+ * has no device to open and could only ever be the null device. Either way
+ * it is the wrong device on the web: the Emscripten bundle's device is the
+ * SDL3 audio port (the Emscripten SDL3 port's WebAudio), and the zig/wasi
+ * target's device is the pure-C web sink the page drains
+ * (src/audio_backend_web.c, #266 P2/P3). miniaudio is the NATIVE device
+ * path only (docs/audio.txt, AME-PLAN-NEXT.txt).
+ *
+ * The web builds also EXCLUDE this file by name (web/build.sh,
+ * tests/web/build_drop_scale_test.sh, tests/web/build_biscuit_full.sh),
+ * but that was convention, not enforcement: this TU compiled cleanly for
+ * wasm32-wasi, so dropping the name from one EXCLUDE list would have
+ * shipped miniaudio into a browser bundle with nothing complaining. This
+ * #error makes the rule structural - a web build that pulls this TU in
+ * fails loudly here, at the source, instead of quietly linking a device
+ * the web cannot open.
+ *
+ * The guard tests __wasm__, not __EMSCRIPTEN__ || __wasi__. clang defines
+ * __wasm__ for EVERY wasm32 target - emscripten, wasi and a bare
+ * wasm32-freestanding alike - and defines it on no native target, so it
+ * is the one macro that says "this is the web" without a list to keep in
+ * sync. Naming the two concrete toolchains instead left bare wasm32
+ * unguarded: a freestanding wasm build would have compiled this TU and
+ * linked a device with no wasm backend at all.
+ */
+#if defined(__wasm__)
+#error "the miniaudio audio backend is not a web backend: its webaudio \
+backend is Emscripten API and it has no wasm32-wasi backend at all. Web \
+audio is the SDL3 port (Emscripten bundles) and the pure-C web sink \
+(wasm32-wasi, #266 P2/P3); miniaudio is the native device path only. See \
+docs/audio.txt."
+#endif
+
 /* setenv() is POSIX, and this file is compiled with strict C23 where the
  * declaration is hidden unless the feature macro is set. Must precede all
  * includes. */

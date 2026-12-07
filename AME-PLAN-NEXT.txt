@@ -126,12 +126,48 @@ OPERATIONAL PLAYBOOK (the sandbox recycles ~hourly; do not re-derive)
     gnu2x if POSIX is wanted, sdl3 via pkg-config.
   - Long runs go through CI, not this VM (operator directive).
 
-STEP 5 - miniaudio on web (the #241 decision 2 answer)   [CLAIMED: this
-  session, operator-directed 2026-12-06] WebAudio via miniaudio instead
-  of the SDL3 Emscripten port - the #134 Phase 3/4 note. Coordinate
-  with #241's owner: the zig/wasi target needs the host-import half
-  (SDLop web has no audio, #7's table); this lane delivers the miniaudio
-  audio path + the Emscripten proof.
+STEP 5 - web audio without Emscripten                     [DONE 2026-12-07]
+  Was "miniaudio on web"; RE-SCOPED by the operator ruling 2026-12-06:
+  no Emscripten at all - either a custom miniaudio backend or direct web
+  output. The direct web sink won (miniaudio's webaudio backend IS
+  Emscripten API). Outcome, planned as P1-P4 in #266 (closed with the
+  landing table):
+    P1 the wasm sink + host glue (src/audio_backend_web.c +
+       web/ame_audio.mjs) - merged via #257, incl. the memory-growth
+       view re-creation fix.
+    P2 the wasm proof (tools/web_audio_check.sh: zig 0.17.1 ->
+       wasm32-wasi -> node WASI; mono/2ch/6ch round trips, underrun
+       zero-fill, export contract) - in CI on every push.
+    P3 the Pages-ready demo (web/audio_preview.html +
+       web/wasi_shim.mjs + tools/web_audio_demo_main.c, a wasi REACTOR):
+       tone proven headlessly (rms=0.1893 peak=0.270; shim covers every
+       import WebAssembly validates up front). Manual step: the human
+       ear, python3 -m http.server in web/.
+    P4 the web-lane handoff (attachAudio call site + link line) posted
+       in #266 for web/sdlop.mjs and the zig loader.
+  Reviewed twice on #271 (5 findings: 3 shell blockers in the build.sh
+  assertion, the WEB sink in the desktop chain, stale bundles) - fixed,
+  18/18 green, guard-merged 2026-12-07 (trunk 19109d4).
+  miniaudio stays the NATIVE device path only (dev-0.12, PipeWire).
+  #273 removes the Emscripten miniaudio VARIANT (it swapped one working
+  device - SDL3 - for another and added no capability), and makes
+  "miniaudio never reaches the web" ENFORCED rather than conventional:
+  the miniaudio TU now refuses to compile for a web target (#error under
+  __EMSCRIPTEN__ / __wasi__ - it compiled cleanly for wasm32-wasi
+  before, so the three EXCLUDE lists were the only thing keeping it
+  out), the wasm chain names no miniaudio kind, and
+  tools/web_audio_guard_check.sh proves the guard fires AND does not
+  fire on native. It runs as its own CI step.
+
+NEXT (2026-12-07, post-#266)
+  - [this push] the P3 demo check as its own CI status step (the #271
+    second-pass review's only minor note; it already ran inside
+    web_audio_check.sh - this makes it visible).
+  - [await humans] #247 close + the upstream miniaudio issue about the
+    webaudio-backend Emscripten coupling (draft is in-thread); the
+    golden-pinning policy decision (audio gap audit threads 1 and 3).
+  - [other lane] #241 items 1/4: app_web.c's Emscripten surface and the
+    bundling decision - the web lane owns those.
 
 OPEN DECISIONS (not blocking; none of these are mine to close)
   - #181 closure (superseded; the pointer comment is in #134).

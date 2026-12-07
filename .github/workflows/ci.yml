@@ -1414,54 +1414,50 @@ jobs:
       - uses: emscripten-core/setup-emsdk@v16
         with:
           version: 7.0.1
-      # The two bundle builds used to be two steps, one after the other: 44 s +
-      # 47 s of emcc on a 4-vCPU runner with nothing in between. They share no
-      # output - web/build.sh writes straight into $OUT and keeps no build dir
-      # (its only mkdir is "mkdir -p $OUT") - and the only shared state is
-      # emscripten's own cache, which is file-locked around writes
-      # (tools/cache.py, cache.lock), so the loser of the -sUSE_SDL=3 port race
-      # WAITS for it rather than building a second copy. Both variants still
-      # run: the miniaudio one is #241 decision 2 and writes to a scratch OUT so
-      # the #224 committed-bundles gate is untouched.
+      # ONE bundle build again. There used to be two - the sdl3 variant and a
+      # miniaudio WebAudio variant - and #270 ran them concurrently because
+      # each cost ~45 s of emcc and they shared no output. The miniaudio
+      # variant is gone: under Emscripten SDL3 already provides audio, so it
+      # swapped one working device for another, and miniaudio's webaudio
+      # backend is Emscripten API, so it could never have served the zig/wasi
+      # target (that target uses the host-import half - the web sink the page
+      # drains - which the P2/P3 step below exercises). With one variant there
+      # is nothing to parallelise, so the concurrency machinery goes with it.
       #
-      # Exit codes are collected per build and reported by name. A bare `wait`
-      # would let one variant die while the other prints its last line and the
-      # step still looks fine - the false-PASS shape this series keeps finding -
-      # so the failure path is exercised locally before this lands.
-      - name: compile bundles (sdl3 + miniaudio variants, concurrently)
-        shell: bash
-        run: |
-          set -uo pipefail
-          LOG="${RUNNER_TEMP:-/tmp}"
-
-          sh web/build.sh >"$LOG/web-sdl3.log" 2>&1 &
-          pid_sdl3=$!
-          AME_WEB_AUDIO=miniaudio sh web/build.sh >"$LOG/web-miniaudio.log" 2>&1 &
-          pid_mini=$!
-
-          rc_sdl3=0; rc_mini=0
-          wait "$pid_sdl3" || rc_sdl3=$?
-          wait "$pid_mini" || rc_mini=$?
-
-          echo "=== sdl3 variant (rc=$rc_sdl3) ==="
-          cat "$LOG/web-sdl3.log"
-          echo "=== miniaudio variant (rc=$rc_mini) ==="
-          cat "$LOG/web-miniaudio.log"
-
-          [ "$rc_sdl3" -eq 0 ] || echo "::error::sdl3 bundle build failed (rc=$rc_sdl3)"
-          [ "$rc_mini" -eq 0 ] || echo "::error::miniaudio bundle build failed (rc=$rc_mini)"
-          if [ "$rc_sdl3" -ne 0 ] || [ "$rc_mini" -ne 0 ]; then
-            echo "one or both bundle builds failed; the other variant's output is above"
-            exit 1
-          fi
-
-          for f in web/build-miniaudio/*.js; do node --check "$f"; done
+      # The sdl3 build writes straight into $OUT (web/build.sh's only mkdir is
+      # "mkdir -p $OUT"), so the #224 committed-bundles gate sees its output
+      # and is untouched by anything here.
+      - name: compile bundles
+        run: sh web/build.sh
       - name: the wasm audio slice without Emscripten (#266 P2)
         run: |
           # zig -> wasm32-wasi, run under node's WASI: the audio path must
           # not depend on Emscripten (the migration's whole point)
           pip3 install --user --break-system-packages ziglang
           sh tools/web_audio_check.sh
+      - name: miniaudio cannot reach the web (compile guard)
+        run: |
+          # miniaudio is the NATIVE device path only. The rule used to be a
+          # convention - three EXCLUDE lists each named the TU - and the TU
+          # compiled cleanly for wasm32-wasi, so dropping the name from one
+          # list would have shipped miniaudio into a browser bundle with
+          # nothing complaining. The TU now refuses to compile for a web
+          # target; this step proves the guard still fires, and that it does
+          # NOT fire on native (where miniaudio is a legitimate device).
+          #
+          # SELF-SUFFICIENT on purpose: it installs ziglang itself rather
+          # than relying on the P2 step above having done so. A check that
+          # silently checks fewer targets when a sibling step changes is a
+          # check that can stop testing anything without failing.
+          pip3 install --user --break-system-packages ziglang
+          sh tools/web_audio_guard_check.sh
+      - name: the P3 demo tone acceptance (#266)
+        run: |
+          # the step above already runs this check (web_audio_check.sh
+          # builds web/audio_preview.wasm and checks it last); re-running
+          # it here costs no toolchain and gives the demo its own visible
+          # status check - the second-pass review's minor note on #271.
+          node tools/web_audio_demo_check.mjs web/audio_preview.wasm
       - name: verify JavaScript bundles
         run: |
           for f in docs/games/*.js; do node --check "$f"; done

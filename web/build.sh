@@ -16,27 +16,17 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 OUT="$ROOT/docs/games"
 
-# Audio device path (#241 decision 2 / #134 phases 3-4): AME_WEB_AUDIO=miniaudio
-# swaps the SDL3 audio port for miniaudio's WebAudio backend - the shape the
-# zig/wasi migration needs (SDLop's web backend ships no audio at all, #7).
-# The miniaudio TU is NOT desktop-only: its webaudio backend runs on
-# Emscripten's AudioWorklet, and miniaudio auto-disables threading there
-# (no pthreads needed). Default = sdl3, byte-identical to today's bundles;
-# the miniaudio variant writes OUT to a scratch dir so the #224
-# reproduce-the-committed-bundles gate is never confused by it.
-AME_WEB_AUDIO="${AME_WEB_AUDIO:-sdl3}"
-if [ "$AME_WEB_AUDIO" = "miniaudio" ]; then
-    AUDIO_DEFS="-DAME_AUDIO_HAVE_MINIAUDIO=1"
-    # the miniaudio TU comes from the src/*.c glob - listing it here too
-    # double-compiled it (duplicate symbol: ame_audio_backend_miniaudio_create)
-    AUDIO_SRC="external/miniaudio/miniaudio.c"
-    AUDIO_INC="-Iexternal/miniaudio"
-    OUT="${AME_WEB_OUT:-$ROOT/web/build-miniaudio}"
-else
-    AUDIO_DEFS="-DAME_AUDIO_HAVE_SDL3=1"
-    AUDIO_SRC=""
-    AUDIO_INC=""
-fi
+# Audio device path: the web bundle's device is the SDL3 audio port - the
+# Emscripten SDL3 port's WebAudio is what drains today.
+# The miniaudio WebAudio variant that used to live here is GONE. Under
+# Emscripten SDL3 already provides audio, so the variant swapped one
+# working device for another and added no capability; and miniaudio's
+# webaudio backend is Emscripten API, so it cannot serve the zig/wasi
+# target at all. That target uses the host-import half instead - the
+# pure-C web sink the page drains (tools/web_audio_check.sh, #266 P2/P3).
+# miniaudio still ships for the SDLop platform backend, which has no audio
+# of its own (CMakeLists.txt refuses sdlop + sdl3).
+AUDIO_DEFS="-DAME_AUDIO_HAVE_SDL3=1"
 
 if ! command -v emcc >/dev/null 2>&1; then
     echo "web/build.sh: emcc not found (install emsdk: https://emscripten.org/docs/getting_started/downloads.html)" >&2
@@ -60,25 +50,16 @@ fi
 #   dialogue.c         needs libfyaml, unavailable under emcc - the same rule
 #                      as a desktop build without the dev package
 # Generated font atlases are committed, so no host bake step is needed.
-# The AUDIO TUs are picked by the variant, not listed here: the sdl3
-# variant compiles src/audio_backend_sdl3.c (from the glob) so
-# audio_attach_sdl() keeps attaching the SDL3 device through the #134
-# dispatcher (without AME_AUDIO_HAVE_SDL3 the dispatcher returns
-# AME_ERR_UNSUPPORTED and web audio would die silently). The miniaudio
-# variant drops the sdl3 TU and compiles src/audio_backend_miniaudio.c
-# instead; that TU is NOT desktop-only - its webaudio backend runs on
-# Emscripten's AudioWorklet.
+# The audio TU: src/audio_backend_sdl3.c stays compiled (from the glob)
+# so audio_attach_sdl() attaches the SDL3 device through the #134
+# dispatcher - without AME_AUDIO_HAVE_SDL3 the dispatcher returns
+# AME_ERR_UNSUPPORTED and web audio would die silently. The miniaudio TU
+# is excluded: it is the SDLop platform backend's device (SDLop has no
+# audio of its own), not the web bundle's.
 # app_runtime.c / app_sdlpull.c: the shared runtime and the pull glue
 # belong to the desktop bootstraps - app_web.c carries its own loop
 # accessors and main, so sweeping them in duplicates symbols
-WEB_EXCLUDE="app_sdl.c app_web.c app_sdlpull.c app_runtime.c input_asyncinput.c dialogue.c"
-if [ "$AME_WEB_AUDIO" = "miniaudio" ]; then
-    # the sdl3 audio TU out (it is the whole SDL audio surface); the
-    # miniaudio TU joins via AUDIO_SRC below
-    WEB_EXCLUDE="$WEB_EXCLUDE audio_backend_sdl3.c"
-else
-    WEB_EXCLUDE="$WEB_EXCLUDE audio_backend_miniaudio.c"
-fi
+WEB_EXCLUDE="app_sdl.c app_web.c app_sdlpull.c app_runtime.c input_asyncinput.c dialogue.c audio_backend_miniaudio.c"
 ENGINE=""
 for _f in src/*.c; do
     _b=${_f#src/}
@@ -93,43 +74,30 @@ done
 ENGINE="$ENGINE src/internal/toml_private.c"
 ENGINE="$ENGINE generated/font_atlas.c generated/font_atlas_dsdf.c
     generated/font_atlas_hires.c generated/shaders_gen.c"
-ENGINE="$ENGINE $AUDIO_SRC"
 
 # SELECTION ASSERTION (#266): node --check cannot see which backend the
-# bundle attaches, so the build asserts its own wiring - the variant's
-# audio TU must be in the compiled set and the other one must not. (The
+# bundle attaches, so the build asserts its own wiring - the sdl3 audio
+# TU must be in the compiled set and the miniaudio one must not. (The
 # runtime chain picks from what is compiled; see audio.c.)
 # The compiled set holds src/-prefixed paths, so the patterns match them
 # AS SUCH: a bare filename matches nothing and the assertion would be
 # vacuous (it would also fail to catch a real leak).
-if [ "$AME_WEB_AUDIO" = "miniaudio" ]; then
-    case " $ENGINE " in
-        *" src/audio_backend_miniaudio.c "*) : ;;
-        *) echo "build.sh: miniaudio variant missing its TU" >&2; exit 1 ;;
-    esac
-    case " $ENGINE " in
-        *" src/audio_backend_sdl3.c "*)
-            echo "build.sh: miniaudio variant must not compile the sdl3 TU" >&2
-            exit 1 ;;
-    esac
-else
-    case " $ENGINE " in
-        *" src/audio_backend_sdl3.c "*) : ;;
-        *) echo "build.sh: sdl3 variant missing its TU" >&2; exit 1 ;;
-    esac
-    case " $ENGINE " in
-        *" src/audio_backend_miniaudio.c "*)
-            echo "build.sh: sdl3 variant must not compile the miniaudio TU" >&2
-            exit 1 ;;
-    esac
-fi
+case " $ENGINE " in
+    *" src/audio_backend_sdl3.c "*) : ;;
+    *) echo "build.sh: the bundle is missing the sdl3 audio TU" >&2; exit 1 ;;
+esac
+case " $ENGINE " in
+    *" src/audio_backend_miniaudio.c "*)
+        echo "build.sh: the bundle must not compile the miniaudio TU" >&2
+        exit 1 ;;
+esac
 
 # Engine's OWN code stays warnings-as-errors; FP contraction stays off
 # (per-binary determinism, same as desktop).
 # gnu23, not c23: EM_ASM (canvas selector lookup in app_web.c) needs it;
 # the SOURCES stay strictly-conforming C23, same files as desktop.
 CFLAGS="-std=gnu23 -O3 -ffp-contract=off -Wall -Wextra -Werror $AUDIO_DEFS"
-INCLUDES="-Iinclude -Igenerated -Iexternal/stb $AUDIO_INC"
+INCLUDES="-Iinclude -Igenerated -Iexternal/stb"
 # -sUSE_SDL=3: the Emscripten SDL3 port (window/events/audio/WebGL2).
 # SINGLE_FILE: one .js per game (wasm inlined) so the static host needs
 # no extra MIME/routes; MODULARIZE: factory boots on OUR canvas.

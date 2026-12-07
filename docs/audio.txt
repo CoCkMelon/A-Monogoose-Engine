@@ -199,13 +199,49 @@ DEVICE BACKENDS (#134 PHASE 1): THE DEVICE IS A SINK
   a dedicated pump thread is the Phase 2 mitigation.
 
   WEB AUDIO (#241): the Emscripten bundle's device is the SDL3 audio port
-  (audio_backend_sdl3.c) OR miniaudio's WebAudio backend - the same
-  mixer, one switch: AME_WEB_AUDIO=miniaudio in web/build.sh compiles the
-  miniaudio TU instead of the sdl3 one and audio_attach_sdl() attaches
-  whichever this build shipped (the wrapper's chain). miniaudio
-  auto-disables threading under Emscripten (no pthreads needed). The
-  zig/wasi target has no WebAudio backend in miniaudio (it is Emscripten
-  API) - that target needs the host-import half of SDLop's web layer.
+  (audio_backend_sdl3.c) - the Emscripten SDL3 port's WebAudio is what
+  drains today, so the bundle compiles the sdl3 TU and nothing else.
+  miniaudio's WebAudio backend is NOT a second option for the bundle: it
+  is Emscripten API, so it cannot serve the zig/wasi target at all, and
+  under Emscripten it would only swap one working device for another.
+  That target uses the host-import half of SDLop's web layer instead -
+  the pure-C web sink the page drains (tools/web_audio_check.sh, #266
+  P2/P3). miniaudio itself still ships: it is the SDLop platform
+  backend's device (SDLop has no audio of its own), and the desktop
+  AME_WITH_AUDIO_BACKEND=miniaudio build.
+
+  MINIAUDIO IS NOT A WEB BACKEND, AND THAT IS ENFORCED, NOT A
+  CONVENTION. Two independent rules keep it off the web:
+    1. The wasm chain (src/audio.c) names only the web sink and the
+       dummy - no miniaudio kind. miniaudio's webaudio backend is the
+       Emscripten API and miniaudio has no wasm32-wasi backend at all,
+       so on the zig/wasi target it could only ever be the null
+       device: a SILENT one, which is worse than the explicit dummy
+       fallback. The Emscripten chain likewise carries no miniaudio.
+    2. src/audio_backend_miniaudio.c REFUSES TO COMPILE for a web
+       target (#error under __wasm__). __wasm__ is the macro clang
+       defines for EVERY wasm32 target - emscripten, wasm32-wasi and a
+       bare wasm32-freestanding alike - and for no native target, so
+       the one rule covers every web target instead of a list of
+       toolchains to keep in sync. (Naming __EMSCRIPTEN__ / __wasi__
+       instead left bare wasm32 unguarded: clang defines neither of
+       those two there, so a freestanding wasm build compiled the TU
+       and linked a device with no wasm backend at all.) The web
+       builds exclude the TU by name (web/build.sh,
+       tests/web/build_drop_scale_test.sh,
+       tests/web/build_biscuit_full.sh), but that was only a
+       convention - the TU compiled cleanly for wasm32-wasi, so
+       dropping the name from one EXCLUDE list would have shipped
+       miniaudio into a browser bundle with nothing complaining. The
+       #error makes the rule structural: a web build that pulls the
+       TU in fails at the source, loudly, instead of linking a device
+       the web cannot open.
+       tools/web_audio_guard_check.sh proves the guard still fires
+       (Emscripten, wasm32-wasi and bare wasm32 must each be refused,
+       each with the guard's own diagnostic; native must still
+       compile) and that the web chains name no miniaudio kind while
+       the native chain still does.
+  miniaudio stays the NATIVE device path only (dev-0.12, PipeWire).
 
   ORDERING: create the backend after audio_init[_cap] and destroy it before
   audio_shutdown - the device must be OFF before the command ring changes or
