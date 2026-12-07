@@ -94,8 +94,8 @@ esac
 
 # Engine's OWN code stays warnings-as-errors; FP contraction stays off
 # (per-binary determinism, same as desktop).
-# gnu23, not c23: EM_ASM (canvas selector lookup in app_web.c) needs it;
-# the SOURCES stay strictly-conforming C23, same files as desktop.
+# gnu23, not c23: GNU spellings are used across the sources; the SOURCES
+# stay strictly-conforming C23, same files as desktop.
 CFLAGS="-std=gnu23 -O3 -ffp-contract=off -Wall -Wextra -Werror $AUDIO_DEFS"
 INCLUDES="-Iinclude -Igenerated -Iexternal/stb"
 # -sUSE_SDL=3: the Emscripten SDL3 port (window/events/audio/WebGL2).

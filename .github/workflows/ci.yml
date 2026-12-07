@@ -582,6 +582,8 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: the S2 gate
         run: sh tools/web_sdlop_check.sh
+      - name: the S4 boot gate (engine + game + app_web link and boot)
+        run: sh tools/web_boot_check.sh
 
   android-cross:
     name: android (NDK cross, build-only coverage)
