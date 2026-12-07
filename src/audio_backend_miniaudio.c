@@ -30,8 +30,16 @@
  * #error makes the rule structural - a web build that pulls this TU in
  * fails loudly here, at the source, instead of quietly linking a device
  * the web cannot open.
+ *
+ * The guard tests __wasm__, not __EMSCRIPTEN__ || __wasi__. clang defines
+ * __wasm__ for EVERY wasm32 target - emscripten, wasi and a bare
+ * wasm32-freestanding alike - and defines it on no native target, so it
+ * is the one macro that says "this is the web" without a list to keep in
+ * sync. Naming the two concrete toolchains instead left bare wasm32
+ * unguarded: a freestanding wasm build would have compiled this TU and
+ * linked a device with no wasm backend at all.
  */
-#if defined(__EMSCRIPTEN__) || defined(__wasi__)
+#if defined(__wasm__)
 #error "the miniaudio audio backend is not a web backend: its webaudio \
 backend is Emscripten API and it has no wasm32-wasi backend at all. Web \
 audio is the SDL3 port (Emscripten bundles) and the pure-C web sink \

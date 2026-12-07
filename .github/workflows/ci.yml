@@ -1444,8 +1444,12 @@ jobs:
           # nothing complaining. The TU now refuses to compile for a web
           # target; this step proves the guard still fires, and that it does
           # NOT fire on native (where miniaudio is a legitimate device).
-          # Needs both toolchains: emcc (from the setup-emsdk step above)
-          # and zig (installed in the P2 step above).
+          #
+          # SELF-SUFFICIENT on purpose: it installs ziglang itself rather
+          # than relying on the P2 step above having done so. A check that
+          # silently checks fewer targets when a sibling step changes is a
+          # check that can stop testing anything without failing.
+          pip3 install --user --break-system-packages ziglang
           sh tools/web_audio_guard_check.sh
       - name: the P3 demo tone acceptance (#266)
         run: |

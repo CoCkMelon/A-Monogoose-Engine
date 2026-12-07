@@ -219,7 +219,14 @@ DEVICE BACKENDS (#134 PHASE 1): THE DEVICE IS A SINK
        device: a SILENT one, which is worse than the explicit dummy
        fallback. The Emscripten chain likewise carries no miniaudio.
     2. src/audio_backend_miniaudio.c REFUSES TO COMPILE for a web
-       target (#error under __EMSCRIPTEN__ or __wasi__). The web
+       target (#error under __wasm__). __wasm__ is the macro clang
+       defines for EVERY wasm32 target - emscripten, wasm32-wasi and a
+       bare wasm32-freestanding alike - and for no native target, so
+       the one rule covers every web target instead of a list of
+       toolchains to keep in sync. (Naming __EMSCRIPTEN__ / __wasi__
+       instead left bare wasm32 unguarded: clang defines neither of
+       those two there, so a freestanding wasm build compiled the TU
+       and linked a device with no wasm backend at all.) The web
        builds exclude the TU by name (web/build.sh,
        tests/web/build_drop_scale_test.sh,
        tests/web/build_biscuit_full.sh), but that was only a
@@ -229,6 +236,11 @@ DEVICE BACKENDS (#134 PHASE 1): THE DEVICE IS A SINK
        #error makes the rule structural: a web build that pulls the
        TU in fails at the source, loudly, instead of linking a device
        the web cannot open.
+       tools/web_audio_guard_check.sh proves the guard still fires
+       (Emscripten, wasm32-wasi and bare wasm32 must each be refused,
+       each with the guard's own diagnostic; native must still
+       compile) and that the web chains name no miniaudio kind while
+       the native chain still does.
   miniaudio stays the NATIVE device path only (dev-0.12, PipeWire).
 
   ORDERING: create the backend after audio_init[_cap] and destroy it before

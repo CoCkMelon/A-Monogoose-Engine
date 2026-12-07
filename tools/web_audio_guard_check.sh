@@ -10,18 +10,36 @@
 # the web cannot open, with nothing complaining.
 #
 # The rule is now structural: src/audio_backend_miniaudio.c carries an
-# #error under __EMSCRIPTEN__ / __wasi__. This script PROVES the guard
-# still fires, because a guard nobody tests is a guard that silently stops
-# working. It checks both halves:
+# #error under __wasm__ - the macro clang defines for EVERY wasm32 target
+# (emscripten, wasi, and a bare wasm32-freestanding alike) and for no
+# native target. This script PROVES the guard still fires, because a guard
+# nobody tests is a guard that silently stops working. It checks both
+# halves:
 #
 #   1. NEGATIVE: the miniaudio TU must FAIL to compile for every web target
-#      available here (Emscripten via emcc, wasm32-wasi via zig cc), and
-#      the diagnostic must name the guard - a compile that failed for some
-#      unrelated reason would not prove the guard works.
+#      available here (Emscripten via emcc, wasm32-wasi and bare wasm32 via
+#      zig cc), and the diagnostic must name the guard - a compile that
+#      failed for some unrelated reason would not prove the guard works.
+#      The bare wasm32 case is the one that matters most: an earlier
+#      version of the guard tested __EMSCRIPTEN__ || __wasi__ and let
+#      freestanding wasm through, because clang defines __wasm__ on that
+#      target and neither of the other two.
 #   2. POSITIVE: the same TU must still COMPILE for the native target. A
 #      guard that also fires on native would break the desktop
 #      AME_WITH_AUDIO_BACKEND=miniaudio build and the SDLop platform
 #      backend, which legitimately use miniaudio as their device.
+#
+#   3. SOURCE: the web CHAINS must not name miniaudio. This is a different
+#      failure mode from (1) and (2), and the compile guard does NOT cover
+#      it: a chain that asks for AME_AUDIO_BACKEND_MINIAUDIO compiles and
+#      runs perfectly, and simply falls through - create() reports
+#      UNSUPPORTED for a kind whose TU is absent. That was the defect in
+#      src/audio.c (the __wasi__ chain named MINIAUDIO while its own
+#      comment said it did not), and a silent fall-through is precisely
+#      what a compiler will not complain about. So the chains are checked
+#      here, on the source. The NATIVE chain must still name miniaudio -
+#      that is the positive half, and it also proves the extraction is
+#      looking at the right blocks rather than passing vacuously.
 #
 # At least one web toolchain must be present: with none, this script FAILS
 # rather than passing vacuously - a check that cannot run must not report
@@ -62,7 +80,7 @@ if command -v emcc >/dev/null 2>&1; then
 fi
 
 if python3 -m ziglang version >/dev/null 2>&1; then
-    # zig cc -target wasm32-wasi defines __wasi__.
+    # zig cc -target wasm32-wasi defines __wasi__ (and __wasm__).
     if python3 -m ziglang cc -target wasm32-wasi -std=gnu2x -O0 $DEFS $INC \
             -c "$TU" -o "$TMP/ma_wasi.o" >"$TMP/wasi.log" 2>&1; then
         fail "the miniaudio TU compiled for wasm32-wasi - it must refuse to (the web guard is not firing)"
@@ -72,7 +90,23 @@ if python3 -m ziglang version >/dev/null 2>&1; then
         fail "the wasm32-wasi compile of $TU failed, but not with the web guard's diagnostic"
     fi
     echo "  ok: the miniaudio TU refuses to compile for wasm32-wasi (__wasi__)"
-    checked=$((checked + 1))
+
+    # The bare wasm32 target: clang defines __wasm__ here and NEITHER
+    # __EMSCRIPTEN__ nor __wasi__, so a guard written against those two
+    # names alone lets this target through. It is the case that catches a
+    # guard that has been narrowed to a toolchain list instead of the
+    # umbrella macro.
+    if python3 -m ziglang cc -target wasm32-freestanding -std=gnu2x -O0 $DEFS $INC \
+            -c "$TU" -o "$TMP/ma_bare.o" >"$TMP/bare.log" 2>&1; then
+        fail "the miniaudio TU compiled for bare wasm32 - it must refuse to (the web guard is not firing)"
+    fi
+    if ! grep -q "is not a web backend" "$TMP/bare.log"; then
+        echo "--- zig log ---" >&2; sed 's/^/  /' "$TMP/bare.log" >&2
+        fail "the bare wasm32 compile of $TU failed, but not with the web guard's diagnostic"
+    fi
+    echo "  ok: the miniaudio TU refuses to compile for bare wasm32 (__wasm__ only)"
+
+    checked=$((checked + 2))
 fi
 
 if [ "$checked" -eq 0 ]; then
@@ -91,5 +125,54 @@ if ! "$HOST_CC" -std=gnu2x -O0 $DEFS $INC -c "$TU" -o "$TMP/ma_native.o" \
     fail "the miniaudio TU no longer compiles for NATIVE - the web guard is over-broad"
 fi
 echo "  ok: the miniaudio TU still compiles for native (the guard is not over-broad)"
+
+# --- 3. SOURCE: the web chains must not NAME miniaudio -------------------
+#
+# The chain arrays live in one #if/#elif/#else block in src/audio.c. This
+# reads the block and checks which kinds each branch lists. It is a source
+# check, not a compile check, because a chain that names miniaudio COMPILES
+# and RUNS - it just falls through, silently, to the next entry.
+chain_block=$(sed -n '/^#if defined(__wasi__)$/,/^#endif$/p' src/audio.c)
+
+for br in wasi emscripten; do
+    case "$br" in
+        wasi)        pat='#if defined(__wasi__)' ;;
+        emscripten)  pat='#elif defined(__EMSCRIPTEN__)' ;;
+    esac
+    # the branch's array literal: from its opening brace to the closing one
+    arr=$(printf '%s\n' "$chain_block" \
+          | awk -v pat="$pat" '
+              $0 == pat { inbranch = 1; next }
+              inbranch && /^#(elif|else)/ { inbranch = 0 }
+              inbranch && /chain\[[0-9]+\] = \{/ { inarr = 1 }
+              inarr { print }
+              inarr && /\}/ { exit }
+          ')
+    if [ -z "$arr" ]; then
+        fail "could not find the $br chain array in src/audio.c - this check would pass vacuously"
+    fi
+    if printf '%s\n' "$arr" | grep -q 'AME_AUDIO_BACKEND_MINIAUDIO'; then
+        echo "--- the $br chain ---" >&2; printf '%s\n' "$arr" | sed 's/^/  /' >&2
+        fail "the $br chain names AME_AUDIO_BACKEND_MINIAUDIO - miniaudio must not be a web device"
+    fi
+    echo "  ok: the $br chain names no miniaudio kind"
+done
+
+# The positive half: the NATIVE chain must still name miniaudio (it is the
+# native device path). If this fails, the extraction above is broken and
+# its "ok" lines were meaningless.
+native_arr=$(printf '%s\n' "$chain_block" \
+    | awk '
+        /^#else$/ { inbranch = 1; next }
+        inbranch && /^#endif/ { inbranch = 0 }
+        inbranch && /chain\[[0-9]+\] = \{/ { inarr = 1 }
+        inarr { print }
+        inarr && /\}/ { exit }
+    ')
+if ! printf '%s\n' "$native_arr" | grep -q 'AME_AUDIO_BACKEND_MINIAUDIO'; then
+    echo "--- the native chain ---" >&2; printf '%s\n' "$native_arr" | sed 's/^/  /' >&2
+    fail "the native chain no longer names miniaudio - it is the native device path, and the chain checks above would be vacuous"
+fi
+echo "  ok: the native chain still names miniaudio (the chain checks are not vacuous)"
 
 echo "web_audio_guard_check: PASS ($checked web target(s) checked)"
