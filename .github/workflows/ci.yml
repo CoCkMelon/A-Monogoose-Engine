@@ -587,6 +587,27 @@ jobs:
       - name: the W1 WebGPU substrate gate (SDLop PR #28)
         run: sh tools/web_gpu_check.sh
 
+  web-shaders:
+    name: "web (build-time GLSL -> WGSL bake, whole corpus)"
+    runs-on: ubuntu-latest
+    # W2 of the WebGPU pivot (#241): shaders are API-SPECIFIC artifacts
+    # produced at BUILD TIME (the operator's ruling: no runtime
+    # translation). tools/shader_wgsl_bake.py translates the whole
+    # engine corpus and fails on ANY module - the gate is the corpus
+    # translating, not a sample of it.
+    steps:
+      - uses: actions/checkout@v4
+      - name: toolchain (glslang + pinned naga)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends glslang-tools
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          "$HOME/.cargo/bin/cargo" install naga-cli --version 31.0.1
+      - name: the W2 bake
+        run: |
+          PATH="$HOME/.cargo/bin:$PATH" \
+            python3 tools/shader_wgsl_bake.py shaders "$RUNNER_TEMP/wgsl-out"
+
   android-cross:
     name: android (NDK cross, build-only coverage)
     runs-on: ubuntu-latest

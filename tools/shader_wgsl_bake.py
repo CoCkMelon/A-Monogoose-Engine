@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""tools/shader_wgsl_bake.py - build-time GLSL -> WGSL for the engine's
+shader corpus (W2 of the WebGPU pivot, #241).
+
+THE RULING (operator, 2026-12-07): no runtime translation. Shaders are
+API-SPECIFIC artifacts produced at BUILD TIME - the GLSL stays the
+source of truth and the WGSL is generated from it here, exactly like
+generated/shaders_gen.c is generated from shaders/.
+
+THE RECIPE (proven on the real corpus; each step exists because the
+straight path failed on it):
+
+  1. compose  - resolve #include "common/..." the way tools/bake_shaders.c
+     does, so both bakes read ONE source tree;
+  2. flavour  - re-header to "#version 450": the translation flavour is
+     desktop GLSL (naga's GLSL front takes 330/440/450 - not "310 es"),
+     and Vulkan GLSL rules are what the SPIR-V step wants;
+  3. uniforms - bare non-opaque uniforms ("uniform mat4 u_vp;") are
+     illegal in Vulkan GLSL and naga's GLSL front wants a block: wrap
+     them in one Globals UBO (binding 0), mechanically;
+  4. samplers - a combined "sampler2D X" reaches naga's SPIR-V front as
+     an OpLoad of a sampled image ("invalid id"): split it into
+     texture2D X_img + sampler X_smp and rewrite texture(X, ...) call
+     sites to texture(sampler2D(X_img, X_smp), ...);
+  5. spv      - glslangValidator --target-env vulkan1.1 (Vulkan
+     semantics: VertexIndex/InstanceIndex builtins, which naga's front
+     maps - generic -G emits OpenGL-style VertexId/InstanceId and naga
+     rejects them: "unsupported builtin %5") with
+     --auto-map-locations --auto-map-bindings (SPIR-V needs explicit
+     locations/bindings; the GLSL corpus does not carry them);
+  6. wgsl     - naga-cli (pinned in CI) spv -> wgsl.
+
+Usage: tools/shader_wgsl_bake.py shaders_dir out_dir
+Writes out_dir/<name>.wgsl next to the intermediate .glsl/.spv (kept:
+they are the recipe's evidence). Exit != 0 if ANY module fails - a
+corpus that half-translates is not a corpus the web build can use.
+"""
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+
+def compose(src_path: Path, common: Path) -> str:
+    src = src_path.read_text()
+
+    def inc(m):
+        return (common / m.group(1)).read_text()
+
+    return re.sub(r'#include "([^"]+)"', inc, src)
+
+
+def flavour(src: str) -> str:
+    # translation header: drop any #version the bake-style header carries
+    src = re.sub(r'^#version[^\n]*\n', '', src)
+    src = "#version 450\n" + src
+    return src
+
+
+# imulExtended/umulExtended -> OpSMulExtended/OpUMulExtended, which
+# naga's SPIR-V front does not implement ("unsupported instruction
+# SMulExtended"). The corpus uses imulExtended deliberately (the exact
+# 64-bit rotation, geom_expand.comp: signed-overflow UB was a real bug),
+# so the translation flavour substitutes an EXACT limb-arithmetic
+# helper. Exactness argument: the two's-complement bit patterns of
+# a, b multiplied mod 2^64 ARE the signed product mod 2^64, so the
+# unsigned 32x32->64 limb product's low/high words are exactly
+# imulExtended's (lsb, msb) - and every step below wraps on UNSIGNED
+# values, which GLSL defines as modulo 2^32.
+MUL_EXT_HELPER = """
+void ame_imul_extended(int a, int b, out int hi, out uint lo) {
+    uint al = uint(a) & 0xFFFFu, ah = uint(a) >> 16;
+    uint bl = uint(b) & 0xFFFFu, bh = uint(b) >> 16;
+    uint x = al * bl, y = ah * bl, z = al * bh, w = ah * bh;
+    uint yz = y + z;
+    bool c1 = yz < y;
+    uint t = yz << 16;
+    uint lo32 = t + x;
+    bool c2 = lo32 < t;
+    lo = lo32;
+    hi = int(w + (yz >> 16) + (c1 ? 0x10000u : 0u) + (c2 ? 1u : 0u));
+}
+void ame_umul_extended(uint a, uint b, out uint hi, out uint lo) {
+    int ihi; uint ilo;
+    ame_imul_extended(int(a), int(b), ihi, ilo);
+    hi = uint(ihi); lo = ilo;
+}
+"""
+
+def fix_mul_extended(src: str) -> str:
+    if "imulExtended(" not in src and "umulExtended(" not in src:
+        return src
+    src = src.replace("imulExtended(", "ame_imul_extended(")
+    src = src.replace("umulExtended(", "ame_umul_extended(")
+    return inject_top(src, MUL_EXT_HELPER)
+
+
+def wrap_uniforms(src: str) -> str:
+    plain, opaque = [], []
+    for ty, name in re.findall(r'^uniform\s+(\w+)\s+(\w+)\s*;', src, re.M):
+        (opaque if ty.startswith("sampler") else plain).append((ty, name))
+    src = re.sub(r'^uniform\s+\w+\s+\w+\s*;', '', src, flags=re.M)
+
+    # combined samplers -> separate texture + sampler (naga's SPIR-V
+    # front rejects the OpLoad-of-sampled-image form). The corpus passes
+    # samplers into helpers (ame_dsdf_alpha(sampler2D tex, ...)), so the
+    # rewrite is TOKEN-level and total:
+    #   1. every remaining `sampler2D X` (helper parameters) becomes the
+    #      pair `texture2D X_img, sampler X_smp`;
+    #   2. every bare sampler name left (argument positions: call sites
+    #      pass the uniform, or forward the parameter) becomes the pair
+    #      `X_img, X_smp`;
+    #   3. `texture(X_img, X_smp, ...)` shapes become the combined
+    #      constructor `texture(sampler2D(X_img, X_smp), ...)`.
+    samplers = [name for _, name in opaque]
+    samplers += re.findall(r'sampler2D\s+(\w+)', src)
+    for ty, name in opaque:
+        if ty != "sampler2D":
+            fail(f"unhandled opaque uniform type {ty} ({name})")
+    src = re.sub(r'\bsampler2D\s+(\w+)', r'texture2D \1_img, sampler \1_smp', src)
+    for name in samplers:
+        src = re.sub(rf'(?<![\w]){name}(?![\w])', f'{name}_img, {name}_smp', src)
+    # only the TEXTURE BUILTINS take the combined constructor - a user
+    # helper that now takes the pair (ame_dsdf_alpha) must keep receiving
+    # the pair
+    src = re.sub(r'\b(texture\w*|texelFetch\w*)\((\w+)_img, \2_smp,',
+                 r'\1(sampler2D(\2_img, \2_smp),', src)
+
+    # bindings: the source may carry its OWN layout(binding=N) (the
+    # compute shader's SSBOs do), so the generated declarations take the
+    # smallest unused numbers - hardcoded bindings collide ("Bindings
+    # for [2] conflict with other resource", naga validation)
+    used = {int(n) for n in re.findall(r'binding\s*=\s*(\d+)', src)}
+    counter = [0]
+
+    def next_binding() -> int:
+        while counter[0] in used:
+            counter[0] += 1
+        b = counter[0]
+        used.add(b)
+        counter[0] += 1
+        return b
+
+    block = ""
+    if plain:
+        block += (f"layout(binding={next_binding()}) uniform Globals {{\n"
+                  + "".join(f"    {ty} {name};\n" for ty, name in plain)
+                  + "};\n")
+    for ty, name in opaque:
+        block += f"layout(binding={next_binding()}) uniform texture2D {name}_img;\n"
+        block += f"layout(binding={next_binding()}) uniform sampler {name}_smp;\n"
+    return inject_top(src, block) if block else src
+
+
+def inject_top(src: str, block: str) -> str:
+    # declarations must precede EVERY use: a helper or uniform block
+    # injected at main() is a forward reference from earlier helpers
+    # (glslang: "no matching overloaded function" for a function that is
+    # visibly there - below the call site). And the modules open with a
+    # block COMMENT, so injection lands after its close - dropping the
+    # declarations inside the comment makes them disappear entirely.
+    if src.startswith("/*"):
+        end = src.find("*/")
+        if end < 0:
+            fail("unterminated leading comment in module")
+        return src[: end + 2] + "\n" + block + src[end + 2 :]
+    head, rest = src.split("\n", 1)
+    return head + "\n" + block + rest
+
+
+def fail(msg: str) -> None:
+    print(f"shader_wgsl_bake: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def main() -> None:
+    if len(sys.argv) != 3:
+        fail("usage: shader_wgsl_bake.py shaders_dir out_dir")
+    shaders = Path(sys.argv[1])
+    out = Path(sys.argv[2])
+    out.mkdir(parents=True, exist_ok=True)
+    common = shaders / "common"
+
+    stages = {".vert": "vert", ".frag": "frag", ".comp": "comp"}
+    modules = sorted(
+        p for p in shaders.iterdir() if p.suffix in stages and p.is_file()
+    )
+    if not modules:
+        fail(f"no shader modules under {shaders}")
+
+    translated = 0
+    failed = []
+    for mod in modules:
+        stage = stages[mod.suffix]
+        glsl = flavour(fix_mul_extended(wrap_uniforms(compose(mod, common))))
+        gpath = out / f"{mod.name}.glsl"
+        spath = out / f"{mod.name}.spv"
+        wpath = out / f"{mod.stem}.wgsl"
+        gpath.write_text(glsl)
+
+        spv = subprocess.run(
+            ["glslangValidator", "--target-env", "vulkan1.1",
+             "--auto-map-locations", "--auto-map-bindings",
+             "-S", stage, "-e", "main", str(gpath), "-o", str(spath)],
+            capture_output=True, text=True)
+        if spv.returncode != 0:
+            print(spv.stdout + spv.stderr, file=sys.stderr)
+            print(f"  FAIL: {mod.name}: glslang", file=sys.stderr)
+            failed.append(mod.name)
+            continue
+        wgsl = subprocess.run(["naga", str(spath), str(wpath)],
+                              capture_output=True, text=True)
+        if wgsl.returncode != 0:
+            print(wgsl.stdout + wgsl.stderr, file=sys.stderr)
+            print(f"  FAIL: {mod.name}: naga", file=sys.stderr)
+            failed.append(mod.name)
+            continue
+        translated += 1
+        print(f"  ok: {mod.name} -> {wpath.name}")
+
+    # print EVERY failure, not just the first: a truncated failure list
+    # is how broken modules stay invisible (the house rule)
+    if failed:
+        fail(f"{len(failed)} module(s) failed: {', '.join(failed)}")
+    print(f"shader_wgsl_bake: OK ({translated}/{len(modules)} modules)")
+
+
+if __name__ == "__main__":
+    main()
