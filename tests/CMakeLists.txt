@@ -770,11 +770,14 @@ if(UNIX AND NOT APPLE)
         # be able to act on: `ctest -LE gl` for a run that wants the engine
         # without Mesa, `ctest -L gl` for the reverse.
         #
-        # FOURTEEN, and the count is the point: the first version of this list
+        # FIFTEEN, and the count is the point: the first version of this list
         # said thirteen and left tilemap_render out, so the valgrind sweep kept
         # paying 14.5 s for it - the fourth most expensive suite in the sweep,
-        # at 64x64, i.e. llvmpipe's startup and not its pixels. The list is
-        # still names, so the doc sentence that used to be here ("named as a
+        # at 64x64, i.e. llvmpipe's startup and not its pixels. The second said
+        # fourteen and left mesh_equiv out (it landed in #279 after the list
+        # was written, and the links_egl check below named it on every valgrind
+        # run until this line - which is the check earning its keep). The list
+        # is still names, so the doc sentence that used to be here ("named as a
         # class, not as names kept in step by hand") was describing an intention
         # rather than the file. The sweep now checks it mechanically: any suite
         # whose binary links libEGL and is neither labelled gl nor render_micro
@@ -782,9 +785,10 @@ if(UNIX AND NOT APPLE)
         #
         # app_hooks is deliberately NOT here: it drives the app probes, and its
         # GL use is incidental to what it asserts.
-        set_tests_properties(render render_2d light_nan srgb shadow_albedo
-            compute_caps compute_transform compute_geometry compute_sim
-            sort_pipeline sort_switch sort_scan vbo_storage tilemap_render
+        set_tests_properties(render render_2d mesh_equiv light_nan srgb
+            shadow_albedo compute_caps compute_transform compute_geometry
+            compute_sim sort_pipeline sort_switch sort_scan vbo_storage
+            tilemap_render
             PROPERTIES LABELS "gl")
 
     else()
