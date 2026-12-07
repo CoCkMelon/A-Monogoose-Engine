@@ -172,6 +172,9 @@ NEXT (2026-12-07, post-#266)
 STEP 6 - Emscripten removal, S2-S6 (#241's plan)   [CLAIMED: THIS
   SESSION, operator-directed 2026-12-07 "get rid of emscripten so web
   builds on github pages get sound"] Branch feature/web-no-emscripten.
+  SCOPE: S2-S4 + the miniaudio-off-web enforcement land in PR #274;
+  S5-S6 + the audio attach follow in the NEXT PR on the same claim (the
+  claim is the arc, not one PR - #274's review called the mismatch out).
   S1 is done (that was #266 P2, tools/web_audio_check.sh). Claiming
   S2-S6 AND the audio attach (the #266 P4 handoff: the loader calls
   attachAudio + gesture resume + keeps the ring fed - that is what makes

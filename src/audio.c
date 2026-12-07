@@ -261,6 +261,10 @@ void audio_attach_sdl(void) {
         AME_AUDIO_BACKEND_DUMMY,
     };
 #endif
+    /* the bound derives from the array: a hardcoded count desyncs the
+     * moment a chain's length changes (a 3-entry bound with two 2-entry
+     * chains is an out-of-bounds read no compiler flags here) -
+     * tools/web_audio_guard_check.sh pins this form alongside the shapes */
     for (int i = 0; i < (int)(sizeof chain / sizeof chain[0]) && !S.be; i++)
         S.be = ame_audio_backend_create(chain[i], S.rate, S.channels, 0);
     S.attached = S.be != NULL;

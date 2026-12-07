@@ -178,4 +178,14 @@ check_chain native \
     "AME_AUDIO_BACKEND_SDL3 AME_AUDIO_BACKEND_MINIAUDIO AME_AUDIO_BACKEND_DUMMY" \
     '#else'
 
+# The loop that WALKS the chains must derive its bound from the array.
+# The shapes above pin the contents; they do not pin the walk - a
+# hardcoded count desyncs the moment a chain's length changes (it did:
+# a 3-entry bound over two 2-entry chains is an out-of-bounds read that
+# neither clang nor this checker complained about). One grep, and the
+# desync class stops at commit time.
+grep -q 'sizeof chain / sizeof chain\[0\]) && !S.be' src/audio.c || \
+    fail "the chain walk no longer derives its bound from the array - it can desync from the pinned shapes"
+echo "  ok: the chain walk derives its bound from the array (sizeof form)"
+
 echo "web_audio_guard_check: PASS ($checked web target(s) checked, 3 chain shapes pinned)"
