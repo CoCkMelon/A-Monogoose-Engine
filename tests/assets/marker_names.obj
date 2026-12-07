@@ -1,0 +1,42 @@
+# tests/assets/marker_names.obj - the regression fixture for issue #221.
+# Marker names drawn from brackeysjam2025.2 ON PURPOSE: the jam parsed
+# data back out of names ("Fuel" + amount, "TriggerDialogue" + scene id)
+# and the v1 MARKERS grammar exists to make that impossible. Every `o`
+# below is a POINT marker (one vertex, no faces) - the exact shape
+# tools/level_to_c.py emits, so ame_obj_load_file hands these to the
+# marker tier as named groups.
+#
+# Verdicts for every name live in marker_names.expected (the sidecar,
+# read by test_prefab.c). The over-63-byte case cannot appear in this
+# file - obj.c hard-fails on over-long group names before the marker
+# tier is reached - so it lives in the sidecar only.
+g floor
+v -1.000000 -1.000000 0.000000
+v 1.000000 -1.000000 0.000000
+v 0.000000 1.000000 0.000000
+f 1 2 3
+g markers
+o P_player
+v 1.000000 0.000000 0.000000
+o E_slime_01
+v 2.000000 0.000000 0.000000
+o E_slime_01
+v 3.000000 0.000000 0.000000
+o T_door_keyred
+v 4.000000 0.000000 0.000000
+o S_spawn_p1
+v 5.000000 0.000000 0.000000
+o G_goal
+v 6.000000 0.000000 0.000000
+o C_cookie_03
+v 7.000000 0.000000 0.000000
+o K_col_wall
+v 8.000000 0.000000 0.000000
+o TriggerDialogueintro
+v 9.000000 0.000000 0.000000
+o Fuel120
+v 10.000000 0.000000 0.000000
+o Mine3
+v 11.000000 0.000000 0.000000
+o BoxCollider_floor
+v 12.000000 0.000000 0.000000

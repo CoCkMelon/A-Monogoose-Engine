@@ -1,0 +1,32 @@
+# tests/assets/marker_names.expected - verdict sidecar for marker_names.obj
+# (issue #221). One entry per line: <name>|<verdict>, where the verdict is
+# either OK or a substring the diagnostic MUST contain. '#' comments and
+# blank lines are ignored. test_prefab.c parses this and asserts
+# ame_prefab_validate_name() agrees line for line - so the fixture, the
+# grammar and the messages cannot drift apart silently.
+#
+# Every name below is drawn from brackeysjam2025.2 or the v1 spec
+# (docs/levels.txt MARKERS).
+
+# v1 examples - all accepted
+P_player|OK
+E_slime_01|OK
+T_door_keyred|OK
+S_spawn_p1|OK
+G_goal|OK
+C_cookie_03|OK
+K_col_wall|OK
+
+# the jam's data-shaped names - banned (shape: kind letter + id)
+TriggerDialogueintro|kind letter
+Fuel120|kind letter
+Mine3|kind letter
+BoxCollider_floor|kind letter
+
+# the jam's punctuation/label shapes - banned (identifier chars only)
+TriggerDialogue:intro|identifiers
+[Loop]|identifiers
+
+# over the 63-byte Blender ID cap - banned (lives here only: obj.c
+# hard-fails over-long group names before the marker tier is reached)
+K_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|the cap is 63
