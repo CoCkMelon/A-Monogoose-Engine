@@ -624,13 +624,13 @@ typedef struct {
                         * (0 with SDL; a user FBO when embedded) */
     int scene_w, scene_h;
     GLuint post_vao, post_vbo;
-    GLint u_ptex, u_ptint, u_pvig;
+    GLint u_ptex, u_ptint, u_pvig, u_dst_srgb;
     /* the sRGB pipeline's engine-owned present program (docs/color.txt):
      * when the pipeline is on and the app has no POST pass, the frame is
      * still composed through the POST module with identity settings, so
      * the linear->sRGB encode exists exactly once per frame either way. */
     GLuint pr_prog, pr_vao, pr_vbo;
-    GLint pr_u_ptex, pr_u_ptint, pr_u_pvig;
+    GLint pr_u_ptex, pr_u_ptint, pr_u_pvig, pr_u_dst_srgb;
     float post_tint[3], post_vig;
     /* directional shadow map (the SHADOW pass module) */
     GLuint shadow_fbo, shadow_tex;
@@ -864,9 +864,8 @@ static void rp_free_batch(void) {
 }
 
 static void scene_target_free(void) {
-    if (S.scene_tex) glDeleteTextures(1, &S.scene_tex);
-    if (S.scene_depth_rb) glDeleteRenderbuffers(1, &S.scene_depth_rb);
-    if (S.scene_fbo) glDeleteFramebuffers(1, &S.scene_fbo);
+    rhi_texture_destroy(S.scene_tex);
+    rhi_target_destroy(S.scene_fbo);
     S.scene_fbo = S.scene_tex = S.scene_depth_rb = 0;
     S.scene_w = S.scene_h = 0;
 }
@@ -874,46 +873,25 @@ static void scene_target_free(void) {
 static bool scene_target_ensure(int w, int h) {
     if (S.scene_fbo && S.scene_w == w && S.scene_h == h)
         return true;
-    GLint prev_fb;
-    prev_fb = rhi_query_int(RHI_Q_FRAMEBUFFER);
     scene_target_free();
-    glGenFramebuffers(1, &S.scene_fbo);
-    glGenTextures(1, &S.scene_tex);
-    glBindTexture(GL_TEXTURE_2D, S.scene_tex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     /* sRGB pipeline (docs/color.txt): the compose target is SRGB8_ALPHA8,
      * so the blend unit decodes dst/encodes results around every blend -
      * the frame blends in LINEAR light and stores sRGB bytes, and the
      * present pass decodes then re-encodes (identity) at the window. */
-    glTexImage2D(GL_TEXTURE_2D, 0,
-                 S.live.srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8, w, h, 0, GL_RGBA,
-                 GL_UNSIGNED_BYTE, NULL);
-    if (S.live.depth_test) {
-        glGenRenderbuffers(1, &S.scene_depth_rb);
-        glBindRenderbuffer(GL_RENDERBUFFER, S.scene_depth_rb);
-        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
-    }
-    glBindFramebuffer(GL_FRAMEBUFFER, S.scene_fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                           GL_TEXTURE_2D, S.scene_tex, 0);
-    if (S.live.depth_test)
-        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
-                                  GL_RENDERBUFFER, S.scene_depth_rb);
-    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    if (status != GL_FRAMEBUFFER_COMPLETE) {
-        ame_set_errorf(AME_ERR_GL_FRAMEBUFFER,
-                       "scene framebuffer is incomplete (0x%x)",
-                       (unsigned)status);
-        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fb);
+    S.scene_tex = rhi_texture_create(w, h, S.live.srgb ? RHI_TEX_SRGB8_ALPHA8
+                                                      : RHI_TEX_RGBA8);
+    rhi_texture_params(S.scene_tex, false, true);
+    S.scene_fbo = rhi_target_create(w, h, S.scene_tex,
+                                    S.live.depth_test ? RHI_TGT_COLOR_DEPTH
+                                                      : RHI_TGT_COLOR);
+    if (!rhi_target_complete(S.scene_fbo)) {
+        ame_set_error(AME_ERR_GL_FRAMEBUFFER,
+                      "scene framebuffer is incomplete (the target kind and "
+                      "texture formats disagree, or the context cannot "
+                      "render to it)");
         scene_target_free();
         return false;
     }
-    /* restore the caller's binding (0 = SDL window; a host FBO when
-     * embedded) - rp_begin_frame captures it as the compose target */
-    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fb);
     S.scene_w = w;
     S.scene_h = h;
     return true;
@@ -1028,75 +1006,34 @@ int rp_render_target(const ame_rp_target_desc *desc) {
                        S.tex_cap);
         return -1;
     }
-    GLint prev_fb, prev_active, prev_tex, prev_rb;
-    prev_fb = rhi_query_int(RHI_Q_FRAMEBUFFER);
-    prev_active = rhi_query_int(RHI_Q_ACTIVE_TEXTURE);
-    glActiveTexture(GL_TEXTURE0);
-    prev_tex = rhi_query_int(RHI_Q_TEXTURE_BINDING);
-    prev_rb = rhi_query_int(RHI_Q_RENDERBUFFER_BINDING);
-
-    glGenTextures(1, &S.tex[id]);
-    glBindTexture(GL_TEXTURE_2D, S.tex[id]);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
-                    desc->nearest ? GL_NEAREST : GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
-                    desc->nearest ? GL_NEAREST : GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glGenFramebuffers(1, &S.target_fbo[id]);
-    glBindFramebuffer(GL_FRAMEBUFFER, S.target_fbo[id]);
-    if (kind == AME_RP_TARGET_DEPTH_ONLY) {
-        /* A DEPTH TEXTURE as the attachment, sampled through a plain
-         * sampler2D with a manual compare - exactly what the engine shadow
-         * does, and for the same reason (shadow samplers poison fragments on
-         * llvmpipe even when never sampled). No colour attachment exists, so
-         * the draw buffer list is set to NONE; without that the FBO is
-         * incomplete on desktop GL. */
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, desc->width,
-                     desc->height, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT,
-                     NULL);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
-                               GL_TEXTURE_2D, S.tex[id], 0);
-        GLenum none_buf = GL_NONE;
-        glDrawBuffers(1, &none_buf);
+    /* The target IS the texture plus its kind (W3a: the FBO assembly -
+     * attachments, the depth renderbuffer, the draw-buffer lists - is
+     * rhi_target_create's job now; the DEPTH_ONLY texture still exists
+     * to be sampled through a plain sampler2D with a manual compare,
+     * exactly what the engine shadow does, because shadow samplers
+     * poison fragments on llvmpipe even when never sampled). */
+    S.tex[id] = rhi_texture_create(desc->width, desc->height,
+                                   kind == AME_RP_TARGET_DEPTH_ONLY
+                                       ? RHI_TEX_DEPTH24
+                                       : (S.live.srgb ? RHI_TEX_SRGB8_ALPHA8
+                                                      : RHI_TEX_RGBA8));
+    rhi_texture_params(S.tex[id], !desc->nearest, true);
+    S.target_fbo[id] = rhi_target_create(
+        desc->width, desc->height, S.tex[id],
+        kind == AME_RP_TARGET_DEPTH_ONLY ? RHI_TGT_DEPTH_ONLY
+        : kind == AME_RP_TARGET_COLOR_DEPTH ? RHI_TGT_COLOR_DEPTH
+        : RHI_TGT_COLOR);
+    if (kind == AME_RP_TARGET_DEPTH_ONLY)
         S.tex_comps[id] = 1;   /* depth: one channel, and NOT pushable as a
                                 * sprite (the push path refuses comps != 4
                                 * targets explicitly) */
-    } else {
-        glTexImage2D(GL_TEXTURE_2D, 0,
-                     S.live.srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8,
-                     desc->width, desc->height, 0,
-                     GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                               GL_TEXTURE_2D, S.tex[id], 0);
-    }
-    if (kind == AME_RP_TARGET_COLOR_DEPTH) {
-        glGenRenderbuffers(1, &S.target_depth[id]);
-        glBindRenderbuffer(GL_RENDERBUFFER, S.target_depth[id]);
-        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24,
-                              desc->width, desc->height);
-        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
-                                  GL_RENDERBUFFER, S.target_depth[id]);
-    } else if (kind == AME_RP_TARGET_COLOR) {
-        /* a color-only FBO must SAY so: without this the attachment list
-         * still names GL_COLOR_ATTACHMENT0, which is fine, but an app that
-         * later swaps in a depth renderbuffer would keep drawing with it
-         * unattached. One call, and the state is explicit. */
-        GLenum col = GL_COLOR_ATTACHMENT0;
-        glDrawBuffers(1, &col);
-    }
-    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)prev_rb);
-    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fb);
-    glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
-    glActiveTexture((GLenum)prev_active);
-    if (st != GL_FRAMEBUFFER_COMPLETE) {
-        ame_set_errorf(AME_ERR_GL_FRAMEBUFFER,
-                       "render target framebuffer is incomplete (0x%x)",
-                       (unsigned)st);
-        if (S.target_depth[id]) glDeleteRenderbuffers(1, &S.target_depth[id]);
-        glDeleteFramebuffers(1, &S.target_fbo[id]);
-        glDeleteTextures(1, &S.tex[id]);
+    if (!rhi_target_complete(S.target_fbo[id])) {
+        ame_set_error(AME_ERR_GL_FRAMEBUFFER,
+                      "render target framebuffer is incomplete (the target "
+                      "kind and texture formats disagree, or the context "
+                      "cannot render to it)");
+        rhi_target_destroy(S.target_fbo[id]);
+        rhi_texture_destroy(S.tex[id]);
         S.target_fbo[id] = S.target_depth[id] = S.tex[id] = 0;
         return -1;
     }
@@ -1138,18 +1075,9 @@ void rp_free_render_target(int target) {
     if (reset_any)
         LOGD("ame rp: render target %d freed while a pass still used it - "
              "that pass now draws to the window", target);
-    if (S.target_depth[target]) {
-        glDeleteRenderbuffers(1, &S.target_depth[target]);
-        S.target_depth[target] = 0;
-    }
-    if (S.target_fbo[target]) {
-        glDeleteFramebuffers(1, &S.target_fbo[target]);
-        S.target_fbo[target] = 0;
-    }
-    if (S.tex[target]) {
-        glDeleteTextures(1, &S.tex[target]);
-        S.tex[target] = 0;
-    }
+    rhi_target_destroy(S.target_fbo[target]);
+    rhi_texture_destroy(S.tex[target]);
+    S.target_fbo[target] = S.target_depth[target] = S.tex[target] = 0;
     if (target < S.target_cap)
         S.target_kind[target] = AME_RP_TARGET_COLOR;
     S.tex_w[target] = 0;
@@ -1294,11 +1222,7 @@ static int pass_create_inner(int kind, int order, int src, const char *vs,
             return -1;
         }
         /* the depth texture sits bound on unit 1 "for life" */
-        GLint prev;
-        prev = rhi_query_int(RHI_Q_ACTIVE_TEXTURE);
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, S.shadow_tex);
-        glActiveTexture((GLenum)prev);
+        rhi_bind_texture(1, S.shadow_tex);
     }
     if (kind == AME_RP_PASS_POST) {
         S.post_pass = h;
@@ -1312,6 +1236,7 @@ static int pass_create_inner(int kind, int order, int src, const char *vs,
         S.u_ptex = rhi_uniform_loc(P->prog, "u_tex");
         S.u_ptint = rhi_uniform_loc(P->prog, "u_tint");
         S.u_pvig = rhi_uniform_loc(P->prog, "u_vig");
+        S.u_dst_srgb = rhi_uniform_loc(P->prog, "u_dst_srgb");
         S.post_tint[0] = S.post_tint[1] = S.post_tint[2] = 1;
         S.post_vig = 0;
         if (!scene_target_ensure(S.vw, S.vh)) {
@@ -2232,11 +2157,17 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
                                         * window (non-sRGB) is unaffected */
     if (S.live.srgb) {
         S.pr_prog = make_program("post.vert", "post.frag", false, false);
-        if (!S.pr_prog)
+        if (!S.pr_prog) {
+            /* #248 item 3: the FRAMEBUFFER_SRGB enable above must not leak
+             * out of a failed init - shutdown owns the undo (and every
+             * partially-built resource already allocated). */
+            rp_shutdown_resources();
             return AME_ERR_SHADER_COMPILE;
+        }
         S.pr_u_ptex = rhi_uniform_loc(S.pr_prog, "u_tex");
         S.pr_u_ptint = rhi_uniform_loc(S.pr_prog, "u_tint");
         S.pr_u_pvig = rhi_uniform_loc(S.pr_prog, "u_vig");
+        S.pr_u_dst_srgb = rhi_uniform_loc(S.pr_prog, "u_dst_srgb");
         static const float tri[6] = { -1, -1, 3, -1, -1, 3 };
         S.pr_vao = rhi_layout_create();
         S.pr_vbo = rhi_buffer_create(sizeof tri, RHI_USAGE_STATIC);
@@ -2375,7 +2306,8 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     rhi_attrib(S.vao, 3, 4, RHI_TYPE_U8, true, stride,
                offsetof(rp_vertex, col));
 
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    /* (the unpack alignment the texture uploads assumed is set per
+     * upload by the backend now) */
     if (S.live.depth_test) {
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(GL_LEQUAL);
@@ -2399,19 +2331,14 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
 
     /* unit 1 always holds a COMPLETE texture (an unsatisfied sampler is
      * undefined on llvmpipe, even unsampled): a 1x1 dummy until a
-     * shadow pass binds the real depth texture "for life" */
+     * shadow pass binds the real depth texture "for life". The bind is
+     * the point - the dummy is LEFT bound on unit 1. */
     {
         uint8_t one = 0;
-        GLint prev;
-        prev = rhi_query_int(RHI_Q_ACTIVE_TEXTURE);
-        glGenTextures(1, &S.unit1_dummy);
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, S.unit1_dummy);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, 1, 1, 0, GL_RED,
-                     GL_UNSIGNED_BYTE, &one);
-        glActiveTexture((GLenum)prev);
+        S.unit1_dummy = rhi_texture_create(1, 1, RHI_TEX_COVERAGE);
+        rhi_texture_params(S.unit1_dummy, false, true);
+        rhi_texture_upload(S.unit1_dummy, 0, 0, 1, 1, &one, 1);
+        rhi_bind_texture(1, S.unit1_dummy);
     }
 
     S.inited = true;
@@ -2449,17 +2376,18 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
 static void compute_release(void);       /* defined with compute pool below */
 
 static void rp_shutdown_resources(void) {
-    for (int i = 0; i < S.target_cap; i++) {
-        if (S.target_depth && S.target_depth[i])
-            glDeleteRenderbuffers(1, &S.target_depth[i]);
-        if (S.target_fbo && S.target_fbo[i])
-            glDeleteFramebuffers(1, &S.target_fbo[i]);
-    }
+    /* #248 item 3: rp_init enabled GL_FRAMEBUFFER_SRGB when
+     * S.live.srgb && !S.live.gles; the undo lives here so both a normal
+     * shutdown and a failed init unwind it. The condition MIRRORS the
+     * enable exactly - a shutdown without a matching init frees NULL and
+     * must not call into GL at all. */
+    if (S.live.srgb && !S.live.gles)
+        glDisable(GL_FRAMEBUFFER_SRGB);
+    for (int i = 0; i < S.target_cap; i++)
+        rhi_target_destroy(S.target_fbo ? S.target_fbo[i] : 0);
     for (int i = 0; i < S.tex_count; i++)
-        if (S.tex && S.tex[i])
-            glDeleteTextures(1, &S.tex[i]);
-    if (S.unit1_dummy)
-        glDeleteTextures(1, &S.unit1_dummy);
+        rhi_texture_destroy(S.tex ? S.tex[i] : 0);
+    rhi_texture_destroy(S.unit1_dummy);
 #ifndef AME_GL_DIRECT
     if (S.vbo_fence && glDeleteSync_) {
         glDeleteSync_((GLsync)S.vbo_fence);
@@ -2610,7 +2538,6 @@ static int load_texture_inner(const uint8_t *pixels, int w, int h, int comps,
         return -1;
     }
     /* comps == 1 (coverage) expands to RGBA below; nothing passes 2 */
-    GLenum fmt = comps == 4 ? GL_RGBA : comps == 3 ? GL_RGB : GL_RGBA;
     uint8_t *exp = NULL;
     const uint8_t *up = pixels;
     if (comps == 1) {
@@ -2630,45 +2557,43 @@ static int load_texture_inner(const uint8_t *pixels, int w, int h, int comps,
         free(exp);
         return -1;
     }
-    glGenTextures(1, &S.tex[id]);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, S.tex[id]);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
-                    nearest_sampling ? GL_NEAREST : GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
-                    nearest_sampling ? GL_NEAREST : GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    /* THE 3rd ARGUMENT IS THE SIZED INTERNAL FORMAT, AND IT IS NOT `fmt`.
+    /* THE FORMAT IS THE SIZED INTERNAL FORMAT, AND IT IS NOT `fmt`.
      *
-     * This read `glTexImage2D(..., 0, (GLint)fmt, ...)`, i.e. GL_RGBA (0x1908)
-     * as the internal format. GL accepts an unsized internal format and the
-     * driver then picks one, so every texture uploaded this way sampled
-     * correctly and nothing ever looked wrong - measured, the resulting
-     * GL_TEXTURE_INTERNAL_FORMAT was 0x1908, NOT 0x8058.
+     * This used to read `glTexImage2D(..., 0, (GLint)fmt, ...)`, i.e.
+     * GL_RGBA (0x1908) as the internal format. GL accepts an unsized
+     * internal format and the driver then picks one, so every texture
+     * uploaded this way sampled correctly and nothing ever looked wrong -
+     * measured, the resulting GL_TEXTURE_INTERNAL_FORMAT was 0x1908, NOT
+     * 0x8058.
      *
-     * The cost appeared later: glBindImageTexture (compute image load/store)
-     * requires the binding format to match a SIZED format, so these textures
-     * could never be written by a kernel and every attempt raised
-     * GL_INVALID_OPERATION with no hint that the upload was the cause. A
-     * compute feature therefore could not work on any engine texture, and the
-     * bug was in the texture upload, not in the compute code.
+     * The cost appeared later: glBindImageTexture (compute image
+     * load/store) requires the binding format to match a SIZED format, so
+     * these textures could never be written by a kernel and every attempt
+     * raised GL_INVALID_OPERATION with no hint that the upload was the
+     * cause. A compute feature therefore could not work on any engine
+     * texture, and the bug was in the texture upload, not in the compute
+     * code.
      *
-     * COLOUR: sized. COVERAGE (comps == 1) keeps the unsized form because the
-     * driver's expansion of a coverage mask to RGBA is the documented behaviour
-     * for that path and changing it would alter text rendering. */
-    /* sRGB pipeline (docs/color.txt): colour uploads (comps 3/4) are
+     * COLOUR: sized. COVERAGE (comps == 1) keeps the unsized form because
+     * the driver's expansion of a coverage mask to RGBA is the documented
+     * behaviour for that path and changing it would alter text rendering.
+     * (RHI_TEX_COVERAGE is that decision, in the backend.)
+     *
+     * sRGB pipeline (docs/color.txt): colour uploads (comps 3/4) are
      * sRGB-encoded bytes and get an sRGB internal format so sampling
      * decodes them to linear light - hardware, no shader work. Coverage
      * (comps == 1) and explicit DATA uploads (linear_data: distance
      * fields, masks) are linear by nature and are never decoded. */
-    GLint internal_fmt = (comps == 1) ? (GLint)fmt
-                      : (comps == 3) ? (S.live.srgb && !linear_data
-                                            ? GL_SRGB8 : GL_RGB8)
-                                     : (S.live.srgb && !linear_data
-                                            ? GL_SRGB8_ALPHA8 : GL_RGBA8);
-    glTexImage2D(GL_TEXTURE_2D, 0, internal_fmt, w, h, 0, fmt, GL_UNSIGNED_BYTE,
-                 up);
+    S.tex[id] = rhi_texture_create(
+        w, h,
+        comps == 1 ? RHI_TEX_COVERAGE
+        : comps == 3 ? (S.live.srgb && !linear_data ? RHI_TEX_SRGB8
+                                                    : RHI_TEX_RGB8)
+        : (S.live.srgb && !linear_data ? RHI_TEX_SRGB8_ALPHA8
+                                       : RHI_TEX_RGBA8));
+    rhi_texture_params(S.tex[id], !nearest_sampling, true);
+    /* comps 1 was expanded to RGBA above, so the upload is never RED */
+    rhi_texture_upload(S.tex[id], 0, 0, w, h, up, comps == 1 ? 4 : comps);
     free(exp);
     S.tex_w[id] = w;
     S.tex_h[id] = h;
@@ -2766,7 +2691,7 @@ void rp_free_texture(int id) {
                 S.passes[h].sampler[u] = -1;
         }
     }
-    glDeleteTextures(1, &S.tex[id]);
+    rhi_texture_destroy(S.tex[id]);
     S.tex[id] = 0;
     if (id < S.target_cap) {
         S.target_kind[id] = AME_RP_TARGET_COLOR;
@@ -2798,7 +2723,6 @@ bool rp_update_texture(int id, const uint8_t *pixels, int w, int h, int comps) {
                       "texture update dimensions or format do not match");
         return false; /* dims/format must match the created texture */
     }
-    GLenum fmt = comps == 4 ? GL_RGBA : comps == 3 ? GL_RGB : GL_RGBA;
     uint8_t *exp = NULL;
     const uint8_t *up = pixels;
     if (comps == 1) {
@@ -2809,8 +2733,7 @@ bool rp_update_texture(int id, const uint8_t *pixels, int w, int h, int comps) {
         }
         up = exp;
     }
-    glBindTexture(GL_TEXTURE_2D, S.tex[id]);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, fmt, GL_UNSIGNED_BYTE, up);
+    rhi_texture_upload(S.tex[id], 0, 0, w, h, up, comps == 1 ? 4 : comps);
     free(exp);
     return true;
 }
@@ -3097,60 +3020,37 @@ static bool shadow_target_ensure(void) {
     if (S.shadow_fbo)
         return true;
     S.shadow_res = 2048;
-    /* save ALL state we touch; restore before returning (this runs at
-     * pass creation AND mid-frame from the shadow pass). The depth texture is
-     * created and left bound on unit 1 ONLY - unit 0 (the sprite sheet
-     * unit) is never touched: binding a depth texture on unit 0 broke
-     * every later lit draw on llvmpipe (probed the hard way). */
-    GLint prev_fb, prev_active;
-    prev_fb = rhi_query_int(RHI_Q_FRAMEBUFFER);
-    prev_active = rhi_query_int(RHI_Q_ACTIVE_TEXTURE);
-    glGenTextures(1, &S.shadow_tex);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, S.shadow_tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, S.shadow_res,
-                 S.shadow_res, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    /* The depth texture is created and left bound on unit 1 ONLY - unit 0
+     * (the sprite sheet unit) is never touched: binding a depth texture on
+     * unit 0 broke every later lit draw on llvmpipe (probed the hard way).
+     * This runs at pass creation AND mid-frame from the shadow pass. */
+    S.shadow_tex = rhi_texture_create(S.shadow_res, S.shadow_res,
+                                      RHI_TEX_DEPTH24);
+    rhi_texture_params(S.shadow_tex, false, true);
+    rhi_bind_texture(1, S.shadow_tex);
     /* plain depth reads; the FS compares manually (shadow samplers
-     * poison fragments on llvmpipe even when never sampled) */
-    glGenFramebuffers(1, &S.shadow_fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, S.shadow_fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
-                           GL_TEXTURE_2D, S.shadow_tex, 0);
-    /* depth-only: no color attachment may be written (DrawBuffers with
-     * a single NONE is valid desktop GL 3.0+ AND GLES3: one call) */
-    {
-        GLenum none_buf = GL_NONE;
-        glDrawBuffers(1, &none_buf);
-    }
-    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    if (st != GL_FRAMEBUFFER_COMPLETE) {
-        ame_set_errorf(AME_ERR_GL_FRAMEBUFFER,
-                       "shadow framebuffer is incomplete (0x%x)",
-                       (unsigned)st);
-        LOGD("ame rp: shadow fbo incomplete 0x%x", (unsigned)st);
-        glDeleteFramebuffers(1, &S.shadow_fbo);
-        glDeleteTextures(1, &S.shadow_tex);
+     * poison fragments on llvmpipe even when never sampled), and the
+     * depth-only draw-buffer NONE is rhi_target_create's job */
+    S.shadow_fbo = rhi_target_create(S.shadow_res, S.shadow_res,
+                                     S.shadow_tex, RHI_TGT_DEPTH_ONLY);
+    if (!rhi_target_complete(S.shadow_fbo)) {
+        ame_set_error(AME_ERR_GL_FRAMEBUFFER,
+                      "shadow framebuffer is incomplete (the target kind and "
+                      "texture formats disagree, or the context cannot "
+                      "render to it)");
+        LOGD("ame rp: shadow fbo incomplete");
+        rhi_target_destroy(S.shadow_fbo);
+        rhi_texture_destroy(S.shadow_tex);
         S.shadow_fbo = S.shadow_tex = 0;
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, 0);
-        glActiveTexture(prev_active);
-        glBindFramebuffer(GL_FRAMEBUFFER, prev_fb);
+        rhi_bind_texture(1, 0);
         return false;
     }
-    glBindFramebuffer(GL_FRAMEBUFFER, prev_fb);
-    glActiveTexture(prev_active);
     return true;
 }
 
 static void shadow_target_free(void) {
-    if (S.shadow_fbo)
-        glDeleteFramebuffers(1, &S.shadow_fbo);
-    if (S.shadow_tex)
-        glDeleteTextures(1, &S.shadow_tex);
+    rhi_target_destroy(S.shadow_fbo);
+    rhi_texture_destroy(S.shadow_tex);
     S.shadow_fbo = S.shadow_tex = 0;
 }
 
@@ -3277,13 +3177,13 @@ void rp_begin_frame(void) {
          * whatever target the app had bound (0 with an SDL window; an
          * embedding test/host FBO otherwise) */
         scene_target_ensure(S.vw, S.vh);
-        glBindFramebuffer(GL_FRAMEBUFFER, S.scene_fbo);
+        rhi_begin(S.scene_fbo);
     } else if (S.present_active) {
         /* the frame's own target is the APP's: draw the whole frame there,
          * clear it there (below), and blit it to the drawable at the end.
          * Not the scene target - that one belongs to the POST path and
          * nothing would ever read the app's target. */
-        glBindFramebuffer(GL_FRAMEBUFFER, S.target_fbo[S.present_target]);
+        rhi_begin(S.target_fbo[S.present_target]);
     }
     {
         GLbitfield bits = 0;
@@ -3385,10 +3285,7 @@ static void draw_span(int first, int count) {
         int j = i + 1;
         while (j < end && S.batch.q_tex[order[j]] == tex)
             j++;
-        /* G4 (textures) not flipped yet: S.tex still holds raw GL ids,
-         * so this bind stays raw until the texture path moves to
-         * rhi_texture_* handles (mixed handle/id state SEGVs - ASan) */
-        glBindTexture(GL_TEXTURE_2D, S.tex[tex]);
+        rhi_bind_texture(0, S.tex[tex]);
         rhi_draw_indexed((j - i) * 6, 6 * (size_t)i);
         S.draws++;
         i = j;
@@ -3504,14 +3401,11 @@ static void pass_arm(int h) {
      * units around underneath us. A pass that binds none pays one loop of six
      * stores to -1 and two API calls, and touches no unit it does not own. */
     if (P->app_samplers) {
-        GLint prev = 0;
-        prev = rhi_query_int(RHI_Q_ACTIVE_TEXTURE);
         for (int i = 0; i < RP_PASS_SAMPLERS; i++) {
             int t = P->sampler[i];
             if (t < 0)
                 continue;
-            glActiveTexture((GLenum)(GL_TEXTURE0 + RP_SAMPLER_BASE + i));
-            glBindTexture(GL_TEXTURE_2D, S.tex[t]);
+            rhi_bind_texture(RP_SAMPLER_BASE + i, S.tex[t]);
             /* the uniform name is the app's own, so it is bound by unit
              * number through the shader's declared sampler ordering: the app
              * writes `u_s0..u_s5` and these exist only for CUSTOM passes. */
@@ -3522,7 +3416,6 @@ static void pass_arm(int h) {
             if (loc >= 0)
                 rhi_uniform_1i(loc, RP_SAMPLER_BASE + i);
         }
-        glActiveTexture((GLenum)prev);
     }
 }
 
@@ -3549,7 +3442,7 @@ static void bind_pass_target(int h) {
         if (S.frame_fbo_pass < 0)
             return;  /* already on the frame's target: no rebind, no viewport
                       * change - the pre-target path, byte-identical */
-        glBindFramebuffer(GL_FRAMEBUFFER, FRAME_TARGET_FBO());
+        rhi_begin(FRAME_TARGET_FBO());
         glViewport(0, 0, S.vw, S.vh);
         S.frame_fbo_pass = -1;
         return;
@@ -3598,13 +3491,13 @@ static void bind_pass_target(int h) {
                 P->feedback_target = want;
             }
             P->target_fell_back = true;
-            glBindFramebuffer(GL_FRAMEBUFFER, FRAME_TARGET_FBO());
+            rhi_begin(FRAME_TARGET_FBO());
             glViewport(0, 0, S.vw, S.vh);
             S.frame_fbo_pass = -1;
             return;
         }
     }
-    glBindFramebuffer(GL_FRAMEBUFFER, S.target_fbo[want]);
+    rhi_begin(S.target_fbo[want]);
     glViewport(0, 0, S.tex_w[want], S.tex_h[want]);
     S.frame_fbo_pass = want;
 
@@ -3695,12 +3588,17 @@ void rp_end_frame(void) {
             break;
         }
     }
-    if (n == 0 && S.post_pass < 0 && !has_empty_clear && !S.present_active)
-        return; /* nothing to do; BUT with a post pass, target clear, or
-                 * active present target we must still run (an empty pass that
-                 * clears an app target still clears, a present target must
-                 * still blit/restore, and the scene target must NEVER stay
-                 * bound past this call) */
+    if (n == 0 && S.post_pass < 0 && !has_empty_clear && !S.present_active
+        && !S.live.srgb)
+        return; /* nothing to do; BUT with a post pass, target clear, active
+                 * present target, or the sRGB pipeline we must still run (an
+                 * empty pass that clears an app target still clears, a present
+                 * target must still blit/restore, the sRGB compose must still
+                 * deliver the clear and unbind - #248 item 5: the early return
+                 * left S.scene_fbo bound past this call, and the next
+                 * rp_begin_frame captured it as the compose target, a
+                 * permanent self-sampling feedback loop - and the scene target
+                 * must NEVER stay bound past this call) */
 
     for (int h = 0; h < S.pass_count; h++) {
         S.passes[h].span_first = S.passes[h].span_count = 0;
@@ -3935,8 +3833,6 @@ order_ready:
         }
     }
 
-    glActiveTexture(GL_TEXTURE0);
-
     /* DEPTH PASS: the shadow source pass's span through the light VP;
      * unlit (UI) vertices collapse outside clip = never cast */
     S.shadow_armed = false;
@@ -3946,14 +3842,12 @@ order_ready:
             && S.passes[src].span_count > 0 && shadow_target_ensure()) {
             GLint prev_fb, prev_depthfunc = GL_LEQUAL;
             prev_fb = rhi_query_int(RHI_Q_FRAMEBUFFER);
-            glBindFramebuffer(GL_FRAMEBUFFER, S.shadow_fbo);
+            rhi_begin(S.shadow_fbo);
             /* the shadow depth texture sits bound on unit 1 "for life":
              * unbind it while its own FBO is the draw target, else the
              * draw samples the attachment being written (feedback loop:
              * WebGL errors and skips the draw, desktop is silent UB). */
-            glActiveTexture(GL_TEXTURE1);
-            glBindTexture(GL_TEXTURE_2D, 0);
-            glActiveTexture(GL_TEXTURE0);
+            rhi_bind_texture(1, 0);
             glViewport(0, 0, S.shadow_res, S.shadow_res);
             glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
             glDisable(GL_BLEND);
@@ -3976,10 +3870,8 @@ order_ready:
             if (!S.live.depth_test)
                 glDisable(GL_DEPTH_TEST);
             /* re-arm the shadow sampler for the main passes below */
-            glActiveTexture(GL_TEXTURE1);
-            glBindTexture(GL_TEXTURE_2D, S.shadow_tex);
-            glActiveTexture(GL_TEXTURE0);
-            glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fb);
+            rhi_bind_texture(1, S.shadow_tex);
+            rhi_begin(prev_fb);
             glViewport(0, 0, S.vw, S.vh);
             S.shadow_armed = true;
         }
@@ -4029,7 +3921,7 @@ skip_batch:
      * app target would leave THAT bound, and rp_end_frame's compose (or the
      * next begin_frame's present_fbo capture) would go to the wrong place. */
     if (S.frame_fbo_pass >= 0) {
-        glBindFramebuffer(GL_FRAMEBUFFER, FRAME_TARGET_FBO());
+        rhi_begin(FRAME_TARGET_FBO());
         glViewport(0, 0, S.vw, S.vh);
         S.frame_fbo_pass = -1;
     }
@@ -4050,16 +3942,23 @@ skip_batch:
         GLint u_ptex = S.post_pass >= 0 ? S.u_ptex : S.pr_u_ptex;
         GLint u_ptint = S.post_pass >= 0 ? S.u_ptint : S.pr_u_ptint;
         GLint u_pvig = S.post_pass >= 0 ? S.u_pvig : S.pr_u_pvig;
+        GLint u_dst = S.post_pass >= 0 ? S.u_dst_srgb : S.pr_u_dst_srgb;
         GLuint compose_fb = S.present_active
                                 ? S.target_fbo[S.present_target]
                                 : (GLuint)S.present_fbo;
-        glBindFramebuffer(GL_FRAMEBUFFER, compose_fb);
+        rhi_begin(compose_fb);
         glViewport(0, 0, S.vw, S.vh);
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_BLEND);
         rhi_use(prog);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, S.scene_tex);
+        /* #248 item 2: an app target is GL_SRGB8_ALPHA8 under the sRGB
+         * pipeline and the hardware encodes on write - the shader's own
+         * encode must stand down there or the frame comes out
+         * srgb(srgb(linear)). The window (and any GL_RGBA8 destination)
+         * keeps the shader as the one encode point. (-1 uniform location
+         * = a non-sRGB build, where the whole branch is compiled out.) */
+        rhi_uniform_1i(u_dst, S.present_active && S.live.srgb && !S.live.gles ? 1 : 0);
+        rhi_bind_texture(0, S.scene_tex);
         rhi_uniform_1i(u_ptex, 0);
         /* the app's POST pass owns S.post_tint/S.post_vig; the engine's
          * present pass is IDENTITY (docs/color.txt: one encode point, no
@@ -4100,15 +3999,26 @@ skip_batch:
      * never readable by the app and presenting a colour image does not need
      * it. */
     if (S.present_active && S.present_mode != AME_RP_PRESENT_MANUAL) {
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, S.target_fbo[S.present_target]);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)S.present_fbo);
-        glBlitFramebuffer(0, 0, S.vw, S.vh, 0, 0, S.vw, S.vh,
-                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
-        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)S.present_fbo);
+        /* BYTE-PRESERVING COPY (GL 4.6 §18.3.1): a blit from an sRGB
+         * source DECODES on read while FRAMEBUFFER_SRGB is enabled, and
+         * encodes again if the draw side is sRGB - so the same call is raw
+         * on some drivers (NVIDIA) and converting on others (Mesa 25).
+         * The contract of rp_present_target is "the window shows exactly
+         * the same bytes as the app's target": toggle the enable around
+         * the copy so the conversion is OFF on every desktop driver. GLES
+         * has no such enable (blits there convert unconditionally) and is
+         * served by the compose encoding instead (u_dst_srgb stays 0). */
+        if (S.live.srgb && !S.live.gles)
+            glDisable(GL_FRAMEBUFFER_SRGB);
+        rhi_blit(S.target_fbo[S.present_target], S.present_fbo,
+                 0, 0, S.vw, S.vh, 0, 0, S.vw, S.vh);
+        rhi_begin(S.present_fbo); /* the blit leaves the present bound */
+        if (S.live.srgb && !S.live.gles)
+            glEnable(GL_FRAMEBUFFER_SRGB);
         S.presented_frames++;
     } else if (S.present_active && S.present_mode == AME_RP_PRESENT_MANUAL) {
         /* the frame IS in the app's target; the app blits it out itself */
-        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)S.present_fbo);
+        rhi_begin(S.present_fbo);
     }
 }
 

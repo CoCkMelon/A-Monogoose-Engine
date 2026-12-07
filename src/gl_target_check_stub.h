@@ -55,6 +55,9 @@ typedef double        GLdouble;
 #define GL_OUT_OF_MEMORY             0x0505
 #define GL_TRIANGLES                 0x0004
 #define GL_UNSIGNED_BYTE             0x1401
+#define GL_RGB8                      0x8051
+#define GL_SRGB8                     0x8C41
+#define GL_SRGB8_ALPHA8              0x8C43
 #define GL_UNSIGNED_SHORT            0x1403
 #define GL_INT                       0x1404
 #define GL_BYTE                      0x1400

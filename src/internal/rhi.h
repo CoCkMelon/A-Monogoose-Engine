@@ -83,19 +83,35 @@ int rhi_vbo_init(int buf, size_t bytes);
 void *rhi_vbo_mapped_ptr(int buf);
 void rhi_vbo_flush(int buf, size_t offset, size_t bytes); /* mode 2 */
 
-/* pixel data is RGBA8/unsigned-byte in the core's texture path today; the
- * format enum exists because the shadow/depth targets want depth */
-enum { RHI_TEX_RGBA8 = 0, RHI_TEX_DEPTH32 = 1 };
+/* Texture FORMATS are the engine's, not GL's: coverage (comps 1, the
+ * unsized internal form GL expands to RGBA - text/masks, and changing
+ * it would alter text rendering), sized colour, and the SRGB pair the
+ * sRGB pipeline picks at creation (docs/color.txt / #276: colour
+ * uploads decode to linear on sample, hardware-side). DEPTH24 matches
+ * the engine's shadow/depth attachments exactly. */
+enum { RHI_TEX_COVERAGE = 0, RHI_TEX_RGB8, RHI_TEX_SRGB8, RHI_TEX_RGBA8,
+       RHI_TEX_SRGB8_ALPHA8, RHI_TEX_DEPTH24 };
 int rhi_texture_create(int w, int h, int format);
+/* comps selects the data layout (1 = RED, 3 = RGB, 4 = RGBA); the
+ * internal format came from create */
 void rhi_texture_upload(int tex, int x, int y, int w, int h,
-                        const void *pixels, int stride);
+                        const void *pixels, int comps);
 void rhi_texture_params(int tex, bool linear, bool clamp);
 void rhi_texture_destroy(int tex);
 
-/* render target: a color attachment + optional depth (0 = none), the
- * engine-level FBO abstraction (rp_render_target's backing) */
-int rhi_target_create(int w, int h, int color_tex, bool with_depth);
+/* Targets are what the core ASSEMBLES: one of its own textures, an
+ * optional depth renderbuffer, and a kind. The FBO/renderbuffer/
+ * draw-buffers machinery is the backend's (GL builds exactly the
+ * attachments the code built by hand; wgpu keeps the view pair).
+ * DEPTH_ONLY targets draw to no colour attachment (the glDrawBuffers
+ * NONE case - incomplete FBOs on desktop GL without it). */
+enum { RHI_TGT_COLOR = 0, RHI_TGT_DEPTH_ONLY = 1, RHI_TGT_COLOR_DEPTH = 2 };
+int rhi_target_create(int w, int h, int tex, int kind);
 void rhi_target_destroy(int t);
+bool rhi_target_complete(int t); /* the checkFramebufferStatus contract */
+/* the active texture UNIT is core-visible state (save/restore sites
+ * move it); a bind is (unit, texture) atomically */
+void rhi_active_texture(int unit);
 
 /* --- shaders/programs -------------------------------------------------- */
 enum { RHI_STAGE_VERTEX = 0, RHI_STAGE_FRAGMENT = 1, RHI_STAGE_COMPUTE = 2 };
@@ -174,7 +190,7 @@ void rhi_color_mask(bool r, bool g, bool b, bool a);
 
 /* --- binding + draws -------------------------------------------------- */
 void rhi_use(int program);
-void rhi_bind_texture(int unit, int tex);
+void rhi_bind_texture(int unit, int tex); /* atomic: sets the unit + binds */
 /* Vertex LAYOUTS: the core keeps three simultaneous layouts (the post
  * triangle, the pr triangle, the batch) - attrib state is PER LAYOUT,
  * never global (a single implicit layout let the last setup overwrite

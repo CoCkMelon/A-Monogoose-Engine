@@ -586,6 +586,8 @@ jobs:
         run: sh tools/web_boot_check.sh
       - name: the W1 WebGPU substrate gate (SDLop PR #28)
         run: sh tools/web_gpu_check.sh
+      - name: the monotonic GL-surface gate (the W3a flip)
+        run: sh tools/render_gl_surface_check.sh
 
   web-shaders:
     name: "web (build-time GLSL -> WGSL bake, whole corpus)"

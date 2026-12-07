@@ -151,27 +151,36 @@ static bool load_gl(void) {
  * the table's life; destroyed entries are zeroed and re-used. */
 enum { RH_FIRST_CAP = 64 };
 
-static struct { unsigned id; size_t bytes; int usage; void *vbo_ptr;
+static struct { bool used; unsigned id; size_t bytes; int usage; void *vbo_ptr;
                 int vbo_mode; } *bufs;
 static int bufs_n, bufs_cap;
-static struct { unsigned id; int w, h, format; } *texs;
+static struct { bool used; bool external; unsigned id; int w, h, format; } *texs;
 static int texs_n, texs_cap;
-static struct { unsigned fbo, depth; int w, h, color; } *tgts;
+static struct { bool used; bool external; unsigned fbo, rb; } *tgts;
 static int tgts_n, tgts_cap;
-static struct { unsigned id; int stage; } *shds;
+static struct { bool used; unsigned id; int stage; } *shds;
 static int shds_n, shds_cap;
-static struct { unsigned id; int vs, fs; } *prgs;
+static struct { bool used; unsigned id; int vs, fs; } *prgs;
 static int prgs_n, prgs_cap;
-static struct { void *sync; } *fences;
+static struct { bool used; void *sync; } *fences;
 static int fences_n, fences_cap;
-static struct { unsigned id; } *vaos;
+static struct { bool used; unsigned id; } *vaos;
 static int vaos_n, vaos_cap;
 
+/* Occupancy is a USED FLAG at byte 0 of every table entry - NOT the
+ * object's id/fbo field. Testing the object field bit once: a create
+ * allocates its slot and fills the object LATER (glGen* runs after), and
+ * the rhi_query_int adoption inside that window reused the still-zero
+ * slot - the host's FBO and the new target ALIASED one handle and
+ * clobbered each other (found by test_shadow_albedo rendering black:
+ * the shadow target overwrote the test FBO's adopted name). */
 static int alloc_slot(void **p, int *cap, int *n, size_t esz) {
     char *tbl = *p;
     for (int i = 1; i <= *n; i++)
-        if (!*(unsigned *)(tbl + (size_t)i * esz))
+        if (!*(unsigned char *)(tbl + (size_t)i * esz)) {
+            tbl[(size_t)i * esz] = 1; /* used AT ALLOCATION */
             return i;
+        }
     if (*n + 1 >= *cap) {
         int nc = *cap ? *cap * 2 : RH_FIRST_CAP;
         void *q = realloc(*p, (size_t)nc * esz);
@@ -181,7 +190,9 @@ static int alloc_slot(void **p, int *cap, int *n, size_t esz) {
         *p = q;
         *cap = nc;
     }
-    return ++*n;
+    int slot = ++*n;
+    ((unsigned char *)*p)[(size_t)slot * esz] = 1;
+    return slot;
 }
 
 static void tables_free(void) {
@@ -225,10 +236,12 @@ void rhi_shutdown(void) {
     for (int i = 1; i <= bufs_n; i++)
         if (bufs[i].id) glDeleteBuffers(1, &bufs[i].id);
     for (int i = 1; i <= texs_n; i++)
-        if (texs[i].id) glDeleteTextures(1, &texs[i].id);
+        if (texs[i].id && !texs[i].external)
+            glDeleteTextures(1, &texs[i].id);
     for (int i = 1; i <= tgts_n; i++) {
+        if (tgts[i].external) continue;
         if (tgts[i].fbo) glDeleteFramebuffers(1, &tgts[i].fbo);
-        if (tgts[i].depth) glDeleteTextures(1, &tgts[i].depth);
+        if (tgts[i].rb) glDeleteRenderbuffers(1, &tgts[i].rb);
     }
     for (int i = 1; i <= shds_n; i++)
         if (shds[i].id) glDeleteShader(shds[i].id);
@@ -297,6 +310,7 @@ void rhi_buffer_destroy(int buf) {
     if (!buf) return;
     glDeleteBuffers(1, &bufs[buf].id);
     bufs[buf].id = 0;
+    bufs[buf].used = false;
 }
 
 void *rhi_vbo_mapped_ptr(int buf) {
@@ -385,39 +399,64 @@ void rhi_vbo_flush(int buf, size_t offset, size_t bytes) {
 #endif
 }
 
+static unsigned tex_internal(int format, int comps) {
+    switch (format) {
+    case RHI_TEX_RGB8: return GL_RGB8;
+    case RHI_TEX_SRGB8: return GL_SRGB8;
+    case RHI_TEX_RGBA8: return GL_RGBA8;
+    case RHI_TEX_SRGB8_ALPHA8: return GL_SRGB8_ALPHA8;
+    case RHI_TEX_DEPTH24: return GL_DEPTH_COMPONENT24;
+    default: /* COVERAGE: the UNSIZED form - the driver's expansion of a
+              * coverage mask to RGBA is the documented behaviour for that
+              * path and changing it would alter text rendering (the
+              * sized-internal lesson of load_texture_inner) */
+        return comps == 1 ? GL_RED : comps == 3 ? GL_RGB : GL_RGBA;
+    }
+}
+
+/* texture ops work on unit 0 and leave the active unit alone (the core
+ * saves/restores it around its texture work; the ops must not be the
+ * reason) */
 int rhi_texture_create(int w, int h, int format) {
     int hnd = alloc_slot((void **)&texs, &texs_cap, &texs_n, sizeof *texs);
     if (!hnd) return 0;
     glGenTextures(1, &texs[hnd].id);
-    glBindTexture(GL_TEXTURE_2D, texs[hnd].id);
-    if (format == RHI_TEX_DEPTH32)
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, w, h, 0,
-                     GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
-    else
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA,
-                     GL_UNSIGNED_BYTE, NULL);
     texs[hnd].w = w;
     texs[hnd].h = h;
     texs[hnd].format = format;
+    int prev = rhi_query_int(RHI_Q_ACTIVE_TEXTURE);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, texs[hnd].id);
+    unsigned internal = tex_internal(format, 4);
+    unsigned layout = format == RHI_TEX_DEPTH24 ? GL_DEPTH_COMPONENT : GL_RGBA;
+    unsigned type = format == RHI_TEX_DEPTH24 ? GL_UNSIGNED_INT : GL_UNSIGNED_BYTE;
+    glTexImage2D(GL_TEXTURE_2D, 0, (int)internal, w, h, 0, layout, type, NULL);
+    glActiveTexture(GL_TEXTURE0 + prev);
     return hnd;
 }
 
 void rhi_texture_upload(int tex, int x, int y, int w, int h,
-                        const void *pixels, int stride) {
+                        const void *pixels, int comps) {
     if (!tex) return;
+    int prev = rhi_query_int(RHI_Q_ACTIVE_TEXTURE);
+    glActiveTexture(GL_TEXTURE0);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    (void)stride; /* the core uploads tightly packed rows */
+    unsigned layout = comps == 1 ? GL_RED : comps == 3 ? GL_RGB : GL_RGBA;
+    unsigned internal = tex_internal(texs[tex].format, comps);
     glBindTexture(GL_TEXTURE_2D, texs[tex].id);
     if (x == 0 && y == 0 && w == texs[tex].w && h == texs[tex].h)
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA,
+        glTexImage2D(GL_TEXTURE_2D, 0, (int)internal, w, h, 0, layout,
                      GL_UNSIGNED_BYTE, pixels);
     else
-        glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, GL_RGBA,
+        glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, layout,
                         GL_UNSIGNED_BYTE, pixels);
+    glActiveTexture(GL_TEXTURE0 + prev);
 }
 
 void rhi_texture_params(int tex, bool linear, bool clamp) {
     if (!tex) return;
+    int prev = rhi_query_int(RHI_Q_ACTIVE_TEXTURE);
+    glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, texs[tex].id);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
                     linear ? GL_LINEAR : GL_NEAREST);
@@ -427,41 +466,77 @@ void rhi_texture_params(int tex, bool linear, bool clamp) {
                     clamp ? GL_CLAMP_TO_EDGE : GL_REPEAT);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
                     clamp ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+    glActiveTexture(GL_TEXTURE0 + prev);
 }
 
 void rhi_texture_destroy(int tex) {
-    if (!tex) return;
+    if (!tex || texs[tex].external) return;
     glDeleteTextures(1, &texs[tex].id);
     texs[tex].id = 0;
+    texs[tex].used = false;
 }
 
-int rhi_target_create(int w, int h, int color_tex, bool with_depth) {
+/* targets: the core ASSEMBLES them from its own texture + an optional
+ * depth renderbuffer; the FBO machinery stays behind the interface */
+int rhi_target_create(int w, int h, int tex, int kind) {
     int t = alloc_slot((void **)&tgts, &tgts_cap, &tgts_n, sizeof *tgts);
     if (!t) return 0;
+    int prev_fb = rhi_query_int(RHI_Q_FRAMEBUFFER);
+    /* the RENDERBUFFER binding is observable raw state the core's tests
+     * pin (rp_render_target "restores GL bindings"): save/restore it
+     * around the assembly like the FBO binding */
+    GLint prev_rb = 0;
+    glGetIntegerv(GL_RENDERBUFFER_BINDING, &prev_rb);
     glGenFramebuffers(1, &tgts[t].fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, tgts[t].fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
-                           texs[color_tex].id, 0);
-    if (with_depth) {
-        glGenTextures(1, &tgts[t].depth);
-        glBindTexture(GL_TEXTURE_2D, tgts[t].depth);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, w, h, 0,
-                     GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+    if (kind == RHI_TGT_DEPTH_ONLY) {
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
-                               GL_TEXTURE_2D, tgts[t].depth, 0);
+                               GL_TEXTURE_2D, texs[tex].id, 0);
+        unsigned none_buf = GL_NONE;
+        glDrawBuffers(1, &none_buf);
+    } else {
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                               GL_TEXTURE_2D, texs[tex].id, 0);
+        if (kind == RHI_TGT_COLOR_DEPTH) {
+            glGenRenderbuffers(1, &tgts[t].rb);
+            glBindRenderbuffer(GL_RENDERBUFFER, tgts[t].rb);
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24,
+                                  w, h);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                                      GL_RENDERBUFFER, tgts[t].rb);
+        }
+        /* the engine set this explicitly ("One call, and the state is
+         * explicit" - a later depth-renderbuffer swap must not leave
+         * draws with no attachment) */
+        unsigned col = GL_COLOR_ATTACHMENT0;
+        glDrawBuffers(1, &col);
     }
-    tgts[t].w = w;
-    tgts[t].h = h;
-    tgts[t].color = color_tex;
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    /* the caller's binding survives assembly (0 = the window; a host FBO
+     * when embedded - rp_begin_frame captures it as the compose target) */
+    rhi_begin(prev_fb);
+    glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)prev_rb);
     return t;
 }
 
 void rhi_target_destroy(int t) {
-    if (!t) return;
+    if (!t || tgts[t].external) return; /* an adopted host object is not ours */
     if (tgts[t].fbo) glDeleteFramebuffers(1, &tgts[t].fbo);
-    if (tgts[t].depth) glDeleteTextures(1, &tgts[t].depth);
-    tgts[t].fbo = tgts[t].depth = 0;
+    if (tgts[t].rb) glDeleteRenderbuffers(1, &tgts[t].rb);
+    tgts[t].fbo = tgts[t].rb = 0;
+    tgts[t].used = false;
+}
+
+bool rhi_target_complete(int t) {
+    if (!t) return false;
+    int prev_fb = rhi_query_int(RHI_Q_FRAMEBUFFER);
+    glBindFramebuffer(GL_FRAMEBUFFER, tgts[t].fbo);
+    unsigned s = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    rhi_begin(prev_fb);
+    return s == GL_FRAMEBUFFER_COMPLETE;
+}
+
+void rhi_active_texture(int unit) {
+    glActiveTexture(GL_TEXTURE0 + unit);
 }
 
 /* --- shaders/programs -------------------------------------------------- */
@@ -491,6 +566,7 @@ void rhi_shader_destroy(int s) {
     if (!s) return;
     glDeleteShader(shds[s].id);
     shds[s].id = 0;
+    shds[s].used = false;
 }
 
 int rhi_program_create(int vs, int fs) {
@@ -515,6 +591,7 @@ void rhi_program_destroy(int p) {
     if (!p) return;
     glDeleteProgram(prgs[p].id);
     prgs[p].id = 0;
+    prgs[p].used = false;
 }
 
 void rhi_program_bind_attrib(int program, int index, const char *name) {
@@ -564,7 +641,8 @@ void rhi_program_log(int program, char *buf, size_t cap) {
 }
 
 int rhi_uniform_loc(int program, const char *name) {
-    return program ? glGetUniformLocation(prgs[program].id, name) : -1;
+    int loc = program ? glGetUniformLocation(prgs[program].id, name) : -1;
+    return loc;
 }
 
 void rhi_uniform_1f(int loc, float v) { glUniform1f(loc, v); }
@@ -595,6 +673,7 @@ void rhi_layout_destroy(int l) {
     if (!l) return;
     glDeleteVertexArrays(1, &vaos[l].id);
     vaos[l].id = 0;
+    vaos[l].used = false;
 }
 
 void rhi_bind_layout(int l) {
@@ -614,8 +693,12 @@ void rhi_attrib(int layout, int index, int size, int type, bool normalized,
 }
 
 void rhi_bind_texture(int unit, int tex) {
+    /* atomic and unit-safe: its only visible effect is the UNIT's
+     * binding; the active-unit cursor is the core's to move */
+    int prev = rhi_query_int(RHI_Q_ACTIVE_TEXTURE);
     glActiveTexture(GL_TEXTURE0 + unit);
     glBindTexture(GL_TEXTURE_2D, tex ? texs[tex].id : 0);
+    glActiveTexture(GL_TEXTURE0 + prev);
 }
 
 void rhi_bind_vertex(int stream, int buf, size_t offset, size_t stride) {
@@ -807,6 +890,7 @@ void rhi_fence_destroy(int fence) {
     if (!fence || !fences[fence].sync) return;
     if (glDeleteSync_) glDeleteSync_(fences[fence].sync);
     fences[fence].sync = NULL;
+    fences[fence].used = false;
 #else
     (void)fence;
 #endif
@@ -816,11 +900,48 @@ void rhi_fence_destroy(int fence) {
 int rhi_query_int(int what) {
     int v = 0;
     switch (what) {
-    case RHI_Q_FRAMEBUFFER: glGetIntegerv(GL_FRAMEBUFFER_BINDING, &v); break;
-    case RHI_Q_ACTIVE_TEXTURE: glGetIntegerv(GL_ACTIVE_TEXTURE, &v); break;
-    case RHI_Q_TEXTURE_BINDING: glGetIntegerv(GL_TEXTURE_BINDING_2D, &v); break;
-    case RHI_Q_RENDERBUFFER_BINDING:
-        glGetIntegerv(GL_RENDERBUFFER_BINDING, &v); break;
+    /* The binding queries return HANDLES, not GL names: the core's
+     * save/restore sites feed them straight back to rhi_begin /
+     * rhi_bind_texture. 0 = the backbuffer / no texture, which is
+     * exactly what the raw names meant. */
+    case RHI_Q_FRAMEBUFFER: {
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &v);
+        if (v == 0) return 0;
+        for (int i = 1; i <= tgts_n; i++)
+            if (tgts[i].fbo == (unsigned)v) return i;
+        /* EXTERNAL target - a host's own FBO (the embedded case every
+         * capture path insists on: a test's framebuffer, a page's). The
+         * core rebinds what the query returned, so adopt the raw name as
+         * a handle. Never destroyed by us - it is not ours. */
+        {
+            int t = alloc_slot((void **)&tgts, &tgts_cap, &tgts_n,
+                               sizeof *tgts);
+            if (t) {
+                tgts[t].fbo = (unsigned)v;
+                tgts[t].external = true;
+            }
+            return t;
+        }
+    }
+    case RHI_Q_ACTIVE_TEXTURE:
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &v);
+        return v - (int)GL_TEXTURE0; /* unit index */
+    case RHI_Q_TEXTURE_BINDING: {
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &v);
+        if (v == 0) return 0;
+        for (int i = 1; i <= texs_n; i++)
+            if (texs[i].id == (unsigned)v) return i;
+        /* external texture (same adoption rule as targets) */
+        {
+            int hnd = alloc_slot((void **)&texs, &texs_cap, &texs_n,
+                                 sizeof *texs);
+            if (hnd) {
+                texs[hnd].id = (unsigned)v;
+                texs[hnd].external = true;
+            }
+            return hnd;
+        }
+    }
     case RHI_Q_DEPTH_FUNC: glGetIntegerv(GL_DEPTH_FUNC, &v); break;
     case RHI_Q_GL_MAJOR: glGetIntegerv(GL_MAJOR_VERSION, &v); break;
     case RHI_Q_GL_MINOR: glGetIntegerv(GL_MINOR_VERSION, &v); break;
