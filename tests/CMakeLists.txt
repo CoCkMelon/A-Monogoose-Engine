@@ -542,6 +542,21 @@ if(UNIX AND NOT APPLE)
         target_compile_options(test_render_2d PRIVATE -Wno-error=implicit-function-declaration)
         add_test(NAME render_2d COMMAND test_render_2d)
 
+        # levels.txt CHECK made executable (#222): the dev OBJ path and the
+        # assimp2c bake path deliver equivalent meshes through ONE
+        # rp_push_mesh entry. The bakes are committed (builds without
+        # Assimp - tools/CMakeLists.txt rule); the fixture paths are
+        # compile definitions, same pattern as BF_LEVEL_OBJ.
+        add_executable(test_mesh_equiv test_mesh_equiv.c)
+        target_link_libraries(test_mesh_equiv PRIVATE ame::3d ${AME_EGL_LIBRARY})
+        target_include_directories(test_mesh_equiv PRIVATE ${AME_EGL_INCLUDE_DIR})
+        target_compile_definitions(test_mesh_equiv PRIVATE
+            AME_EQUIV_NRM="${CMAKE_SOURCE_DIR}/tests/assets/equiv_nrm.obj"
+            AME_EQUIV_NONRM="${CMAKE_SOURCE_DIR}/tests/assets/equiv_nonrm.obj"
+            SDL_MAIN_HANDLED=1)
+        target_compile_options(test_mesh_equiv PRIVATE -Wno-error=implicit-function-declaration)
+        add_test(NAME mesh_equiv COMMAND test_mesh_equiv)
+
         # tilemap drawing through the renderer: the bulk-run seam and the
         # culled draw, pinned byte-equal against the historical per-tile loop.
         add_executable(test_tilemap_render test_tilemap_render.c)

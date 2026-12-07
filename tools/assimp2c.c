@@ -2,8 +2,18 @@
  * Assimp (build-time tool) - do not hand-write a runtime .obj parser").
  *
  * Reads any Assimp-supported model file, triangulates + generates
- * smooth normals and UVs, emits a C source file with one mesh
+ * flat face normals (only where the file has none - matching the
+ * runtime reader's flat-face fallback, include/ame/obj.h) and UVs,
+ * emits a C source file with one mesh
  * (positions/normals/uvs + triangle indices) as plain arrays.
+ *
+ * Normal-less meshes bake aiProcess_GenNormals (FLAT), NOT
+ * GenSmoothNormals: the runtime reader's fallback is the normalized
+ * flat face normal (obj.h: "a normal-less export still lights
+ * identically to the baked path" - issue #222, pinned in
+ * tests/test_mesh_equiv.c). GenNormals is ignored for meshes that
+ * already carry normals, so existing bakes (e.g. the shared-vertex
+ * cube) are unaffected by the choice.
  *
  * Usage: assimp2c <model> <symbol> <out.c>
  * The emitted file defines:
@@ -32,8 +42,10 @@ int main(int argc, char **argv) {
 
     const struct aiScene *scene = aiImportFile(
         model, aiProcess_Triangulate | aiProcess_JoinIdenticalVertices
-                   | aiProcess_GenSmoothNormals | aiProcess_GenUVCoords
-                   | aiProcess_FlipUVs);
+                   | aiProcess_GenNormals /* flat: matches the runtime
+                        reader's flat-face fallback (obj.h); ignored when
+                        the mesh has normals - #222 */
+                   | aiProcess_GenUVCoords | aiProcess_FlipUVs);
     if (!scene) {
         fprintf(stderr, "assimp2c: %s: %s\n", model, aiGetErrorString());
         return 1;
