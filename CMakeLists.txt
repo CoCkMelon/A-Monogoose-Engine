@@ -675,11 +675,15 @@ function(ame_components_for dim)
     # reverse; the include graph said otherwise.
     ame_component(render ${dim})
     if(TARGET ame_comp_render_${dim}d)
-        # the GL backend of the renderer's GPU interface (W3a, #241): the
-        # core (render.c) is API-independent and rhi_gl.c is its GL
-        # implementation. target_sources, NOT its own component - rhi_gl
-        # is render's BACKEND, so AME_WITH_RENDER=OFF takes it along and
-        # nothing may link it apart from the core it serves.
+        # the GL backend of the renderer's GPU interface (W3a, #241):
+        # rhi_gl.c implements rhi.h over GL, and render.c is moving onto
+        # it group by group (queries, shaders, uniforms, layouts/buffers/
+        # draws done; ~240 GL call sites remain in the core until the
+        # texture/target/state/compute groups land - the interface
+        # exists, the flip is in progress). target_sources, NOT its own
+        # component - rhi_gl is render's BACKEND, so AME_WITH_RENDER=OFF
+        # takes it along and nothing may link it apart from the core it
+        # serves.
         target_sources(ame_comp_render_${dim}d
             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/rhi_gl.c)
         # render DOES call camera (camera_world_top_left_y_up, for the

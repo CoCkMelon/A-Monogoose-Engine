@@ -18,7 +18,12 @@
  * a strong definition in the same translation unit would be a
  * redefinition error. Across translation units the strong one wins.
  */
-#define main ame_web_bootstrap_main /* the bootstrap's own entry point */
+#define SDL_MAIN_HANDLED 1 /* SDL_main.h must not emit its main() glue: this
+                            * TU owns the entry. Mirrors tests/test_drop_scale.c
+                            * - the old "#define main ame_web_bootstrap_main"
+                            * renamed the bootstrap's own main, which the
+                            * callback port removed; the glue is what collides
+                            * now. */
 #include "../../src/app_web.c"
 #undef main
 
