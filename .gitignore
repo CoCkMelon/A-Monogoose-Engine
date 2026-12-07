@@ -23,6 +23,13 @@ tests/assets/baked_sine_opus.h
 # DIRECTORY is excluded, so the dir is ignored by CONTENTS, not name.
 !tests/assets/marker_names.obj
 !tests/assets/marker_names.expected
+# the #222 equivalence pair: dev-path .obj fixtures and their committed
+# assimp2c bakes (same rule as baked_cube.h: bakes are committed so the
+# tests build without Assimp)
+!tests/assets/equiv_nrm.obj
+!tests/assets/equiv_nonrm.obj
+!tests/assets/baked_equiv_nrm.h
+!tests/assets/baked_equiv_nonrm.h
 delivery/
 android/app/src/main/jniLibs/*.so
 android/.gradle/

@@ -37,7 +37,10 @@ STATIC GEOMETRY - TWO PATHS, ONE MESH TYPE
   type". Both paths below must produce the SAME in-memory mesh
   (ame_mesh_vert pos/nrm/uv + unsigned index list, i.e. exactly what
   rp_push_mesh consumes), so switching a level from dev to cooked data
-  changes no game code.
+  changes no game code. (Pinned by tests/test_mesh_equiv.c, #222:
+  per-index corner equivalence, the normal-less flat-face fallback,
+  group tiling, rp_push_mesh on both; the fixture bakes are committed
+  per the tools/CMakeLists.txt rule.)
 
     DCC export (Blender/other)
         |
