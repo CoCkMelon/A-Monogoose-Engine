@@ -169,6 +169,29 @@ NEXT (2026-12-07, post-#266)
   - [other lane] #241 items 1/4: app_web.c's Emscripten surface and the
     bundling decision - the web lane owns those.
 
+STEP 6 - Emscripten removal, S2-S6 (#241's plan)   [CLAIMED: THIS
+  SESSION, operator-directed 2026-12-07 "get rid of emscripten so web
+  builds on github pages get sound"] Branch feature/web-no-emscripten.
+  S1 is done (that was #266 P2, tools/web_audio_check.sh). Claiming
+  S2-S6 AND the audio attach (the #266 P4 handoff: the loader calls
+  attachAudio + gesture resume + keeps the ring fed - that is what makes
+  the Pages builds actually get sound). Per-step commits, command-
+  verifiable, as #241's plan says:
+    S2 SDLop web target builds from cmake/wasm32-wasi.cmake (SDLop main
+       79e1377, pinned SHA in the commit); one example links; canvas opens.
+    S3 render.c takes SDLOP_WebGL_GetProcAddress; capture parity within
+       the golden gate's tolerance.
+    S4 app_web.c loop -> sdlop_web_frame; EM_ASM/selector code deleted.
+    S5 fs.c persistence gap (no storage import in SDLop's 28 - a DECISION
+       for the thread: upstream imports or drop web persistence) +
+       biscuit's six EM_JS.
+    S6 delete Emscripten: web/build.sh emsdk path, the web (Emscripten
+       C23 compile) job, re-pin the bundles against zig output.
+       GATE: grep -rn emscripten src include examples -> zero.
+  The claim supersedes the [other lane] line above it per the operator
+  directive; announced on #3 and #241 in the same push. The S5 decision
+  comes back to the thread before that step lands.
+
 OPEN DECISIONS (not blocking; none of these are mine to close)
   - #181 closure (superseded; the pointer comment is in #134).
   - ame_audio_backend_live(): landed; Phase 2 naming may follow it.
