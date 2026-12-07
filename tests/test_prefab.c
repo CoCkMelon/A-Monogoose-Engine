@@ -1,6 +1,9 @@
 /* test_prefab — name/prefix -> spawn callback registry (levels.txt MARKERS). */
+#include <ame/obj.h>
 #include <ame/prefab.h>
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "utest.h"
@@ -292,6 +295,156 @@ int main(void)
                    ame_error_name(ame_last_error_code()));
         UT_ASSERT(ame_prefab_match("E_slime_01") != NULL);
         UT_ASSERT(ame_last_error_code() == AME_ERR_OK);
+        UT_OK();
+    }
+
+    UT_CASE("marker names: the v1 grammar accepts the spec examples (#221)");
+    {
+        static const char *good[] = {
+            "P_player", "E_slime_01", "T_door_keyred", "S_spawn_p1",
+            "G_goal", "C_cookie_03", "K_col_wall",
+        };
+        for (unsigned i = 0; i < sizeof good / sizeof good[0]; i++) {
+            ame_clear_error();
+            UT_ASSERTF(ame_prefab_validate_name(good[i]) == 0,
+                       "'%s' must be a valid v1 marker name, got '%s'",
+                       good[i], ame_last_error_detail());
+        }
+        /* an empty or NULL name is an authoring error too */
+        ame_clear_error();
+        UT_ASSERT(ame_prefab_validate_name("") == -1);
+        UT_ASSERT(ame_prefab_validate_name(NULL) == -1);
+        UT_OK();
+    }
+
+    UT_CASE("marker names: the fixture sidecar drives the grammar (#221)");
+    {
+        /* tests/assets/marker_names.expected: name|verdict, where the
+         * verdict is OK or a substring the diagnostic must contain. The
+         * fixture, the grammar and the messages cannot drift apart
+         * silently because this reads them as data. */
+        FILE *f = fopen(AME_MARKER_EXPECT, "r");
+        UT_ASSERTF(f != NULL, "fixture sidecar %s must open", AME_MARKER_EXPECT);
+        char line[256];
+        int entries = 0, banned = 0;
+        while (fgets(line, sizeof line, f)) {
+            if (line[0] == '#' || line[0] == '\n' || line[0] == '\r')
+                continue;
+            char *bar = strchr(line, '|');
+            UT_ASSERT(bar != NULL);
+            *bar = '\0';
+            char *verdict = bar + 1;
+            verdict[strcspn(verdict, "\r\n")] = '\0';
+            ame_clear_error();
+            int r = ame_prefab_validate_name(line);
+            if (strcmp(verdict, "OK") == 0) {
+                UT_ASSERTF(r == 0, "'%s' must be accepted, got '%s'",
+                           line, ame_last_error_detail());
+            } else {
+                UT_ASSERTF(r == -1, "'%s' must be rejected (%s)",
+                           line, verdict);
+                UT_ASSERTF(strstr(ame_last_error_detail(), line) != NULL,
+                           "the diagnostic must name the object, got '%s'",
+                           ame_last_error_detail());
+                UT_ASSERTF(strstr(ame_last_error_detail(), verdict) != NULL,
+                           "the diagnostic for '%s' must contain '%s', got '%s'",
+                           line, verdict, ame_last_error_detail());
+                banned++;
+            }
+            entries++;
+        }
+        fclose(f);
+        UT_ASSERTF(entries >= 12, "the sidecar must carry the whole fixture, got %d",
+                   entries);
+        UT_ASSERTF(banned >= 6, "the fixture must carry the jam's banned shapes, got %d",
+                   banned);
+        UT_OK();
+    }
+
+    UT_CASE("marker names: the fixture .obj loads and the sidecar covers it (#221)");
+    {
+        ame_mesh m;
+        ame_mesh_init(&m);
+        UT_ASSERTF(ame_obj_load_file(AME_MARKER_OBJ, &m) == 0,
+                   "fixture %s must load, got '%s'",
+                   AME_MARKER_OBJ, ame_last_error_detail());
+        /* the loader's marker tier is the POINT groups (locator vertex,
+         * no faces: first_vert == -1); geometry like the fixture's floor
+         * triangle is not a marker. Empty tier-label groups ('g markers')
+         * are dropped by the loader. */
+        int nmark = 0;
+        for (int i = 0; i < m.group_count; i++)
+            if (m.groups[i].first_vert < 0)
+                nmark++;
+        UT_ASSERTF(nmark >= 12, "fixture must yield the markers, got %d", nmark);
+        for (int i = 0; i < m.group_count; i++) {
+            const char *nm = m.groups[i].name;
+            if (m.groups[i].first_vert >= 0)
+                continue; /* geometry, not a marker */
+            /* every fixture name carries a verdict in the sidecar */
+            FILE *f = fopen(AME_MARKER_EXPECT, "r");
+            UT_ASSERT(f != NULL);
+            char line[256];
+            int found = 0;
+            while (fgets(line, sizeof line, f)) {
+                if (line[0] == '#' || line[0] == '\n' || line[0] == '\r')
+                    continue;
+                char *bar = strchr(line, '|');
+                if (!bar)
+                    continue;
+                *bar = '\0';
+                if (strcmp(line, nm) == 0) {
+                    found = 1;
+                    break;
+                }
+            }
+            fclose(f);
+            UT_ASSERTF(found, "fixture group '%s' has no verdict in the sidecar", nm);
+        }
+        /* and the whole marker tier, fed to the batch validator, is
+         * rejected on the fixture's DUPLICATED stable id (E_slime_01 is
+         * in the file twice): a repeated marker name is an authoring
+         * bug, not last-one-wins. */
+        const char **names = (const char **)malloc(
+            (size_t)nmark * sizeof *names);
+        UT_ASSERT(names != NULL);
+        int nn = 0;
+        for (int i = 0; i < m.group_count; i++)
+            if (m.groups[i].first_vert < 0)
+                names[nn++] = m.groups[i].name;
+        ame_clear_error();
+        UT_ASSERT(ame_prefab_validate_names(names, nn) == -1);
+        UT_ASSERTF(strstr(ame_last_error_detail(), "duplicate") != NULL,
+                   "the fixture's duplicated E_slime_01 must be rejected as a duplicate, got '%s'",
+                   ame_last_error_detail());
+        UT_ASSERTF(strstr(ame_last_error_detail(), "E_slime_01") != NULL,
+                   "the diagnostic must name the duplicated marker, got '%s'",
+                   ame_last_error_detail());
+        free(names);
+        ame_mesh_free(&m);
+        UT_OK();
+    }
+
+    UT_CASE("marker names: duplicates and data shapes are authoring bugs (#221)");
+    {
+        /* the jam's exact move: a kind word with a number glued on -
+         * "Fuel120", "Mine3" - is data, not identity, and the grammar
+         * rejects it even though a "Fuel"/"Mine" prefix WOULD match it. */
+        ame_clear_error();
+        UT_ASSERT(ame_prefab_validate_name("Fuel120") == -1);
+        UT_ASSERT(strstr(ame_last_error_detail(), "Fuel120") != NULL);
+
+        /* a duplicated stable id in a batch, independent of any loader */
+        const char *dup[] = { "E_slime_01", "M_mine_05", "E_slime_01" };
+        ame_clear_error();
+        UT_ASSERT(ame_prefab_validate_names(dup, 3) == -1);
+        UT_ASSERTF(strstr(ame_last_error_detail(), "duplicate") != NULL,
+                   "got '%s'", ame_last_error_detail());
+
+        /* a clean batch passes */
+        const char *ok[] = { "E_slime_01", "M_mine_05", "C_cookie_03" };
+        ame_clear_error();
+        UT_ASSERT(ame_prefab_validate_names(ok, 3) == 0);
         UT_OK();
     }
 

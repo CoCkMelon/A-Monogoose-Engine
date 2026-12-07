@@ -15,8 +15,14 @@ cmake-build-*/
 .lake/
 build-pkg*/
 render_golden.png
-tests/assets
+tests/assets/*
 tests/assets/baked_sine_opus.h
+# committed fixtures (issue #221): the marker-name regression pair - the
+# .obj is the load-time reality, the .expected is the verdict sidecar.
+# NOTE the /* above: a negation cannot re-include a file whose PARENT
+# DIRECTORY is excluded, so the dir is ignored by CONTENTS, not name.
+!tests/assets/marker_names.obj
+!tests/assets/marker_names.expected
 delivery/
 android/app/src/main/jniLibs/*.so
 android/.gradle/

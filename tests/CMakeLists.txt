@@ -417,6 +417,11 @@ endif()
 # prefab registry: marker name / kind prefix -> spawn callback
 add_executable(test_prefab test_prefab.c)
 target_link_libraries(test_prefab PRIVATE ame::3d)
+# the marker-name fixture (#221): the .obj is the load-time reality, the
+# .expected sidecar is the verdict table the grammar is asserted against
+target_compile_definitions(test_prefab PRIVATE
+    AME_MARKER_OBJ="${CMAKE_SOURCE_DIR}/tests/assets/marker_names.obj"
+    AME_MARKER_EXPECT="${CMAKE_SOURCE_DIR}/tests/assets/marker_names.expected")
 add_test(NAME prefab COMMAND test_prefab)
 
 # step policy + sim clock (time.h): due steps, the overload gate, pause,

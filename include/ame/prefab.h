@@ -77,6 +77,50 @@ ame_handle ame_prefab_spawn(const char *object_name,
                            const char *instance_name, const float pos[3],
                            float angle);
 
+/* MARKER-NAME GRAMMAR CHECK (levels.txt MARKERS v1, issue #221).
+ *
+ * The v1 identity is "one kind letter, underscore, stable id":
+ *
+ *     P_player   E_slime_01   T_door_keyred   S_spawn_p1
+ *     G_goal     C_cookie_03  K_col_wall
+ *
+ * and the name carries ONLY that - never health, speeds, timers,
+ * dialogue ids or any other tunable. This check turns the prose into an
+ * executable contract at LOAD time:
+ *
+ *   1. LENGTH   1..63 bytes (the Blender ID-name cap, AME_MESH_NAME_MAX
+ *               intent). An over-long name fails HERE, with the name in
+ *               the message, instead of silently at 63 bytes in the DCC.
+ *   2. CHARS    [A-Za-z0-9_] only - names are identifiers, not labels
+ *               (same reasoning as obj.c's group-name rule). This kills
+ *               the jam's "[Loop]" and "TriggerDialogue:intro" shapes.
+ *   3. SHAPE    exactly "K_rest..." - the first segment is ONE uppercase
+ *               kind letter, segments are separated by '_', none empty.
+ *               This kills data-shaped names like "Fuel120" and "Mine3"
+ *               (a kind word with a number glued on: exactly what the
+ *               jam parsed BACK out of names) and structural names like
+ *               "BoxCollider_floor" (a multi-hump prefix is a label, not
+ *               a kind letter).
+ *
+ * 0 = valid. -1 = invalid, with a diagnostic (errors.txt) naming the
+ * object AND the rule it broke - a silent rejection would just move the
+ * jam's "my level is missing objects" to a new place.
+ *
+ * ame_prefab_validate_names() additionally enforces UNIQUENESS across a
+ * batch: the full name IS the marker identity, so a repeated name (a
+ * duplicated stable id - "E_slime_01" twice) is an authoring bug, not
+ * last-one-wins. It validates each name first, then the duplicates, and
+ * reports the FIRST failure only (one diagnostic per call).
+ *
+ * Deliberately NOT folded into ame_prefab_spawn(): spawn's contract
+ * (#218) is that a name which resolves NOTHING gets AME_ERR_NOT_FOUND
+ * naming the string - a typo like "Turet_01" is a resolve failure and
+ * must keep saying so. The grammar check is what the LEVEL LOADER runs
+ * over its marker tier before spawning (see examples/biscuit and
+ * tests/assets/marker_names.obj for the reference use). */
+int ame_prefab_validate_name(const char *name);
+int ame_prefab_validate_names(const char *const *names, int count);
+
 #ifdef __cplusplus
 }
 #endif
