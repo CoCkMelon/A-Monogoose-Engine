@@ -513,6 +513,36 @@ static size_t geo_bits_bytes(int n) {
     return (size_t)AME_GEO_HEAD_N * (size_t)GEO_WORDS(n) * sizeof(uint64_t);
 }
 
+/* Memoised query scratch: the candidate bitset that ame_geo_raycast() and
+ * ame_geo_overlap_world() share (#264). Both are hot-path - raycast runs
+ * per pick/bullet, overlap per trigger/physics step - and each used to
+ * calloc() + free() its own cand[] on EVERY call. This is the same
+ * "fixed-budget scratch" shape the per-cell min/max buffers use below:
+ * allocated once, grown only when the world's capacity grows (which
+ * happens at ame_geo_init, never mid-walk), zeroed per call.
+ *
+ * THREAD CONTRACT: same as W itself. The geometry world is a
+ * single-threaded module state with no locks; two threads querying at
+ * once already race on W. The walk below calls only the pure per-shape
+ * predicates (ame_geo_ray_sphere / ame_geo_aabb_overlap and kin) - if a
+ * walk ever calls BACK into a world query, give each function its own
+ * scratch instead of sharing this one.
+ *
+ * Freed by ame_geo_shutdown() so an init/shutdown/init cycle stays
+ * allocation-exact. */
+static uint64_t *geo_cand;
+static int      geo_cand_words;
+static uint64_t *geo_cand_get(int words) {
+    if (geo_cand_words < words) {
+        uint64_t *p = realloc(geo_cand, (size_t)words * sizeof *p);
+        if (!p) return NULL;
+        geo_cand = p;
+        geo_cand_words = words;
+    }
+    memset(geo_cand, 0, (size_t)words * sizeof *geo_cand);
+    return geo_cand;
+}
+
 int ame_geo_capacity(void) { return geo_cap(); }
 
 void ame_geo_shutdown(void) {
@@ -525,6 +555,9 @@ void ame_geo_shutdown(void) {
     W.cap = 0;
     W.tag = 0;
     W.count = 0;
+    free(geo_cand);
+    geo_cand = NULL;
+    geo_cand_words = 0;
 }
 
 bool ame_geo_init(int max_static) {
@@ -846,10 +879,10 @@ bool ame_geo_raycast(ame_ray r, ame_hit *best) {
     /* cand[] MUST follow the world size: a fixed AME_GEO_WORDS-sized array
      * silently overflowed the moment a world could hold more than 1024 shapes
      * (words > 16), and the overflow writes into whatever follows it. The
-     * memset covers the whole buffer, so every word is defined even when
-     * only `words` of them are filled below. */
-    int cap_words = GEO_WORDS(geo_cap());
-    uint64_t *cand = calloc((size_t)cap_words, sizeof *cand);
+     * scratch is memoised (#264: geo_cand_get - allocated once, grown only
+     * with the world's capacity) and zeroed through `words`, which is every
+     * word the walk below reads. */
+    uint64_t *cand = geo_cand_get(words);
     if (!cand) {
         ame_set_error(AME_ERR_OUT_OF_MEMORY,
                       "ame_geo: no memory for the candidate bitset");
@@ -884,7 +917,6 @@ bool ame_geo_raycast(ame_ray r, ame_hit *best) {
             }
         }
     }
-    free(cand);
     return any;
 }
 
@@ -916,10 +948,10 @@ int ame_geo_overlap_world(ame_aabb box, int *out_indices, int max) {
     /* cand[] MUST follow the world size: a fixed AME_GEO_WORDS-sized array
      * silently overflowed the moment a world could hold more than 1024 shapes
      * (words > 16), and the overflow writes into whatever follows it. The
-     * memset covers the whole buffer, so every word is defined even when
-     * only `words` of them are filled below. */
-    int cap_words = GEO_WORDS(geo_cap());
-    uint64_t *cand = calloc((size_t)cap_words, sizeof *cand);
+     * scratch is memoised (#264: geo_cand_get - allocated once, grown only
+     * with the world's capacity) and zeroed through `words`, which is every
+     * word the walk below reads. */
+    uint64_t *cand = geo_cand_get(words);
     if (!cand) {
         ame_set_error(AME_ERR_OUT_OF_MEMORY,
                       "ame_geo: no memory for the candidate bitset");
@@ -958,6 +990,5 @@ int ame_geo_overlap_world(ame_aabb box, int *out_indices, int max) {
             }
         }
     }
-    free(cand);
     return n;
 }
