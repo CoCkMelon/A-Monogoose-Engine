@@ -28,9 +28,9 @@ ROOT="${1:-$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)}"
 
 SDLOP_REPO="https://github.com/SodoMita/SDLop.git"
 # pinned by COMMIT SHA, not a branch (a live upstream; see
-# tools/sdlop_platform_check.sh for why). S2's plan checked this exact
-# commit - the first with the wasi web backend on main.
-SDLOP_SHA="79e1377d1dedacc8dec5481fd802d24cbb0e5e13"
+# tools/sdlop_platform_check.sh for why). SDLop main post-#28 (the
+# WebGPU merge) - one pin shared by the web gates.
+SDLOP_SHA="e3cc938f23345af0faf282b10ebd3746b8a791fe"
 
 # Deterministic default (NOT TMPDIR-based): tools/web_gl_check.sh reuses
 # this work dir, and the two must agree across invocations - some sandboxes

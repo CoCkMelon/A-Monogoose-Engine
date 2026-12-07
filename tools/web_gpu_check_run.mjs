@@ -125,6 +125,7 @@ async function main() {
         return 1;
     }
     console.log("PASS web_gpu_check: our link walks SDLop's WebGPU bridge end to end");
+    /* (the bridge is SDLop main since PR #28 merged) */
     return 0;
 }
 
