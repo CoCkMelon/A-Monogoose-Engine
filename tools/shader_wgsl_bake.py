@@ -141,14 +141,28 @@ def wrap_uniforms(src: str) -> str:
         counter[0] += 1
         return b
 
+    # One uniform per single-member block: the GL-over-WebGPU shim
+    # (src/gl_wgpu.c) then maps glUniform* by NAME to one binding with a
+    # fixed offset 0 - no WGSL reflection needed. The deterministic map
+    # travels as //ame-reflect comments the shim parses at glCompileShader:
+    #   //ame-reflect: NAME BINDING uniform TYPE
+    #   //ame-reflect: NAME BINDING texture2d     (sampler at BINDING+1)
     block = ""
-    if plain:
-        block += (f"layout(binding={next_binding()}) uniform Globals {{\n"
-                  + "".join(f"    {ty} {name};\n" for ty, name in plain)
-                  + "};\n")
+    reflect = []
+    for ty, name in plain:
+        b = next_binding()
+        block += (f"layout(binding={b}) uniform ame_u_{name} {{\n"
+                  f"    {ty} {name};\n}};\n")
+        reflect.append(f"{name} {b} uniform {ty}")
     for ty, name in opaque:
-        block += f"layout(binding={next_binding()}) uniform texture2D {name}_img;\n"
+        b = next_binding()
+        block += f"layout(binding={b}) uniform texture2D {name}_img;\n"
         block += f"layout(binding={next_binding()}) uniform sampler {name}_smp;\n"
+        reflect.append(f"{name} {b} texture2d")
+    block += "".join(f"//ame-reflect: {r}\n" for r in reflect)
+    # the reflect map is appended to the WGSL OUTPUT (naga regenerates
+    # the text and drops GLSL comments) - the shim reads it there
+    wrap_uniforms.last_reflect = reflect
     return inject_top(src, block) if block else src
 
 
@@ -190,12 +204,17 @@ def main() -> None:
 
     translated = 0
     failed = []
+    seen = set()
     for mod in modules:
         stage = stages[mod.suffix]
         glsl = flavour(fix_mul_extended(wrap_uniforms(compose(mod, common))))
         gpath = out / f"{mod.name}.glsl"
         spath = out / f"{mod.name}.spv"
-        wpath = out / f"{mod.stem}.wgsl"
+        # the FULL module name: .stem strips one suffix, so textured.vert
+        # and textured.frag both wrote textured.wgsl and the second
+        # silently overwrote the first (the "11/11" was 11 writes to 6
+        # files)
+        wpath = out / f"{mod.name}.wgsl"
         gpath.write_text(glsl)
 
         spv = subprocess.run(
@@ -215,6 +234,14 @@ def main() -> None:
             print(f"  FAIL: {mod.name}: naga", file=sys.stderr)
             failed.append(mod.name)
             continue
+        with wpath.open("a") as f:
+            for r in wrap_uniforms.last_reflect:
+                f.write(f"//ame-reflect: {r}\n")
+        if wpath in seen:
+            fail(f"{mod.name}: two modules wrote {wpath.name} - the output "
+                 f"name must keep the stage (the .stem form overwrote "
+                 f"vert with frag and reported 11/11)")
+        seen.add(wpath)
         translated += 1
         print(f"  ok: {mod.name} -> {wpath.name}")
 
