@@ -956,6 +956,44 @@ jobs:
             fi
           done
 
+          # HOW MANY SUITES ASSERTED NOTHING. The GL class prints SKIP and
+          # returns 0 when it cannot get a context: 39 such sites when this was
+          # written (2026-12-06) - four of them a capability gap, the rest
+          # context acquisition (no display, eglInitialize, no config, no
+          # context, makeCurrent, no FBO, rp_init). Four other suites assert
+          # instead, and render_micro fails unless AME_ALLOW_NO_EGL=1 is set.
+          #
+          # That 39 is a TIMESTAMP, not a promise: nothing in this file can
+          # recompute it, and a hand-counted constant in a tree where suites
+          # change is exactly how a comment starts lying. What the code below
+          # computes - and recomputes every run - is the count of SUITES that
+          # skipped, which is the number that matters. ctest counts each of them
+          # as a pass, and so did this verdict; the only other way to notice was
+          # to read every log by hand.
+          #
+          # So count them and name them, every run. This does not decide the
+          # policy (which skips are legitimate environment gaps and which are a
+          # broken driver stack is a judgement for the suite, not for CI); it
+          # makes the number part of the record, so a run where the whole class
+          # silently covered nothing cannot look like a clean sweep.
+          nskip=0
+          skips=""
+          for log in /tmp/vg_out/*.log; do
+            [ -f "$log" ] || continue
+            name=$(basename "$log" .log)
+            rc=$(awk -F'\t' -v n="$name" '$1 == n {print $3}' /tmp/vg_out/results.txt)
+            [ "$rc" = "0" ] || continue
+            if grep -q '^SKIP' "$log"; then
+              nskip=$((nskip + 1))
+              skips="$skips $name"
+            fi
+          done
+          if [ "$nskip" -gt 0 ]; then
+            echo "::warning::$nskip of $total swept suites printed SKIP and asserted nothing:$skips"
+          else
+            echo "every one of $total swept suites ran its assertions"
+          fi
+
           echo "valgrind swept $total suites, $bad with problems"
           echo "--- slowest suites under valgrind (ms) ---"
           sort -t"$(printf '\t')" -k2 -rn /tmp/vg_out/results.txt | head -15
@@ -1418,6 +1456,12 @@ jobs:
           fi
 
           for f in web/build-miniaudio/*.js; do node --check "$f"; done
+      - name: the wasm audio slice without Emscripten (#266 P2)
+        run: |
+          # zig -> wasm32-wasi, run under node's WASI: the audio path must
+          # not depend on Emscripten (the migration's whole point)
+          pip3 install --user --break-system-packages ziglang
+          sh tools/web_audio_check.sh
       - name: verify JavaScript bundles
         run: |
           for f in docs/games/*.js; do node --check "$f"; done

@@ -60,11 +60,14 @@ fi
 #   dialogue.c         needs libfyaml, unavailable under emcc - the same rule
 #                      as a desktop build without the dev package
 # Generated font atlases are committed, so no host bake step is needed.
-# audio_backend_miniaudio.c needs the miniaudio vendor lib and a device
-# thread: it is a desktop-only TU. The sdl3 backend stays compiled so
+# The AUDIO TUs are picked by the variant, not listed here: the sdl3
+# variant compiles src/audio_backend_sdl3.c (from the glob) so
 # audio_attach_sdl() keeps attaching the SDL3 device through the #134
 # dispatcher (without AME_AUDIO_HAVE_SDL3 the dispatcher returns
-# AME_ERR_UNSUPPORTED and web audio would die silently).
+# AME_ERR_UNSUPPORTED and web audio would die silently). The miniaudio
+# variant drops the sdl3 TU and compiles src/audio_backend_miniaudio.c
+# instead; that TU is NOT desktop-only - its webaudio backend runs on
+# Emscripten's AudioWorklet.
 # app_runtime.c / app_sdlpull.c: the shared runtime and the pull glue
 # belong to the desktop bootstraps - app_web.c carries its own loop
 # accessors and main, so sweeping them in duplicates symbols
@@ -91,6 +94,35 @@ ENGINE="$ENGINE src/internal/toml_private.c"
 ENGINE="$ENGINE generated/font_atlas.c generated/font_atlas_dsdf.c
     generated/font_atlas_hires.c generated/shaders_gen.c"
 ENGINE="$ENGINE $AUDIO_SRC"
+
+# SELECTION ASSERTION (#266): node --check cannot see which backend the
+# bundle attaches, so the build asserts its own wiring - the variant's
+# audio TU must be in the compiled set and the other one must not. (The
+# runtime chain picks from what is compiled; see audio.c.)
+# The compiled set holds src/-prefixed paths, so the patterns match them
+# AS SUCH: a bare filename matches nothing and the assertion would be
+# vacuous (it would also fail to catch a real leak).
+if [ "$AME_WEB_AUDIO" = "miniaudio" ]; then
+    case " $ENGINE " in
+        *" src/audio_backend_miniaudio.c "*) : ;;
+        *) echo "build.sh: miniaudio variant missing its TU" >&2; exit 1 ;;
+    esac
+    case " $ENGINE " in
+        *" src/audio_backend_sdl3.c "*)
+            echo "build.sh: miniaudio variant must not compile the sdl3 TU" >&2
+            exit 1 ;;
+    esac
+else
+    case " $ENGINE " in
+        *" src/audio_backend_sdl3.c "*) : ;;
+        *) echo "build.sh: sdl3 variant missing its TU" >&2; exit 1 ;;
+    esac
+    case " $ENGINE " in
+        *" src/audio_backend_miniaudio.c "*)
+            echo "build.sh: sdl3 variant must not compile the miniaudio TU" >&2
+            exit 1 ;;
+    esac
+fi
 
 # Engine's OWN code stays warnings-as-errors; FP contraction stays off
 # (per-binary determinism, same as desktop).
