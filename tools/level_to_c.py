@@ -589,9 +589,60 @@ def main(argv=None):
     ap.add_argument("--h", type=pathlib.Path, required=True)
     ap.add_argument("--obj", type=pathlib.Path, default=None)
     ap.add_argument("--ids", type=pathlib.Path, default=None)
+    ap.add_argument(
+        "--check",
+        action="store_true",
+        help="verify the committed outputs are byte-identical to a fresh "
+        "generate instead of writing (issue #220: the gate for generated "
+        "code with no check mode)",
+    )
     args = ap.parse_args(argv)
     doc = json.loads(args.json.read_text())
     mesh, segs, boxes, markers, ranges = convert(doc)
+    if args.check:
+        import filecmp
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            th, tc = tdp / "level_gen.h", tdp / "level_gen.c"
+            write_h(th)
+            write_c(tc, mesh, segs, boxes, markers)
+            outs = [(args.h, th), (args.c, tc)]
+            if args.obj:
+                to = tdp / args.obj.name
+                write_obj(
+                    to,
+                    mesh,
+                    segs,
+                    boxes,
+                    markers,
+                    meta=f"from {args.json.name} segs={len(segs)} tris={len(mesh.tris)} verts={len(mesh.verts)}",
+                    ranges=ranges,
+                )
+                outs.append((args.obj, to))
+            if args.ids:
+                ti = tdp / args.ids.name
+                write_ids(ti, markers)
+                outs.append((args.ids, ti))
+            bad = False
+            for want, got in outs:
+                if not want.exists():
+                    print(f"LEVEL CHECK FAIL: {want} is missing (expected generated output)")
+                    bad = True
+                elif not filecmp.cmp(want, got, shallow=False):
+                    print(f"LEVEL CHECK FAIL: {want} is NOT the generate of {args.json.name}")
+                    print("  the JSON changed (or the tool did) and the committed file was")
+                    print("  not regenerated; or the committed file was edited by hand.")
+                    print("  Fix: tools/level_to_c.py assets/level/biscuit.json \\")
+                    print("    --c examples/biscuit/level_gen.c --h examples/biscuit/level_gen.h \\")
+                    print("    --obj assets/level/biscuit.obj  (and commit the results)")
+                    bad = True
+                else:
+                    print(f"  ok   {want} matches a fresh generate")
+            if bad:
+                return 1
+        return 0
     write_h(args.h)
     write_c(args.c, mesh, segs, boxes, markers)
     if args.ids:

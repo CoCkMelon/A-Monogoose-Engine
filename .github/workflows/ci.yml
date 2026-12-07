@@ -1535,6 +1535,25 @@ jobs:
             HEAD="${{ github.event.after }}"
           fi
           tools/ci_drift_check.sh "$BASE" "$HEAD"
+      # Same job, same reason: pure source analysis (issue #220). The
+      # generated-code gate is the (tool, input, output) table in
+      # tools/generated_check.sh - byte-identity against a fresh generate
+      # (level_gen.c/.h + biscuit.obj via level_to_c.py --check, the shader
+      # table via shader_bake_check.sh) plus the drift rule that an input
+      # change carries its regenerated outputs in the SAME change set.
+      # Without it the tree can hold generated code that no longer matches
+      # its input - the jam-failure mode where the JSON and the derived C
+      # silently disagree and nothing is authoritative.
+      - name: generated artifacts reproduce from this tree
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+            HEAD="${{ github.event.pull_request.head.sha }}"
+          else
+            BASE="${{ github.event.before }}"
+            HEAD="${{ github.event.after }}"
+          fi
+          tools/generated_check.sh "$BASE" "$HEAD"
       # Same job as the drift gate on purpose: both are pure source analysis, so
       # neither needs SDL3, EGL, a rasteriser or a reference image, and neither
       # can flake on the runner. The tier gate is the check that would have
