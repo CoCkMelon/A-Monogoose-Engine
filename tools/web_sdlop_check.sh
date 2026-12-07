@@ -32,7 +32,10 @@ SDLOP_REPO="https://github.com/SodoMita/SDLop.git"
 # commit - the first with the wasi web backend on main.
 SDLOP_SHA="79e1377d1dedacc8dec5481fd802d24cbb0e5e13"
 
-WORK="${AME_SDLOP_WORK:-${TMPDIR:-/tmp}/ame-sdlop-web-check}"
+# Deterministic default (NOT TMPDIR-based): tools/web_gl_check.sh reuses
+# this work dir, and the two must agree across invocations - some sandboxes
+# hand each command a fresh TMPDIR. AME_SDLOP_WORK overrides.
+WORK="${AME_SDLOP_WORK:-/tmp/ame-sdlop-web-check}"
 SDLOP_SRC="$WORK/sdlop"
 BUILD="$WORK/build-web"
 

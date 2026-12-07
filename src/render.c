@@ -66,6 +66,16 @@
  * Loader path, not AME_GL_DIRECT: desktop GL entry points are resolved at
  * runtime through the injected getter on this target, exactly as on Linux. */
 #include "../external/khronos/GL/glcorearb.h"
+#elif defined(__wasi__)
+/* wasm32-wasi with the SDLop web backend (#241): the wasi sysroot ships
+ * no GL headers and nothing links GL directly - WebGL2 entry points come
+ * from the injected getter (the bootstrap hands rp_set_gl_loader the
+ * platform proc getter; SDLop serves it from its generated trampolines).
+ * So this is the LOADER path with the vendored registry header - the same
+ * two choices as native Windows above. AME_GL_DIRECT stays
+ * Emscripten/Android/Apple only, and on this target it is not merely
+ * unnecessary: there is no GLES3 library to link against. */
+#include "../external/khronos/GL/glcorearb.h"
 #else
 #include <GL/glcorearb.h> /* Khronos core typedefs+enums; fns via loader */
 #endif
@@ -90,55 +100,9 @@
 /* ------------------------------------------------------------------ */
 /* GL function table (loaded via injected getter)                      */
 /* ------------------------------------------------------------------ */
-#define AME_GL_FUNCS(X)                                                        \
-    X(GETINTEGERV, GetIntegerv) \
-    X(GENFRAMEBUFFERS, GenFramebuffers) X(BINDFRAMEBUFFER, BindFramebuffer) \
-    X(FRAMEBUFFERTEXTURE2D, FramebufferTexture2D) X(CHECKFRAMEBUFFERSTATUS,  \
-                                                    CheckFramebufferStatus) \
-    X(GENRENDERBUFFERS, GenRenderbuffers) X(BINDRENDERBUFFER, BindRenderbuffer) \
-    X(RENDERBUFFERSTORAGE, RenderbufferStorage)                              \
-    X(FRAMEBUFFERRENDERBUFFER, FramebufferRenderbuffer) X(DRAWARRAYS,        \
-                                                          DrawArrays)       \
-    X(DELETEFRAMEBUFFERS, DeleteFramebuffers)                                \
-    X(DELETERENDERBUFFERS, DeleteRenderbuffers) \
-    X(UNIFORM3FV, Uniform3fv)       X(UNIFORM1F, Uniform1f)                     X(UNIFORM2F, Uniform2f) \
-    X(CREATESHADER, CreateShader)   X(SHADERSOURCE, ShaderSource)              \
-    X(COMPILESHADER, CompileShader) X(GETSHADERIV, GetShaderiv)                 \
-    X(GETSHADERINFOLOG, GetShaderInfoLog) X(CREATEPROGRAM, CreateProgram)       \
-    X(ATTACHSHADER, AttachShader)   X(LINKPROGRAM, LinkProgram)                 \
-    X(GETPROGRAMIV, GetProgramiv)   X(GETPROGRAMINFOLOG, GetProgramInfoLog)     \
-    X(DELETESHADER, DeleteShader)   \
-    X(USEPROGRAM, UseProgram)       X(BINDATTRIBLOCATION, BindAttribLocation)   \
-    X(GENBUFFERS, GenBuffers)       X(BINDBUFFER, BindBuffer)                   \
-    X(BUFFERDATA, BufferData)       X(BUFFERSUBDATA, BufferSubData)             \
-    X(GENVERTEXARRAYS, GenVertexArrays) X(BINDVERTEXARRAY, BindVertexArray)     \
-    X(ENABLEVERTEXATTRIBARRAY, EnableVertexAttribArray)                         \
-    X(VERTEXATTRIBPOINTER, VertexAttribPointer) X(DRAWELEMENTS, DrawElements)   \
-    X(GETUNIFORMLOCATION, GetUniformLocation)                                  \
-    X(UNIFORMMATRIX4FV, UniformMatrix4fv) X(UNIFORM1I, Uniform1i)               \
-    X(GENTEXTURES, GenTextures)     X(BINDTEXTURE, BindTexture)                 \
-    X(TEXIMAGE2D, TexImage2D)       X(TEXPARAMETERI, TexParameteri)             \
-    X(TEXPARAMETERIV, TexParameteriv) X(TEXSUBIMAGE2D, TexSubImage2D)          \
-    X(ACTIVETEXTURE, ActiveTexture) X(ENABLE, Enable) X(DISABLE, Disable)       \
-    X(DEPTHFUNC, DepthFunc)         X(BLENDFUNC, BlendFunc)                     \
-    X(DEPTHMASK, DepthMask)         X(CULLFACE, CullFace)                       \
-    X(CLEARCOLOR, ClearColor)       X(CLEAR, Clear) X(VIEWPORT, Viewport)       \
-    X(CLEARDEPTHF, ClearDepthf) /* GLES3 has NO glClearDepth (double):\
-                                    * WebGL2 and the Android NDK reject it,\
-                                    * which is how this got caught */          \
-    X(READPIXELS, ReadPixels)       X(GETERROR, GetError) X(FINISH, Finish)     \
-    X(GETBOOLEANV, GetBooleanv)     X(GETFLOATV, GetFloatv)                     \
-    X(GETSTRING, GetString)         X(DELETETEXTURES, DeleteTextures)           \
-    X(DELETEBUFFERS, DeleteBuffers) X(DELETEVERTEXARRAYS, DeleteVertexArrays)   \
-    X(DELETEPROGRAM, DeleteProgram) X(PIXELSTOREI, PixelStorei)           \
-    X(COLORMASK, ColorMask)       X(DRAWBUFFERS, DrawBuffers)                 \
-    /* glBlitFramebuffer: GL 3.0 core AND GLES3 core, so it is on every target
-     * this engine supports - which is exactly why presenting a frame from an
-     * app target can be a blit rather than a second render pass. */          \
-    X(BLITFRAMEBUFFER, BlitFramebuffer)
-/* NOTE: no glDrawBuffer (singular): desktop-only, absent from GLES3/WebGL2.
- * The one depth-only FBO site uses glDrawBuffers(1, {GL_NONE}), which is
- * valid on desktop GL 3.0+ too — one call for every target. */
+/* The list itself lives in src/internal/rp_gl_funcs.h: the wasm GL
+ * check (#241 S3) iterates the SAME names, so the two cannot drift. */
+#include "internal/rp_gl_funcs.h"
 
 /* NAME is the Khronos UPPERCASE token, fn the exported glFunction name.
  * Web: no loader table at all — gl##fn resolves to the real GLES3 symbol,
