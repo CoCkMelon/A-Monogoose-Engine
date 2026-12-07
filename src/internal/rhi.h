@@ -92,22 +92,39 @@ void rhi_target_destroy(int t);
 
 /* --- shaders/programs -------------------------------------------------- */
 enum { RHI_STAGE_VERTEX = 0, RHI_STAGE_FRAGMENT = 1, RHI_STAGE_COMPUTE = 2 };
-/* source is API-specific (W2): WGSL on wgpu, the GLSL flavour on GL */
-int rhi_shader_create(int stage, const char *source);
+/* source is API-specific (W2): WGSL on wgpu, the GLSL flavour on GL.
+ * nparts/parts mirror glShaderSource's concatenation (the core composes
+ * version + defines + body as parts); a backend joins them its own way */
+int rhi_shader_create(int stage, int nparts, const char *const *parts);
 void rhi_shader_destroy(int s);
+/* TWO-PHASE on purpose (GL's own model): create+attach, then the
+ * attrib binds, then link. Linking inside create made the binds land
+ * after the link - silently ignored, attribs auto-assigned, geometry
+ * garbled (found by test_render_micro's full-frame-quad case). */
 int rhi_program_create(int vs, int fs); /* fs 0 = compute-only program */
+bool rhi_program_link(int program);
 void rhi_program_destroy(int p);
-/* compile/link diagnostics ("refusals say why"): the log is copied in,
- * NUL-terminated, empty when the backend has none to report */
+/* the shared vertex layout names (a_pos 0, a_nrm 1, a_lit 4, a_uv 2,
+ * a_col 3 - render.h's CUSTOM contract). GL binds them pre-link; a
+ * backend whose shader carries its own locations (the baked WGSL's
+ * declaration order) accepts and ignores the names */
+void rhi_program_bind_attrib(int program, int index, const char *name);
+/* compile/link status + diagnostics ("refusals say why"): the log is
+ * copied in, NUL-terminated, empty when the backend has none to report */
+bool rhi_shader_ok(int shader);
+bool rhi_program_ok(int program);
 void rhi_shader_log(int shader, char *buf, size_t cap);
 void rhi_program_log(int program, char *buf, size_t cap);
 /* uniform lookup by NAME; the location is the backend's token (GL: the
- * location, wgpu: the //ame-reflect binding), opaque to the core */
+ * location, wgpu: the //ame-reflect binding), opaque to the core. The
+ * setters are typed functions because the core's call sites are - a
+ * kind-enum blob setter cannot tell a mat4 from a vec4 pair */
 int rhi_uniform_loc(int program, const char *name);
-/* typed on purpose: the core's call sites know their shape and a
- * size-inferred setter cannot tell a mat4 from a vec4 pair */
-enum { RHI_U_1F, RHI_U_1I, RHI_U_2F, RHI_U_3FV, RHI_U_M4 };
-void rhi_uniform_set(int loc, int kind, const void *data, int count);
+void rhi_uniform_1f(int loc, float v);
+void rhi_uniform_2f(int loc, float x, float y);
+void rhi_uniform_1i(int loc, int v);
+void rhi_uniform_3fv(int loc, const float *v, int count);
+void rhi_uniform_m4(int loc, const float *m, int count);
 
 /* --- frame ------------------------------------------------------------ */
 int rhi_init(void);

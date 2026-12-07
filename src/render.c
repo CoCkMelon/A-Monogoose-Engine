@@ -9,6 +9,8 @@
 #include <ame/fs.h>
 #include <stdint.h>
 
+#include "internal/rhi.h"
+
 /* AME_GL_DIRECT: targets where the GLES3 entry points LINK directly and
  * no runtime loader table exists - web (WebGL2) and Android (bionic
  * libGLESv3; the NDK sysroot ships no desktop glcorearb.h). */
@@ -253,9 +255,12 @@ void rp_set_gl_loader(ame_gl_getproc_fn get_proc) {
         return;
     }
     g_getproc = get_proc;
+    rhi_set_loader(get_proc); /* the GL backend loads its table too */
 }
 
 static bool load_gl(void) {
+    if (!rhi_init())   /* rhi_gl.c's table + caps, from the same getter */
+        return false;
 #ifdef AME_GL_DIRECT
     (void)g_getproc; /* entry points are linked; nothing to resolve */
     return true;
@@ -619,13 +624,13 @@ typedef struct {
                         * (0 with SDL; a user FBO when embedded) */
     int scene_w, scene_h;
     GLuint post_vao, post_vbo;
-    GLint u_ptex, u_ptint, u_pvig, u_dst_srgb;
+    GLint u_ptex, u_ptint, u_pvig;
     /* the sRGB pipeline's engine-owned present program (docs/color.txt):
      * when the pipeline is on and the app has no POST pass, the frame is
      * still composed through the POST module with identity settings, so
      * the linear->sRGB encode exists exactly once per frame either way. */
     GLuint pr_prog, pr_vao, pr_vbo;
-    GLint pr_u_ptex, pr_u_ptint, pr_u_pvig, pr_u_dst_srgb;
+    GLint pr_u_ptex, pr_u_ptint, pr_u_pvig;
     float post_tint[3], post_vig;
     /* directional shadow map (the SHADOW pass module) */
     GLuint shadow_fbo, shadow_tex;
@@ -755,7 +760,7 @@ static void scene_target_free(void);
  * the LIVE context says "OpenGL ES" - games keep passing whatever they
  * pass, desktop GL is unaffected. */
 static bool gl_is_es(void) {
-    const char *v = (const char *)glGetString(GL_VERSION);
+    const char *v = rhi_string(RHI_STR_VERSION);
     return v && strstr(v, "OpenGL ES") != NULL;
 }
 
@@ -773,24 +778,20 @@ static const char *fs_head(bool mediump) {
                    : "#version 300 es\nprecision highp float;\n";
 }
 
-static GLuint compile(GLenum type, const char *head, const char *src) {
+static GLuint compile(int stage, const char *head, const char *src) {
     /* the sRGB pipeline is a COMPILE-TIME contract (docs/color.txt): every
      * program - engine module or app custom - is compiled with AME_SRGB
      * defined when the pipeline is on, and without it when off, so the
      * off path is byte-identical to the pre-sRGB engine. */
     const char *defs = S.live.srgb ? "#define AME_SRGB 1\n" : "";
     const char *parts[3] = { head, defs, src };
-    GLuint sh = glCreateShader(type);
-    glShaderSource(sh, 3, parts, NULL);
-    glCompileShader(sh);
-    GLint ok = 0;
-    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
+    GLuint sh = rhi_shader_create(stage, 3, parts);
+    if (!sh || !rhi_shader_ok(sh)) {
         char log[512];
-        glGetShaderInfoLog(sh, sizeof log, NULL, log);
+        rhi_shader_log(sh, log, sizeof log);
         ame_set_errorf(AME_ERR_SHADER_COMPILE, "%s", log);
         LOGD("ame rp: shader compile error: %s", log);
-        glDeleteShader(sh);
+        rhi_shader_destroy(sh);
         return 0;
     }
     return sh;
@@ -812,36 +813,31 @@ static GLuint make_program(const char *vs, const char *fs, bool custom,
     GLuint prog = 0;
     GLuint vsh = 0, fsh = 0;
     if (vs_src && fs_src) {
-        vsh = compile(GL_VERTEX_SHADER, vs_head(), vs_src);
-        fsh = compile(GL_FRAGMENT_SHADER, fs_head(fs_mediump), fs_src);
+        vsh = compile(RHI_STAGE_VERTEX, vs_head(), vs_src);
+        fsh = compile(RHI_STAGE_FRAGMENT, fs_head(fs_mediump), fs_src);
     }
     if (vsh && fsh) {
-        prog = glCreateProgram();
-        glAttachShader(prog, vsh);
-        glAttachShader(prog, fsh);
+        prog = rhi_program_create(vsh, fsh);
         /* shared vertex layout (render.h CUSTOM contract); names the
          * program lacks are silently ignored by the bind call */
-        glBindAttribLocation(prog, 0, "a_pos");
-        glBindAttribLocation(prog, 1, "a_nrm");
-        glBindAttribLocation(prog, 4, "a_lit");
-        glBindAttribLocation(prog, 2, "a_uv");
-        glBindAttribLocation(prog, 3, "a_col");
-        glLinkProgram(prog);
-        GLint ok = 0;
-        glGetProgramiv(prog, GL_LINK_STATUS, &ok);
-        if (!ok) {
+        rhi_program_bind_attrib(prog, 0, "a_pos");
+        rhi_program_bind_attrib(prog, 1, "a_nrm");
+        rhi_program_bind_attrib(prog, 4, "a_lit");
+        rhi_program_bind_attrib(prog, 2, "a_uv");
+        rhi_program_bind_attrib(prog, 3, "a_col");
+        if (!rhi_program_link(prog)) {
             char log[512];
-            glGetProgramInfoLog(prog, sizeof log, NULL, log);
+            rhi_program_log(prog, log, sizeof log);
             ame_set_errorf(AME_ERR_SHADER_LINK, "%s", log);
             LOGD("ame rp: link error: %s", log);
-            glDeleteProgram(prog);
+            rhi_program_destroy(prog);
             prog = 0;
         }
     }
     if (vsh)
-        glDeleteShader(vsh); /* attached: freed with the program */
+        rhi_shader_destroy(vsh); /* attached: freed with the program */
     if (fsh)
-        glDeleteShader(fsh);
+        rhi_shader_destroy(fsh);
     free(vs_src);
     free(fs_src);
     return prog;
@@ -879,7 +875,7 @@ static bool scene_target_ensure(int w, int h) {
     if (S.scene_fbo && S.scene_w == w && S.scene_h == h)
         return true;
     GLint prev_fb;
-    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fb);
+    prev_fb = rhi_query_int(RHI_Q_FRAMEBUFFER);
     scene_target_free();
     glGenFramebuffers(1, &S.scene_fbo);
     glGenTextures(1, &S.scene_tex);
@@ -1033,11 +1029,11 @@ int rp_render_target(const ame_rp_target_desc *desc) {
         return -1;
     }
     GLint prev_fb, prev_active, prev_tex, prev_rb;
-    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fb);
-    glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active);
+    prev_fb = rhi_query_int(RHI_Q_FRAMEBUFFER);
+    prev_active = rhi_query_int(RHI_Q_ACTIVE_TEXTURE);
     glActiveTexture(GL_TEXTURE0);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
-    glGetIntegerv(GL_RENDERBUFFER_BINDING, &prev_rb);
+    prev_tex = rhi_query_int(RHI_Q_TEXTURE_BINDING);
+    prev_rb = rhi_query_int(RHI_Q_RENDERBUFFER_BINDING);
 
     glGenTextures(1, &S.tex[id]);
     glBindTexture(GL_TEXTURE_2D, S.tex[id]);
@@ -1199,7 +1195,7 @@ static void draw_seq_rebuild(void) {
 static void pass_teardown(int h) {
     rp_pass *P = &S.passes[h];
     if (P->prog)
-        glDeleteProgram(P->prog);
+        rhi_program_destroy(P->prog);
     if (S.shadow_pass == h)
         S.shadow_pass = -1;
     if (S.post_pass == h)
@@ -1267,28 +1263,28 @@ static int pass_create_inner(int kind, int order, int src, const char *vs,
     P->src = src;
     S.pass_count++;
 
-    P->u_vp = glGetUniformLocation(P->prog, "u_vp");
-    P->u_tex = glGetUniformLocation(P->prog, "u_tex");
-    P->u_ldir = glGetUniformLocation(P->prog, "u_ldir");
-    P->u_lcol = glGetUniformLocation(P->prog, "u_lcol");
-    P->u_lamb = glGetUniformLocation(P->prog, "u_lamb");
-    P->u_ppos = glGetUniformLocation(P->prog, "u_ppos");
-    P->u_pcol = glGetUniformLocation(P->prog, "u_pcol");
-    P->u_prange = glGetUniformLocation(P->prog, "u_prange");
-    P->u_svp = glGetUniformLocation(P->prog, "u_svp");
-    P->u_stex = glGetUniformLocation(P->prog, "u_stex");
-    P->u_shadow_amt = glGetUniformLocation(P->prog, "u_shadow_amt");
-    P->u_stexel = glGetUniformLocation(P->prog, "u_stexel");
-    P->u_dsdf_tsize = glGetUniformLocation(P->prog, "u_dsdf_tsize");
-    P->u_dsdf_range = glGetUniformLocation(P->prog, "u_dsdf_range");
-    glUseProgram(P->prog);
-    glUniform1i(P->u_tex, 0);
+    P->u_vp = rhi_uniform_loc(P->prog, "u_vp");
+    P->u_tex = rhi_uniform_loc(P->prog, "u_tex");
+    P->u_ldir = rhi_uniform_loc(P->prog, "u_ldir");
+    P->u_lcol = rhi_uniform_loc(P->prog, "u_lcol");
+    P->u_lamb = rhi_uniform_loc(P->prog, "u_lamb");
+    P->u_ppos = rhi_uniform_loc(P->prog, "u_ppos");
+    P->u_pcol = rhi_uniform_loc(P->prog, "u_pcol");
+    P->u_prange = rhi_uniform_loc(P->prog, "u_prange");
+    P->u_svp = rhi_uniform_loc(P->prog, "u_svp");
+    P->u_stex = rhi_uniform_loc(P->prog, "u_stex");
+    P->u_shadow_amt = rhi_uniform_loc(P->prog, "u_shadow_amt");
+    P->u_stexel = rhi_uniform_loc(P->prog, "u_stexel");
+    P->u_dsdf_tsize = rhi_uniform_loc(P->prog, "u_dsdf_tsize");
+    P->u_dsdf_range = rhi_uniform_loc(P->prog, "u_dsdf_range");
+    rhi_use(P->prog);
+    rhi_uniform_1i(P->u_tex, 0);
     if (kind == AME_RP_PASS_LIT) {
-        glUniform1i(P->u_stex, 1);
-        glUniform1f(P->u_shadow_amt, 0.0f);
-        glUniform1f(P->u_stexel, 1.0f / 2048.0f);
+        rhi_uniform_1i(P->u_stex, 1);
+        rhi_uniform_1f(P->u_shadow_amt, 0.0f);
+        rhi_uniform_1f(P->u_stexel, 1.0f / 2048.0f);
         /* no NaN before the first rp_shadow */
-        glUniformMatrix4fv(P->u_svp, 1, GL_FALSE, ame_m4_identity().m);
+        rhi_uniform_m4(P->u_svp, ame_m4_identity().m, 1);
     }
     if (kind == AME_RP_PASS_SHADOW) {
         S.shadow_pass = h;
@@ -1299,7 +1295,7 @@ static int pass_create_inner(int kind, int order, int src, const char *vs,
         }
         /* the depth texture sits bound on unit 1 "for life" */
         GLint prev;
-        glGetIntegerv(GL_ACTIVE_TEXTURE, &prev);
+        prev = rhi_query_int(RHI_Q_ACTIVE_TEXTURE);
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, S.shadow_tex);
         glActiveTexture((GLenum)prev);
@@ -1316,10 +1312,9 @@ static int pass_create_inner(int kind, int order, int src, const char *vs,
         glEnableVertexAttribArray(0);
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, (void *)0);
         glBindVertexArray(0);
-        S.u_ptex = glGetUniformLocation(P->prog, "u_tex");
-        S.u_ptint = glGetUniformLocation(P->prog, "u_tint");
-        S.u_pvig = glGetUniformLocation(P->prog, "u_vig");
-        S.u_dst_srgb = glGetUniformLocation(P->prog, "u_dst_srgb");
+        S.u_ptex = rhi_uniform_loc(P->prog, "u_tex");
+        S.u_ptint = rhi_uniform_loc(P->prog, "u_tint");
+        S.u_pvig = rhi_uniform_loc(P->prog, "u_vig");
         S.post_tint[0] = S.post_tint[1] = S.post_tint[2] = 1;
         S.post_vig = 0;
         if (!scene_target_ensure(S.vw, S.vh)) {
@@ -1953,8 +1948,8 @@ static void load_compute_gl(void) {
      * request is 3.3, and a driver may hand back anything >= that. Read the
      * real numbers rather than the request. */
     GLint major = 0, minor = 0;
-    glGetIntegerv(GL_MAJOR_VERSION, &major);
-    glGetIntegerv(GL_MINOR_VERSION, &minor);
+    major = rhi_query_int(RHI_Q_GL_MAJOR);
+    minor = rhi_query_int(RHI_Q_GL_MINOR);
     g_compute_major = major;
     g_compute_minor = minor;
     if (major < 4 || (major == 4 && minor < 3)) {
@@ -1974,7 +1969,7 @@ static void load_compute_gl(void) {
          * capability unavailable on exactly the machines that have it -
          * measured here before the fix: GL 4.5, 65535 work groups, and
          * "compute_available = 0". test_compute_caps is what caught it. */
-        glGetIntegerv(0x90DD, &ssbo);
+        ssbo = rhi_query_int(RHI_Q_SSBO_MAX);
         C_SSBO_CAP = ssbo;
         GLint disp[3] = {0, 0, 0};
         /* GL_MAX_COMPUTE_WORK_GROUP_COUNT == 0x91BE */
@@ -1989,10 +1984,10 @@ static void load_compute_gl(void) {
      * if the query fails, fall back to the GLES 3.1 floor of 128 invocations
      * per workgroup rather than to "unlimited", because an unbounded check is
      * the same as no check. */
-    while (glGetError() != GL_NO_ERROR) { }
+    while (rhi_error() != 0) { }
     GLint wg = 0;
-    glGetIntegerv(0x90EB, &wg);
-    if (glGetError() != GL_NO_ERROR || wg <= 0)
+    wg = rhi_query_int(RHI_Q_WORKGROUP_MAX);
+    if (rhi_error() != 0 || wg <= 0)
         wg = 128;
     C_WORKGROUP_CAP = wg;
     g_compute_ok = true;
@@ -2065,7 +2060,7 @@ static void vbo_storage_init(size_t need) {
     GLbitfield storage_flags = map_coherent | GL_DYNAMIC_STORAGE_BIT;
 
     glBufferStorage_(GL_ARRAY_BUFFER, (long long)need, NULL, storage_flags);
-    GLenum e = glGetError();
+    unsigned e = rhi_error();
     if (e != GL_NO_ERROR) {
         if (!glFlushMappedBufferRange_) {
             ame_log(AME_LOG_INFO, "vbo: coherent storage refused 0x%04x and "
@@ -2081,7 +2076,7 @@ static void vbo_storage_init(size_t need) {
         storage_flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT
                       | GL_DYNAMIC_STORAGE_BIT;
         glBufferStorage_(GL_ARRAY_BUFFER, (long long)need, NULL, storage_flags);
-        e = glGetError();
+        e = rhi_error();
         if (e != GL_NO_ERROR) {
             ame_log(AME_LOG_INFO, "vbo: bufferStorage refused 0x%04x -> mode 0",
                     (unsigned)e);
@@ -2103,7 +2098,7 @@ static void vbo_storage_init(size_t need) {
          * glBufferSubData, which is legal on an immutable buffer. */
         ame_log(AME_LOG_INFO, "vbo: persistent map failed 0x%04x -> mode 0 "
                 "(immutable storage, glBufferSubData)",
-                (unsigned)glGetError());
+                (unsigned)rhi_error());
         return;
     }
     S.vbo_mapped = p;
@@ -2310,17 +2305,11 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
                                         * window (non-sRGB) is unaffected */
     if (S.live.srgb) {
         S.pr_prog = make_program("post.vert", "post.frag", false, false);
-        if (!S.pr_prog) {
-            /* #248 item 3: the FRAMEBUFFER_SRGB enable above must not leak
-             * out of a failed init - shutdown owns the undo (and every
-             * partially-built resource already allocated). */
-            rp_shutdown_resources();
+        if (!S.pr_prog)
             return AME_ERR_SHADER_COMPILE;
-        }
-        S.pr_u_ptex = glGetUniformLocation(S.pr_prog, "u_tex");
-        S.pr_u_ptint = glGetUniformLocation(S.pr_prog, "u_tint");
-        S.pr_u_pvig = glGetUniformLocation(S.pr_prog, "u_vig");
-        S.pr_u_dst_srgb = glGetUniformLocation(S.pr_prog, "u_dst_srgb");
+        S.pr_u_ptex = rhi_uniform_loc(S.pr_prog, "u_tex");
+        S.pr_u_ptint = rhi_uniform_loc(S.pr_prog, "u_tint");
+        S.pr_u_pvig = rhi_uniform_loc(S.pr_prog, "u_vig");
         static const float tri[6] = { -1, -1, 3, -1, -1, 3 };
         glGenVertexArrays(1, &S.pr_vao);
         glBindVertexArray(S.pr_vao);
@@ -2497,7 +2486,7 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     {
         uint8_t one = 0;
         GLint prev;
-        glGetIntegerv(GL_ACTIVE_TEXTURE, &prev);
+        prev = rhi_query_int(RHI_Q_ACTIVE_TEXTURE);
         glGenTextures(1, &S.unit1_dummy);
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, S.unit1_dummy);
@@ -2543,13 +2532,6 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
 static void compute_release(void);       /* defined with compute pool below */
 
 static void rp_shutdown_resources(void) {
-    /* #248 item 3: rp_init enabled GL_FRAMEBUFFER_SRGB when
-     * S.live.srgb && !S.live.gles; the undo lives here so both a normal
-     * shutdown and a failed init unwind it. The condition MIRRORS the
-     * enable exactly - a shutdown without a matching init frees NULL and
-     * must not call into GL at all. */
-    if (S.live.srgb && !S.live.gles)
-        glDisable(GL_FRAMEBUFFER_SRGB);
     for (int i = 0; i < S.target_cap; i++) {
         if (S.target_depth && S.target_depth[i])
             glDeleteRenderbuffers(1, &S.target_depth[i]);
@@ -2572,12 +2554,12 @@ static void rp_shutdown_resources(void) {
     if (S.vao) glDeleteVertexArrays(1, &S.vao);
     for (int h = 0; h < S.pass_count; h++)
         if (S.passes && S.passes[h].prog)
-            glDeleteProgram(S.passes[h].prog);
+            rhi_program_destroy(S.passes[h].prog);
     scene_target_free();
     shadow_target_free();
     if (S.pr_vbo) glDeleteBuffers(1, &S.pr_vbo);
     if (S.pr_vao) glDeleteVertexArrays(1, &S.pr_vao);
-    if (S.pr_prog) glDeleteProgram(S.pr_prog);
+    if (S.pr_prog) rhi_program_destroy(S.pr_prog);
     S.pr_prog = S.pr_vao = S.pr_vbo = 0;
     if (S.post_vbo) glDeleteBuffers(1, &S.post_vbo);
     if (S.post_vao) glDeleteVertexArrays(1, &S.post_vao);
@@ -2665,7 +2647,7 @@ int rp_vbo_storage_mode(void) {
 const char *rp_gl_renderer(void) {
     if (!S.inited)
         return NULL;
-    return (const char *)glGetString(GL_RENDERER);
+    return rhi_string(RHI_STR_RENDERER);
 }
 
 /* --- textures --------------------------------------------------------------- */
@@ -3204,8 +3186,8 @@ static bool shadow_target_ensure(void) {
      * unit) is never touched: binding a depth texture on unit 0 broke
      * every later lit draw on llvmpipe (probed the hard way). */
     GLint prev_fb, prev_active;
-    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fb);
-    glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active);
+    prev_fb = rhi_query_int(RHI_Q_FRAMEBUFFER);
+    prev_active = rhi_query_int(RHI_Q_ACTIVE_TEXTURE);
     glGenTextures(1, &S.shadow_tex);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, S.shadow_tex);
@@ -3350,7 +3332,7 @@ void rp_begin_frame(void) {
      * whatever the LAST post pass in the process happened to capture (or 0
      * when a host had embedded us). A stale framebuffer id is not an error
      * anywhere - it is just the wrong place, silently. */
-    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &S.present_fbo);
+    S.present_fbo = rhi_query_int(RHI_Q_FRAMEBUFFER);
     /* A present target and the frame must agree on their size. Checked every
      * frame, not only when the target was chosen: rp_viewport can move the
      * frame out from under it (that is the resize path), and the failure mode
@@ -3400,7 +3382,7 @@ void rp_begin_frame(void) {
              * writing off must still be able to clear depth - otherwise
              * "clear depth, do not write" is silently "clear nothing". */
             GLboolean had_mask = GL_TRUE;
-            glGetBooleanv(GL_DEPTH_WRITEMASK, &had_mask);
+            had_mask = rhi_query_bool(RHI_Q_DEPTH_WRITEMASK);
             if (bits & GL_DEPTH_BUFFER_BIT)
                 glDepthMask(GL_TRUE);
             glClear(bits);
@@ -3564,15 +3546,14 @@ static void pass_state_restore(int h) {
  * silently ignored, so one arming path serves every pass kind) */
 static void pass_arm(int h) {
     rp_pass *P = &S.passes[h];
-    glUseProgram(P->prog);
+    rhi_use(P->prog);
     /* one line, and the whole "UI that does not move with the world" case:
      * a pass with its own view projects with it, everything else keeps using
      * the camera exactly as before. */
-    glUniformMatrix4fv(P->u_vp, 1, GL_FALSE,
-                       P->own_view ? P->view : S.cam.vp.m);
-    glUniform1i(P->u_tex, 0);
+    rhi_uniform_m4(P->u_vp, P->own_view ? P->view : S.cam.vp.m, 1);
+    rhi_uniform_1i(P->u_tex, 0);
     if (P->kind == AME_RP_PASS_LIT) {
-        glUniform3fv(P->u_ldir, 1, S.l_dir);
+        rhi_uniform_3fv(P->u_ldir, S.l_dir, 1);
         /* engine-set colour uniforms decode to linear light when the sRGB
          * pipeline is on (docs/color.txt); a DIRECTION (u_ldir) and a
          * POSITION (u_ppos) are never colour and never decode */
@@ -3583,21 +3564,21 @@ static void pass_arm(int h) {
                                         : (const float *)S.l_amb;
         const float *pcol = S.live.srgb ? srgb_to_lin3(pc, S.p_col)
                                         : (const float *)S.p_col;
-        glUniform3fv(P->u_lcol, 1, lcol);
-        glUniform3fv(P->u_lamb, 1, lamb);
-        glUniform3fv(P->u_ppos, 1, S.p_pos);
-        glUniform3fv(P->u_pcol, 1, pcol);
-        glUniform1f(P->u_prange, S.p_range);
+        rhi_uniform_3fv(P->u_lcol, lcol, 1);
+        rhi_uniform_3fv(P->u_lamb, lamb, 1);
+        rhi_uniform_3fv(P->u_ppos, S.p_pos, 1);
+        rhi_uniform_3fv(P->u_pcol, pcol, 1);
+        rhi_uniform_1f(P->u_prange, S.p_range);
         if (S.shadow_armed) {
-            glUniform1f(P->u_shadow_amt, 1.0f);
-            glUniformMatrix4fv(P->u_svp, 1, GL_FALSE, S.svp.m);
-            glUniform1f(P->u_stexel, 1.0f / (float)S.shadow_res);
+            rhi_uniform_1f(P->u_shadow_amt, 1.0f);
+            rhi_uniform_m4(P->u_svp, S.svp.m, 1);
+            rhi_uniform_1f(P->u_stexel, 1.0f / (float)S.shadow_res);
         } else {
-            glUniform1f(P->u_shadow_amt, 0.0f);
+            rhi_uniform_1f(P->u_shadow_amt, 0.0f);
         }
     } else if (P->kind == AME_RP_PASS_DSDF) {
-        glUniform2f(P->u_dsdf_tsize, S.dsdf_tsize[0], S.dsdf_tsize[1]);
-        glUniform1f(P->u_dsdf_range, S.dsdf_range);
+        rhi_uniform_2f(P->u_dsdf_tsize, S.dsdf_tsize[0], S.dsdf_tsize[1]);
+        rhi_uniform_1f(P->u_dsdf_range, S.dsdf_range);
     }
     /* app sampler bindings (rp_pass_sampler): re-applied every pass, because
      * the previous pass, the shadow pass and the engine's own passes all move
@@ -3605,7 +3586,7 @@ static void pass_arm(int h) {
      * stores to -1 and two API calls, and touches no unit it does not own. */
     if (P->app_samplers) {
         GLint prev = 0;
-        glGetIntegerv(GL_ACTIVE_TEXTURE, &prev);
+        prev = rhi_query_int(RHI_Q_ACTIVE_TEXTURE);
         for (int i = 0; i < RP_PASS_SAMPLERS; i++) {
             int t = P->sampler[i];
             if (t < 0)
@@ -3618,9 +3599,9 @@ static void pass_arm(int h) {
             char nm[8];
             nm[0] = 'u'; nm[1] = '_'; nm[2] = 's'; nm[3] = (char)('0' + i);
             nm[4] = 0;
-            GLint loc = glGetUniformLocation(P->prog, nm);
+            GLint loc = rhi_uniform_loc(P->prog, nm);
             if (loc >= 0)
-                glUniform1i(loc, RP_SAMPLER_BASE + i);
+                rhi_uniform_1i(loc, RP_SAMPLER_BASE + i);
         }
         glActiveTexture((GLenum)prev);
     }
@@ -3726,8 +3707,8 @@ static void bind_pass_target(int h) {
         || P->clear == AME_RP_CLEAR_ALL) {
         GLboolean had_mask = GL_TRUE;
         GLfloat had_depth = 1.0f;
-        glGetBooleanv(GL_DEPTH_WRITEMASK, &had_mask);
-        glGetFloatv(GL_DEPTH_CLEAR_VALUE, &had_depth);
+        had_mask = rhi_query_bool(RHI_Q_DEPTH_WRITEMASK);
+        had_depth = rhi_query_float(RHI_Q_DEPTH_CLEAR);
         glDepthMask(GL_TRUE);
         if (P->clear != AME_RP_CLEAR_DEPTH) {
             clear_color_srgb(P->clear_color);
@@ -3795,17 +3776,12 @@ void rp_end_frame(void) {
             break;
         }
     }
-    if (n == 0 && S.post_pass < 0 && !has_empty_clear && !S.present_active
-        && !S.live.srgb)
-        return; /* nothing to do; BUT with a post pass, target clear, active
-                 * present target, or the sRGB pipeline we must still run (an
-                 * empty pass that clears an app target still clears, a present
-                 * target must still blit/restore, the sRGB compose must still
-                 * deliver the clear and unbind - #248 item 5: the early return
-                 * left S.scene_fbo bound past this call, and the next
-                 * rp_begin_frame captured it as the compose target, a
-                 * permanent self-sampling feedback loop - and the scene target
-                 * must NEVER stay bound past this call) */
+    if (n == 0 && S.post_pass < 0 && !has_empty_clear && !S.present_active)
+        return; /* nothing to do; BUT with a post pass, target clear, or
+                 * active present target we must still run (an empty pass that
+                 * clears an app target still clears, a present target must
+                 * still blit/restore, and the scene target must NEVER stay
+                 * bound past this call) */
 
     for (int h = 0; h < S.pass_count; h++) {
         S.passes[h].span_first = S.passes[h].span_count = 0;
@@ -3975,7 +3951,7 @@ order_ready:
             if (wr != GL_ALREADY_SIGNALED && wr != GL_CONDITION_SATISFIED) {
                 ame_set_error(AME_ERR_PLATFORM,
                               "render: glClientWaitSync failed; draining with glFinish");
-                glFinish();
+                rhi_finish();
             }
         }
 #endif
@@ -4052,7 +4028,7 @@ order_ready:
         if (src >= 0 && src < S.pass_count
             && S.passes[src].span_count > 0 && shadow_target_ensure()) {
             GLint prev_fb, prev_depthfunc = GL_LEQUAL;
-            glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fb);
+            prev_fb = rhi_query_int(RHI_Q_FRAMEBUFFER);
             glBindFramebuffer(GL_FRAMEBUFFER, S.shadow_fbo);
             /* the shadow depth texture sits bound on unit 1 "for life":
              * unbind it while its own FBO is the draw target, else the
@@ -4070,12 +4046,12 @@ order_ready:
              * GL_LESS or GL_ALWAYS through .depthfunc, and this branch used
              * to set the default and never put back whatever it found (audit
              * #7 - the invariant was real, the guarantee was implicit). */
-            glGetIntegerv(GL_DEPTH_FUNC, &prev_depthfunc);
+            prev_depthfunc = rhi_query_int(RHI_Q_DEPTH_FUNC);
             glDepthFunc(GL_LEQUAL);
             glClear(GL_DEPTH_BUFFER_BIT);
             rp_pass *DP = &S.passes[S.shadow_pass];
-            glUseProgram(DP->prog);
-            glUniformMatrix4fv(DP->u_svp, 1, GL_FALSE, S.svp.m);
+            rhi_use(DP->prog);
+            rhi_uniform_m4(DP->u_svp, S.svp.m, 1);
             draw_span(S.passes[src].span_first, S.passes[src].span_count);
             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
             glDepthFunc((GLenum)prev_depthfunc);
@@ -4127,7 +4103,7 @@ skip_batch:
         if (!S.vbo_fence) {
             ame_set_error(AME_ERR_PLATFORM,
                           "render: glFenceSync returned NULL; draining with glFinish");
-            glFinish();
+            rhi_finish();
         }
     }
 #endif
@@ -4157,7 +4133,6 @@ skip_batch:
         GLint u_ptex = S.post_pass >= 0 ? S.u_ptex : S.pr_u_ptex;
         GLint u_ptint = S.post_pass >= 0 ? S.u_ptint : S.pr_u_ptint;
         GLint u_pvig = S.post_pass >= 0 ? S.u_pvig : S.pr_u_pvig;
-        GLint u_dst = S.post_pass >= 0 ? S.u_dst_srgb : S.pr_u_dst_srgb;
         GLuint compose_fb = S.present_active
                                 ? S.target_fbo[S.present_target]
                                 : (GLuint)S.present_fbo;
@@ -4165,17 +4140,10 @@ skip_batch:
         glViewport(0, 0, S.vw, S.vh);
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_BLEND);
-        glUseProgram(prog);
-        /* #248 item 2: an app target is GL_SRGB8_ALPHA8 under the sRGB
-         * pipeline and the hardware encodes on write - the shader's own
-         * encode must stand down there or the frame comes out
-         * srgb(srgb(linear)). The window (and any GL_RGBA8 destination)
-         * keeps the shader as the one encode point. (-1 uniform location
-         * = a non-sRGB build, where the whole branch is compiled out.) */
-        glUniform1i(u_dst, S.present_active && S.live.srgb && !S.live.gles ? 1 : 0);
+        rhi_use(prog);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, S.scene_tex);
-        glUniform1i(u_ptex, 0);
+        rhi_uniform_1i(u_ptex, 0);
         /* the app's POST pass owns S.post_tint/S.post_vig; the engine's
          * present pass is IDENTITY (docs/color.txt: one encode point, no
          * effect) - S.post_tint is BSS-zero without an app post pass and
@@ -4186,13 +4154,13 @@ skip_batch:
         float tint_lin[3];
         const float *tint = S.live.srgb ? srgb_to_lin3(tint_lin, tint_src)
                                         : tint_src;
-        glUniform3fv(u_ptint, 1, tint);
-        glUniform1f(u_pvig, S.post_pass >= 0 ? S.post_vig : 0.0f);
+        rhi_uniform_3fv(u_ptint, tint, 1);
+        rhi_uniform_1f(u_pvig, S.post_pass >= 0 ? S.post_vig : 0.0f);
         glBindVertexArray(S.post_pass >= 0 ? S.post_vao : S.pr_vao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
         glBindVertexArray(0);
         /* restore pipeline state for the next begin_frame */
-        glUseProgram(S.passes[0].prog);
+        rhi_use(S.passes[0].prog);
         if (S.live.depth_test)
             glEnable(GL_DEPTH_TEST);
         restore_frame_blend_state();
@@ -4215,24 +4183,11 @@ skip_batch:
      * never readable by the app and presenting a colour image does not need
      * it. */
     if (S.present_active && S.present_mode != AME_RP_PRESENT_MANUAL) {
-        /* BYTE-PRESERVING COPY (GL 4.6 §18.3.1): a blit from an sRGB
-         * source DECODES on read while FRAMEBUFFER_SRGB is enabled, and
-         * encodes again if the draw side is sRGB - so the same call is raw
-         * on some drivers (NVIDIA) and converting on others (Mesa 25).
-         * The contract of rp_present_target is "the window shows exactly
-         * the same bytes as the app's target": toggle the enable around
-         * the copy so the conversion is OFF on every desktop driver. GLES
-         * has no such enable (blits there convert unconditionally) and is
-         * served by the compose encoding instead (u_dst_srgb stays 0). */
-        if (S.live.srgb && !S.live.gles)
-            glDisable(GL_FRAMEBUFFER_SRGB);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, S.target_fbo[S.present_target]);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)S.present_fbo);
         glBlitFramebuffer(0, 0, S.vw, S.vh, 0, 0, S.vw, S.vh,
                           GL_COLOR_BUFFER_BIT, GL_NEAREST);
         glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)S.present_fbo);
-        if (S.live.srgb && !S.live.gles)
-            glEnable(GL_FRAMEBUFFER_SRGB);
         S.presented_frames++;
     } else if (S.present_active && S.present_mode == AME_RP_PRESENT_MANUAL) {
         /* the frame IS in the app's target; the app blits it out itself */
@@ -5091,7 +5046,7 @@ int rp_compute_buffer(size_t bytes) {
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, id);
         glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)bytes, NULL,
                      GL_DYNAMIC_DRAW);
-        GLenum ge = glGetError();
+        GLenum ge = rhi_error();
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
         if (ge != GL_NO_ERROR) {
             glDeleteBuffers(1, &id);
@@ -5205,9 +5160,10 @@ static GLuint compute_program(const char *src) {
     char head[64];
     snprintf(head, sizeof head, "#version %d%d0 core\n",
              g_compute_major, g_compute_minor);
-    GLuint sh = glCreateShader(0x91B9 /* GL_COMPUTE_SHADER */);
+    const char *parts[2] = { head, src };
+    GLuint sh = rhi_shader_create(RHI_STAGE_COMPUTE, 2, parts);
     if (!sh) {
-        /* glCreateShader returning 0 with no GL error is what a call from a
+        /* shader creation returning 0 with no GL error is what a call from a
          * thread WITHOUT THE CONTEXT CURRENT looks like - it is not a driver
          * quirk and not a compile failure, and the info log is empty because no
          * shader object exists to log into. Name that possibility, because
@@ -5222,39 +5178,31 @@ static GLuint compute_program(const char *src) {
         ame_log(AME_LOG_ERROR, "ame rp: %s", ame_last_error());
         return 0;
     }
-    const char *parts[2] = { head, src };
-    glShaderSource(sh, 2, parts, NULL);
-    glCompileShader(sh);
-    GLint ok = 0;
-    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
+    if (!rhi_shader_ok(sh)) {
         char log[1024];
         log[0] = 0;
-        glGetShaderInfoLog(sh, sizeof log, NULL, log);
+        rhi_shader_log(sh, log, sizeof log);
         ame_set_errorf(AME_ERR_SHADER_COMPILE, "compute kernel: %s", log);
         ame_log(AME_LOG_ERROR, "ame rp: compute kernel failed to compile: %s",
                 log);
-        glDeleteShader(sh);
+        rhi_shader_destroy(sh);
         return 0;
     }
-    GLuint prog = glCreateProgram();
-    glAttachShader(prog, sh);
-    glLinkProgram(prog);
-    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
-    if (!ok) {
+    GLuint prog = rhi_program_create(sh, 0);
+    if (!rhi_program_link(prog)) {
         char log[1024];
         log[0] = 0;
-        glGetProgramInfoLog(prog, sizeof log, NULL, log);
+        rhi_program_log(prog, log, sizeof log);
         ame_set_errorf(AME_ERR_SHADER_LINK, "compute kernel: %s", log);
-        glDeleteShader(sh);
-        glDeleteProgram(prog);
+        rhi_shader_destroy(sh);
+        rhi_program_destroy(prog);
         return 0;
     }
-    glDeleteShader(sh);
+    rhi_shader_destroy(sh);
     size_t slen = strlen(src) + 1;
     char *copy = malloc(slen);
     if (!copy) {
-        glDeleteProgram(prog);
+        rhi_program_destroy(prog);
         ame_set_error(AME_ERR_OUT_OF_MEMORY, "compute kernel source cache");
         return 0;
     }
@@ -5275,7 +5223,7 @@ static void compute_release(void) {
     }
     for (int i = 0; i < C.prog_count; i++) {
         if (C.prog_cache[i])
-            glDeleteProgram(C.prog_cache[i]);
+            rhi_program_destroy(C.prog_cache[i]);
         C.prog_cache[i] = 0;
         /* prog_src is an OWNED copy (compute_program malloc's it for the cache
          * key). This branch's rewrite of this function set the pointer to NULL
@@ -5330,18 +5278,18 @@ static size_t geom_packed_cap;
  * reported as a warning against its own (unknown) cause, and what remains
  * afterwards belongs to the operation that just ran. */
 static void gl_drain_errors(const char *who) {
-    GLenum e = glGetError();
+    unsigned e = rhi_error();
     while (e != GL_NO_ERROR) {
         ame_log(AME_LOG_WARN,
                 "ame rp: %s: a GL error 0x%04x was already pending before this "
                 "call; not attributing it to the operation", who, (unsigned)e);
-        e = glGetError();
+        e = rhi_error();
     }
 }
 
 static void geom_release(void) {
     if (geom_prog)
-        glDeleteProgram(geom_prog);
+        rhi_program_destroy(geom_prog);
     geom_prog = 0;
     geom_prog_count_loc = -1;
     geom_prog_packed_loc = -1;
@@ -5380,42 +5328,36 @@ static GLuint compute_geometry_program(void) {
     char head[64];
     snprintf(head, sizeof head, "#version %d%d0 core\n",
              g_compute_major, g_compute_minor);
-    GLuint sh = glCreateShader(GL_COMPUTE_SHADER);
+    const char *parts[2] = { head, src };
+    GLuint sh = rhi_shader_create(RHI_STAGE_COMPUTE, 2, parts);
     if (!sh) {
         ame_set_error(AME_ERR_OUT_OF_MEMORY,
                       "compute_geometry_program: glCreateShader returned 0");
         return 0;
     }
-    const char *parts[2] = { head, src };
-    glShaderSource(sh, 2, parts, NULL);
-    glCompileShader(sh);
-    GLint ok = 0;
-    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
+    if (!rhi_shader_ok(sh)) {
         char log[1024];
         log[0] = 0;
-        glGetShaderInfoLog(sh, sizeof log, NULL, log);
+        rhi_shader_log(sh, log, sizeof log);
         ame_set_errorf(AME_ERR_SHADER_COMPILE, "geom_expand.comp: %s", log);
         ame_log(AME_LOG_ERROR, "ame rp: geometry kernel: %s", log);
-        glDeleteShader(sh);
+        rhi_shader_destroy(sh);
         return 0;
     }
-    GLuint prog = glCreateProgram();
-    glAttachShader(prog, sh);
-    glLinkProgram(prog);
-    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
-    glDeleteShader(sh);
-    if (!ok) {
+    GLuint prog = rhi_program_create(sh, 0);
+    bool link_ok = rhi_program_link(prog);
+    rhi_shader_destroy(sh);
+    if (!link_ok) {
         char log[1024];
         log[0] = 0;
-        glGetProgramInfoLog(prog, sizeof log, NULL, log);
+        rhi_program_log(prog, log, sizeof log);
         ame_set_errorf(AME_ERR_SHADER_LINK, "geom_expand.comp: %s", log);
-        glDeleteProgram(prog);
+        rhi_program_destroy(prog);
         return 0;
     }
     geom_prog = prog;
-    geom_prog_count_loc = glGetUniformLocation(prog, "COUNT");
-    geom_prog_packed_loc = glGetUniformLocation(prog, "PACKED");
+    geom_prog_count_loc = rhi_uniform_loc(prog, "COUNT");
+    geom_prog_packed_loc = rhi_uniform_loc(prog, "PACKED");
     /* A -1 here is NOT fatal: it means the driver optimised the uniform away,
      * which it may legitimately do when the bound test is provably redundant.
      * Log it, because silently dispatching a kernel that cannot see the count
@@ -5560,7 +5502,7 @@ int rp_push_gpu_geometry_at(int quad_buf, int first_quad, int quad_count,
         S.batch.q_gpu[base + q] = 1;
     S.batch.quad_count += quad_count;
     {
-        GLenum ge = glGetError();
+        GLenum ge = rhi_error();
         if (ge != GL_NO_ERROR) {
             /* the quads are already counted, so undo the count rather than leave
              * a truncated mesh queued under a success return */
@@ -5741,7 +5683,7 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
     }
 
     gl_drain_errors("rp_compute_run");
-    glUseProgram(prog);
+    rhi_use(prog);
     /* INT UNIFORMS: `desc->uniforms` are set as u0.u1.u2... in order.
      *
      * Without this a kernel could not be told HOW MANY elements to touch. The
@@ -5758,9 +5700,9 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
     for (int u = 0; u < 6 && u < desc->uniform_count; u++) {
         char nm[8];
         snprintf(nm, sizeof nm, "u%d", u);
-        GLint loc = glGetUniformLocation(prog, nm);
+        GLint loc = rhi_uniform_loc(prog, nm);
         if (loc >= 0)
-            glUniform1i(loc, desc->uniforms[u]);
+            rhi_uniform_1i(loc, desc->uniforms[u]);
     }
     if (bi >= 0)
         glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, C.buf[bi].id);
@@ -5775,7 +5717,7 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
          * the kernel then silently writes nowhere. Checking at the bind names
          * the actual problem; checking after the dispatch reported "GL error on
          * dispatch" and sent three probes down the wrong path. */
-        GLenum ie = glGetError();
+        GLenum ie = rhi_error();
         if (ie != GL_NO_ERROR) {
             ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
                            "rp_compute_run: binding texture %d as an image "
@@ -5788,7 +5730,7 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
                 glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, 0);
             if (bo >= 0)
                 glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 2, 0);
-            glUseProgram(0);
+            rhi_use(0);
             return AME_ERR_INVALID_ARGUMENT;
         }
     }
@@ -5811,9 +5753,9 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
      * dispatch saw.) */
     if (use_image)
         glBindImageTexture_(1u, 0u, 0, GL_FALSE, 0, GL_READ_WRITE, 0x8814u);
-    glUseProgram(0);
+    rhi_use(0);
     {
-        GLenum ge = glGetError();
+        GLenum ge = rhi_error();
         if (ge != GL_NO_ERROR) {
             ame_set_errorf(AME_ERR_PLATFORM,
                            "rp_compute_run: GL error 0x%04x on dispatch "
@@ -6053,11 +5995,11 @@ static ame_error_code geom_expand(const ame_rp_compute_quad *quads, int count,
     glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)qbytes, qrec);
 
     gl_drain_errors("rp_compute_geometry_quad");
-    glUseProgram(prog);
+    rhi_use(prog);
     if (geom_prog_count_loc >= 0)
-        glUniform1i(geom_prog_count_loc, count);
+        rhi_uniform_1i(geom_prog_count_loc, count);
     if (geom_prog_packed_loc >= 0)
-        glUniform1i(geom_prog_packed_loc, packed ? 1 : 0);
+        rhi_uniform_1i(geom_prog_packed_loc, packed ? 1 : 0);
     glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, geom_qbuf);
     glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 1, C.buf[oi].id);
     glDispatchCompute_(groups, 1, 1);
@@ -6065,8 +6007,8 @@ static ame_error_code geom_expand(const ame_rp_compute_quad *quads, int count,
     glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 1, 0);
     glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, 0);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-    glUseProgram(0);
-    if (glGetError() != GL_NO_ERROR) {
+    rhi_use(0);
+    if (rhi_error() != 0) {
         ame_set_error(AME_ERR_PLATFORM,
                       "rp_compute_geometry_quad: GL error on dispatch");
         return AME_ERR_PLATFORM;

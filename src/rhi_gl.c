@@ -142,23 +142,52 @@ static bool load_gl(void) {
 }
 #endif
 
-/* --- handle tables ---------------------------------------------------- */
-enum { RH_MAX_BUF = 512, RH_MAX_TEX = 512, RH_MAX_TGT = 64, RH_MAX_SHD = 64,
-       RH_MAX_PRG = 32, RH_MAX_FENCE = 16, RH_MAX_ATTRIB = 16 };
+/* --- handle tables ----------------------------------------------------
+ * GROWABLE, and that is a correctness requirement, not tidiness: a
+ * fixed slot count is a silent cap on the ENGINE's own limits (a fixed
+ * 32-program table failed the "caps are the app's" case at 31 passes
+ * when the app asked for 40 - the backend must never impose a limit the
+ * API did not declare). Handles are 1-based indices and stay valid for
+ * the table's life; destroyed entries are zeroed and re-used. */
+enum { RH_FIRST_CAP = 64 };
 
-static struct { unsigned id; size_t bytes; int usage; } bufs[RH_MAX_BUF];
-static struct { unsigned id; int w, h, format; } texs[RH_MAX_TEX];
-static struct { unsigned fbo, depth; int w, h, color; } tgts[RH_MAX_TGT];
-static struct { unsigned id; int stage; } shds[RH_MAX_SHD];
-static struct { unsigned id; int vs, fs; } prgs[RH_MAX_PRG];
-static struct { void *sync; } fences[RH_MAX_FENCE];
+static struct { unsigned id; size_t bytes; int usage; void *vbo_ptr;
+                int vbo_mode; } *bufs;
+static int bufs_n, bufs_cap;
+static struct { unsigned id; int w, h, format; } *texs;
+static int texs_n, texs_cap;
+static struct { unsigned fbo, depth; int w, h, color; } *tgts;
+static int tgts_n, tgts_cap;
+static struct { unsigned id; int stage; } *shds;
+static int shds_n, shds_cap;
+static struct { unsigned id; int vs, fs; } *prgs;
+static int prgs_n, prgs_cap;
+static struct { void *sync; } *fences;
+static int fences_n, fences_cap;
 
-static int alloc_slot(void *tbl, int stride, int max) {
-    char *p = tbl;
-    for (int i = 1; i < max; i++)
-        if (!*(unsigned *)(p + (size_t)i * stride))
+static int alloc_slot(void **p, int *cap, int *n, size_t esz) {
+    char *tbl = *p;
+    for (int i = 1; i <= *n; i++)
+        if (!*(unsigned *)(tbl + (size_t)i * esz))
             return i;
-    return 0;
+    if (*n + 1 >= *cap) {
+        int nc = *cap ? *cap * 2 : RH_FIRST_CAP;
+        void *q = realloc(*p, (size_t)nc * esz);
+        if (!q) return 0;
+        memset((char *)q + (size_t)*cap * esz, 0,
+               (size_t)(nc - *cap) * esz);
+        *p = q;
+        *cap = nc;
+    }
+    return ++*n;
+}
+
+static void tables_free(void) {
+    free(bufs); free(texs); free(tgts); free(shds); free(prgs); free(fences);
+    bufs = NULL; texs = NULL; tgts = NULL; shds = NULL; prgs = NULL;
+    fences = NULL;
+    bufs_n = bufs_cap = texs_n = texs_cap = tgts_n = tgts_cap = 0;
+    shds_n = shds_cap = prgs_n = prgs_cap = fences_n = fences_cap = 0;
 }
 
 static rhi_caps caps;
@@ -169,12 +198,7 @@ const rhi_caps *rhi_get_caps(void) { return &caps; }
 int rhi_init(void) {
     if (!load_gl())
         return 0;
-    memset(bufs, 0, sizeof bufs);
-    memset(texs, 0, sizeof texs);
-    memset(tgts, 0, sizeof tgts);
-    memset(shds, 0, sizeof shds);
-    memset(prgs, 0, sizeof prgs);
-    memset(fences, 0, sizeof fences);
+    tables_free();
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &caps.max_texture);
     caps.npot = true; /* GL 2.0+ / ES 2.0+ core */
     caps.vbo_storage_mode = 0;
@@ -196,23 +220,24 @@ int rhi_init(void) {
 }
 
 void rhi_shutdown(void) {
-    for (int i = 1; i < RH_MAX_BUF; i++)
+    for (int i = 1; i <= bufs_n; i++)
         if (bufs[i].id) glDeleteBuffers(1, &bufs[i].id);
-    for (int i = 1; i < RH_MAX_TEX; i++)
+    for (int i = 1; i <= texs_n; i++)
         if (texs[i].id) glDeleteTextures(1, &texs[i].id);
-    for (int i = 1; i < RH_MAX_TGT; i++) {
+    for (int i = 1; i <= tgts_n; i++) {
         if (tgts[i].fbo) glDeleteFramebuffers(1, &tgts[i].fbo);
         if (tgts[i].depth) glDeleteTextures(1, &tgts[i].depth);
     }
-    for (int i = 1; i < RH_MAX_SHD; i++)
+    for (int i = 1; i <= shds_n; i++)
         if (shds[i].id) glDeleteShader(shds[i].id);
-    for (int i = 1; i < RH_MAX_PRG; i++)
+    for (int i = 1; i <= prgs_n; i++)
         if (prgs[i].id) glDeleteProgram(prgs[i].id);
+    tables_free();
 }
 
 /* --- resources --------------------------------------------------------- */
 int rhi_buffer_create(size_t bytes, int usage) {
-    int h = alloc_slot(bufs, sizeof bufs[0], RH_MAX_BUF);
+    int h = alloc_slot((void **)&bufs, &bufs_cap, &bufs_n, sizeof *bufs);
     if (!h) return 0;
     glGenBuffers(1, &bufs[h].id);
     unsigned target = (usage & RHI_USAGE_INDEX) ? GL_ELEMENT_ARRAY_BUFFER
@@ -239,11 +264,8 @@ void rhi_buffer_destroy(int buf) {
     bufs[buf].id = 0;
 }
 
-static void *g_vbo_ptr[RH_MAX_BUF];
-static int g_vbo_mode[RH_MAX_BUF];
-
 void *rhi_vbo_mapped_ptr(int buf) {
-    return buf ? g_vbo_ptr[buf] : NULL;
+    return buf ? bufs[buf].vbo_ptr : NULL;
 }
 
 int rhi_vbo_init(int buf, size_t bytes) {
@@ -256,8 +278,8 @@ int rhi_vbo_init(int buf, size_t bytes) {
     unsigned target = (bufs[buf].usage & RHI_USAGE_INDEX)
                           ? GL_ELEMENT_ARRAY_BUFFER : GL_ARRAY_BUFFER;
     glBindBuffer(target, bufs[buf].id);
-    g_vbo_ptr[buf] = NULL;
-    g_vbo_mode[buf] = 0;
+    bufs[buf].vbo_ptr = NULL;
+    bufs[buf].vbo_mode = 0;
 #ifdef AME_GL_DIRECT
     ame_log(AME_LOG_INFO,
             "vbo: direct-bind GL target -> mode 0 (glBufferSubData)");
@@ -311,15 +333,15 @@ int rhi_vbo_init(int buf, size_t bytes) {
                 (unsigned)glGetError());
         return 0;
     }
-    g_vbo_ptr[buf] = p;
-    g_vbo_mode[buf] = (map_coherent & 0x0080) ? 1 : 2;
-    return g_vbo_mode[buf];
+    bufs[buf].vbo_ptr = p;
+    bufs[buf].vbo_mode = (map_coherent & 0x0080) ? 1 : 2;
+    return bufs[buf].vbo_mode;
 #endif
 }
 
 void rhi_vbo_flush(int buf, size_t offset, size_t bytes) {
 #ifndef AME_GL_DIRECT
-    if (!buf || g_vbo_mode[buf] != 2 || !glFlushMappedBufferRange_) return;
+    if (!buf || bufs[buf].vbo_mode != 2 || !glFlushMappedBufferRange_) return;
     unsigned target = (bufs[buf].usage & RHI_USAGE_INDEX)
                           ? GL_ELEMENT_ARRAY_BUFFER : GL_ARRAY_BUFFER;
     glFlushMappedBufferRange_(target, (long long)offset, (long long)bytes);
@@ -329,7 +351,7 @@ void rhi_vbo_flush(int buf, size_t offset, size_t bytes) {
 }
 
 int rhi_texture_create(int w, int h, int format) {
-    int hnd = alloc_slot(texs, sizeof texs[0], RH_MAX_TEX);
+    int hnd = alloc_slot((void **)&texs, &texs_cap, &texs_n, sizeof *texs);
     if (!hnd) return 0;
     glGenTextures(1, &texs[hnd].id);
     glBindTexture(GL_TEXTURE_2D, texs[hnd].id);
@@ -379,7 +401,7 @@ void rhi_texture_destroy(int tex) {
 }
 
 int rhi_target_create(int w, int h, int color_tex, bool with_depth) {
-    int t = alloc_slot(tgts, sizeof tgts[0], RH_MAX_TGT);
+    int t = alloc_slot((void **)&tgts, &tgts_cap, &tgts_n, sizeof *tgts);
     if (!t) return 0;
     glGenFramebuffers(1, &tgts[t].fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, tgts[t].fbo);
@@ -408,8 +430,8 @@ void rhi_target_destroy(int t) {
 }
 
 /* --- shaders/programs -------------------------------------------------- */
-int rhi_shader_create(int stage, const char *source) {
-    int h = alloc_slot(shds, sizeof shds[0], RH_MAX_SHD);
+int rhi_shader_create(int stage, int nparts, const char *const *parts) {
+    int h = alloc_slot((void **)&shds, &shds_cap, &shds_n, sizeof *shds);
     if (!h) return 0;
     unsigned st;
     switch (stage) {
@@ -424,7 +446,7 @@ int rhi_shader_create(int stage, const char *source) {
     }
     shds[h].id = glCreateShader(st);
     if (!shds[h].id) return 0;
-    glShaderSource(shds[h].id, 1, &source, NULL);
+    glShaderSource(shds[h].id, nparts, parts, NULL);
     glCompileShader(shds[h].id);
     shds[h].stage = stage;
     return h;
@@ -437,16 +459,21 @@ void rhi_shader_destroy(int s) {
 }
 
 int rhi_program_create(int vs, int fs) {
-    int p = alloc_slot(prgs, sizeof prgs[0], RH_MAX_PRG);
+    int p = alloc_slot((void **)&prgs, &prgs_cap, &prgs_n, sizeof *prgs);
     if (!p) return 0;
     prgs[p].id = glCreateProgram();
     if (!prgs[p].id) return 0;
     glAttachShader(prgs[p].id, shds[vs].id);
     if (fs) glAttachShader(prgs[p].id, shds[fs].id);
-    glLinkProgram(prgs[p].id);
     prgs[p].vs = vs;
     prgs[p].fs = fs;
     return p;
+}
+
+bool rhi_program_link(int program) {
+    if (!program) return false;
+    glLinkProgram(prgs[program].id);
+    return rhi_program_ok(program);
 }
 
 void rhi_program_destroy(int p) {
@@ -455,7 +482,12 @@ void rhi_program_destroy(int p) {
     prgs[p].id = 0;
 }
 
+void rhi_program_bind_attrib(int program, int index, const char *name) {
+    if (program) glBindAttribLocation(prgs[program].id, index, name);
+}
+
 static void info_log(unsigned obj, int is_program, char *buf, size_t cap) {
+    /* (status helpers below use the same objects) */
     if (!buf || !cap) return;
     buf[0] = '\0';
     GLint len = 0;
@@ -477,6 +509,20 @@ void rhi_shader_log(int shader, char *buf, size_t cap) {
     else if (buf && cap) buf[0] = '\0';
 }
 
+bool rhi_shader_ok(int shader) {
+    if (!shader) return false;
+    GLint ok = GL_FALSE;
+    glGetShaderiv(shds[shader].id, GL_COMPILE_STATUS, &ok);
+    return ok == GL_TRUE;
+}
+
+bool rhi_program_ok(int program) {
+    if (!program) return false;
+    GLint ok = GL_FALSE;
+    glGetProgramiv(prgs[program].id, GL_LINK_STATUS, &ok);
+    return ok == GL_TRUE;
+}
+
 void rhi_program_log(int program, char *buf, size_t cap) {
     if (program) info_log(prgs[program].id, 1, buf, cap);
     else if (buf && cap) buf[0] = '\0';
@@ -486,17 +532,14 @@ int rhi_uniform_loc(int program, const char *name) {
     return program ? glGetUniformLocation(prgs[program].id, name) : -1;
 }
 
-void rhi_uniform_set(int loc, int kind, const void *data, int count) {
-    switch (kind) {
-    case RHI_U_1F: glUniform1f(loc, *(const float *)data); break;
-    case RHI_U_1I: glUniform1i(loc, *(const int *)data); break;
-    case RHI_U_2F: glUniform2f(loc, ((const float *)data)[0],
-                               ((const float *)data)[1]); break;
-    case RHI_U_3FV: glUniform3fv(loc, count, (const float *)data); break;
-    case RHI_U_M4: glUniformMatrix4fv(loc, count, GL_FALSE,
-                                      (const float *)data); break;
-    default: break;
-    }
+void rhi_uniform_1f(int loc, float v) { glUniform1f(loc, v); }
+void rhi_uniform_2f(int loc, float x, float y) { glUniform2f(loc, x, y); }
+void rhi_uniform_1i(int loc, int v) { glUniform1i(loc, v); }
+void rhi_uniform_3fv(int loc, const float *v, int count) {
+    glUniform3fv(loc, count, v);
+}
+void rhi_uniform_m4(int loc, const float *m, int count) {
+    glUniformMatrix4fv(loc, count, GL_FALSE, m);
 }
 
 void rhi_use(int program) {
@@ -682,7 +725,8 @@ bool rhi_read_pixels(int target, int x, int y, int w, int h, void *out) {
 int rhi_fence(void) {
 #ifndef AME_GL_DIRECT
     if (!glFenceSync_) return 0;
-    int f = alloc_slot(fences, sizeof fences[0], RH_MAX_FENCE);
+    int f = alloc_slot((void **)&fences, &fences_cap, &fences_n,
+                       sizeof *fences);
     if (!f) return 0;
     fences[f].sync = glFenceSync_(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
     return f;
