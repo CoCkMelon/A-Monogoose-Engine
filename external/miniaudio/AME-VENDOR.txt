@@ -15,8 +15,19 @@ bump must re-verify the items below.
 
 miniaudio.c is upstream's own split implementation (exactly
 #define MINIAUDIO_IMPLEMENTATION + #include "miniaudio.h" - the 0.12
-split layout), so "no local changes" is meant literally and the file
-diffs against upstream stay empty.
+split layout) and is byte-identical to upstream, so the diff of THIS FILE
+stays empty on every bump.
+
+miniaudio.h is NOT unmodified: we carry the local patches listed under
+VENDOR PATCHES at the end of this file. So `git diff --stat
+external/miniaudio` after a bump has exactly TWO legitimate entries -
+miniaudio.h (the re-applied patches below) and this file (its updated pin
+and version note). A diff touching miniaudio.c, or any third file, means
+the re-vendor drifted from what is documented here.
+
+(Those two sentences used to contradict each other - this one said the
+whole vendored directory was unmodified while the section below documented
+a patch in it. Whichever one a reader hit first was wrong half the time.)
 
 0.11 -> 0.12 API migration applied in src/audio_backend_miniaudio.c:
   - backends are identified by vtable pointers (ma_device_backend_null,
@@ -73,8 +84,29 @@ show EXACTLY these and nothing else.
               argument. One line, no behaviour change on the normal
               path.
 
-   Upstream:  reported to mackron/miniaudio (dev-0.12 line). Remove
-              this patch when upstream ships a fix, and say so here.
+   Upstream:  REPORTED as mackron/miniaudio#1207 (2026-12-06), on the
+              dev-0.12 line at pin c2fe41bd. Remove this patch when
+              upstream ships a fix, and say so here.
+
+              The report cites the vendor's own comment at
+              miniaudio.h:54058-62, which covers the push FAILING, not the
+              push not having arrived yet - and the nil-check below it is
+              unreachable in precisely the case that produces NULL.
+
+              A previous version of this file said "reported" while nothing
+              had been filed. It is now true, but the lesson is worth
+              keeping: that sentence stopped an action instead of recording
+              one.
+
+              Evidence is no longer a rate argument (tools/probes/
+              ma_uninit_window_probe.sh): the fault reproduces on a stock
+              Windows build with no test hooks and nothing widened - 2 of 3
+              runs of 20000, page fault reading 0x20 from a NULL base,
+              faulting instruction `mov 0x20(%rax),%rdx` in ma_audio_thread
+              - while the guarded build survives 20000/20000. The same
+              unguarded binary under Linux survived 40000 rounds, which is
+              the platform asymmetry #247 asked about: the window is
+              effectively reachable on Windows and effectively not on Linux.
 
    Note:      this defect is platform-neutral, but it does NOT by
               itself explain the Windows-only presentation in #247 -

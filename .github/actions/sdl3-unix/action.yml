@@ -1,0 +1,98 @@
+name: SDL3 for Linux and macOS (pinned release, cached)
+description: >
+  SDL3 compiled from the pinned release, installed to /tmp/sdl3-prefix and
+  reused from the Actions cache. Used by every UNIX job in ci.yml (five Linux,
+  one macOS); Windows has .github/actions/sdl3-windows, which needs PowerShell.
+
+  The pin lives here and nowhere else, which is the point: before this, six jobs each carried their own copy of the clone and
+  build, so "same pin as the linux job" was a comment that had to be kept true
+  by hand in five other places.
+
+  WHY CACHE RATHER THAN BUILD: the build is 60-73 s and it is the SAME BYTES in
+  every job on the same runner image - no job passes configuration flags that
+  differ (checked: all six used the identical cmake line). After the test sweep
+  stopped being the critical path, this became the largest single block of
+  duplicated work in the workflow: five jobs recompiling an upstream library to
+  run tests that never touch its build.
+
+  WHY /tmp/sdl3-prefix AND NOT /usr/local: the cache cannot hold a system
+  prefix, and restoring one would need sudo. Installing to a private prefix and
+  exporting CMAKE_PREFIX_PATH means no configure line has to change - CMake
+  reads that variable from the environment - so consuming steps are untouched.
+
+inputs:
+  version:
+    description: SDL git ref to build (the pinned release tag)
+    required: false
+    default: release-3.4.16
+  cache-rev:
+    description: >
+      Bump to invalidate every cache entry. Bump it when the cmake flags below
+      change, because the key does not hash the recipe.
+    required: false
+    default: "1"
+
+runs:
+  using: composite
+  steps:
+    - name: runner image identity
+      id: image
+      shell: bash
+      run: |
+        # The key carries the image because the cached bytes are a compiled
+        # library: a prefix built on an older image restores fine on a newer one
+        # (glibc is forward-compatible) but the reverse is the direction that
+        # breaks, and `ubuntu-latest` is a moving label. ImageOS/ImageVersion are
+        # set by the hosted runner; the fallback keeps this working on a
+        # self-hosted runner rather than silently collapsing every entry into
+        # one key.
+        echo "id=${ImageOS:-selfhosted}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+
+    - name: cache /tmp/sdl3-prefix
+      id: cache
+      uses: actions/cache@v4
+      with:
+        path: /tmp/sdl3-prefix
+        key: sdl3-linux-${{ steps.image.outputs.id }}-${{ inputs.version }}-rev${{ inputs.cache-rev }}
+
+    - name: build (cache miss only)
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # nested build dir: SDL3's generated SDL_revision.h must sit under the
+        # source prefix or its own sdl_source_group() fails configure. The
+        # android-cross, windows and macOS jobs each learned this separately.
+        git clone --depth 1 --branch "${{ inputs.version }}" \
+          https://github.com/libsdl-org/SDL.git /tmp/sdl3-src
+        cmake -S /tmp/sdl3-src -B /tmp/sdl3-src/build -G Ninja \
+          -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF \
+          -DCMAKE_INSTALL_PREFIX=/tmp/sdl3-prefix
+        cmake --build /tmp/sdl3-src/build
+        cmake --install /tmp/sdl3-src/build
+        rm -rf /tmp/sdl3-src
+
+    - name: verify the prefix and export it
+      shell: bash
+      run: |
+        set -euo pipefail
+        # The shared library's NAME is the one thing that differs between the
+        # platforms this action serves: macOS installs libSDL3.dylib (plus a
+        # versioned file and the symlink), Linux libSDL3.so. Asking the kernel
+        # which one to expect is cheaper than a CI failure that says
+        # "SDL3 prefix is incomplete" about a file the platform never produces.
+        case "$(uname -s)" in
+          Darwin) libfile="lib/libSDL3.dylib" ;;
+          *)      libfile="lib/libSDL3.so" ;;
+        esac
+        # A cache that restored half a tree would otherwise surface as a
+        # confusing find_package failure twenty seconds later in a different
+        # step. Fail here, where the reason is obvious.
+        for f in lib/cmake/SDL3/SDL3Config.cmake "$libfile" include/SDL3/SDL.h; do
+          if [ ! -e "/tmp/sdl3-prefix/$f" ]; then
+            echo "::error::SDL3 prefix is incomplete: /tmp/sdl3-prefix/$f is missing"
+            exit 1
+          fi
+        done
+        echo "CMAKE_PREFIX_PATH=/tmp/sdl3-prefix" >> "$GITHUB_ENV"
+        echo "SDL3 ${{ inputs.version }} ready at /tmp/sdl3-prefix"
