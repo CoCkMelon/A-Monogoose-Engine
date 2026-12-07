@@ -246,8 +246,15 @@ int rhi_buffer_create(size_t bytes, int usage) {
     if (!h) return 0;
     glGenBuffers(1, &bufs[h].id);
     unsigned target = (usage & RHI_USAGE_INDEX) ? GL_ELEMENT_ARRAY_BUFFER
-                      : (usage & RHI_USAGE_STORAGE) ? GL_SHADER_STORAGE_BUFFER
-                      : GL_ARRAY_BUFFER;
+                                                : GL_ARRAY_BUFFER;
+#ifndef AME_GL_DIRECT
+    /* GL_SHADER_STORAGE_BUFFER is GL 4.3 / ES 3.1: the direct-bind
+     * headers are ES 3.0 and do not define it (they have no compute -
+     * the caps say so first, so a STORAGE create there is already a
+     * caller error) */
+    if (usage & RHI_USAGE_STORAGE)
+        target = GL_SHADER_STORAGE_BUFFER;
+#endif
     glBindBuffer(target, bufs[h].id);
     if (!(usage & RHI_USAGE_VBO))
         glBufferData(target, (long long)bytes, NULL,
@@ -261,10 +268,11 @@ int rhi_buffer_create(size_t bytes, int usage) {
 void rhi_buffer_update(int buf, size_t offset, const void *data, size_t bytes) {
     if (!buf) return;
     unsigned target = (bufs[buf].usage & RHI_USAGE_INDEX)
-                          ? GL_ELEMENT_ARRAY_BUFFER
-                      : (bufs[buf].usage & RHI_USAGE_STORAGE)
-                          ? GL_SHADER_STORAGE_BUFFER
-                      : GL_ARRAY_BUFFER;
+                          ? GL_ELEMENT_ARRAY_BUFFER : GL_ARRAY_BUFFER;
+#ifndef AME_GL_DIRECT
+    if (bufs[buf].usage & RHI_USAGE_STORAGE)
+        target = GL_SHADER_STORAGE_BUFFER;
+#endif
     glBindBuffer(target, bufs[buf].id);
     glBufferSubData(target, (long long)offset, (long long)bytes, data);
 }
