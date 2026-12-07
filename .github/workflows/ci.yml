@@ -1414,6 +1414,19 @@ jobs:
       - uses: emscripten-core/setup-emsdk@v16
         with:
           version: 7.0.1
+      # ONE bundle build again. There used to be two - the sdl3 variant and a
+      # miniaudio WebAudio variant - and #270 ran them concurrently because
+      # each cost ~45 s of emcc and they shared no output. The miniaudio
+      # variant is gone: under Emscripten SDL3 already provides audio, so it
+      # swapped one working device for another, and miniaudio's webaudio
+      # backend is Emscripten API, so it could never have served the zig/wasi
+      # target (that target uses the host-import half - the web sink the page
+      # drains - which the P2/P3 step below exercises). With one variant there
+      # is nothing to parallelise, so the concurrency machinery goes with it.
+      #
+      # The sdl3 build writes straight into $OUT (web/build.sh's only mkdir is
+      # "mkdir -p $OUT"), so the #224 committed-bundles gate sees its output
+      # and is untouched by anything here.
       - name: compile bundles
         run: sh web/build.sh
       - name: the wasm audio slice without Emscripten (#266 P2)

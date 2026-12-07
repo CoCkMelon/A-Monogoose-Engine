@@ -227,7 +227,7 @@ void audio_attach_sdl(void) {
         AME_AUDIO_BACKEND_DUMMY,
     };
 #endif
-    for (int i = 0; i < 3 && !S.be; i++)
+    for (int i = 0; i < (int)(sizeof chain / sizeof chain[0]) && !S.be; i++)
         S.be = ame_audio_backend_create(chain[i], S.rate, S.channels, 0);
     S.attached = S.be != NULL;
     if (S.attached)
