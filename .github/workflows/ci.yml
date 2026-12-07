@@ -1422,6 +1422,13 @@ jobs:
           # not depend on Emscripten (the migration's whole point)
           pip3 install --user --break-system-packages ziglang
           sh tools/web_audio_check.sh
+      - name: the P3 demo tone acceptance (#266)
+        run: |
+          # the step above already runs this check (web_audio_check.sh
+          # builds web/audio_preview.wasm and checks it last); re-running
+          # it here costs no toolchain and gives the demo its own visible
+          # status check - the second-pass review's minor note on #271.
+          node tools/web_audio_demo_check.mjs web/audio_preview.wasm
       - name: verify JavaScript bundles
         run: |
           for f in docs/games/*.js; do node --check "$f"; done
