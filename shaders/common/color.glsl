@@ -10,12 +10,15 @@
  * convention on every path; decoding it would change every blend.
  */
 vec3 ame_srgb_to_lin(vec3 c) {
+    c = max(c, vec3(0.0)); /* #248 item 4: pow() is undefined on negatives;
+                            * clamp first so no shader can poison the mix */
     vec3 lo = c / 12.92;
     vec3 hi = pow((c + vec3(0.055)) / vec3(1.055), vec3(2.4));
     return mix(hi, lo, lessThanEqual(c, vec3(0.04045)));
 }
 
 vec3 ame_lin_to_srgb(vec3 c) {
+    c = max(c, vec3(0.0)); /* #248 item 4: same - pow(negative, 1/2.4) */
     vec3 lo = c * 12.92;
     vec3 hi = vec3(1.055) * pow(c, vec3(1.0 / 2.4)) - vec3(0.055);
     return mix(hi, lo, lessThanEqual(c, vec3(0.0031308)));
