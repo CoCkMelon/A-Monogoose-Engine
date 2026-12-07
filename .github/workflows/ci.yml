@@ -430,15 +430,16 @@ jobs:
         with:
           submodules: recursive
 
-      - name: toolchain (same pin as the linux job)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang-19 lld-19 cmake ninja-build libegl1 \
-            libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev \
-            libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev \
-            libxxf86vm-dev libxss-dev libxtst-dev libfreetype-dev \
-            libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
+      # Same apt line as the other clang-19 jobs, same cached pool.
+      - name: toolchain (clang-19, same pin as the linux job; deb pool cached)
+        uses: ./.github/actions/apt-cache
+        with:
+          packages: >-
+            clang-19 lld-19 cmake ninja-build libegl1 libgl1-mesa-dri
+            libgles-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev
+            libxfixes-dev libxi-dev libxinerama-dev libxxf86vm-dev libxss-dev
+            libxtst-dev libfreetype-dev libfyaml-dev libopusfile-dev
+            libopus-dev libcglm-dev
 
       # SDL3: pinned, built once per runner image, restored from cache.
       # See .github/actions/sdl3-unix/action.yml - the pin, the flags and the
@@ -543,15 +544,16 @@ jobs:
         with:
           submodules: recursive
 
-      - name: toolchain (same pin as the linux job)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang-19 lld-19 cmake ninja-build git pkg-config \
-            libegl1 libgl1-mesa-dri libgles-dev libx11-dev libxext-dev \
-            libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev \
-            libxinerama-dev libxxf86vm-dev libxss-dev libxtst-dev \
-            libfreetype-dev libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
+      # Same apt line as the other clang-19 jobs, same cached pool.
+      - name: toolchain (clang-19, same pin as the linux job; deb pool cached)
+        uses: ./.github/actions/apt-cache
+        with:
+          packages: >-
+            clang-19 lld-19 cmake ninja-build git pkg-config libegl1
+            libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev
+            libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev
+            libxxf86vm-dev libxss-dev libxtst-dev libfreetype-dev libfyaml-dev
+            libopusfile-dev libopus-dev libcglm-dev
 
       # SDLop's own build dependencies. It is a windowing/input library, so
       # it needs the Wayland/XKB/GBM headers it dlopen()s its drivers from -
@@ -723,12 +725,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - name: toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang-19 lld-19 cmake ninja-build libegl1 \
-            libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev libxxf86vm-dev libxss-dev libxtst-dev libfreetype-dev libclang-rt-19-dev libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
+      # Same apt line as the other clang-19 jobs, same cached pool.
+      - name: toolchain (clang-19; deb pool cached)
+        uses: ./.github/actions/apt-cache
+        with:
+          packages: >-
+            clang-19 lld-19 cmake ninja-build libegl1 libgl1-mesa-dri
+            libgles-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev
+            libxfixes-dev libxi-dev libxinerama-dev libxxf86vm-dev libxss-dev
+            libxtst-dev libfreetype-dev libclang-rt-19-dev libfyaml-dev
+            libopusfile-dev libopus-dev libcglm-dev
       # SDL3: pinned, built once per runner image, restored from cache.
       # See .github/actions/sdl3-unix/action.yml - the pin, the flags and the
       # cache key live there so six jobs cannot drift apart.
@@ -757,12 +763,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - name: toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang-19 lld-19 cmake ninja-build valgrind libegl1 \
-            libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev libxxf86vm-dev libxss-dev libxtst-dev libfreetype-dev libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
+      # Same apt line as the other clang-19 jobs, same cached pool.
+      - name: toolchain (clang-19; deb pool cached)
+        uses: ./.github/actions/apt-cache
+        with:
+          packages: >-
+            clang-19 lld-19 cmake ninja-build valgrind libegl1 libgl1-mesa-dri
+            libgles-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev
+            libxfixes-dev libxi-dev libxinerama-dev libxxf86vm-dev libxss-dev
+            libxtst-dev libfreetype-dev libfyaml-dev libopusfile-dev
+            libopus-dev libcglm-dev
       # SDL3: pinned, built once per runner image, restored from cache.
       # See .github/actions/sdl3-unix/action.yml - the pin, the flags and the
       # cache key live there so six jobs cannot drift apart.
