@@ -69,6 +69,13 @@ if [ -z "$base" ] || [ -z "$head" ] || [ "$base" = "$zero" ]; then
     echo "generated artifact check: no base ref (new branch) - change-set rule skipped"
 else
     changed=$(git diff --name-only "$base" "$head")
+    # Coupling is for CONTENT inputs (the JSON, the shaders, the fonts):
+    # editing the SOURCE must carry the regenerated outputs in the same
+    # change set. TOOL edits are deliberately NOT coupled here - a tool
+    # whose emit changes is already caught by byte-identity above (the
+    # fresh generate with the new tool no longer matches the committed
+    # bytes), and a tool edit that does NOT move outputs (like adding
+    # --check) has no output diff to demand.
     couplings() {
         # $1 label, rest: inputs as grep -E patterns -> outputs as paths
         label=$1; shift
@@ -83,13 +90,13 @@ else
             fails=$((fails + 1))
         fi
     }
-    couplings level '^assets/level/.*\.json$|^tools/level_to_c\.py$' \
+    couplings level '^assets/level/.*\.json$' \
         '^examples/biscuit/level_gen\.[ch]$|^assets/level/biscuit\.obj$' \
         "tools/level_to_c.py assets/level/biscuit.json --c examples/biscuit/level_gen.c --h examples/biscuit/level_gen.h --obj assets/level/biscuit.obj"
-    couplings shaders '^shaders/|^tools/bake_shaders\.c$|^tools/CMakeLists\.txt$' \
+    couplings shaders '^shaders/' \
         '^generated/shaders_gen\.[ch]$' \
         "run the build (bake is a build step) and commit generated/shaders_gen.c/.h"
-    couplings fonts '^assets/fonts/|^tools/bake_font' \
+    couplings fonts '^assets/fonts/' \
         '^generated/font_atlas' \
         "run the build and commit generated/font_atlas*.c/.h"
 fi
