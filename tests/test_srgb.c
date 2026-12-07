@@ -246,6 +246,72 @@ int main(void)
             return 1;
     }
 
+    UT_CASE("on: an empty frame still composes, and the next frame still draws (#248 item 5)");
+    {
+        /* run_frame() rebinds the test FBO every frame, which is exactly
+         * what HID this bug: the early return left S.scene_fbo bound past
+         * rp_end_frame, so the next rp_begin_frame captured it as the
+         * compose target and self-sampled forever. The pin needs frames
+         * with NO rebind between them: paint black, then an EMPTY frame,
+         * then white. The empty frame must deliver its clear to the window
+         * fbo (with the early return it stays black) and the white frame
+         * must still arrive. NOTE the one-frame rp_frame_clear rule (frame
+         * state is re-set per frame by design): the clear is set before
+         * EVERY frame here. */
+        ame_rp_sprite blk = {
+            .tex = 0, .x = 0, .y = 0, .w = W, .h = H,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 0.0f, 0.0f, 0.0f, 1.0f }, .layer = 0
+        };
+        ame_rp_sprite wht = {
+            .tex = 0, .x = 0, .y = 0, .w = W, .h = H,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 1.0f, 1.0f, 1.0f, 1.0f }, .layer = 0
+        };
+        UT_ASSERT(make_fbo(W, H));
+        rp_frame_clear((float[4]){ 0.1f, 0.1f, 0.1f, 1.0f });
+        rp_begin_frame();
+        rp_push_sprite_screen(&blk);
+        rp_end_frame();            /* window fbo now known black */
+        rp_frame_clear((float[4]){ 0.25f, 0.25f, 0.25f, 1.0f });
+        rp_begin_frame();          /* EMPTY: no pushes at all */
+        rp_end_frame();            /* must still compose + unbind */
+        UT_ASSERT(make_fbo(W, H)); /* rebind the window fbo to read it */
+        if (near_byte(mid(), 0.25 * 255.0, "empty frame compose"))
+            return 1;
+        rp_frame_clear((float[4]){ 1.0f, 1.0f, 1.0f, 1.0f });
+        rp_begin_frame();          /* NO rebind: captures whatever the
+                                    * empty end_frame left bound */
+        rp_push_sprite_screen(&wht);
+        rp_end_frame();
+        if (near_byte(mid(), 255.0, "frame after an empty frame"))
+            return 1;
+    }
+
+    UT_CASE("on: compose into an sRGB present target encodes ONCE (#248 item 2)");
+    {
+        /* rp_render_target allocates GL_SRGB8_ALPHA8 under the pipeline and
+         * the hardware encodes on write; post.frag used to encode too, so
+         * the target (and the blit to the window) carried
+         * srgb(srgb(linear)) - an authored 0.4 came back ~0.67. The window
+         * path above ("opaque authored colour round-trips") is the same
+         * shape through a GL_RGBA8 destination and pins the OTHER branch. */
+        ame_rp_target_desc td = { .width = W, .height = H };
+        int t = rp_render_target(&td);
+        UT_ASSERT(t > 0);
+        rp_present_target(t, 0);
+        ame_rp_sprite s = {
+            .tex = 0, .x = 0, .y = 0, .w = W, .h = H,
+            .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+            .tint = { 0.4f, 0.4f, 0.4f, 1.0f }, .layer = 0
+        };
+        int got = run_frame(&s);
+        rp_present_target(0, 0);   /* back to the window */
+        rp_free_render_target(t);
+        if (near_byte(got, 0.4 * 255.0, "present target single encode"))
+            return 1;
+    }
+
     UT_CASE("on: texture x tint multiplies in LINEAR light");
     {
         int tex = rp_load_texture(half_tex, 1, 1, 4, true);
