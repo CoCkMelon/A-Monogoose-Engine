@@ -1,0 +1,148 @@
+/* src/internal/rhi.h - the renderer's GPU backend interface (W3 of the
+ * WebGPU pivot, #241).
+ *
+ * THE RULING (operator, 2026-12-07): no runtime GL->WebGPU conversion -
+ * ANOTHER RENDERER FOR ANOTHER API. The renderer splits into a shared
+ * core (passes, the quad batch and its sort keys, camera, matrix math,
+ * shader composition) and two GPU backends behind THIS interface:
+ *
+ *   rhi_gl.c    - today's GL code paths moved behind the interface,
+ *                 verbatim (pure code motion; capture parity is the
+ *                 proof - the #134 Phase-2 discipline). The
+ *                 AME_GL_FUNCS loader table lives INSIDE this backend;
+ *                 src/internal/rp_gl_funcs.h stays its list and
+ *                 tools/gl_abi_check.sh its guard.
+ *   rhi_wgpu.c  - native WebGPU over SDLop's bridge (#28): WGSL shader
+ *                 modules from tools/shader_wgsl_bake.py, pipelines
+ *                 keyed by pass state (no GL state emulation), bind
+ *                 groups from the bake's //ame-reflect map.
+ *
+ * WHY ENGINE GRANULARITY, NOT 566 GL CALLS. The renderer submits ONE
+ * indexed draw per batch flush (the shared quad batch) and one
+ * fullscreen triangle (the present blit), plus one compute dispatch -
+ * the rest of the GL surface is state juggling around them. This
+ * interface is the vocabulary render.c already speaks (targets,
+ * passes, samplers, the batch), so the core moves over it without
+ * being rewritten around a foreign model.
+ *
+ * HANDLE MODEL: int handles, 0 = none, exactly like the rp_* pass and
+ * target handles the engine already passes around. A backend owns what
+ * a handle points at; the core never sees backend objects.
+ *
+ * SHADER CONTENT IS API-SPECIFIC (the W2 ruling: translated at build
+ * time, never at runtime). rhi_shader() takes the source FOR THIS
+ * BACKEND - the baked WGSL here, the GLSL flavour there. The core's
+ * shader table (generated/shaders_gen) carries both columns per module
+ * and the core passes the one its build targets; rp_pass_create's
+ * CUSTOM passes carry API-specific source fields the same way.
+ *
+ * Everything here is one-threaded (the web target has no pthreads and
+ * the desktop renderer runs on the GL thread). No call re-enters the
+ * core. */
+#ifndef rhi_h_
+#define rhi_h_
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* --- capabilities (queried once after rhi_init; the core adapts) ------- */
+typedef struct {
+    int vbo_storage_mode; /* 0 = subdata, 1 = mapped coherent, 2 = mapped
+                           * explicit flush - rp_vbo_storage_mode()'s
+                           * contract; the core picks its VBO path from it */
+    bool compute;         /* compute dispatches available (false = every
+                           * rp_compute_* call refuses, exactly as today) */
+    int max_texture;      /* GL_MAX_TEXTURE_SIZE equivalent */
+    bool npot;            /* non-power-of-two textures, full wrap/filter */
+} rhi_caps;
+
+/* --- resources -------------------------------------------------------- */
+enum { RHI_USAGE_STATIC = 1, RHI_USAGE_DYNAMIC = 2, RHI_USAGE_INDEX = 4,
+       RHI_USAGE_STORAGE = 8 };
+
+int rhi_buffer_create(size_t bytes, int usage);
+void rhi_buffer_update(int buf, size_t offset, const void *data, size_t bytes);
+void rhi_buffer_destroy(int buf);
+
+/* pixel data is RGBA8/unsigned-byte in the core's texture path today; the
+ * format enum exists because the shadow/depth targets want depth */
+enum { RHI_TEX_RGBA8 = 0, RHI_TEX_DEPTH32 = 1 };
+int rhi_texture_create(int w, int h, int format);
+void rhi_texture_upload(int tex, int x, int y, int w, int h,
+                        const void *pixels, int stride);
+void rhi_texture_params(int tex, bool linear, bool clamp);
+void rhi_texture_destroy(int tex);
+
+/* render target: a color attachment + optional depth (0 = none), the
+ * engine-level FBO abstraction (rp_render_target's backing) */
+int rhi_target_create(int w, int h, int color_tex, bool with_depth);
+void rhi_target_destroy(int t);
+
+/* --- shaders/programs -------------------------------------------------- */
+enum { RHI_STAGE_VERTEX = 0, RHI_STAGE_FRAGMENT = 1, RHI_STAGE_COMPUTE = 2 };
+/* source is API-specific (W2): WGSL on wgpu, the GLSL flavour on GL */
+int rhi_shader_create(int stage, const char *source);
+void rhi_shader_destroy(int s);
+int rhi_program_create(int vs, int fs); /* fs 0 = compute-only program */
+void rhi_program_destroy(int p);
+/* uniform lookup by NAME; the location is the backend's token (GL: the
+ * location, wgpu: the //ame-reflect binding), opaque to the core */
+int rhi_uniform_loc(int program, const char *name);
+void rhi_uniform_set(int loc, const void *data, size_t bytes);
+
+/* --- frame ------------------------------------------------------------ */
+int rhi_init(void);
+void rhi_shutdown(void);
+const rhi_caps *rhi_get_caps(void);
+
+void rhi_frame_begin(void);
+void rhi_frame_end(void); /* submit + present */
+
+void rhi_begin(int target); /* 0 = the backbuffer */
+void rhi_end(void);
+enum { RHI_CLEAR_COLOR = 1, RHI_CLEAR_DEPTH = 2 };
+void rhi_clear(int mask, const float rgba[4], float depth);
+void rhi_viewport(int x, int y, int w, int h);
+void rhi_scissor(bool on, int x, int y, int w, int h);
+
+/* state is SET-WHEN-CHANGED at pass granularity; the GL backend folds
+ * it into glEnable/glBlendFunc calls, the wgpu backend keys its
+ * pipeline cache on it */
+void rhi_depth(bool test, int func, bool write);
+void rhi_blend(bool on, int src_rgb, int dst_rgb, int src_a, int dst_a);
+void rhi_cull(bool on, int front_face, int back_face);
+void rhi_color_mask(bool r, bool g, bool b, bool a);
+
+/* --- binding + draws -------------------------------------------------- */
+void rhi_use(int program);
+void rhi_bind_texture(int unit, int tex);
+/* vertex layout: the core states it per stream before drawing (the GL
+ * backend maps it to the VAO state it already keeps; the wgpu backend
+ * folds it into the pipeline key - attrib index == the shader's input
+ * location, which is the bake's declaration order) */
+void rhi_bind_vertex(int stream, int buf, size_t offset, size_t stride);
+void rhi_attrib(int index, int size, int type, bool normalized,
+                size_t stride, size_t offset);
+enum { RHI_TYPE_F32 = 0, RHI_TYPE_U8 = 1, RHI_TYPE_U16 = 2, RHI_TYPE_U32 = 3,
+       RHI_TYPE_I32 = 4, RHI_TYPE_I8 = 5 };
+void rhi_bind_index(int buf, int type);
+void rhi_draw_indexed(size_t count, size_t first_index);
+void rhi_draw(size_t count, size_t first);
+void rhi_draw_fullscreen(void); /* the present/triangle blit */
+
+/* compute (all-or-nothing capability, exactly as today) */
+void rhi_bind_storage(int slot, int buf);
+void rhi_bind_image(int slot, int tex, bool write);
+void rhi_dispatch(unsigned gx, unsigned gy, unsigned gz);
+void rhi_barrier(void);
+
+/* --- readback + sync -------------------------------------------------- */
+/* the capture path (AME_SHOT_PPM): RGBA8 rows, bottom-up like
+ * glReadPixels; false when the backend cannot read that target */
+bool rhi_read_pixels(int target, int x, int y, int w, int h, void *out);
+int rhi_fence(void);
+void rhi_wait(int fence);
+void rhi_fence_destroy(int fence);
+
+#endif /* rhi_h_ */
