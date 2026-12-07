@@ -44,6 +44,12 @@ BUILD / RUN SELECTION
    backend). Web bundles compile sdl3+dummy only (no miniaudio device in
    a browser) with AME_AUDIO_HAVE_SDL3=1. AME_AUDIO_BACKEND (env.txt)
    picks among the compiled kinds at startup in app_sdl.c.
+   "no miniaudio on the web" is ENFORCED, not merely conventional:
+   src/audio_backend_miniaudio.c refuses to compile for a web target
+   (#error under __EMSCRIPTEN__ / __wasi__), and the wasm chain in
+   src/audio.c names only the web sink and the dummy. miniaudio has no
+   wasm32-wasi backend at all, so there it could only ever be the null
+   device - a silent one. See audio.txt (WEB AUDIO).
 
 RULES
 6. The device thread never calls back into the engine beyond consuming

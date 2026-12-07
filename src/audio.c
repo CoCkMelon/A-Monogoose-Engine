@@ -203,15 +203,24 @@ void audio_attach_sdl(void) {
      * sdl3 first (the legacy path, byte-identical), then miniaudio, then
      * dummy. On wasm the WEB sink leads (#241: no Emscripten, no
      * miniaudio) - it is pure C and compiled everywhere, so the chain
-     * order is what puts it first there. The fallback only fires when a
-     * kind's TU is absent (AME_ERR_UNSUPPORTED), so a default sdl3 build
-     * behaves exactly as before. */
+     * order is what puts it first there, and miniaudio is not in the
+     * wasm chain at all (it has no wasm backend; the wasm target's
+     * device is the web sink). The fallback only fires when a kind's TU
+     * is absent (AME_ERR_UNSUPPORTED), so a default sdl3 build behaves
+     * exactly as before. */
 #if defined(__wasi__)
     /* the wasm target: the web sink leads - its host drains via
-     * ame_web_audio_drain (no Emscripten, no miniaudio, #241) */
-    const ame_audio_backend_kind chain[3] = {
-        AME_AUDIO_BACKEND_WEB, AME_AUDIO_BACKEND_MINIAUDIO,
-        AME_AUDIO_BACKEND_DUMMY,
+     * ame_web_audio_drain (no Emscripten, no miniaudio, #241).
+     * NO miniaudio in this chain: miniaudio's webaudio backend is the
+     * Emscripten API and miniaudio has no wasm32-wasi backend at all,
+     * so on this target it could only ever be the null device - a
+     * silent one, which is worse than the explicit dummy fallback.
+     * The chain is also the last line of defence: the miniaudio TU
+     * refuses to compile for a web target (audio_backend_miniaudio.c),
+     * so naming the kind here could never attach it - but the chain
+     * must not advertise a device the web cannot open. */
+    const ame_audio_backend_kind chain[2] = {
+        AME_AUDIO_BACKEND_WEB, AME_AUDIO_BACKEND_DUMMY,
     };
 #elif defined(__EMSCRIPTEN__)
     /* the LEGACY emscripten bundles: sdl3 leads (the SDL port's audio is

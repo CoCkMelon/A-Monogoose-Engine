@@ -210,6 +210,27 @@ DEVICE BACKENDS (#134 PHASE 1): THE DEVICE IS A SINK
   backend's device (SDLop has no audio of its own), and the desktop
   AME_WITH_AUDIO_BACKEND=miniaudio build.
 
+  MINIAUDIO IS NOT A WEB BACKEND, AND THAT IS ENFORCED, NOT A
+  CONVENTION. Two independent rules keep it off the web:
+    1. The wasm chain (src/audio.c) names only the web sink and the
+       dummy - no miniaudio kind. miniaudio's webaudio backend is the
+       Emscripten API and miniaudio has no wasm32-wasi backend at all,
+       so on the zig/wasi target it could only ever be the null
+       device: a SILENT one, which is worse than the explicit dummy
+       fallback. The Emscripten chain likewise carries no miniaudio.
+    2. src/audio_backend_miniaudio.c REFUSES TO COMPILE for a web
+       target (#error under __EMSCRIPTEN__ or __wasi__). The web
+       builds exclude the TU by name (web/build.sh,
+       tests/web/build_drop_scale_test.sh,
+       tests/web/build_biscuit_full.sh), but that was only a
+       convention - the TU compiled cleanly for wasm32-wasi, so
+       dropping the name from one EXCLUDE list would have shipped
+       miniaudio into a browser bundle with nothing complaining. The
+       #error makes the rule structural: a web build that pulls the
+       TU in fails at the source, loudly, instead of linking a device
+       the web cannot open.
+  miniaudio stays the NATIVE device path only (dev-0.12, PipeWire).
+
   ORDERING: create the backend after audio_init[_cap] and destroy it before
   audio_shutdown - the device must be OFF before the command ring changes or
   is freed (the init_cap ruling above). app_sdl.c feeds push-mode backends

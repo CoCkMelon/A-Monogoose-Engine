@@ -1435,6 +1435,18 @@ jobs:
           # not depend on Emscripten (the migration's whole point)
           pip3 install --user --break-system-packages ziglang
           sh tools/web_audio_check.sh
+      - name: miniaudio cannot reach the web (compile guard)
+        run: |
+          # miniaudio is the NATIVE device path only. The rule used to be a
+          # convention - three EXCLUDE lists each named the TU - and the TU
+          # compiled cleanly for wasm32-wasi, so dropping the name from one
+          # list would have shipped miniaudio into a browser bundle with
+          # nothing complaining. The TU now refuses to compile for a web
+          # target; this step proves the guard still fires, and that it does
+          # NOT fire on native (where miniaudio is a legitimate device).
+          # Needs both toolchains: emcc (from the setup-emsdk step above)
+          # and zig (installed in the P2 step above).
+          sh tools/web_audio_guard_check.sh
       - name: the P3 demo tone acceptance (#266)
         run: |
           # the step above already runs this check (web_audio_check.sh

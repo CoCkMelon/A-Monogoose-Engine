@@ -149,6 +149,15 @@ STEP 5 - web audio without Emscripten                     [DONE 2026-12-07]
   assertion, the WEB sink in the desktop chain, stale bundles) - fixed,
   18/18 green, guard-merged 2026-12-07 (trunk 19109d4).
   miniaudio stays the NATIVE device path only (dev-0.12, PipeWire).
+  #273 removes the Emscripten miniaudio VARIANT (it swapped one working
+  device - SDL3 - for another and added no capability), and makes
+  "miniaudio never reaches the web" ENFORCED rather than conventional:
+  the miniaudio TU now refuses to compile for a web target (#error under
+  __EMSCRIPTEN__ / __wasi__ - it compiled cleanly for wasm32-wasi
+  before, so the three EXCLUDE lists were the only thing keeping it
+  out), the wasm chain names no miniaudio kind, and
+  tools/web_audio_guard_check.sh proves the guard fires AND does not
+  fire on native. It runs as its own CI step.
 
 NEXT (2026-12-07, post-#266)
   - [this push] the P3 demo check as its own CI status step (the #271
