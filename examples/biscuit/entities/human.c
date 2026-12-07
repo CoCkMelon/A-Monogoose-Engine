@@ -5,7 +5,7 @@
 
 #include <string.h>
 
-void human_init(Person *h)
+void Player_Init(Player *h)
 {
     memset(h, 0, sizeof(*h));
     h->w = 0.50f;
@@ -16,17 +16,17 @@ void human_init(Person *h)
     h->hp = 100.0f;
 }
 
-void human_hide(Person *h, int hide)
+void Player_SetHidden(Player *h, int hide)
 {
     h->hidden = hide ? 1 : 0;
 }
 
-void human_apply_damage(Person *h, float dmg)
+void Player_TakeDamage(Player *h, float dmg)
 {
     h->hp -= dmg;
 }
 
-int human_try_jump(Person *h)
+int Player_TryJump(Player *h)
 {
     if (h->hidden) return 0;
     if (h->grounded) {
@@ -43,7 +43,7 @@ int human_try_jump(Person *h)
     return 0;
 }
 
-void human_step(Person *h, const struct Chassis *car, struct PhysWorld *world,
+void Player_FixedUpdate(Player *h, const struct CarBody *car, struct PhysWorld *world,
                 int move, float dt)
 {
     if (h->hidden) {

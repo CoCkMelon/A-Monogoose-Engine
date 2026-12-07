@@ -3,7 +3,7 @@
 
 /*
  * World collision + strut constraints. No Box2D, no 1000 Hz thread.
- * Chassis AABB resolves walls/ceiling only (floors=0); wheels are circles
+ * CarBody AABB resolves walls/ceiling only (floors=0); wheels are circles
  * vs AABB boxes and vs one-sided track segments (bezier level).
  *
  * Segments are sorted by min-x once after the level loads. Circle queries
@@ -41,10 +41,10 @@ void phys_add_seg(PhysWorld *w, float x0, float y0, float x1, float y1,
 /* Call once after the level's segments are loaded. */
 void phys_world_prepare(PhysWorld *w);
 
-void phys_body_axes(const Chassis *c, float *fx, float *fy, float *ux, float *uy);
-void phys_attach_of(const Chassis *c, const Wheel *w,
+void phys_body_axes(const CarBody *c, float *fx, float *fy, float *ux, float *uy);
+void phys_attach_of(const CarBody *c, const CarWheel *w,
                     float *ax, float *ay, float *avx, float *avy);
-void phys_apply_force_at(Chassis *c, float px, float py, float fx, float fy, float dt);
+void phys_apply_force_at(CarBody *c, float px, float py, float fx, float fy, float dt);
 
 int phys_circle_world(PhysWorld *w, float *x, float *y, float *vx, float *vy, float r,
                       int *grounded, float *nx, float *ny);
@@ -53,8 +53,8 @@ int phys_circle_segs(PhysWorld *w, float *x, float *y, float *vx, float *vy, flo
 int phys_aabb_world(PhysWorld *w, float *x, float *y, float *vx, float *vy,
                     float hw, float hh, int *grounded, int *wall, int floors);
 
-void phys_strut_forces(Chassis *car, Wheel *wheels, int n, float dt);
-void phys_strut_lateral(Chassis *car, Wheel *wheels, int n);
-void phys_strut_limits(Chassis *car, Wheel *wheels, int n);
+void phys_strut_forces(CarBody *car, CarWheel *wheels, int n, float dt);
+void phys_strut_lateral(CarBody *car, CarWheel *wheels, int n);
+void phys_strut_limits(CarBody *car, CarWheel *wheels, int n);
 
 #endif

@@ -6,10 +6,10 @@
 
 #include <string.h>
 
-void car_init(Chassis *c, Wheel *wheels)
+void CarBody_Init(CarBody *c, CarWheel *wheels)
 {
     memset(c, 0, sizeof(*c));
-    memset(wheels, 0, sizeof(Wheel) * N_W);
+    memset(wheels, 0, sizeof(CarWheel) * N_W);
     c->w = BODY_W;
     c->h = BODY_H;
     c->mass = BODY_MASS;
@@ -26,12 +26,12 @@ void car_init(Chassis *c, Wheel *wheels)
     }
 }
 
-void car_seat_wheels(Chassis *c, Wheel *wheels)
+void CarBody_SeatWheels(CarBody *c, CarWheel *wheels)
 {
     float fx, fy, ux, uy;
     phys_body_axes(c, &fx, &fy, &ux, &uy);
     for (int i = 0; i < N_W; i++) {
-        Wheel *w = &wheels[i];
+        CarWheel *w = &wheels[i];
         float ax = c->x + fx * w->lx;
         float ay = c->y + fy * w->lx;
         w->x = ax - ux * REST_LEN;
@@ -42,18 +42,18 @@ void car_seat_wheels(Chassis *c, Wheel *wheels)
     }
 }
 
-void car_apply_damage(Chassis *c, float dmg)
+void CarBody_TakeDamage(CarBody *c, float dmg)
 {
     c->hp -= dmg;
 }
 
-void car_refuel(Chassis *c, float amount)
+void CarBody_Refuel(CarBody *c, float amount)
 {
     c->fuel += amount;
     if (c->fuel > c->max_fuel) c->fuel = c->max_fuel;
 }
 
-static void motor_wheels(Chassis *car, Wheel *wheels, int driving,
+static void motor_wheels(CarBody *car, CarWheel *wheels, int driving,
                          int accel, int boost, float dt)
 {
     float mul = ability_boost_mul(boost, car->fuel);
@@ -67,7 +67,7 @@ static void motor_wheels(Chassis *car, Wheel *wheels, int driving,
     float fx, fy, ux, uy;
     phys_body_axes(car, &fx, &fy, &ux, &uy);
     for (int i = 0; i < N_W; i++) {
-        Wheel *w = &wheels[i];
+        CarWheel *w = &wheels[i];
         if (w->grounded && accel != 0 && car->fuel > 0.0f) {
             float tx = -w->ny, ty = w->nx;
             if (tx * fx + ty * fy < 0.0f) { tx = -tx; ty = -ty; }
@@ -88,7 +88,7 @@ static void motor_wheels(Chassis *car, Wheel *wheels, int driving,
     }
 }
 
-void car_step(Chassis *car, Wheel *wheels, struct PhysWorld *world,
+void CarBody_FixedUpdate(CarBody *car, CarWheel *wheels, struct PhysWorld *world,
               int driving, int accel, int yaw, int boost, float dt)
 {
     car->vy += GRAV * dt;
@@ -111,7 +111,7 @@ void car_step(Chassis *car, Wheel *wheels, struct PhysWorld *world,
 
     phys_strut_lateral(car, wheels, N_W);
     for (int i = 0; i < N_W; i++) {
-        Wheel *w = &wheels[i];
+        CarWheel *w = &wheels[i];
         phys_circle_world(world, &w->x, &w->y, &w->vx, &w->vy, w->r,
                           &w->grounded, &w->nx, &w->ny);
     }
@@ -131,7 +131,7 @@ void car_step(Chassis *car, Wheel *wheels, struct PhysWorld *world,
     if (car->a < -3.5f) car->a = -3.5f;
 }
 
-int car_try_hop(Chassis *c, Wheel *wheels)
+int CarBody_TryHop(CarBody *c, CarWheel *wheels)
 {
     if (!wheels[0].grounded && !wheels[1].grounded) return 0;
     c->vy += CAR_HOP_IMPULSE;
