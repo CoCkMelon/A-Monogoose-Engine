@@ -191,28 +191,14 @@ typedef void (*rp_bind_image_texture_fn)(unsigned, unsigned, int, unsigned,
 #define GL_CLIENT_STORAGE_BIT 0x0200
 #endif
 #define RP_MAYBE_UNUSED __attribute__((unused))
-static RP_MAYBE_UNUSED rp_get_buffer_sub_data_fn glGetBufferSubData_;
 /* defined below load_gl(); declared here because load_gl() calls it */
 static void gl_drain_errors(const char *who);
 #ifndef AME_GL_DIRECT
-static void load_buffer_storage_gl(void);
+/* the vbo fence path (S.vbo_fence) still owns its syncs until G7 */
 static RP_MAYBE_UNUSED PFNGLFENCESYNCPROC      glFenceSync_;
 static RP_MAYBE_UNUSED PFNGLCLIENTWAITSYNCPROC glClientWaitSync_;
 static RP_MAYBE_UNUSED PFNGLDELETESYNCPROC     glDeleteSync_;
 #endif
-static RP_MAYBE_UNUSED rp_buffer_storage_fn    glBufferStorage_;
-static RP_MAYBE_UNUSED void *(*glMapBufferRange_)(unsigned, long long, long long,
-                                                  unsigned);
-static RP_MAYBE_UNUSED rp_flush_mapped_fn       glFlushMappedBufferRange_;
-static RP_MAYBE_UNUSED rp_dispatch_compute_fn   glDispatchCompute_;
-static RP_MAYBE_UNUSED rp_memory_barrier_fn     glMemoryBarrier_;
-static RP_MAYBE_UNUSED rp_bind_buffer_base_fn   glBindBufferBase_;
-static RP_MAYBE_UNUSED rp_copy_buffer_sub_data_fn glCopyBufferSubData_;
-static RP_MAYBE_UNUSED rp_bind_image_texture_fn glBindImageTexture_;
-
-static RP_MAYBE_UNUSED void (*glShaderStorageBlockBinding_)(unsigned, unsigned, unsigned);
-static RP_MAYBE_UNUSED void (*glDispatchComputeIndirect_)(long long);
-static RP_MAYBE_UNUSED void (*glGetIntegeri_v_)(unsigned, unsigned, int *);
 
 /* Set the depth clear value.
  *
@@ -280,45 +266,17 @@ static bool load_gl(void) {
 #undef AME_GL_LOAD
     /* best effort: absent on GLES3-style contexts, which is not an error */
     glClearDepthD = (PFNGLCLEARDEPTHPROC)g_getproc("glClearDepth");
-    glGetBufferSubData_ = (rp_get_buffer_sub_data_fn)
-        g_getproc("glGetBufferSubData");
-    /* compute: ALL-OR-NOTHING and never fatal. A context without compute
-     * (GLES 3.0, WebGL2, macOS at its 4.1 ceiling) must still initialise and
-     * still draw; the only consequence is that rp_compute_caps() reports
-     * compute_available = false and every rp_compute_* call refuses. Loading
-     * these like the mandatory table would turn "this driver has no compute"
-     * into "the engine will not start", which is the failure mode the whole
-     * capabilities system exists to avoid. */
-    load_compute_gl();
-    /* BUFFER STORAGE IS NOT A COMPUTE FEATURE, and separating them is
-     * deliberate: the VBO uses immutable storage in every build, while compute
-     * is optional. Folding these into load_compute_gl() made AME_NO_COMPUTE=1
-     * silently disable the VBO fast path too - caught by test_vbo_storage's
-     * "mode 0 must be justified" case, which is exactly the coupling it exists
-     * to find. Defined here, inside the desktop branch, because the direct-bind
-     * targets have no immutable storage: their call is inside the #else this
-     * line already sits in. */
-    load_buffer_storage_gl();
-    return true;
-#endif
-}
-
-#ifndef AME_GL_DIRECT
-/* Immutable storage + persistent mapping. Desktop only: the direct-bind targets
- * compile against headers without it and link no such entry points, so there is
- * nothing to resolve there and the pointers stay NULL (vbo_storage_init then
- * takes its documented fallback). */
-static void load_buffer_storage_gl(void) {
-    glBufferStorage_ = (rp_buffer_storage_fn)g_getproc("glBufferStorage");
-    glMapBufferRange_ = (void *(*)(unsigned, long long, long long, unsigned))
-        g_getproc("glMapBufferRange");
-    glFlushMappedBufferRange_ = (rp_flush_mapped_fn)
-        g_getproc("glFlushMappedBufferRange");
+    /* The vbo fence path (S.vbo_fence) still owns its syncs until G7;
+     * everything else the extras used to load - the compute set, buffer
+     * storage, readback - is loaded inside rhi_gl.c now, behind rhi.h's
+     * vocabulary (rhi_vbo_init, rhi_get_caps()->compute and friends). */
     glFenceSync_ = (PFNGLFENCESYNCPROC)g_getproc("glFenceSync");
     glClientWaitSync_ = (PFNGLCLIENTWAITSYNCPROC)g_getproc("glClientWaitSync");
     glDeleteSync_ = (PFNGLDELETESYNCPROC)g_getproc("glDeleteSync");
-}
+    load_compute_gl(); /* the CAPABILITY probes (the entry points moved to rhi) */
+    return true;
 #endif
+}
 
 /* ------------------------------------------------------------------ */
 /* exact sRGB->linear (IEC 61966-2-1), C side: engine-set colour uniforms
@@ -1794,11 +1752,9 @@ RP_MAYBE_UNUSED static void load_compute_gl(void) {
      * every call site is behind compute_ready(), which is false here. */
     g_compute_ok = false;
 }
-RP_MAYBE_UNUSED static void *compute_proc(const char *name) { (void)name; return NULL; }
 #else
-/* Desktop: resolve by name through the same getter the mandatory table uses.
- * Declared by hand rather than through the table because they are optional. */
-/* the pointers themselves are declared in the common scope above */
+/* Desktop: the entry points are resolved by rhi_gl.c (the optional sets
+ * are its business); this side keeps the CAPABILITY probes */
 static bool g_compute_ok;
 static int  g_compute_major, g_compute_minor;
 static int  C_SSBO_CAP, C_MAX_DISPATCH;
@@ -1806,10 +1762,6 @@ static int  C_SSBO_CAP, C_MAX_DISPATCH;
  * is 128 and desktop parts commonly allow 1024, so a hard-coded value would be
  * wrong on one side or the other. 0 means "not queried" - see compute_ready. */
 static int  C_WORKGROUP_CAP;
-
-static void *compute_proc(const char *name) {
-    return g_getproc ? (void *)g_getproc(name) : NULL;
-}
 
 /* Ask the DRIVER what it can do, not the version string. Two independent
  * facts have to hold: the entry points are actually exported, and the caps
@@ -1844,27 +1796,16 @@ static void load_compute_gl(void) {
     g_compute_major = g_compute_minor = 0;
     C_SSBO_CAP = C_MAX_DISPATCH = 0;
     C_WORKGROUP_CAP = 0;
-    glDispatchCompute_ = (rp_dispatch_compute_fn)compute_proc("glDispatchCompute");
-    glMemoryBarrier_ = (rp_memory_barrier_fn)compute_proc("glMemoryBarrier");
-    glBindBufferBase_ = (rp_bind_buffer_base_fn)compute_proc("glBindBufferBase");
-    glCopyBufferSubData_ = (rp_copy_buffer_sub_data_fn)
-        compute_proc("glCopyBufferSubData");
-    glBindImageTexture_ = (rp_bind_image_texture_fn)
-        compute_proc("glBindImageTexture");
-
-    glShaderStorageBlockBinding_ = (void (*)(unsigned, unsigned, unsigned))
-        compute_proc("glShaderStorageBlockBinding");
-    glDispatchComputeIndirect_ = (void (*)(long long))
-        compute_proc("glDispatchComputeIndirect");
-    glGetIntegeri_v_ = (void (*)(unsigned, unsigned, int *))
-        compute_proc("glGetIntegeri_v");
-    if (!glDispatchCompute_ || !glMemoryBarrier_ || !glBindBufferBase_
-        || !glGetBufferSubData_)
+    /* The entry-point presence is the BACKEND's answer (rhi_gl resolves
+     * dispatch + barrier + storage binding + readback and reports one
+     * capability); the caps ABOVE it stay the core's own probes. The old
+     * per-proc resolution moved to rhi_gl.c with the flip. */
+    if (!rhi_get_caps()->compute)
         return;   /* no readback == no tracking == do not advertise compute */
-    /* glBindImageTexture is NOT in that list on purpose: it is needed only by
-     * kernels that write a texture, and a driver missing it still runs buffer
-     * kernels. rp_compute_run refuses out_tex != 0 in that case instead of
-     * failing the whole capability. */
+    /* image load/store is NOT part of that capability on purpose: it is
+     * needed only by kernels that write a texture, and a driver missing it
+     * still runs buffer kernels. rp_compute_run refuses out_tex != 0 in
+     * that case instead of failing the whole capability. */
 
     /* GL 4.3 is the first version where compute exists at all; the engine's
      * request is 3.3, and a driver may hand back anything >= that. Read the
@@ -1893,10 +1834,10 @@ static void load_compute_gl(void) {
          * "compute_available = 0". test_compute_caps is what caught it. */
         ssbo = rhi_query_int(RHI_Q_SSBO_MAX);
         C_SSBO_CAP = ssbo;
-        GLint disp[3] = {0, 0, 0};
-        /* GL_MAX_COMPUTE_WORK_GROUP_COUNT == 0x91BE */
+        int disp[3] = {0, 0, 0};
+        /* GL_MAX_COMPUTE_WORK_GROUP_COUNT (indexed), through the backend */
         for (int i = 0; i < 3; i++)
-            glGetIntegeri_v_(0x91BE, i, &disp[i]);
+            disp[i] = rhi_query_int(RHI_Q_WORKGROUP_COUNT_X + i);
         C_MAX_DISPATCH = disp[0] < disp[1] ? (disp[0] < disp[2] ? disp[0] : disp[2])
                                            : (disp[1] < disp[2] ? disp[1] : disp[2]);
     }
@@ -4862,21 +4803,17 @@ int rp_compute_buffer(size_t bytes) {
     for (int i = 0; i < RP_COMPUTE_BUFFERS; i++) {
         if (C.buf[i].id)
             continue;
-        GLuint id = 0;
-        glGenBuffers(1, &id);
+        int id = 0;
+        gl_drain_errors("rp_compute_buffer");
+        id = rhi_buffer_create(bytes, RHI_USAGE_STORAGE | RHI_USAGE_DYNAMIC);
         if (!id) {
             ame_set_error(AME_ERR_OUT_OF_MEMORY,
                           "rp_compute_buffer: glGenBuffers returned 0");
             return -1;
         }
-        gl_drain_errors("rp_compute_buffer");
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, id);
-        glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)bytes, NULL,
-                     GL_DYNAMIC_DRAW);
         GLenum ge = rhi_error();
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
         if (ge != GL_NO_ERROR) {
-            glDeleteBuffers(1, &id);
+            rhi_buffer_destroy(id);
             ame_set_errorf(AME_ERR_OUT_OF_MEMORY,
                            "rp_compute_buffer: glBufferData(%zu) failed (GL 0x%04x)",
                            bytes, (unsigned)ge);
@@ -4898,8 +4835,7 @@ void rp_compute_buffer_free(int handle) {
     int i = cbuf_index(handle);
     if (i < 0)
         return;
-    GLuint id = C.buf[i].id;
-    glDeleteBuffers(1, &id);
+    rhi_buffer_destroy(C.buf[i].id);
     C.buf[i].id = 0;
     C.buf[i].bytes = 0;
 }
@@ -4936,9 +4872,7 @@ bool rp_compute_write(int handle, const void *data, size_t bytes) {
                        bytes, C.buf[i].bytes);
         return false;
     }
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, C.buf[i].id);
-    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)bytes, data);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    rhi_buffer_update(C.buf[i].id, 0, data, bytes);
     return true;
 }
 
@@ -4962,9 +4896,7 @@ bool rp_compute_read_back(int handle, void *out, size_t bytes) {
     }
     /* glGetBufferSubData is a full pipeline sync. Documented, not hidden:
      * this is the debugging/golden path, and the caller pays for it. */
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, C.buf[i].id);
-    glGetBufferSubData_(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)bytes, out);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    rhi_buffer_read(C.buf[i].id, out, bytes);
     return true;
 }
 
@@ -5043,7 +4975,7 @@ static GLuint compute_program(const char *src) {
 static void compute_release(void) {
     for (int i = 0; i < RP_COMPUTE_BUFFERS; i++) {
         if (C.buf[i].id) {
-            glDeleteBuffers(1, &C.buf[i].id);
+            rhi_buffer_destroy(C.buf[i].id);
             C.buf[i].id = 0;
             C.buf[i].bytes = 0;
         }
@@ -5121,7 +5053,7 @@ static void geom_release(void) {
     geom_prog_count_loc = -1;
     geom_prog_packed_loc = -1;
     if (geom_qbuf) {
-        glDeleteBuffers(1, &geom_qbuf);
+        rhi_buffer_destroy(geom_qbuf);
         geom_qbuf = 0;
     }
     geom_qbuf_cap = 0;
@@ -5287,14 +5219,12 @@ int rp_push_gpu_geometry_at(int quad_buf, int first_quad, int quad_count,
      *
      * The slots are also flagged q_gpu so the uploader skips them: it has no CPU
      * data for them and must not "restore" anything over the kernel's output. */
-    if (!glCopyBufferSubData_) {
+    if (!rhi_get_caps()->buffer_copy) {
         ame_set_error(AME_ERR_UNSUPPORTED,
                       "rp_push_gpu_geometry: glCopyBufferSubData is unavailable "
                       "on this context, so the device-side copy cannot happen");
         return 0;
     }
-    glBindBuffer(GL_COPY_READ_BUFFER, C.buf[bi].id);
-    glBindBuffer(GL_COPY_WRITE_BUFFER, S.vbo);
     /* The BINDS are not what we want to police: measured on Mesa/llvmpipe
      * surfaceless, binding an SSBO as a copy source raises
      * GL_INVALID_FRAMEBUFFER_OPERATION (0x0506) while the binding itself is set
@@ -5302,13 +5232,15 @@ int rp_push_gpu_geometry_at(int quad_buf, int first_quad, int quad_count,
      * error already pending at this point cannot be the copy's, so drain here
      * and attribute whatever follows to the copy alone. */
     gl_drain_errors("rp_push_gpu_geometry (pre-copy)");
-    glCopyBufferSubData_(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
-                         (GLintptr)((size_t)first_quad * 4u * sizeof(rp_vertex)),
-                         (GLintptr)((size_t)base * 4u * sizeof(rp_vertex)),
-                         (GLsizeiptr)((size_t)quad_count * 4u
-                                      * sizeof(rp_vertex)));
-    glBindBuffer(GL_COPY_READ_BUFFER, 0);
-    glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+    if (!rhi_buffer_copy(S.vbo, (size_t)base * 4u * sizeof(rp_vertex),
+                         C.buf[bi].id,
+                         (size_t)first_quad * 4u * sizeof(rp_vertex),
+                         (size_t)quad_count * 4u * sizeof(rp_vertex))) {
+        ame_set_error(AME_ERR_UNSUPPORTED,
+                      "rp_push_gpu_geometry: the device-side copy is "
+                      "unavailable on this backend");
+        return 0;
+    }
 
     int pass = S.cur_pass;
     uint8_t mla = layer_clamp(layer);
@@ -5482,7 +5414,7 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
      * specific call rather than the whole capability. */
     int use_image = desc->out_tex > 0;
     if (use_image) {
-        if (!glBindImageTexture_) {
+        if (!rhi_get_caps()->compute_images) {
             ame_set_error(AME_ERR_UNSUPPORTED,
                           "rp_compute_run: this driver has no glBindImageTexture, "
                           "so a kernel cannot write a texture (out_tex)");
@@ -5532,12 +5464,12 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
             rhi_uniform_1i(loc, desc->uniforms[u]);
     }
     if (bi >= 0)
-        glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, C.buf[bi].id);
+        rhi_bind_storage(0, C.buf[bi].id);
     if (bo >= 0)
-        glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 2, C.buf[bo].id);
+        rhi_bind_storage(2, C.buf[bo].id);
     if (use_image) {
-        glBindImageTexture_(1u, S.tex[desc->out_tex], 0, GL_FALSE, 0,
-                            GL_READ_WRITE, (unsigned)desc->image_format);
+        rhi_bind_image(1, S.tex[desc->out_tex], true,
+                       (unsigned)desc->image_format);
         /* A REJECTED IMAGE BIND MUST BE REPORTED AS THAT, not as a later
          * dispatch failure. The binding format has to match the texture's SIZED
          * internal format; when it does not, GL raises InvalidOperation here and
@@ -5554,24 +5486,21 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
                            "sized-internal-format fix are unsized and cannot be "
                            "image targets.", desc->out_tex, (unsigned)ie);
             if (bi >= 0)
-                glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, 0);
+                rhi_bind_storage(0, 0);
             if (bo >= 0)
-                glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 2, 0);
+                rhi_bind_storage(2, 0);
             rhi_use(0);
             return AME_ERR_INVALID_ARGUMENT;
         }
     }
-    if (bi >= 0)
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, C.buf[bi].id);
-    glDispatchCompute_(groups, groups_y, 1u);
+    rhi_dispatch(groups, groups_y, 1u);
     /* Every consumer of the buffer after this point - readback, a later
      * dispatch, or the draw path - needs the writes visible, so the barrier
      * is part of the operation and not the caller's job to remember. */
-    glMemoryBarrier_(GL_ALL_BARRIER_BITS);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-    glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, 0);
+    rhi_barrier();
+    rhi_bind_storage(0, 0);
     if (bo >= 0)
-        glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 2, 0);
+        rhi_bind_storage(2, 0);
     /* UNBINDING IS NOT OPTIONAL, AND IS NOT WHAT DROPS THE WRITE. The shader's
      * image binding is captured by the dispatch, so clearing unit 1 here only
      * stops a LATER dispatch from inheriting it. (A probe that queried
@@ -5579,7 +5508,7 @@ ame_error_code rp_compute_run(const ame_rp_compute_desc *desc,
      * querying the binding after the dispatch says nothing about what the
      * dispatch saw.) */
     if (use_image)
-        glBindImageTexture_(1u, 0u, 0, GL_FALSE, 0, GL_READ_WRITE, 0x8814u);
+        rhi_bind_image(1, 0, true, 0x8814u);
     rhi_use(0);
     {
         GLenum ge = rhi_error();
@@ -5808,18 +5737,16 @@ static ame_error_code geom_expand(const ame_rp_compute_quad *quads, int count,
         memcpy(&o[14], &quads[i].uv[3], sizeof(float));
     }
 
-    if (!geom_qbuf) {
-        glGenBuffers(1, &geom_qbuf);
-        geom_qbuf_cap = 0;
-    }
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, geom_qbuf);
     size_t qbytes = sizeof(int32_t) * need_ints;
-    if (geom_qbuf_cap < qbytes) {
+    if (!geom_qbuf || geom_qbuf_cap < qbytes) {
+        /* a grow is a new store (one store per buffer, same rule as the
+         * VBO ladder): destroy + create, and nothing holds the old name */
+        rhi_buffer_destroy(geom_qbuf);
+        geom_qbuf = rhi_buffer_create(qbytes,
+                                      RHI_USAGE_STORAGE | RHI_USAGE_DYNAMIC);
         geom_qbuf_cap = qbytes;
-        glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)geom_qbuf_cap, NULL,
-                     GL_DYNAMIC_DRAW);
     }
-    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)qbytes, qrec);
+    rhi_buffer_update(geom_qbuf, 0, qrec, qbytes);
 
     gl_drain_errors("rp_compute_geometry_quad");
     rhi_use(prog);
@@ -5827,13 +5754,12 @@ static ame_error_code geom_expand(const ame_rp_compute_quad *quads, int count,
         rhi_uniform_1i(geom_prog_count_loc, count);
     if (geom_prog_packed_loc >= 0)
         rhi_uniform_1i(geom_prog_packed_loc, packed ? 1 : 0);
-    glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, geom_qbuf);
-    glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 1, C.buf[oi].id);
-    glDispatchCompute_(groups, 1, 1);
-    glMemoryBarrier_(GL_ALL_BARRIER_BITS);
-    glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 1, 0);
-    glBindBufferBase_(GL_SHADER_STORAGE_BUFFER, 0, 0);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    rhi_bind_storage(0, geom_qbuf);
+    rhi_bind_storage(1, C.buf[oi].id);
+    rhi_dispatch(groups, 1, 1);
+    rhi_barrier();
+    rhi_bind_storage(1, 0);
+    rhi_bind_storage(0, 0);
     rhi_use(0);
     if (rhi_error() != 0) {
         ame_set_error(AME_ERR_PLATFORM,

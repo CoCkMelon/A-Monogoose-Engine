@@ -14,7 +14,7 @@
 # state is 0 and the pin removed (the table lives in rhi_gl.c).
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-PIN=124
+PIN=81
 n=$(grep -oE '\bgl[A-Z][A-Za-z0-9_]*\s*\(' "$ROOT/src/render.c" | wc -l | tr -d ' ')
 echo "render.c GL call sites: $n (pin $PIN)"
 if [ "$n" -gt "$PIN" ]; then

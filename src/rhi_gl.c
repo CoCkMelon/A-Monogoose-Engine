@@ -39,7 +39,11 @@
 #define GL_SILENCE_DEPRECATION 1
 #define AME_GL_DIRECT 1
 #include <OpenGL/gl3.h>
-#elif defined(_WIN32) && !defined(__MINGW32__)
+#elif defined(_WIN32) && !defined(__MINGW32__) || defined(__wasi__)
+/* native Windows with MSVC/LLVM has no Khronos headers in the toolchain,
+ * and the wasi sysroot has none either (the GL-on-web path is SDLop's
+ * #30 trampolines, loaded through the same loader table) - both take the
+ * vendored registry header */
 #include "../external/khronos/GL/glcorearb.h"
 #else
 #include <GL/glcorearb.h>
@@ -178,6 +182,10 @@ static int alloc_slot(void **p, int *cap, int *n, size_t esz) {
     char *tbl = *p;
     for (int i = 1; i <= *n; i++)
         if (!*(unsigned char *)(tbl + (size_t)i * esz)) {
+            /* ZERO THE WHOLE ENTRY: a reused slot keeps the previous
+             * object's fields otherwise (a destroyed VBO's mapped
+             * pointer and mode outlived it and poisoned the next one) */
+            memset(tbl + (size_t)i * esz, 0, esz);
             tbl[(size_t)i * esz] = 1; /* used AT ALLOCATION */
             return i;
         }
@@ -191,6 +199,7 @@ static int alloc_slot(void **p, int *cap, int *n, size_t esz) {
         *cap = nc;
     }
     int slot = ++*n;
+    memset((char *)*p + (size_t)slot * esz, 0, esz);
     ((unsigned char *)*p)[(size_t)slot * esz] = 1;
     return slot;
 }
@@ -217,8 +226,13 @@ int rhi_init(void) {
     caps.vbo_storage_mode = 0;
     caps.compute = false;
 #ifndef AME_GL_DIRECT
+    /* compute = the core's own rule, unchanged: dispatch + barrier +
+     * storage binding + READBACK (no readback == no tracking == do not
+     * advertise). Copy and image-load/store are separate capabilities -
+     * a driver missing one refuses that specific call instead of losing
+     * compute wholesale. */
     if (glDispatchCompute_ && glMemoryBarrier_ && glBindBufferBase_ &&
-        glCopyBufferSubData_ && glBindImageTexture_) {
+        glGetBufferSubData_) {
         GLint wg = 0;
         while (glGetError() != GL_NO_ERROR) { }
         glGetIntegeri_v_(0x90EB /* GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS */,
@@ -226,10 +240,33 @@ int rhi_init(void) {
         if (glGetError() == GL_NO_ERROR && wg > 0)
             caps.compute = true;
     }
+    caps.compute_images = glBindImageTexture_ != NULL;
+    caps.buffer_copy = glCopyBufferSubData_ != NULL;
     caps.vbo_storage_mode = (glBufferStorage_ && glMapBufferRange_ &&
                              glFlushMappedBufferRange_) ? 1 : 0;
 #endif
     return 1;
+}
+
+/* GL REUSES RAW IDS: if the host deleted its object and glGen* handed
+ * the same name to one of ours, any adopted entry holding that name is
+ * stale - evict it at creation or the lookup shadows the live handle */
+static void evict_stale_adopt(unsigned name, int is_tex) {
+    if (is_tex) {
+        for (int i = 1; i <= texs_n; i++)
+            if (texs[i].external && texs[i].id == name) {
+                texs[i].used = false;
+                texs[i].external = false;
+                texs[i].id = 0;
+            }
+    } else {
+        for (int i = 1; i <= tgts_n; i++)
+            if (tgts[i].external && tgts[i].fbo == name) {
+                tgts[i].used = false;
+                tgts[i].external = false;
+                tgts[i].fbo = 0;
+            }
+    }
 }
 
 void rhi_shutdown(void) {
@@ -249,6 +286,10 @@ void rhi_shutdown(void) {
         if (prgs[i].id) glDeleteProgram(prgs[i].id);
     for (int i = 1; i <= vaos_n; i++)
         if (vaos[i].id) glDeleteVertexArrays(1, &vaos[i].id);
+#ifndef AME_GL_DIRECT
+    for (int i = 1; i <= fences_n; i++)
+        if (fences[i].sync && glDeleteSync_) glDeleteSync_(fences[i].sync);
+#endif
     free(vaos); vaos = NULL; vaos_n = vaos_cap = 0;
     tables_free();
 }
@@ -290,10 +331,10 @@ void rhi_buffer_update(int buf, size_t offset, const void *data, size_t bytes) {
     glBufferSubData(target, (long long)offset, (long long)bytes, data);
 }
 
-void rhi_buffer_copy(int dst, size_t dst_off, int src, size_t src_off,
+bool rhi_buffer_copy(int dst, size_t dst_off, int src, size_t src_off,
                      size_t bytes) {
 #ifndef AME_GL_DIRECT
-    if (!dst || !src) return;
+    if (!dst || !src || !glCopyBufferSubData_) return false;
     glBindBuffer(GL_COPY_READ_BUFFER, bufs[src].id);
     glBindBuffer(GL_COPY_WRITE_BUFFER, bufs[dst].id);
     glCopyBufferSubData_(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
@@ -301,8 +342,24 @@ void rhi_buffer_copy(int dst, size_t dst_off, int src, size_t src_off,
                          (long long)bytes);
     glBindBuffer(GL_COPY_READ_BUFFER, 0);
     glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+    return true;
 #else
     (void)dst; (void)dst_off; (void)src; (void)src_off; (void)bytes;
+    return false;
+#endif
+}
+
+void rhi_buffer_read(int buf, void *out, size_t bytes) {
+#ifndef AME_GL_DIRECT
+    if (!buf || !glGetBufferSubData_) return;
+    unsigned target = (bufs[buf].usage & RHI_USAGE_STORAGE)
+                          ? GL_SHADER_STORAGE_BUFFER
+                          : (bufs[buf].usage & RHI_USAGE_INDEX)
+                              ? GL_ELEMENT_ARRAY_BUFFER : GL_ARRAY_BUFFER;
+    glBindBuffer(target, bufs[buf].id);
+    glGetBufferSubData_(target, 0, (long long)bytes, out);
+#else
+    (void)buf; (void)out; (void)bytes;
 #endif
 }
 
@@ -421,6 +478,7 @@ int rhi_texture_create(int w, int h, int format) {
     int hnd = alloc_slot((void **)&texs, &texs_cap, &texs_n, sizeof *texs);
     if (!hnd) return 0;
     glGenTextures(1, &texs[hnd].id);
+    evict_stale_adopt(texs[hnd].id, 1);
     texs[hnd].w = w;
     texs[hnd].h = h;
     texs[hnd].format = format;
@@ -488,6 +546,7 @@ int rhi_target_create(int w, int h, int tex, int kind) {
     GLint prev_rb = 0;
     glGetIntegerv(GL_RENDERBUFFER_BINDING, &prev_rb);
     glGenFramebuffers(1, &tgts[t].fbo);
+    evict_stale_adopt(tgts[t].fbo, 0);
     glBindFramebuffer(GL_FRAMEBUFFER, tgts[t].fbo);
     if (kind == RHI_TGT_DEPTH_ONLY) {
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
@@ -827,13 +886,13 @@ void rhi_bind_storage(int slot, int buf) {
 #endif
 }
 
-void rhi_bind_image(int slot, int tex, bool write) {
+void rhi_bind_image(int slot, int tex, bool write, unsigned format) {
 #ifndef AME_GL_DIRECT
     if (glBindImageTexture_)
         glBindImageTexture_(slot, tex ? texs[tex].id : 0, 0, GL_FALSE, 0,
-                            write ? GL_READ_WRITE : GL_READ_ONLY, GL_RGBA8);
+                            write ? GL_READ_WRITE : GL_READ_ONLY, format);
 #else
-    (void)slot; (void)tex; (void)write;
+    (void)slot; (void)tex; (void)write; (void)format;
 #endif
 }
 
@@ -847,9 +906,11 @@ void rhi_dispatch(unsigned gx, unsigned gy, unsigned gz) {
 
 void rhi_barrier(void) {
 #ifndef AME_GL_DIRECT
+    /* ALL bits, as the core's call always did: every consumer of a
+     * kernel's writes - readback, a later dispatch, the draw path -
+     * must see them */
     if (glMemoryBarrier_)
-        glMemoryBarrier_(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT |
-                         GL_SHADER_STORAGE_BARRIER_BIT);
+        glMemoryBarrier_(GL_ALL_BARRIER_BITS);
 #endif
 }
 
@@ -907,8 +968,12 @@ int rhi_query_int(int what) {
     case RHI_Q_FRAMEBUFFER: {
         glGetIntegerv(GL_FRAMEBUFFER_BINDING, &v);
         if (v == 0) return 0;
+        /* OWNED entries first: GL reuses raw IDs, so a stale adopted
+         * entry can shadow a live owned one if the scan meets it first */
         for (int i = 1; i <= tgts_n; i++)
-            if (tgts[i].fbo == (unsigned)v) return i;
+            if (!tgts[i].external && tgts[i].fbo == (unsigned)v) return i;
+        for (int i = 1; i <= tgts_n; i++)
+            if (tgts[i].external && tgts[i].fbo == (unsigned)v) return i;
         /* EXTERNAL target - a host's own FBO (the embedded case every
          * capture path insists on: a test's framebuffer, a page's). The
          * core rebinds what the query returned, so adopt the raw name as
@@ -930,7 +995,9 @@ int rhi_query_int(int what) {
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &v);
         if (v == 0) return 0;
         for (int i = 1; i <= texs_n; i++)
-            if (texs[i].id == (unsigned)v) return i;
+            if (!texs[i].external && texs[i].id == (unsigned)v) return i;
+        for (int i = 1; i <= texs_n; i++)
+            if (texs[i].external && texs[i].id == (unsigned)v) return i;
         /* external texture (same adoption rule as targets) */
         {
             int hnd = alloc_slot((void **)&texs, &texs_cap, &texs_n,
@@ -950,6 +1017,15 @@ int rhi_query_int(int what) {
                                        &v); break;
     case RHI_Q_WORKGROUP_MAX:
         glGetIntegerv(0x90EB /* MAX_COMPUTE_WORK_GROUP_INVOCATIONS */, &v);
+        break;
+    case RHI_Q_WORKGROUP_COUNT_X:
+    case RHI_Q_WORKGROUP_COUNT_Y:
+    case RHI_Q_WORKGROUP_COUNT_Z:
+#ifndef AME_GL_DIRECT
+        if (glGetIntegeri_v_)
+            glGetIntegeri_v_(0x91BE /* MAX_COMPUTE_WORK_GROUP_COUNT */,
+                             (unsigned)(what - RHI_Q_WORKGROUP_COUNT_X), &v);
+#endif
         break;
     default: v = 0; break;
     }

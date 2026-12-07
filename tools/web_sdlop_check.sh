@@ -28,9 +28,11 @@ ROOT="${1:-$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)}"
 
 SDLOP_REPO="https://github.com/SodoMita/SDLop.git"
 # pinned by COMMIT SHA, not a branch (a live upstream; see
-# tools/sdlop_platform_check.sh for why). SDLop main post-#28 (the
-# WebGPU merge) - one pin shared by the web gates.
-SDLOP_SHA="e3cc938f23345af0faf282b10ebd3746b8a791fe"
+# tools/sdlop_platform_check.sh for why). SDLop #30's head (WebGL 2:
+# 245 entry points, 71/71 of our GL table - verified by
+# tools/web_gl_check.sh at this SHA): the pin moves to #30's merge SHA
+# when it lands on SDLop main. One pin shared by the web gates.
+SDLOP_SHA="6ee1473fb30a06f3c723be4e2bb782d452158101"
 
 # Deterministic default (NOT TMPDIR-based): tools/web_gl_check.sh reuses
 # this work dir, and the two must agree across invocations - some sandboxes

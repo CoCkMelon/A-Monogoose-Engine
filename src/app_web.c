@@ -46,6 +46,16 @@
 #include <SDL3/SDL_main.h>
 #include <SDL3/SDL.h>
 
+#if defined(__EMSCRIPTEN__)
+/* The LEGACY Emscripten bundle (until S6 deletes it) still compiles this
+ * file for emcc, where the SDL3 port's audio IS the device and the
+ * canvas is named by hint. Both live behind this one guard so the wasm
+ * target never sees them - the two targets diverge here on purpose
+ * (the review that caught the regression: dropping them outright broke
+ * the emcc bundle's WebGL context and its audio). */
+#include <emscripten/emscripten.h>
+#endif
+
 #ifndef AME_WEB_TITLE
 #define AME_WEB_TITLE "ame-next"
 #endif
@@ -424,6 +434,31 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     *appstate = NULL;
     g_argc = argc;
     g_argv = argv;
+#if defined(__EMSCRIPTEN__)
+    /* LEGACY Emscripten bundle (S6 deletes this branch): the SDL3
+     * port's audio IS the device there - the engine's chain picks
+     * AME_AUDIO_BACKEND_SDL3 - so audio is part of SDL_Init here. */
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
+        ame_set_errorf(AME_ERR_PLATFORM, "SDL_Init failed: %s", SDL_GetError());
+        ame_log_last_error();
+        return SDL_APP_FAILURE;
+    }
+    /* SDL3 looks up its canvas by SELECTOR, not by Module['canvas']
+     * (default "#canvas"): derive it from the id of the canvas the page
+     * actually gave this module, so N games can share one page. */
+    {
+        char sel[96] = "#canvas";
+        EM_ASM(
+            {
+                var c = Module['canvas'];
+                var id = (c && c.id) ? c.id : 'canvas';
+                stringToUTF8('#' + id, $0, $1);
+            },
+            sel, sizeof(sel));
+        sel[sizeof(sel) - 1] = '\0';
+        SDL_SetHint(SDL_HINT_EMSCRIPTEN_CANVAS_SELECTOR, sel);
+    }
+#else
     /* NO SDL_INIT_AUDIO: SDLop implements no audio by design. The
      * engine's audio is the wasm web sink, wired by audio_init() +
      * audio_attach_sdl() below (the compiled-aware chain leads with
@@ -433,6 +468,7 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
         ame_log_last_error();
         return SDL_APP_FAILURE;
     }
+#endif
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD))
         ame_log(AME_LOG_WARN, "SDL_INIT_GAMEPAD failed: %s", SDL_GetError());
     /* WebGL 2 context = GLES3. The canvas is the page's #canvas - the
@@ -538,6 +574,11 @@ SDL_AppResult SDL_AppIterate(void *appstate) {
         if (g_step_hook((float)g_time.delta) != 0)
             return SDL_APP_FAILURE;
         ame_time_commit(&g_time);
+        /* ame_request_quit() from inside a hook stops HERE: the rest of
+         * the substeps and a whole extra render/swap are work the quit
+         * already asked not to do */
+        if (!g_running)
+            return SDL_APP_SUCCESS;
     }
 
     if (app_render() != 0)

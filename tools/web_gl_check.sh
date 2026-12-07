@@ -75,6 +75,7 @@ zig cc -target wasm32-wasi -mexec-model=reactor -std=gnu2x -O2 \
     -Wl,--export=__main_void -Wl,-z,stack-size=1048576 -Wl,--strip-debug \
     "$ROOT/tools/web_gl_check_main.c" \
     "$ROOT/src/render.c" \
+    "$ROOT/src/rhi_gl.c" \
     "$ROOT/src/error.c" \
     "$ROOT/src/fs.c" \
     "$ROOT/generated/shaders_gen.c" \

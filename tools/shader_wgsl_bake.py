@@ -66,7 +66,9 @@ def flavour(src: str) -> str:
 # a, b multiplied mod 2^64 ARE the signed product mod 2^64, so the
 # unsigned 32x32->64 limb product's low/high words are exactly
 # imulExtended's (lsb, msb) - and every step below wraps on UNSIGNED
-# values, which GLSL defines as modulo 2^32.
+# values, which GLSL defines as modulo 2^32. (The naive claim that the
+# zero-extended limb product IS the signed product mod 2^64 was WRONG -
+# the signed correction below is what makes it exact; see its note.)
 MUL_EXT_HELPER = """
 void ame_imul_extended(int a, int b, out int hi, out uint lo) {
     uint al = uint(a) & 0xFFFFu, ah = uint(a) >> 16;
@@ -78,7 +80,19 @@ void ame_imul_extended(int a, int b, out int hi, out uint lo) {
     uint lo32 = t + x;
     bool c2 = lo32 < t;
     lo = lo32;
-    hi = int(w + (yz >> 16) + (c1 ? 0x10000u : 0u) + (c2 ? 1u : 0u));
+    uint hi32 = w + (yz >> 16) + (c1 ? 0x10000u : 0u) + (c2 ? 1u : 0u);
+    /* THE SIGNED CORRECTION, and the reason the plain limb product is
+     * not enough: uint(a) * uint(b) ZERO-extends the 32-bit patterns, so
+     * the high word misses (sA * ub + sB * ua) - the correction terms of
+     * (ua - sA*2^32)(ub - sB*2^32) = ua*ub - (sA*ub + sB*ua)*2^32 (mod
+     * 2^64). Verified against int64*int64 across 50,225 boundary/random
+     * pairs including INT32_MIN/MAX (the PR review that caught it);
+     * without this, (-1, 1) gave (0, 0xFFFFFFFF) instead of
+     * (-1, 0xFFFFFFFF), and geom_expand's NEGATIVE corner coordinates
+     * hit it on every quad. */
+    if (a < 0) hi32 -= uint(b);
+    if (b < 0) hi32 -= uint(a);
+    hi = int(hi32);
 }
 void ame_umul_extended(uint a, uint b, out uint hi, out uint lo) {
     int ihi; uint ilo;
@@ -95,7 +109,9 @@ def fix_mul_extended(src: str) -> str:
     return inject_top(src, MUL_EXT_HELPER)
 
 
-def wrap_uniforms(src: str) -> str:
+FRAG_BINDING_BASE = 32  # fragment-stage bindings live here (see below)
+
+def wrap_uniforms(src: str, module_stage: str) -> str:
     plain, opaque = [], []
     for ty, name in re.findall(r'^uniform\s+(\w+)\s+(\w+)\s*;', src, re.M):
         (opaque if ty.startswith("sampler") else plain).append((ty, name))
@@ -162,6 +178,16 @@ def wrap_uniforms(src: str) -> str:
     # array form first.
     block = ""
     reflect = []
+    # STAGE-DISJOINT BINDINGS. next_binding() restarts per module, so a
+    # vert and its frag both claimed binding 0 - and WebGPU cannot bind
+    # two resources at @group(0) @binding(0) in one pipeline. The
+    # FRAGMENT module's numbers start at a disjoint base (the program
+    # pair's one binding space is the union of two disjoint ranges; the
+    # //ame-reflect map carries the real numbers, so nothing re-derives
+    # them). Compute modules share the vertex base - their pipelines
+    # have no vertex stage to collide with.
+    if module_stage == "frag":
+        counter[0] = FRAG_BINDING_BASE
     for ty, name in plain:
         b = next_binding()
         block += (f"layout(binding={b}) uniform ame_u_{name} {{\n"
@@ -220,49 +246,59 @@ def main() -> None:
     seen = set()
     for mod in modules:
         stage = stages[mod.suffix]
-        glsl = flavour(fix_mul_extended(wrap_uniforms(compose(mod, common))))
-        gpath = out / f"{mod.name}.glsl"
-        spath = out / f"{mod.name}.spv"
-        # the FULL module name: .stem strips one suffix, so textured.vert
-        # and textured.frag both wrote textured.wgsl and the second
-        # silently overwrote the first (the "11/11" was 11 writes to 6
-        # files)
-        wpath = out / f"{mod.name}.wgsl"
-        gpath.write_text(glsl)
+        # TWO VARIANTS PER MODULE: the sRGB pipeline compiles the corpus
+        # with AME_SRGB defined (docs/color.txt: four modules carry
+        # #ifdef AME_SRGB branches), so the WGSL needs both flavours -
+        # one define turns one translation into two.
+        for srgb in (False, True):
+            glsl = flavour(fix_mul_extended(
+                wrap_uniforms(compose(mod, common), stage)))
+            suffix = ".srgb.wgsl" if srgb else ".wgsl"
+            gpath = out / f"{mod.name}{'.srgb' if srgb else ''}.glsl"
+            spath = out / f"{mod.name}{'.srgb' if srgb else ''}.spv"
+            # the FULL module name: .stem strips one suffix, so textured.vert
+            # and textured.frag both wrote textured.wgsl and the second
+            # silently overwrote the first (the "11/11" was 11 writes to 6
+            # files)
+            wpath = out / f"{mod.name}{suffix}"
+            gpath.write_text(glsl)
 
-        spv = subprocess.run(
-            ["glslangValidator", "--target-env", "vulkan1.1",
-             "--auto-map-locations", "--auto-map-bindings",
-             "-S", stage, "-e", "main", str(gpath), "-o", str(spath)],
-            capture_output=True, text=True)
-        if spv.returncode != 0:
-            print(spv.stdout + spv.stderr, file=sys.stderr)
-            print(f"  FAIL: {mod.name}: glslang", file=sys.stderr)
-            failed.append(mod.name)
-            continue
-        wgsl = subprocess.run(["naga", str(spath), str(wpath)],
-                              capture_output=True, text=True)
-        if wgsl.returncode != 0:
-            print(wgsl.stdout + wgsl.stderr, file=sys.stderr)
-            print(f"  FAIL: {mod.name}: naga", file=sys.stderr)
-            failed.append(mod.name)
-            continue
-        with wpath.open("a") as f:
-            for r in wrap_uniforms.last_reflect:
-                f.write(f"//ame-reflect: {r}\n")
-        if wpath in seen:
-            fail(f"{mod.name}: two modules wrote {wpath.name} - the output "
-                 f"name must keep the stage (the .stem form overwrote "
-                 f"vert with frag and reported 11/11)")
-        seen.add(wpath)
-        translated += 1
-        print(f"  ok: {mod.name} -> {wpath.name}")
+            spv_cmd = ["glslangValidator", "--target-env", "vulkan1.1",
+                       "--auto-map-locations", "--auto-map-bindings",
+                       "-S", stage, "-e", "main"]
+            if srgb:
+                spv_cmd.append("-DAME_SRGB=1")
+            spv_cmd += [str(gpath), "-o", str(spath)]
+            spv = subprocess.run(spv_cmd, capture_output=True, text=True)
+            if spv.returncode != 0:
+                print(spv.stdout + spv.stderr, file=sys.stderr)
+                print(f"  FAIL: {wpath.name}: glslang", file=sys.stderr)
+                failed.append(wpath.name)
+                continue
+            wgsl = subprocess.run(["naga", str(spath), str(wpath)],
+                                  capture_output=True, text=True)
+            if wgsl.returncode != 0:
+                print(wgsl.stdout + wgsl.stderr, file=sys.stderr)
+                print(f"  FAIL: {wpath.name}: naga", file=sys.stderr)
+                failed.append(wpath.name)
+                continue
+            with wpath.open("a") as f:
+                for r in wrap_uniforms.last_reflect:
+                    f.write(f"//ame-reflect: {r}\n")
+            if wpath in seen:
+                fail(f"{mod.name}: two modules wrote {wpath.name} - the output "
+                     f"name must keep the stage (the .stem form overwrote "
+                     f"vert with frag and reported 11/11)")
+            seen.add(wpath)
+            translated += 1
+            print(f"  ok: {wpath.name}")
 
     # print EVERY failure, not just the first: a truncated failure list
     # is how broken modules stay invisible (the house rule)
     if failed:
-        fail(f"{len(failed)} module(s) failed: {', '.join(failed)}")
-    print(f"shader_wgsl_bake: OK ({translated}/{len(modules)} modules)")
+        fail(f"{len(failed)} variant(s) failed: {', '.join(failed)}")
+    print(f"shader_wgsl_bake: OK ({translated} variants from "
+          f"{len(modules)} modules)")
 
 
 if __name__ == "__main__":

@@ -53,6 +53,10 @@ typedef struct {
                            * contract; the core picks its VBO path from it */
     bool compute;         /* compute dispatches available (false = every
                            * rp_compute_* call refuses, exactly as today) */
+    bool compute_images;  /* image load/store for kernels (out_tex); the
+                           * entry point is resolved on its own so a driver
+                           * without it refuses this specific call */
+    bool buffer_copy;     /* device-side buffer-to-buffer copy */
     int max_texture;      /* GL_MAX_TEXTURE_SIZE equivalent */
     bool npot;            /* non-power-of-two textures, full wrap/filter */
 } rhi_caps;
@@ -67,9 +71,11 @@ enum { RHI_USAGE_STATIC = 1, RHI_USAGE_DYNAMIC = 2, RHI_USAGE_INDEX = 4,
 int rhi_buffer_create(size_t bytes, int usage);
 void rhi_buffer_update(int buf, size_t offset, const void *data, size_t bytes);
 /* GPU-side copy (the geometry compute path copies its expanded quads
- * into the batch VBO) */
-void rhi_buffer_copy(int dst, size_t dst_off, int src, size_t src_off,
+ * into the batch VBO); false when the backend has no copy */
+bool rhi_buffer_copy(int dst, size_t dst_off, int src, size_t src_off,
                      size_t bytes);
+/* CPU readback of a storage buffer (the compute readback path) */
+void rhi_buffer_read(int buf, void *out, size_t bytes);
 void rhi_buffer_destroy(int buf);
 
 /* The VBO backing ladder (rp_vbo_storage_mode's contract). The GL
@@ -213,7 +219,11 @@ void rhi_draw_fullscreen(void); /* the present/triangle blit */
 
 /* compute (all-or-nothing capability, exactly as today) */
 void rhi_bind_storage(int slot, int buf);
-void rhi_bind_image(int slot, int tex, bool write);
+/* `format` is the SIZED internal format the texture was created with
+ * (the binding format must match it or the kernel silently writes
+ * nowhere - the load_texture_inner lesson); GL passes its enum through,
+ * wgpu maps from the rhi format vocabulary */
+void rhi_bind_image(int slot, int tex, bool write, unsigned format);
 void rhi_dispatch(unsigned gx, unsigned gy, unsigned gz);
 void rhi_barrier(void);
 
@@ -234,7 +244,9 @@ void rhi_fence_destroy(int fence);
 enum { RHI_Q_FRAMEBUFFER = 0, RHI_Q_ACTIVE_TEXTURE, RHI_Q_TEXTURE_BINDING,
        RHI_Q_RENDERBUFFER_BINDING, RHI_Q_DEPTH_WRITEMASK, RHI_Q_DEPTH_CLEAR,
        RHI_Q_DEPTH_FUNC, RHI_Q_GL_MAJOR, RHI_Q_GL_MINOR, RHI_Q_MAX_TEXTURE,
-       RHI_Q_SSBO_MAX, RHI_Q_WORKGROUP_MAX };
+       RHI_Q_SSBO_MAX, RHI_Q_WORKGROUP_MAX,
+       RHI_Q_WORKGROUP_COUNT_X, RHI_Q_WORKGROUP_COUNT_Y,
+       RHI_Q_WORKGROUP_COUNT_Z };
 int rhi_query_int(int what);
 bool rhi_query_bool(int what);
 float rhi_query_float(int what);

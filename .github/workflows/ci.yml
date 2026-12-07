@@ -588,6 +588,8 @@ jobs:
         run: sh tools/web_gpu_check.sh
       - name: the monotonic GL-surface gate (the W3a flip)
         run: sh tools/render_gl_surface_check.sh
+      - name: the S3 GL coverage gate (the renderer's table, 71/71)
+        run: sh tools/web_gl_check.sh
 
   web-shaders:
     name: "web (build-time GLSL -> WGSL bake, whole corpus)"
