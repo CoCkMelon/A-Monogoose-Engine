@@ -1509,6 +1509,15 @@ jobs:
       # wait rather than duplicate it.)
       - name: compile bundles
         run: sh web/build.sh
+      # web/build.sh writes straight into docs/games, so the tree now holds the
+      # bundles this source builds. The wasm-freshness job used to install
+      # emsdk again (29 s) and rebuild them (52 s) to learn the same bytes.
+      - name: hand the built bundles to the freshness gate
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-bundles
+          path: docs/games
+          if-no-files-found: error
       - name: the wasm audio slice without Emscripten (#266 P2)
         run: |
           # zig -> wasm32-wasi, run under node's WASI: the audio path must
@@ -1575,18 +1584,26 @@ jobs:
   wasm-freshness:
     name: web bundles match the sources (committed docs/ is Pages)
     runs-on: ubuntu-latest
+    # The bytes come from the web job, which built them from this same checkout
+    # with the same pinned emsdk. Rebuilding them here proved nothing extra: the
+    # property is "committed bytes == bytes this tree builds", and the artifact
+    # IS the second half of that. Cost of the old version: 29 s emsdk install
+    # plus 52 s of emcc, per run, on top of the 25 s + 53 s the web job already
+    # spent doing it.
+    needs: web
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - uses: actions/setup-node@v4
+      # Remove first: if the new build dropped a bundle, downloading over the
+      # committed set would leave the stale file in place and the diff below
+      # would miss a real difference.
+      - name: replace the committed bundles with the ones this tree built
+        run: rm -rf docs/games
+      - uses: actions/download-artifact@v4
         with:
-          node-version: 22
-      # Same pinned toolchain as pages.yml and the web job: the bundles only
-      # byte-reproduce on the version that produced the committed ones.
-      - uses: emscripten-core/setup-emsdk@v16
-        with:
-          version: 7.0.1
+          name: web-bundles
+          path: docs/games
       # WHY THIS JOB EXISTS. pages.yml regenerates docs/games/*.js on every
       # push and only ever PUSHES. Nothing asked whether the committed bundles
       # match the sources, so if that job fails, is cancelled, or races a
@@ -1595,8 +1612,14 @@ jobs:
       # repository - and every other check stays green. Same class as #118's
       # stale generated/shaders_gen.c, but worse: the bundles are the only
       # thing the browser ever runs.
+      # Was tools/web_bundle_check.sh, which rebuilds into a temp tree and
+      # compares bytes. The comparison is the same one; the rebuild is the web
+      # job's, so the script keeps its local use (it is what a developer runs
+      # without CI) but is not run here twice.
       - name: committed bundles reproduce from this tree
-        run: tools/web_bundle_check.sh
+        run: |
+          git add -A docs/games
+          git diff --cached --exit-code -- docs/games
 
   drift:
     name: spec/code drift (public header -> docs/)
