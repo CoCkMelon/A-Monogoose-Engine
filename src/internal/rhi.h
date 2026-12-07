@@ -65,6 +65,17 @@ int rhi_buffer_create(size_t bytes, int usage);
 void rhi_buffer_update(int buf, size_t offset, const void *data, size_t bytes);
 void rhi_buffer_destroy(int buf);
 
+/* The VBO backing ladder (rp_vbo_storage_mode's contract). The GL
+ * rung logic - storage flags vs map flags, the immutable-retry rules,
+ * the error-ladder - is GL semantics and lives in the BACKEND: the
+ * core asks for the best backing the context offers and learns which
+ * it got. Returns the mode (0 = subdata writes, 1 = persistent
+ * coherent map, 2 = persistent map + explicit flush); the mapped ptr
+ * is NULL in mode 0 and lives as long as the buffer. */
+int rhi_vbo_init(int buf, size_t bytes);
+void *rhi_vbo_mapped_ptr(int buf);
+void rhi_vbo_flush(int buf, size_t offset, size_t bytes); /* mode 2 */
+
 /* pixel data is RGBA8/unsigned-byte in the core's texture path today; the
  * format enum exists because the shadow/depth targets want depth */
 enum { RHI_TEX_RGBA8 = 0, RHI_TEX_DEPTH32 = 1 };
@@ -86,6 +97,10 @@ int rhi_shader_create(int stage, const char *source);
 void rhi_shader_destroy(int s);
 int rhi_program_create(int vs, int fs); /* fs 0 = compute-only program */
 void rhi_program_destroy(int p);
+/* compile/link diagnostics ("refusals say why"): the log is copied in,
+ * NUL-terminated, empty when the backend has none to report */
+void rhi_shader_log(int shader, char *buf, size_t cap);
+void rhi_program_log(int program, char *buf, size_t cap);
 /* uniform lookup by NAME; the location is the backend's token (GL: the
  * location, wgpu: the //ame-reflect binding), opaque to the core */
 int rhi_uniform_loc(int program, const char *name);
@@ -104,6 +119,13 @@ void rhi_frame_end(void); /* submit + present */
 
 void rhi_begin(int target); /* 0 = the backbuffer */
 void rhi_end(void);
+/* present-blit a target into another (0 = backbuffer); the engine's
+ * glBlitFramebuffer sites (render-target present, scene composite) */
+void rhi_blit(int src, int dst, int sx, int sy, int sw, int sh,
+              int dx, int dy, int dw, int dh);
+/* colour attachment selection: n = 0 draws to none (the depth-only
+ * pass's glDrawBuffers(1, {GL_NONE})), n = 1 attachment 0 */
+void rhi_draw_buffers(int n, int attachment0);
 enum { RHI_CLEAR_COLOR = 1, RHI_CLEAR_DEPTH = 2 };
 void rhi_clear(int mask, const float rgba[4], float depth);
 void rhi_viewport(int x, int y, int w, int h);

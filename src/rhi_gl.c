@@ -239,6 +239,95 @@ void rhi_buffer_destroy(int buf) {
     bufs[buf].id = 0;
 }
 
+static void *g_vbo_ptr[RH_MAX_BUF];
+static int g_vbo_mode[RH_MAX_BUF];
+
+void *rhi_vbo_mapped_ptr(int buf) {
+    return buf ? g_vbo_ptr[buf] : NULL;
+}
+
+int rhi_vbo_init(int buf, size_t bytes) {
+    /* render.c's vbo_storage_init, moved VERBATIM in behavior: the
+     * rung ladder below is measured code (storage flags vs map flags
+     * are NOT the same set - GL_DYNAMIC_STORAGE_BIT in a map request is
+     * GL_INVALID_VALUE; immutable storage cannot be retried once
+     * created; the coherent rung fails into the explicit-flush rung and
+     * both fall back to subdata writes on the same immutable buffer) */
+    unsigned target = (bufs[buf].usage & RHI_USAGE_INDEX)
+                          ? GL_ELEMENT_ARRAY_BUFFER : GL_ARRAY_BUFFER;
+    glBindBuffer(target, bufs[buf].id);
+    g_vbo_ptr[buf] = NULL;
+    g_vbo_mode[buf] = 0;
+#ifdef AME_GL_DIRECT
+    ame_log(AME_LOG_INFO,
+            "vbo: direct-bind GL target -> mode 0 (glBufferSubData)");
+    glBufferData(target, (long long)bytes, NULL, GL_DYNAMIC_DRAW);
+    return 0;
+#else
+    if (!glBufferStorage_ || !glMapBufferRange_
+        || !glFenceSync_ || !glClientWaitSync_ || !glDeleteSync_) {
+        ame_log(AME_LOG_INFO,
+                "vbo: missing glBufferStorage/glMapBufferRange/sync on this "
+                "context -> mode 0 (glBufferSubData)");
+        glBufferData(target, (long long)bytes, NULL, GL_DYNAMIC_DRAW);
+        return 0;
+    }
+    while (glGetError() != GL_NO_ERROR) { }
+
+    unsigned map_coherent = 0x0001 /* GL_MAP_WRITE_BIT */
+                          | 0x0040 /* GL_MAP_PERSISTENT_BIT */
+                          | 0x0080 /* GL_MAP_COHERENT_BIT */;
+    unsigned storage_flags = map_coherent
+                           | 0x0200 /* GL_DYNAMIC_STORAGE_BIT */;
+
+    glBufferStorage_(target, (long long)bytes, NULL, storage_flags);
+    unsigned e = glGetError();
+    if (e != 0) {
+        if (!glFlushMappedBufferRange_) {
+            ame_log(AME_LOG_INFO, "vbo: coherent storage refused 0x%04x and "
+                    "glFlushMappedBufferRange missing -> mode 0", (unsigned)e);
+            glBufferData(target, (long long)bytes, NULL, GL_DYNAMIC_DRAW);
+            return 0;
+        }
+        ame_log(AME_LOG_INFO, "vbo: coherent storage refused 0x%04x, retrying "
+                "non-coherent", (unsigned)e);
+        storage_flags = 0x0001 | 0x0040 | 0x0200;
+        glBufferStorage_(target, (long long)bytes, NULL, storage_flags);
+        e = glGetError();
+        if (e != 0) {
+            ame_log(AME_LOG_INFO, "vbo: bufferStorage refused 0x%04x -> mode 0",
+                    (unsigned)e);
+            glBufferData(target, (long long)bytes, NULL, GL_DYNAMIC_DRAW);
+            return 0;
+        }
+        map_coherent = 0x0001 | 0x0040
+                     | 0x0010 /* GL_MAP_FLUSH_EXPLICIT_BIT */;
+    }
+
+    void *p = glMapBufferRange_(target, 0, (long long)bytes, map_coherent);
+    if (!p) {
+        ame_log(AME_LOG_INFO, "vbo: persistent map failed 0x%04x -> mode 0 "
+                "(immutable storage, glBufferSubData)",
+                (unsigned)glGetError());
+        return 0;
+    }
+    g_vbo_ptr[buf] = p;
+    g_vbo_mode[buf] = (map_coherent & 0x0080) ? 1 : 2;
+    return g_vbo_mode[buf];
+#endif
+}
+
+void rhi_vbo_flush(int buf, size_t offset, size_t bytes) {
+#ifndef AME_GL_DIRECT
+    if (!buf || g_vbo_mode[buf] != 2 || !glFlushMappedBufferRange_) return;
+    unsigned target = (bufs[buf].usage & RHI_USAGE_INDEX)
+                          ? GL_ELEMENT_ARRAY_BUFFER : GL_ARRAY_BUFFER;
+    glFlushMappedBufferRange_(target, (long long)offset, (long long)bytes);
+#else
+    (void)buf; (void)offset; (void)bytes;
+#endif
+}
+
 int rhi_texture_create(int w, int h, int format) {
     int hnd = alloc_slot(texs, sizeof texs[0], RH_MAX_TEX);
     if (!hnd) return 0;
@@ -366,6 +455,33 @@ void rhi_program_destroy(int p) {
     prgs[p].id = 0;
 }
 
+static void info_log(unsigned obj, int is_program, char *buf, size_t cap) {
+    if (!buf || !cap) return;
+    buf[0] = '\0';
+    GLint len = 0;
+    if (is_program)
+        glGetProgramiv(obj, GL_INFO_LOG_LENGTH, &len);
+    else
+        glGetShaderiv(obj, GL_INFO_LOG_LENGTH, &len);
+    if (len > 0) {
+        if (is_program)
+            glGetProgramInfoLog(obj, (int)cap, &len, buf);
+        else
+            glGetShaderInfoLog(obj, (int)cap, &len, buf);
+        buf[cap - 1] = '\0';
+    }
+}
+
+void rhi_shader_log(int shader, char *buf, size_t cap) {
+    if (shader) info_log(shds[shader].id, 0, buf, cap);
+    else if (buf && cap) buf[0] = '\0';
+}
+
+void rhi_program_log(int program, char *buf, size_t cap) {
+    if (program) info_log(prgs[program].id, 1, buf, cap);
+    else if (buf && cap) buf[0] = '\0';
+}
+
 int rhi_uniform_loc(int program, const char *name) {
     return program ? glGetUniformLocation(prgs[program].id, name) : -1;
 }
@@ -445,6 +561,21 @@ void rhi_begin(int target) {
 
 void rhi_end(void) {
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+void rhi_blit(int src, int dst, int sx, int sy, int sw, int sh,
+              int dx, int dy, int dw, int dh) {
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, src ? tgts[src].fbo : 0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dst ? tgts[dst].fbo : 0);
+    glBlitFramebuffer(sx, sy, sx + sw, sy + sh, dx, dy, dx + dw, dy + dh,
+                      GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+void rhi_draw_buffers(int n, int attachment0) {
+    (void)attachment0; /* the core's only shapes: none, or attachment 0 */
+    unsigned bufs[1] = { GL_COLOR_ATTACHMENT0 };
+    glDrawBuffers(n > 0 ? 1 : 0, n > 0 ? bufs : (const unsigned *)0);
 }
 
 static void clear_depth_value(double d) {
