@@ -462,12 +462,20 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     }
     SDL_GL_SetSwapInterval(1);
 
+#if defined(__wasi__)
     /* The proc table is the web backend's generated trampolines
      * (webgl_api.def -> tools/gen_webgl.py). The plan's getter is
      * SDLop's raw lookup - context-free, unlike SDL_GL_GetProcAddress -
      * so a resolution can never depend on make-current bookkeeping. */
     extern void *SDLOP_WebGLGetProcAddress(const char *name);
     rp_set_gl_loader((ame_gl_getproc_fn)SDLOP_WebGLGetProcAddress);
+#else
+    /* the legacy Emscripten bundle (until S6 deletes it): SDL's own
+     * getter, exactly the call this file made before the SDLop port.
+     * SDLOP_WebGLGetProcAddress does not exist in that link - the
+     * symbol lives in SDLop's generated glue. */
+    rp_set_gl_loader((ame_gl_getproc_fn)SDL_GL_GetProcAddress);
+#endif
 
     ame_time_init(&g_time); /* arithmetic defaults; app_loop() decides */
     in_reset();
