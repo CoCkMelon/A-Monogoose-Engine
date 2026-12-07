@@ -58,11 +58,18 @@ typedef struct {
 } rhi_caps;
 
 /* --- resources -------------------------------------------------------- */
+/* RHI_USAGE_VBO: create the NAME only, no data store - rhi_vbo_init
+ * owns the store (a glBufferData in between would make the ladder's
+ * glBufferStorage an INVALID_OPERATION: one store per buffer) */
 enum { RHI_USAGE_STATIC = 1, RHI_USAGE_DYNAMIC = 2, RHI_USAGE_INDEX = 4,
-       RHI_USAGE_STORAGE = 8 };
+       RHI_USAGE_STORAGE = 8, RHI_USAGE_VBO = 16 };
 
 int rhi_buffer_create(size_t bytes, int usage);
 void rhi_buffer_update(int buf, size_t offset, const void *data, size_t bytes);
+/* GPU-side copy (the geometry compute path copies its expanded quads
+ * into the batch VBO) */
+void rhi_buffer_copy(int dst, size_t dst_off, int src, size_t src_off,
+                     size_t bytes);
 void rhi_buffer_destroy(int buf);
 
 /* The VBO backing ladder (rp_vbo_storage_mode's contract). The GL
@@ -160,13 +167,19 @@ void rhi_color_mask(bool r, bool g, bool b, bool a);
 /* --- binding + draws -------------------------------------------------- */
 void rhi_use(int program);
 void rhi_bind_texture(int unit, int tex);
-/* vertex layout: the core states it per stream before drawing (the GL
- * backend maps it to the VAO state it already keeps; the wgpu backend
- * folds it into the pipeline key - attrib index == the shader's input
- * location, which is the bake's declaration order) */
-void rhi_bind_vertex(int stream, int buf, size_t offset, size_t stride);
-void rhi_attrib(int index, int size, int type, bool normalized,
+/* Vertex LAYOUTS: the core keeps three simultaneous layouts (the post
+ * triangle, the pr triangle, the batch) - attrib state is PER LAYOUT,
+ * never global (a single implicit layout let the last setup overwrite
+ * the others; caught by render_micro's vertex path). GL's VAOs are the
+ * natural mapping; the wgpu backend folds the bound layout into its
+ * pipeline key. attrib index == the shader's input location (the
+ * bake's declaration order). */
+int rhi_layout_create(void);
+void rhi_layout_destroy(int l);
+void rhi_bind_layout(int l); /* 0 = none */
+void rhi_attrib(int layout, int index, int size, int type, bool normalized,
                 size_t stride, size_t offset);
+void rhi_bind_vertex(int stream, int buf, size_t offset, size_t stride);
 enum { RHI_TYPE_F32 = 0, RHI_TYPE_U8 = 1, RHI_TYPE_U16 = 2, RHI_TYPE_U32 = 3,
        RHI_TYPE_I32 = 4, RHI_TYPE_I8 = 5 };
 void rhi_bind_index(int buf, int type);

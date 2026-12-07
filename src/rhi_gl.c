@@ -164,6 +164,8 @@ static struct { unsigned id; int vs, fs; } *prgs;
 static int prgs_n, prgs_cap;
 static struct { void *sync; } *fences;
 static int fences_n, fences_cap;
+static struct { unsigned id; } *vaos;
+static int vaos_n, vaos_cap;
 
 static int alloc_slot(void **p, int *cap, int *n, size_t esz) {
     char *tbl = *p;
@@ -232,6 +234,9 @@ void rhi_shutdown(void) {
         if (shds[i].id) glDeleteShader(shds[i].id);
     for (int i = 1; i <= prgs_n; i++)
         if (prgs[i].id) glDeleteProgram(prgs[i].id);
+    for (int i = 1; i <= vaos_n; i++)
+        if (vaos[i].id) glDeleteVertexArrays(1, &vaos[i].id);
+    free(vaos); vaos = NULL; vaos_n = vaos_cap = 0;
     tables_free();
 }
 
@@ -241,10 +246,13 @@ int rhi_buffer_create(size_t bytes, int usage) {
     if (!h) return 0;
     glGenBuffers(1, &bufs[h].id);
     unsigned target = (usage & RHI_USAGE_INDEX) ? GL_ELEMENT_ARRAY_BUFFER
-                                                : GL_ARRAY_BUFFER;
+                      : (usage & RHI_USAGE_STORAGE) ? GL_SHADER_STORAGE_BUFFER
+                      : GL_ARRAY_BUFFER;
     glBindBuffer(target, bufs[h].id);
-    glBufferData(target, (long long)bytes, NULL,
-                 (usage & RHI_USAGE_DYNAMIC) ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW);
+    if (!(usage & RHI_USAGE_VBO))
+        glBufferData(target, (long long)bytes, NULL,
+                     (usage & RHI_USAGE_DYNAMIC) ? GL_DYNAMIC_DRAW
+                                                 : GL_STATIC_DRAW);
     bufs[h].bytes = bytes;
     bufs[h].usage = usage;
     return h;
@@ -253,9 +261,28 @@ int rhi_buffer_create(size_t bytes, int usage) {
 void rhi_buffer_update(int buf, size_t offset, const void *data, size_t bytes) {
     if (!buf) return;
     unsigned target = (bufs[buf].usage & RHI_USAGE_INDEX)
-                          ? GL_ELEMENT_ARRAY_BUFFER : GL_ARRAY_BUFFER;
+                          ? GL_ELEMENT_ARRAY_BUFFER
+                      : (bufs[buf].usage & RHI_USAGE_STORAGE)
+                          ? GL_SHADER_STORAGE_BUFFER
+                      : GL_ARRAY_BUFFER;
     glBindBuffer(target, bufs[buf].id);
     glBufferSubData(target, (long long)offset, (long long)bytes, data);
+}
+
+void rhi_buffer_copy(int dst, size_t dst_off, int src, size_t src_off,
+                     size_t bytes) {
+#ifndef AME_GL_DIRECT
+    if (!dst || !src) return;
+    glBindBuffer(GL_COPY_READ_BUFFER, bufs[src].id);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, bufs[dst].id);
+    glCopyBufferSubData_(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
+                         (long long)src_off, (long long)dst_off,
+                         (long long)bytes);
+    glBindBuffer(GL_COPY_READ_BUFFER, 0);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+#else
+    (void)dst; (void)dst_off; (void)src; (void)src_off; (void)bytes;
+#endif
 }
 
 void rhi_buffer_destroy(int buf) {
@@ -546,6 +573,38 @@ void rhi_use(int program) {
     glUseProgram(program ? prgs[program].id : 0);
 }
 
+/* layouts ARE VAOs on GL - the same object the core kept before the
+ * split, so the state sequences are the ones the code always issued */
+int rhi_layout_create(void) {
+    int l = alloc_slot((void **)&vaos, &vaos_cap, &vaos_n, sizeof *vaos);
+    if (!l) return 0;
+    glGenVertexArrays(1, &vaos[l].id);
+    glBindVertexArray(vaos[l].id);
+    return l;
+}
+
+void rhi_layout_destroy(int l) {
+    if (!l) return;
+    glDeleteVertexArrays(1, &vaos[l].id);
+    vaos[l].id = 0;
+}
+
+void rhi_bind_layout(int l) {
+    glBindVertexArray(l ? vaos[l].id : 0);
+}
+
+void rhi_attrib(int layout, int index, int size, int type, bool normalized,
+                size_t stride, size_t offset) {
+    static const unsigned types[] = { GL_FLOAT, GL_UNSIGNED_BYTE,
+                                      GL_UNSIGNED_SHORT, GL_UNSIGNED_INT,
+                                      GL_INT, GL_BYTE };
+    if (!layout) return;
+    glBindVertexArray(vaos[layout].id);
+    glEnableVertexAttribArray(index);
+    glVertexAttribPointer(index, size, types[type], normalized,
+                          (int)stride, (void *)offset);
+}
+
 void rhi_bind_texture(int unit, int tex) {
     glActiveTexture(GL_TEXTURE0 + unit);
     glBindTexture(GL_TEXTURE_2D, tex ? texs[tex].id : 0);
@@ -555,16 +614,6 @@ void rhi_bind_vertex(int stream, int buf, size_t offset, size_t stride) {
     (void)stream;
     glBindBuffer(GL_ARRAY_BUFFER, buf ? bufs[buf].id : 0);
     (void)offset; (void)stride;
-}
-
-void rhi_attrib(int index, int size, int type, bool normalized,
-                size_t stride, size_t offset) {
-    static const unsigned types[] = { GL_FLOAT, GL_UNSIGNED_BYTE,
-                                      GL_UNSIGNED_SHORT, GL_UNSIGNED_INT,
-                                      GL_INT, GL_BYTE };
-    glEnableVertexAttribArray(index);
-    glVertexAttribPointer(index, size, types[type], normalized,
-                          (int)stride, (void *)offset);
 }
 
 static unsigned g_index_type = GL_UNSIGNED_INT;

@@ -1304,22 +1304,19 @@ static int pass_create_inner(int kind, int order, int src, const char *vs,
         S.post_pass = h;
         /* fullscreen triangle: 3 verts cover the NDC quad exactly */
         static const float tri[6] = { -1, -1, 3, -1, -1, 3 };
-        glGenVertexArrays(1, &S.post_vao);
-        glBindVertexArray(S.post_vao);
-        glGenBuffers(1, &S.post_vbo);
-        glBindBuffer(GL_ARRAY_BUFFER, S.post_vbo);
-        glBufferData(GL_ARRAY_BUFFER, sizeof tri, tri, GL_STATIC_DRAW);
-        glEnableVertexAttribArray(0);
-        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, (void *)0);
-        glBindVertexArray(0);
+        S.post_vao = rhi_layout_create();
+        S.post_vbo = rhi_buffer_create(sizeof tri, RHI_USAGE_STATIC);
+        rhi_buffer_update(S.post_vbo, 0, tri, sizeof tri);
+        rhi_attrib(S.post_vao, 0, 2, RHI_TYPE_F32, false, 8, 0);
+        rhi_bind_layout(0);
         S.u_ptex = rhi_uniform_loc(P->prog, "u_tex");
         S.u_ptint = rhi_uniform_loc(P->prog, "u_tint");
         S.u_pvig = rhi_uniform_loc(P->prog, "u_vig");
         S.post_tint[0] = S.post_tint[1] = S.post_tint[2] = 1;
         S.post_vig = 0;
         if (!scene_target_ensure(S.vw, S.vh)) {
-            if (S.post_vbo) glDeleteBuffers(1, &S.post_vbo);
-            if (S.post_vao) glDeleteVertexArrays(1, &S.post_vao);
+            if (S.post_vbo) rhi_buffer_destroy(S.post_vbo);
+            if (S.post_vao) rhi_layout_destroy(S.post_vao);
             S.post_vbo = S.post_vao = 0;
             S.pass_count--;
             pass_teardown(h);
@@ -2022,102 +2019,32 @@ static void load_compute_gl(void) {
  * the same rule compute capability follows.
  */
 static void vbo_storage_init(size_t need) {
+    /* The ladder itself moved to the backend (rhi_gl.c's rhi_vbo_init,
+     * the rung logic VERBATIM - the measured notes about storage flags
+     * vs map flags and the immutable-retry rules live there now). The
+     * core keeps only its contract: the best backing the context offers
+     * and which mode came back. */
     S.vbo_mapped = NULL;
     S.vbo_mapped_bytes = 0;
     S.vbo_coherent = false;
-
-#ifdef AME_GL_DIRECT
-    ame_log(AME_LOG_INFO,
-            "vbo: direct-bind GL target -> mode 0 (glBufferSubData)");
-    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)need, NULL, GL_DYNAMIC_DRAW);
-    return;
-#else
-    if (!glBufferStorage_ || !glMapBufferRange_
-        || !glFenceSync_ || !glClientWaitSync_ || !glDeleteSync_) {
-        ame_log(AME_LOG_INFO,
-                "vbo: missing glBufferStorage/glMapBufferRange/sync on this "
-                "context -> mode 0 (glBufferSubData)");
-        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)need, NULL, GL_DYNAMIC_DRAW);
-        return;
+    int mode = rhi_vbo_init(S.vbo, need);
+    S.vbo_mapped = rhi_vbo_mapped_ptr(S.vbo);
+    if (S.vbo_mapped) {
+        S.vbo_mapped_bytes = (int)need;
+        S.vbo_coherent = (mode == 1);
     }
-    gl_drain_errors("vbo_storage_init");
-
-    /* STORAGE FLAGS AND MAP FLAGS ARE NOT THE SAME SET, and conflating them was
-     * a real bug caught by running this: GL_DYNAMIC_STORAGE_BIT is legal only
-     * in glBufferStorage, and passing it to glMapBufferRange is
-     * GL_INVALID_VALUE (0x0501). Measured: rung 1 created the storage fine and
-     * then the map failed on a flag that was never valid there.
-     *
-     * A second, subtler consequence of the same mistake: storage is IMMUTABLE
-     * once glBufferStorage succeeds, so retrying a different flag set on rung 2
-     * is GL_INVALID_OPERATION (0x0502) - the ladder only has rungs while
-     * storage has not been created. So coherency is chosen by trying the FULL
-     * flag set first and, if the MAP is what fails, the buffer is already
-     * immutable and the only remaining honest answer is the DYNAMIC_DRAW path. */
-    GLbitfield map_coherent = GL_MAP_WRITE_BIT
-                                         | GL_MAP_PERSISTENT_BIT
-                                         | GL_MAP_COHERENT_BIT;
-    GLbitfield storage_flags = map_coherent | GL_DYNAMIC_STORAGE_BIT;
-
-    glBufferStorage_(GL_ARRAY_BUFFER, (long long)need, NULL, storage_flags);
-    unsigned e = rhi_error();
-    if (e != GL_NO_ERROR) {
-        if (!glFlushMappedBufferRange_) {
-            ame_log(AME_LOG_INFO, "vbo: coherent storage refused 0x%04x and "
-                    "glFlushMappedBufferRange missing -> mode 0", (unsigned)e);
-            glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)need, NULL,
-                         GL_DYNAMIC_DRAW);
-            return;
-        }
-        /* Coherent storage was refused outright - the buffer does NOT exist
-         * yet, so a second glBufferStorage with fewer bits is legal here. */
-        ame_log(AME_LOG_INFO, "vbo: coherent storage refused 0x%04x, retrying "
-                "non-coherent", (unsigned)e);
-        storage_flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT
-                      | GL_DYNAMIC_STORAGE_BIT;
-        glBufferStorage_(GL_ARRAY_BUFFER, (long long)need, NULL, storage_flags);
-        e = rhi_error();
-        if (e != GL_NO_ERROR) {
-            ame_log(AME_LOG_INFO, "vbo: bufferStorage refused 0x%04x -> mode 0",
-                    (unsigned)e);
-            glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)need, NULL,
-                         GL_DYNAMIC_DRAW);
-            return;
-        }
-        map_coherent = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT
-                     | GL_MAP_FLUSH_EXPLICIT_BIT;
-    }
-
-    /* MAP FLAGS ARE THE SUBSET OF THE STORAGE FLAGS THAT MAY BE REQUESTED AT
-     * MAP TIME - never DYNAMIC_STORAGE_BIT. */
-    void *p = glMapBufferRange_(GL_ARRAY_BUFFER, 0, (long long)need,
-                                map_coherent);
-    if (!p) {
-        /* storage is immutable now, so there is no rung below this one: the
-         * buffer keeps its immutable storage and the CPU writes it with
-         * glBufferSubData, which is legal on an immutable buffer. */
-        ame_log(AME_LOG_INFO, "vbo: persistent map failed 0x%04x -> mode 0 "
-                "(immutable storage, glBufferSubData)",
-                (unsigned)rhi_error());
-        return;
-    }
-    S.vbo_mapped = p;
-    S.vbo_mapped_bytes = (int)need;
-    S.vbo_coherent = (map_coherent & GL_MAP_COHERENT_BIT) != 0;
-#endif
 }
 
 /* Write vertex bytes at `offset`. The ONE place that knows how the VBO is
- * backed. Called with GL_ARRAY_BUFFER already bound to S.vbo. */
+ * backed. */
 static void vbo_write(size_t offset, size_t bytes, const void *src) {
     if (S.vbo_mapped) {
         memcpy((uint8_t *)S.vbo_mapped + offset, src, bytes);
-        if (!S.vbo_coherent && glFlushMappedBufferRange_)
-            glFlushMappedBufferRange_(GL_ARRAY_BUFFER, (long long)offset,
-                                      (long long)bytes);
+        if (!S.vbo_coherent)
+            rhi_vbo_flush(S.vbo, offset, bytes);
         return;
     }
-    glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)offset, (GLsizeiptr)bytes, src);
+    rhi_buffer_update(S.vbo, offset, src, bytes);
 }
 
 ame_error_code rp_init(const ame_rp_desc *desc) {
@@ -2311,14 +2238,11 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
         S.pr_u_ptint = rhi_uniform_loc(S.pr_prog, "u_tint");
         S.pr_u_pvig = rhi_uniform_loc(S.pr_prog, "u_vig");
         static const float tri[6] = { -1, -1, 3, -1, -1, 3 };
-        glGenVertexArrays(1, &S.pr_vao);
-        glBindVertexArray(S.pr_vao);
-        glGenBuffers(1, &S.pr_vbo);
-        glBindBuffer(GL_ARRAY_BUFFER, S.pr_vbo);
-        glBufferData(GL_ARRAY_BUFFER, sizeof tri, tri, GL_STATIC_DRAW);
-        glEnableVertexAttribArray(0);
-        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, (void *)0);
-        glBindVertexArray(0);
+        S.pr_vao = rhi_layout_create();
+        S.pr_vbo = rhi_buffer_create(sizeof tri, RHI_USAGE_STATIC);
+        rhi_buffer_update(S.pr_vbo, 0, tri, sizeof tri);
+        rhi_attrib(S.pr_vao, 0, 2, RHI_TYPE_F32, false, 8, 0);
+        rhi_bind_layout(0);
     }
     for (int i = 0; i < 4; i++) S.frame_clear[i] = desc->clear[i];
     for (int i = 0; i < 4; i++) S.desc_clear[i] = desc->clear[i];
@@ -2428,35 +2352,28 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
         S.batch.idx[i + 5] = q * 4 + 3;
     }
 
-    glGenVertexArrays(1, &S.vao);
-    glBindVertexArray(S.vao);
-    glGenBuffers(1, &S.vbo);
-    glBindBuffer(GL_ARRAY_BUFFER, S.vbo);
+    S.vao = rhi_layout_create();
+    S.vbo = rhi_buffer_create(sizeof(rp_vertex) * (size_t)S.batch.quad_cap * 4u,
+                              RHI_USAGE_VBO);
     /* IMMUTABLE STORAGE, MAPPED ONCE, WHEN THE CONTEXT CAN DO IT
      * (docs/compute_geometry.txt (a)). See vbo_storage_init(). */
     vbo_storage_init(sizeof(rp_vertex) * (size_t)S.batch.quad_cap * 4u);
-    glGenBuffers(1, &S.ibo);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, S.ibo);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER,
-                 sizeof(uint32_t) * (size_t)S.batch.quad_cap * 6, S.batch.idx,
-                 GL_STATIC_DRAW);
+    S.ibo = rhi_buffer_create(
+        sizeof(uint32_t) * (size_t)S.batch.quad_cap * 6, RHI_USAGE_INDEX);
+    rhi_buffer_update(S.ibo, 0, S.batch.idx,
+                      sizeof(uint32_t) * (size_t)S.batch.quad_cap * 6);
 
     size_t stride = sizeof(rp_vertex);
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, (GLsizei)stride,
-                          (void *)offsetof(rp_vertex, pos));
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, (GLsizei)stride,
-                          (void *)offsetof(rp_vertex, nrm));
-    glEnableVertexAttribArray(2);
-    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, (GLsizei)stride,
-                          (void *)offsetof(rp_vertex, uv));
-    glEnableVertexAttribArray(4);
-    glVertexAttribPointer(4, 1, GL_FLOAT, GL_FALSE, (GLsizei)stride,
-                          (void *)offsetof(rp_vertex, lit));
-    glEnableVertexAttribArray(3);
-    glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, (GLsizei)stride,
-                          (void *)offsetof(rp_vertex, col));
+    rhi_attrib(S.vao, 0, 3, RHI_TYPE_F32, false, stride,
+               offsetof(rp_vertex, pos));
+    rhi_attrib(S.vao, 1, 3, RHI_TYPE_F32, false, stride,
+               offsetof(rp_vertex, nrm));
+    rhi_attrib(S.vao, 2, 2, RHI_TYPE_F32, false, stride,
+               offsetof(rp_vertex, uv));
+    rhi_attrib(S.vao, 4, 1, RHI_TYPE_F32, false, stride,
+               offsetof(rp_vertex, lit));
+    rhi_attrib(S.vao, 3, 4, RHI_TYPE_U8, true, stride,
+               offsetof(rp_vertex, col));
 
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     if (S.live.depth_test) {
@@ -2549,20 +2466,20 @@ static void rp_shutdown_resources(void) {
         S.vbo_fence = NULL;
     }
 #endif
-    if (S.vbo) glDeleteBuffers(1, &S.vbo);
-    if (S.ibo) glDeleteBuffers(1, &S.ibo);
-    if (S.vao) glDeleteVertexArrays(1, &S.vao);
+    if (S.vbo) rhi_buffer_destroy(S.vbo);
+    if (S.ibo) rhi_buffer_destroy(S.ibo);
+    if (S.vao) rhi_layout_destroy(S.vao);
     for (int h = 0; h < S.pass_count; h++)
         if (S.passes && S.passes[h].prog)
             rhi_program_destroy(S.passes[h].prog);
     scene_target_free();
     shadow_target_free();
-    if (S.pr_vbo) glDeleteBuffers(1, &S.pr_vbo);
-    if (S.pr_vao) glDeleteVertexArrays(1, &S.pr_vao);
+    if (S.pr_vbo) rhi_buffer_destroy(S.pr_vbo);
+    if (S.pr_vao) rhi_layout_destroy(S.pr_vao);
     if (S.pr_prog) rhi_program_destroy(S.pr_prog);
     S.pr_prog = S.pr_vao = S.pr_vbo = 0;
-    if (S.post_vbo) glDeleteBuffers(1, &S.post_vbo);
-    if (S.post_vao) glDeleteVertexArrays(1, &S.post_vao);
+    if (S.post_vbo) rhi_buffer_destroy(S.post_vbo);
+    if (S.post_vao) rhi_layout_destroy(S.post_vao);
     rp_free_batch();
     geom_release();   /* compute geometry: kernel programs, input buffer */
     rp_sort_batch_release();  /* from #188: the sort pool's buffers */
@@ -3468,9 +3385,11 @@ static void draw_span(int first, int count) {
         int j = i + 1;
         while (j < end && S.batch.q_tex[order[j]] == tex)
             j++;
+        /* G4 (textures) not flipped yet: S.tex still holds raw GL ids,
+         * so this bind stays raw until the texture path moves to
+         * rhi_texture_* handles (mixed handle/id state SEGVs - ASan) */
         glBindTexture(GL_TEXTURE_2D, S.tex[tex]);
-        glDrawElements(GL_TRIANGLES, (j - i) * 6, GL_UNSIGNED_INT,
-                       (void *)(sizeof(uint32_t) * 6 * (size_t)i));
+        rhi_draw_indexed((j - i) * 6, 6 * (size_t)i);
         S.draws++;
         i = j;
     }
@@ -3931,8 +3850,8 @@ order_ready:
      *   - The index buffer is uploaded only when the order actually differs from
      *     what the GPU holds, and then only the changed first index.
      */
-    glBindVertexArray(S.vao);
-    glBindBuffer(GL_ARRAY_BUFFER, S.vbo);
+    rhi_bind_layout(S.vao);
+    rhi_bind_vertex(0, S.vbo, 0, 0);
 
     /* 1. vertices: contiguous runs of dirty, non-GPU slots */
     if (S.batch.dirty_count > 0) {
@@ -3992,12 +3911,10 @@ order_ready:
             if (S.batch.idx[k] != want[k]) { first_diff = k; break; }
         }
         if (first_diff >= 0) {
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, S.ibo);
-            glBufferSubData(GL_ELEMENT_ARRAY_BUFFER,
-                            (GLintptr)(sizeof(uint32_t) * (size_t)first_diff),
-                            (GLsizeiptr)(sizeof(uint32_t)
-                                         * (size_t)(need - first_diff)),
-                            &want[first_diff]);
+            rhi_buffer_update(S.ibo,
+                              sizeof(uint32_t) * (size_t)first_diff,
+                              &want[first_diff],
+                              sizeof(uint32_t) * (size_t)(need - first_diff));
             memcpy(&S.batch.idx[first_diff], &want[first_diff],
                    sizeof(uint32_t) * (size_t)(need - first_diff));
         }
@@ -4156,9 +4073,9 @@ skip_batch:
                                         : tint_src;
         rhi_uniform_3fv(u_ptint, tint, 1);
         rhi_uniform_1f(u_pvig, S.post_pass >= 0 ? S.post_vig : 0.0f);
-        glBindVertexArray(S.post_pass >= 0 ? S.post_vao : S.pr_vao);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-        glBindVertexArray(0);
+        rhi_bind_layout(S.post_pass >= 0 ? S.post_vao : S.pr_vao);
+        rhi_draw_fullscreen();
+        rhi_bind_layout(0);
         /* restore pipeline state for the next begin_frame */
         rhi_use(S.passes[0].prog);
         if (S.live.depth_test)
