@@ -559,6 +559,30 @@ jobs:
       - name: build + test + consume the sdlop platform backend
         run: sh tools/sdlop_platform_check.sh
 
+  web-sdlop:
+    name: "web (SDLop wasm32-wasi: builds + boots, node + headless Chromium)"
+    runs-on: ubuntu-latest
+    # S2 of the Emscripten removal (#241): the migration's bet is that
+    # SDLop's web backend replaces the Emscripten SDL3 port. This gate
+    # proves the bet at the PINNED SDLop SHA: its web target builds from
+    # its own toolchain file (zig), and its wasm32-wasi modules boot in
+    # node and open a canvas in headless Chromium through web/sdlop.mjs -
+    # the runtime shape our bundles will ride.
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: toolchain (cmake/ninja/chromium + zig)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build chromium
+          pip3 install --user --break-system-packages ziglang
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: the S2 gate
+        run: sh tools/web_sdlop_check.sh
+
   android-cross:
     name: android (NDK cross, build-only coverage)
     runs-on: ubuntu-latest
