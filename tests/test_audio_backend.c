@@ -450,6 +450,40 @@ int main(void) {
         ame_audio_backend_destroy(be);
     }
 
+    UT_CASE("web sink: the ring is right for MULTI-CHANNEL too (#266)");
+    {
+        /* The mask bug was latent only because create() refused channels
+         * other than 1-2; the web sink now accepts 1..8 and the ring must
+         * hold for 6 too - the reviewer's sim showed 944/1200 samples
+         * corrupted at 3ch with the old pow2(frames)*channels capacity.
+         * This pins the invariant BEHAVIORALLY: an odd chunk-drain cadence
+         * forces both wrap boundaries to be exercised. */
+        const int CH6 = 6;
+        ame_audio_backend *be =
+            ame_audio_backend_create(AME_AUDIO_BACKEND_WEB, RATE, CH6, 0);
+        UT_ASSERT(be != NULL);
+        UT_ASSERT(ame_web_audio_channels() == CH6);
+        enum { N = 1000 };
+        static float in[N * 6], out[N * 6];
+        for (int i = 0; i < N * CH6; i++)
+            in[i] = (float)((i * 13) % 997);
+        UT_ASSERT(ame_audio_backend_submit(be, in, N));
+        /* drain in odd-sized pieces: with the old non-pow2 mask the index
+         * wrap lands mid-sample-group and the tail corrupts */
+        int got = 0;
+        while (got < N) {
+            static float piece[7 * 6];
+            int n = ame_web_audio_drain(piece, 7);
+            if (n <= 0)
+                break;
+            memcpy(out + got * CH6, piece, (size_t)n * CH6 * sizeof(float));
+            got += n;
+        }
+        UT_ASSERTF(got == N, "drained %d of %d frames", got, N);
+        UT_ASSERT(memcmp(in, out, (size_t)N * CH6 * sizeof(float)) == 0);
+        ame_audio_backend_destroy(be);
+    }
+
     UT_OK();
     return ut_done("test_audio_backend");
 }

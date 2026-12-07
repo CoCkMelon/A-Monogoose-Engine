@@ -203,7 +203,10 @@ void audio_attach_sdl(void) {
      * sdl3 first (the legacy path, byte-identical), then miniaudio, then
      * dummy. On wasm the WEB sink leads (#241: no Emscripten, no
      * miniaudio) - it is pure C and compiled everywhere, so the chain
-     * order is what puts it first there. The fallback only fires when a
+     * order is what puts it first there; on the legacy Emscripten
+     * bundles miniaudio comes second, so the AME_WEB_AUDIO=miniaudio
+     * variant (which drops the sdl3 TU) lands on miniaudio instead of
+     * falling past it to the web sink. The fallback only fires when a
      * kind's TU is absent (AME_ERR_UNSUPPORTED), so a default sdl3 build
      * behaves exactly as before. */
 #if defined(__wasi__)
@@ -215,19 +218,27 @@ void audio_attach_sdl(void) {
     };
 #elif defined(__EMSCRIPTEN__)
     /* the LEGACY emscripten bundles: sdl3 leads (the SDL port's audio is
-     * what drains today - attaching the web sink here would go silent,
-     * nothing calls its drain until the zig loader lands) */
-    const ame_audio_backend_kind chain[3] = {
-        AME_AUDIO_BACKEND_SDL3, AME_AUDIO_BACKEND_WEB,
-        AME_AUDIO_BACKEND_DUMMY,
+     * what drains today), then miniaudio - the AME_WEB_AUDIO=miniaudio
+     * variant drops the sdl3 TU, so without miniaudio here that build
+     * would fall past it to the web sink, which nothing drains until the
+     * zig loader lands (#266). */
+    const ame_audio_backend_kind chain[4] = {
+        AME_AUDIO_BACKEND_SDL3, AME_AUDIO_BACKEND_MINIAUDIO,
+        AME_AUDIO_BACKEND_WEB, AME_AUDIO_BACKEND_DUMMY,
     };
 #else
+    /* the desktop: sdl3, then miniaudio, then dummy - byte-identical to
+     * before #266. NO web sink: on a native host nothing drains it, so
+     * attaching it would report a LIVE device that silently swallows the
+     * mixer's samples instead of discarding them like the dummy does. A
+     * native host that wants the web sink still asks for it directly
+     * (ame_audio_backend_create(AME_AUDIO_BACKEND_WEB, ...)). */
     const ame_audio_backend_kind chain[3] = {
         AME_AUDIO_BACKEND_SDL3, AME_AUDIO_BACKEND_MINIAUDIO,
         AME_AUDIO_BACKEND_DUMMY,
     };
 #endif
-    for (int i = 0; i < 3 && !S.be; i++)
+    for (int i = 0; i < (int)(sizeof chain / sizeof chain[0]) && !S.be; i++)
         S.be = ame_audio_backend_create(chain[i], S.rate, S.channels, 0);
     S.attached = S.be != NULL;
     if (S.attached)

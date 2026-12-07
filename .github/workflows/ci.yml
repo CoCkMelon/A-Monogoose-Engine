@@ -1416,6 +1416,12 @@ jobs:
           version: 7.0.1
       - name: compile bundles
         run: sh web/build.sh
+      - name: the wasm audio slice without Emscripten (#266 P2)
+        run: |
+          # zig -> wasm32-wasi, run under node's WASI: the audio path must
+          # not depend on Emscripten (the migration's whole point)
+          pip3 install --user --break-system-packages ziglang
+          sh tools/web_audio_check.sh
       - name: build the miniaudio audio variant (#241 decision 2)
         run: |
           # WebAudio via miniaudio instead of the SDL3 audio port - the
