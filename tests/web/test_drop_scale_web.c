@@ -23,12 +23,17 @@
                             * - the old "#define main ame_web_bootstrap_main"
                             * renamed the bootstrap's own main, which the
                             * callback port removed; the glue is what collides
-                            * now. With HANDLED set the rename is suppressed
-                            * too (preprocessor-verified: the test's main stays
-                            * main), so there is no #undef to do afterwards -
-                            * an earlier draft kept one and it read like it
-                            * was still doing the work. */
+                            * now. */
 #include "../../src/app_web.c"
+#undef main /* AND THIS IS NOT DECORATIVE. SDL_main.h has two independent
+             * branches: HANDLED suppresses the app-entry GLUE, but the
+             * "#define main SDL_main" rename fires on SDL_MAIN_USE_CALLBACKS
+             * (which app_web.c defines for itself), outside the HANDLED
+             * guard. Without this line the test's main(void) collides with
+             * the renamed prototype: "conflicting types for 'SDL_main'".
+             * An earlier commit deleted it on bad advice and the emcc job
+             * caught it - both lines are load-bearing, for different
+             * branches. */
 
 #include <ame/input.h>
 
