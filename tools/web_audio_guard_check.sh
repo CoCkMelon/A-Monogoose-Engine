@@ -126,53 +126,56 @@ if ! "$HOST_CC" -std=gnu2x -O0 $DEFS $INC -c "$TU" -o "$TMP/ma_native.o" \
 fi
 echo "  ok: the miniaudio TU still compiles for native (the guard is not over-broad)"
 
-# --- 3. SOURCE: the web chains must not NAME miniaudio -------------------
+# --- 3. SOURCE: each chain is EXACTLY its documented shape ---------------
 #
 # The chain arrays live in one #if/#elif/#else block in src/audio.c. This
-# reads the block and checks which kinds each branch lists. It is a source
-# check, not a compile check, because a chain that names miniaudio COMPILES
-# and RUNS - it just falls through, silently, to the next entry.
+# reads the block and compares each branch's kind SEQUENCE against the
+# documented table (docs/audio.txt, and the comments at the block). It is
+# a source check, not a compile check, because a wrong chain COMPILES and
+# RUNS - it just falls through, silently, to the next entry.
+#
+# Exact shape, not "contains/omits miniaudio": the earlier check asserted
+# only that the web chains named no miniaudio kind and the native one did.
+# A chain that DROPPED the web sink from the wasm target, reordered
+# entries, or put the web sink before the dummy on a target whose host
+# never drains it (the silent-swallow hazard of #271) would have passed.
+# The native row is the positive half that keeps the extraction honest -
+# if it ever fails to extract, the other rows were meaningless.
 chain_block=$(sed -n '/^#if defined(__wasi__)$/,/^#endif$/p' src/audio.c)
+[ -n "$chain_block" ] || \
+    fail "could not find the chain block in src/audio.c - this check would pass vacuously"
 
-for br in wasi emscripten; do
-    case "$br" in
-        wasi)        pat='#if defined(__wasi__)' ;;
-        emscripten)  pat='#elif defined(__EMSCRIPTEN__)' ;;
-    esac
-    # the branch's array literal: from its opening brace to the closing one
-    arr=$(printf '%s\n' "$chain_block" \
-          | awk -v pat="$pat" '
-              $0 == pat { inbranch = 1; next }
-              inbranch && /^#(elif|else)/ { inbranch = 0 }
-              inbranch && /chain\[[0-9]+\] = \{/ { inarr = 1 }
-              inarr { print }
-              inarr && /\}/ { exit }
-          ')
-    if [ -z "$arr" ]; then
-        fail "could not find the $br chain array in src/audio.c - this check would pass vacuously"
-    fi
-    if printf '%s\n' "$arr" | grep -q 'AME_AUDIO_BACKEND_MINIAUDIO'; then
-        echo "--- the $br chain ---" >&2; printf '%s\n' "$arr" | sed 's/^/  /' >&2
-        fail "the $br chain names AME_AUDIO_BACKEND_MINIAUDIO - miniaudio must not be a web device"
-    fi
-    echo "  ok: the $br chain names no miniaudio kind"
-done
-
-# The positive half: the NATIVE chain must still name miniaudio (it is the
-# native device path). If this fails, the extraction above is broken and
-# its "ok" lines were meaningless.
-native_arr=$(printf '%s\n' "$chain_block" \
-    | awk '
-        /^#else$/ { inbranch = 1; next }
-        inbranch && /^#endif/ { inbranch = 0 }
+extract_chain() { # branch-open-pattern -> the kind sequence on one line
+    printf '%s\n' "$chain_block" | awk -v pat="$1" '
+        $0 == pat { inbranch = 1; next }
+        inbranch && /^#(elif|else|endif)/ { inbranch = 0 }
         inbranch && /chain\[[0-9]+\] = \{/ { inarr = 1 }
         inarr { print }
         inarr && /\}/ { exit }
-    ')
-if ! printf '%s\n' "$native_arr" | grep -q 'AME_AUDIO_BACKEND_MINIAUDIO'; then
-    echo "--- the native chain ---" >&2; printf '%s\n' "$native_arr" | sed 's/^/  /' >&2
-    fail "the native chain no longer names miniaudio - it is the native device path, and the chain checks above would be vacuous"
-fi
-echo "  ok: the native chain still names miniaudio (the chain checks are not vacuous)"
+    ' | grep -o 'AME_AUDIO_BACKEND_[A-Z0-9_]*' | paste -sd' ' -
+}
 
-echo "web_audio_guard_check: PASS ($checked web target(s) checked)"
+check_chain() { # name expected branch-open-pattern
+    got=$(extract_chain "$3")
+    if [ -z "$got" ]; then
+        fail "could not extract the $1 chain - this check would pass vacuously"
+    fi
+    if [ "$got" != "$2" ]; then
+        echo "--- the $1 chain ---" >&2; printf '  got:      %s\n' "$got" >&2
+        printf '  expected: %s\n' "$2" >&2
+        fail "the $1 chain is not its documented shape (docs/audio.txt)"
+    fi
+    echo "  ok: the $1 chain is exactly [$2]"
+}
+
+check_chain wasm \
+    "AME_AUDIO_BACKEND_WEB AME_AUDIO_BACKEND_DUMMY" \
+    '#if defined(__wasi__)'
+check_chain emscripten \
+    "AME_AUDIO_BACKEND_SDL3 AME_AUDIO_BACKEND_DUMMY" \
+    '#elif defined(__EMSCRIPTEN__)'
+check_chain native \
+    "AME_AUDIO_BACKEND_SDL3 AME_AUDIO_BACKEND_MINIAUDIO AME_AUDIO_BACKEND_DUMMY" \
+    '#else'
+
+echo "web_audio_guard_check: PASS ($checked web target(s) checked, 3 chain shapes pinned)"

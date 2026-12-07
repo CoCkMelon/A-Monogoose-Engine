@@ -218,19 +218,44 @@ void audio_attach_sdl(void) {
      * The chain is also the last line of defence: the miniaudio TU
      * refuses to compile for a web target (audio_backend_miniaudio.c),
      * so naming the kind here could never attach it - but the chain
-     * must not advertise a device the web cannot open. */
+     * must not advertise a device the web cannot open.
+     * MEASURED WITH: the wasm TU set (web + dummy sinks; no sdl3, no
+     * miniaudio TU). tools/web_audio_guard_check.sh pins the shape. */
     const ame_audio_backend_kind chain[2] = {
         AME_AUDIO_BACKEND_WEB, AME_AUDIO_BACKEND_DUMMY,
     };
 #elif defined(__EMSCRIPTEN__)
     /* the LEGACY emscripten bundles: sdl3 leads (the SDL port's audio is
-     * what drains today - attaching the web sink here would go silent,
-     * nothing calls its drain until the zig loader lands) */
-    const ame_audio_backend_kind chain[3] = {
-        AME_AUDIO_BACKEND_SDL3, AME_AUDIO_BACKEND_WEB,
-        AME_AUDIO_BACKEND_DUMMY,
+     * what drains today), then dummy. NO web sink here, for the same
+     * measured reason as the desktop chain below: nothing on this
+     * target calls ame_web_audio_drain() (the page loader only calls
+     * _ame_audio_resume), so the web sink would attach, report live=1
+     * and SILENTLY SWALLOW the mixer's samples - worse than the dummy,
+     * which discards them and reports live=0. It used to sit before the
+     * dummy as a placeholder for the drain host; the drain host is the
+     * wasm32-wasi loader, not this build, so the placeholder is gone
+     * with the variant it belonged to.
+     * MEASURED WITH: the bundle TU set (sdl3 TU present - it always is,
+     * the variant that dropped it is deleted; if sdl3's create() fails
+     * at RUNTIME the chain lands on dummy, not on a silent sink).
+     * tools/web_audio_guard_check.sh pins the shape. */
+    const ame_audio_backend_kind chain[2] = {
+        AME_AUDIO_BACKEND_SDL3, AME_AUDIO_BACKEND_DUMMY,
     };
 #else
+    /* the desktop: sdl3, then miniaudio, then dummy. NO web sink here,
+     * and that is a measured rule (#271), not an omission: a native host
+     * never calls ame_web_audio_drain(), so the web sink would attach,
+     * report live=1 and silently SWALLOW the mixer's samples - worse
+     * than the dummy, which discards them and reports live=0. A native
+     * host that wants the web sink asks for it directly
+     * (ame_audio_backend_create(AME_AUDIO_BACKEND_WEB, ...)), which is
+     * exactly how the test suite drives it.
+     * MEASURED WITH: sdl3 present -> sdl3 (the default build);
+     * no sdl3 TU + miniaudio TU -> miniaudio (AME_WITH_AUDIO_BACKEND=
+     * miniaudio, and the sdlop platform backend's pairing);
+     * neither -> dummy (the CI "audio backends dummy" job's build).
+     * tools/web_audio_guard_check.sh pins the shape. */
     const ame_audio_backend_kind chain[3] = {
         AME_AUDIO_BACKEND_SDL3, AME_AUDIO_BACKEND_MINIAUDIO,
         AME_AUDIO_BACKEND_DUMMY,
