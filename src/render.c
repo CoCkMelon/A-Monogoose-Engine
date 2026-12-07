@@ -655,13 +655,13 @@ typedef struct {
                         * (0 with SDL; a user FBO when embedded) */
     int scene_w, scene_h;
     GLuint post_vao, post_vbo;
-    GLint u_ptex, u_ptint, u_pvig;
+    GLint u_ptex, u_ptint, u_pvig, u_dst_srgb;
     /* the sRGB pipeline's engine-owned present program (docs/color.txt):
      * when the pipeline is on and the app has no POST pass, the frame is
      * still composed through the POST module with identity settings, so
      * the linear->sRGB encode exists exactly once per frame either way. */
     GLuint pr_prog, pr_vao, pr_vbo;
-    GLint pr_u_ptex, pr_u_ptint, pr_u_pvig;
+    GLint pr_u_ptex, pr_u_ptint, pr_u_pvig, pr_u_dst_srgb;
     float post_tint[3], post_vig;
     /* directional shadow map (the SHADOW pass module) */
     GLuint shadow_fbo, shadow_tex;
@@ -1355,6 +1355,7 @@ static int pass_create_inner(int kind, int order, int src, const char *vs,
         S.u_ptex = glGetUniformLocation(P->prog, "u_tex");
         S.u_ptint = glGetUniformLocation(P->prog, "u_tint");
         S.u_pvig = glGetUniformLocation(P->prog, "u_vig");
+        S.u_dst_srgb = glGetUniformLocation(P->prog, "u_dst_srgb");
         S.post_tint[0] = S.post_tint[1] = S.post_tint[2] = 1;
         S.post_vig = 0;
         if (!scene_target_ensure(S.vw, S.vh)) {
@@ -2345,11 +2346,17 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
                                         * window (non-sRGB) is unaffected */
     if (S.live.srgb) {
         S.pr_prog = make_program("post.vert", "post.frag", false, false);
-        if (!S.pr_prog)
+        if (!S.pr_prog) {
+            /* #248 item 3: the FRAMEBUFFER_SRGB enable above must not leak
+             * out of a failed init - shutdown owns the undo (and every
+             * partially-built resource already allocated). */
+            rp_shutdown_resources();
             return AME_ERR_SHADER_COMPILE;
+        }
         S.pr_u_ptex = glGetUniformLocation(S.pr_prog, "u_tex");
         S.pr_u_ptint = glGetUniformLocation(S.pr_prog, "u_tint");
         S.pr_u_pvig = glGetUniformLocation(S.pr_prog, "u_vig");
+        S.pr_u_dst_srgb = glGetUniformLocation(S.pr_prog, "u_dst_srgb");
         static const float tri[6] = { -1, -1, 3, -1, -1, 3 };
         glGenVertexArrays(1, &S.pr_vao);
         glBindVertexArray(S.pr_vao);
@@ -2572,6 +2579,13 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
 static void compute_release(void);       /* defined with compute pool below */
 
 static void rp_shutdown_resources(void) {
+    /* #248 item 3: rp_init enabled GL_FRAMEBUFFER_SRGB when
+     * S.live.srgb && !S.live.gles; the undo lives here so both a normal
+     * shutdown and a failed init unwind it. The condition MIRRORS the
+     * enable exactly - a shutdown without a matching init frees NULL and
+     * must not call into GL at all. */
+    if (S.live.srgb && !S.live.gles)
+        glDisable(GL_FRAMEBUFFER_SRGB);
     for (int i = 0; i < S.target_cap; i++) {
         if (S.target_depth && S.target_depth[i])
             glDeleteRenderbuffers(1, &S.target_depth[i]);
@@ -3817,12 +3831,17 @@ void rp_end_frame(void) {
             break;
         }
     }
-    if (n == 0 && S.post_pass < 0 && !has_empty_clear && !S.present_active)
-        return; /* nothing to do; BUT with a post pass, target clear, or
-                 * active present target we must still run (an empty pass that
-                 * clears an app target still clears, a present target must
-                 * still blit/restore, and the scene target must NEVER stay
-                 * bound past this call) */
+    if (n == 0 && S.post_pass < 0 && !has_empty_clear && !S.present_active
+        && !S.live.srgb)
+        return; /* nothing to do; BUT with a post pass, target clear, active
+                 * present target, or the sRGB pipeline we must still run (an
+                 * empty pass that clears an app target still clears, a present
+                 * target must still blit/restore, the sRGB compose must still
+                 * deliver the clear and unbind - #248 item 5: the early return
+                 * left S.scene_fbo bound past this call, and the next
+                 * rp_begin_frame captured it as the compose target, a
+                 * permanent self-sampling feedback loop - and the scene target
+                 * must NEVER stay bound past this call) */
 
     for (int h = 0; h < S.pass_count; h++) {
         S.passes[h].span_first = S.passes[h].span_count = 0;
@@ -4174,6 +4193,7 @@ skip_batch:
         GLint u_ptex = S.post_pass >= 0 ? S.u_ptex : S.pr_u_ptex;
         GLint u_ptint = S.post_pass >= 0 ? S.u_ptint : S.pr_u_ptint;
         GLint u_pvig = S.post_pass >= 0 ? S.u_pvig : S.pr_u_pvig;
+        GLint u_dst = S.post_pass >= 0 ? S.u_dst_srgb : S.pr_u_dst_srgb;
         GLuint compose_fb = S.present_active
                                 ? S.target_fbo[S.present_target]
                                 : (GLuint)S.present_fbo;
@@ -4182,6 +4202,13 @@ skip_batch:
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_BLEND);
         glUseProgram(prog);
+        /* #248 item 2: an app target is GL_SRGB8_ALPHA8 under the sRGB
+         * pipeline and the hardware encodes on write - the shader's own
+         * encode must stand down there or the frame comes out
+         * srgb(srgb(linear)). The window (and any GL_RGBA8 destination)
+         * keeps the shader as the one encode point. (-1 uniform location
+         * = a non-sRGB build, where the whole branch is compiled out.) */
+        glUniform1i(u_dst, S.present_active && S.live.srgb && !S.live.gles ? 1 : 0);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, S.scene_tex);
         glUniform1i(u_ptex, 0);
@@ -4224,11 +4251,24 @@ skip_batch:
      * never readable by the app and presenting a colour image does not need
      * it. */
     if (S.present_active && S.present_mode != AME_RP_PRESENT_MANUAL) {
+        /* BYTE-PRESERVING COPY (GL 4.6 §18.3.1): a blit from an sRGB
+         * source DECODES on read while FRAMEBUFFER_SRGB is enabled, and
+         * encodes again if the draw side is sRGB - so the same call is raw
+         * on some drivers (NVIDIA) and converting on others (Mesa 25).
+         * The contract of rp_present_target is "the window shows exactly
+         * the same bytes as the app's target": toggle the enable around
+         * the copy so the conversion is OFF on every desktop driver. GLES
+         * has no such enable (blits there convert unconditionally) and is
+         * served by the compose encoding instead (u_dst_srgb stays 0). */
+        if (S.live.srgb && !S.live.gles)
+            glDisable(GL_FRAMEBUFFER_SRGB);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, S.target_fbo[S.present_target]);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)S.present_fbo);
         glBlitFramebuffer(0, 0, S.vw, S.vh, 0, 0, S.vw, S.vh,
                           GL_COLOR_BUFFER_BIT, GL_NEAREST);
         glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)S.present_fbo);
+        if (S.live.srgb && !S.live.gles)
+            glEnable(GL_FRAMEBUFFER_SRGB);
         S.presented_frames++;
     } else if (S.present_active && S.present_mode == AME_RP_PRESENT_MANUAL) {
         /* the frame IS in the app's target; the app blits it out itself */

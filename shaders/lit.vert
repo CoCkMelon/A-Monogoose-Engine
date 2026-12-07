@@ -31,13 +31,18 @@ void main() {
     vec3 light = ame_forward_light(a_nrm, a_pos, u_ldir, u_lcol, u_lamb,
                                    u_ppos, u_pcol, u_prange, ndl);
 #ifdef AME_SRGB
-    v_col = vec4(ame_srgb_to_lin(a_col.rgb), a_col.a)
+    /* #248 item 1: BOTH colour varyings decode the authored tint - v_diff
+     * used raw sRGB a_col.rgb while u_lcol arrives linear, subtracting
+     * ~2.3x too much direct diffuse from shadowed lit quads */
+    vec3 alin = ame_srgb_to_lin(a_col.rgb);
+    v_col = vec4(alin, a_col.a)
             * vec4(mix(vec3(1.0), light, a_lit), 1.0);
+    v_diff = alin * (u_lcol * ndl * a_lit);
 #else
     v_col = a_col * vec4(mix(vec3(1.0), light, a_lit), 1.0);
+    v_diff = a_col.rgb * (u_lcol * ndl * a_lit);
 #endif
     v_shadow = u_svp * vec4(a_pos, 1.0);
-    v_diff = a_col.rgb * (u_lcol * ndl * a_lit);
     v_ndl_lit = vec2(ndl, a_lit);
     gl_Position = u_vp * vec4(a_pos, 1.0);
 }
