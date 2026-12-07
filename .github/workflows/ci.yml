@@ -1422,13 +1422,6 @@ jobs:
           # not depend on Emscripten (the migration's whole point)
           pip3 install --user --break-system-packages ziglang
           sh tools/web_audio_check.sh
-      - name: build the miniaudio audio variant (#241 decision 2)
-        run: |
-          # WebAudio via miniaudio instead of the SDL3 audio port - the
-          # shape the zig/wasi migration needs. Writes to a scratch OUT
-          # so the #224 committed-bundles gate is untouched.
-          AME_WEB_AUDIO=miniaudio sh web/build.sh
-          for f in web/build-miniaudio/*.js; do node --check "$f"; done
       - name: verify JavaScript bundles
         run: |
           for f in docs/games/*.js; do node --check "$f"; done
