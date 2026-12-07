@@ -125,11 +125,19 @@ void rhi_program_log(int program, char *buf, size_t cap);
 /* uniform lookup by NAME; the location is the backend's token (GL: the
  * location, wgpu: the //ame-reflect binding), opaque to the core. The
  * setters are typed functions because the core's call sites are - a
- * kind-enum blob setter cannot tell a mat4 from a vec4 pair */
+ * kind-enum blob setter cannot tell a mat4 from a vec4 pair.
+ *
+ * NOTE the two orders do not match and only one is declaration order:
+ * attrib LOCATIONS are the bake's declaration order (the layout
+ * comment above), uniform BINDINGS are the bake's assignment numbers
+ * (they interleave) - the //ame-reflect map is the only authority, and
+ * rhi_wgpu.c reads it, never the file order. */
 int rhi_uniform_loc(int program, const char *name);
 void rhi_uniform_1f(int loc, float v);
 void rhi_uniform_2f(int loc, float x, float y);
 void rhi_uniform_1i(int loc, int v);
+/* count > 1 is the array form; the per-value binding map covers the
+ * single-value case exactly (a vec3 is one 12-byte block at offset 0) */
 void rhi_uniform_3fv(int loc, const float *v, int count);
 void rhi_uniform_m4(int loc, const float *m, int count);
 

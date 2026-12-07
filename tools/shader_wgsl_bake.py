@@ -141,12 +141,25 @@ def wrap_uniforms(src: str) -> str:
         counter[0] += 1
         return b
 
-    # One uniform per single-member block: the GL-over-WebGPU shim
-    # (src/gl_wgpu.c) then maps glUniform* by NAME to one binding with a
-    # fixed offset 0 - no WGSL reflection needed. The deterministic map
-    # travels as //ame-reflect comments the shim parses at glCompileShader:
+    # One uniform per single-member block, and the consumer is
+    # rhi_wgpu.c (the NATIVE WebGPU backend - the operator's ruling:
+    # another renderer for another API, no runtime GL->WebGPU shim; an
+    # earlier comment here justified the shape for that dead shim and
+    # this is the corrected justification). For a native WebGPU backend
+    # one binding per uniform IS the bind-group description: glUniform*
+    # maps by NAME to one binding at fixed offset 0, with no WGSL
+    # introspection anywhere. The deterministic map travels as
+    # //ame-reflect comments appended to the WGSL output (naga drops
+    # GLSL comments):
     #   //ame-reflect: NAME BINDING uniform TYPE
     #   //ame-reflect: NAME BINDING texture2d     (sampler at BINDING+1)
+    # Binding NUMBERS are the bake's assignment, not declaration order
+    # (they interleave; rhi_wgpu.c reads this map, never the file
+    # order). And a TYPE's block is ONE value at offset 0: a vec3 is a
+    # 12-byte block (16-aligned in WGSL's uniform layout), which covers
+    # glUniform3fv(loc, 1, ...) exactly and does NOT express std140
+    # arrays - if the core ever passes count > 1 the map needs the
+    # array form first.
     block = ""
     reflect = []
     for ty, name in plain:

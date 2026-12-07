@@ -23,9 +23,12 @@
                             * - the old "#define main ame_web_bootstrap_main"
                             * renamed the bootstrap's own main, which the
                             * callback port removed; the glue is what collides
-                            * now. */
+                            * now. With HANDLED set the rename is suppressed
+                            * too (preprocessor-verified: the test's main stays
+                            * main), so there is no #undef to do afterwards -
+                            * an earlier draft kept one and it read like it
+                            * was still doing the work. */
 #include "../../src/app_web.c"
-#undef main
 
 #include <ame/input.h>
 

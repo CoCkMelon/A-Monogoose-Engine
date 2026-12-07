@@ -125,6 +125,11 @@ OPERATIONAL PLAYBOOK (the sandbox recycles ~hourly; do not re-derive)
     TU + error.c + fs.c (+ audio/backend TUs as needed), -std=c2x or
     gnu2x if POSIX is wanted, sdl3 via pkg-config.
   - Long runs go through CI, not this VM (operator directive).
+  - PIPES MASK EXIT CODES. `cmd --exit-status | tail` reports tail's
+    status, not cmd's - that exact shape reported a FAILED bundle build
+    as a green run (2026-12-07, the pages dispatch). In run: blocks and
+    in this playbook: either no pipe on the status-bearing command, or
+    `set -o pipefail` first (bash), or check ${PIPESTATUS[0]}.
 
 STEP 5 - web audio without Emscripten                     [DONE 2026-12-07]
   Was "miniaudio on web"; RE-SCOPED by the operator ruling 2026-12-06:
