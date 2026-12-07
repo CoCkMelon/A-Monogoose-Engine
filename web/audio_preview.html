@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<!-- web/audio_preview.html - P3 of the web-audio plan (#266): the whole
+     stack, audible. A wasi reactor (no Emscripten) + the wasm audio sink
+     + web/ame_audio.mjs chunk scheduling + a minimal wasi shim. Serve the
+     web/ directory over http (python3 -m http.server) and press the
+     button - AudioContexts start suspended on every browser.
+
+     The feed loop is the app_runtime model in miniature: the host keeps
+     the sink's ring fed (ame_web_demo_pump renders the mixer into it),
+     and the glue drains it on the AudioContext's schedule. The feed is
+     ELAPSED-clocked (frames = wall time since the last feed), not fixed
+     per tick: a fixed cadence drifts against the AudioContext clock and
+     walks the ring into underruns or drop-newest clicks. The ring starts
+     at 3/4 full so the glue's initial lookahead pull cannot starve it. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ame-next - web audio preview</title>
+<style>
+  body { font: 16px system-ui, sans-serif; margin: 4rem auto; max-width: 34rem; }
+  button { font: inherit; padding: .6rem 1.2rem; }
+  #status { margin-top: 1rem; white-space: pre-wrap; font-family: monospace; }
+</style>
+</head>
+<body>
+<h1>ame-next web audio</h1>
+<p>A 440 Hz tone through the mixer, the wasm audio sink, and the
+browser's WebAudio scheduler. No Emscripten, no miniaudio, no
+SharedArrayBuffer.</p>
+<button id="start" disabled>start the tone</button>
+<div id="status">loading wasm…</div>
+
+<script type="module">
+import { wasiImport, bindMemory } from "./wasi_shim.mjs";
+
+const status = document.getElementById("status");
+const button = document.getElementById("start");
+const say = (s) => { status.textContent += (status.textContent ? "\n" : "") + s; };
+
+// The host glue (web/ame_audio.mjs) is the shared wasm-sink host half -
+// imported dynamically so a checkout without it reports WHY the button
+// is dead instead of failing the whole module with a console error.
+let attachAudio = null;
+try { ({ attachAudio } = await import("./ame_audio.mjs")); }
+catch (e) { say("note: web/ame_audio.mjs not present - " + e); }
+
+try {
+    const bytes = await (await fetch("./audio_preview.wasm")).arrayBuffer();
+    const module = await WebAssembly.compile(bytes);
+    const instance = await WebAssembly.instantiate(module, {
+        wasi_snapshot_preview1: wasiImport,
+    });
+    bindMemory(instance.exports.memory);
+    if (typeof instance.exports._initialize === "function")
+        instance.exports._initialize(); // reactor: no main(), no exit
+    say("wasm instantiated (" +
+        WebAssembly.Module.exports(module).length + " exports)");
+
+    const ex = instance.exports;
+    button.disabled = false;
+    button.onclick = () => {
+        button.disabled = true;
+        if (typeof attachAudio !== "function") {
+            say("FAIL: no host glue (web/ame_audio.mjs) - cannot play");
+            return;
+        }
+        if (ex.ame_web_demo_init() !== 0) {
+            say("FAIL: ame_web_demo_init()");
+            return;
+        }
+        // The push model: feed the ring from the mixer, drain via the
+        // glue's scheduler. 3072 frames = 3/4 of the 4096-frame ring
+        // (create request 0 -> the sink's 4096-frame floor): enough for
+        // the glue's ~64 ms lookahead pull, room for feed jitter.
+        ex.ame_web_demo_pump(3072);
+        handle = attachAudio(ex, {
+            sampleRate: 48000,
+            channels: ex.ame_web_audio_channels(),
+        });
+        handle.resume(); // the gesture that unlocks AudioContext
+
+        // elapsed-clocked feed: whatever wall time passed is what the
+        // AudioContext consumed. 40 ms cadence keeps chunks small against
+        // the ring; drop-newest never triggers, underruns never trigger.
+        let last = performance.now();
+        setInterval(() => {
+            const now = performance.now();
+            const frames = Math.round((now - last) * 0.048); // 48 kHz
+            if (frames > 0) { ex.ame_web_demo_pump(frames); last = now; }
+        }, 40);
+        say("tone running (440 Hz) - adjust your volume gently");
+    };
+    let handle = null;
+} catch (e) {
+    say("FAIL: " + e);
+}
+</script>
+</body>
+</html>

@@ -21,3 +21,6 @@ delivery/
 android/app/src/main/jniLibs/*.so
 android/.gradle/
 build-android-tmp/
+
+# the P3 page module - build artifact of tools/web_audio_check.sh
+web/audio_preview.wasm

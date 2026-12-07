@@ -18,7 +18,8 @@ const module = await WebAssembly.compile(bytes);
 // them; the C check calls the first two, so this also asserts the link
 // flags survive)
 const exports = WebAssembly.Module.exports(module).map((e) => e.name);
-for (const need of ["ame_web_audio_drain", "ame_web_audio_channels", "memory"])
+for (const need of ["ame_web_audio_drain", "ame_web_audio_channels",
+                    "malloc", "memory"])
     if (!exports.includes(need)) {
         console.error(`FAIL wasm export missing: ${need}`);
         console.error(`   exports: ${exports.join(", ")}`);
