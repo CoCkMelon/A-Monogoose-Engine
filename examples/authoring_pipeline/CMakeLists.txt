@@ -12,3 +12,11 @@ target_compile_definitions(authoring_pipeline PRIVATE
     # the fixtures travel with the SOURCE, like the tests' fixture defines
     AME_PIPELINE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_options(authoring_pipeline PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
+
+# generated-artifact drift gate (#220 idiom): editing the sidecar without
+# regenerating scene_ids.h/scene_vars.h breaks the build here and in CI.
+add_custom_target(authoring_pipeline_sidecar_check ALL
+    COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/gen_sidecar.py --check
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    VERBATIM)
+add_dependencies(authoring_pipeline authoring_pipeline_sidecar_check)
