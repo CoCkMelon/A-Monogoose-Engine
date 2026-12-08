@@ -1,0 +1,15 @@
+# examples/authoring_pipeline/pipeline_vars.toml - THE SIDECAR (levels.txt
+# MARKERS: "rich tunables go in a SIDECAR ... and/or a GENERATED HEADER").
+# Tunables live HERE and in the generated scene_vars.h - NEVER in marker
+# names. Regenerate the headers after editing:  python3 gen_sidecar.py
+# (verify without writing:  python3 gen_sidecar.py --check).
+
+[markers]
+# name = kind, plus the small tunable blob the game binds at spawn
+P_player_01 = { kind = "P", tunable = 0.0 }
+S_spawn_01  = { kind = "S", tunable = 0.0 }
+C_cookie_01 = { kind = "C", tunable = 2.0 }   # fuel units - the number
+C_cookie_02 = { kind = "C", tunable = 3.0 }   # the jam put in the NAME
+P_player_02 = { kind = "P", tunable = 0.0 }   # (present only to be refused:
+P_player_03 = { kind = "P", tunable = 0.0 }   #  see pipeline_broken.obj)
+E_slime_01  = { kind = "E", tunable = 1.5 }

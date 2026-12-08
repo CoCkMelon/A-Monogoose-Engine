@@ -1,0 +1,34 @@
+# examples/authoring_pipeline/pipeline_broken.obj - the SAME scene with the
+# jam's real failure shapes in it (brackeysjam2025.2, via #221's fixture):
+# a duplicated stable id, names the grammar rejects (the typo "Turet_01"
+# is a shape error under v1 - "Turret_01" would be the kind letter), a
+# valid-shaped name whose kind nobody registered, and a second player the
+# game's validator must refuse. The reference loader prints one verdict
+# per marker and the tier load fails ALL-OR-NOTHING - nothing is spawned.
+# That failure output is the point of this example (README.md step 4).
+g K_col_floor
+v -6.000000 -1.000000 0.000000
+v 6.000000 -1.000000 0.000000
+v 6.000000 -1.000000 4.000000
+v -6.000000 -1.000000 4.000000
+f 1 2 3
+f 1 3 4
+g markers
+o E_slime_01
+v -4.000000 0.000000 1.000000
+o E_slime_01
+v -3.000000 0.000000 1.000000
+o Turet_01
+v -2.000000 0.000000 1.000000
+o Fuel120
+v -1.000000 0.000000 1.000000
+o Mine3
+v 0.000000 0.000000 1.000000
+o Z_ghost_01
+v 1.000000 0.000000 1.000000
+o P_player_02
+v 2.000000 0.000000 1.000000
+o P_player_03
+v 3.000000 0.000000 1.000000
+o C_cookie_01
+v 4.000000 0.000000 1.000000

@@ -131,6 +131,14 @@ and the name carries ONLY a kind prefix plus a stable id:
   grammar check belongs to the level loader's marker tier, run before
   spawning.
 
+  The chain end to end, runnable and with the failure output on screen:
+  examples/authoring_pipeline (#223). It runs the jam's real failure
+  shapes (pipeline_broken.obj) through the shipped gates - this
+  grammar, the batch duplicate check, the #218 resolve diagnostic and
+  the #219 preflight/validator - and prints one verdict per marker
+  before the all-or-nothing refusal. See its README for the
+  authoritative-artifact table and the capture recipe.
+
 A MARKER THAT DOES NOT RESOLVE SAYS SO
   The marker name is typed by hand in the DCC, so a name that does not
   resolve is an AUTHORING error, and the one cheap defence against a
@@ -211,6 +219,32 @@ SOURCES OF TRUTH (per example, #220)
   its regenerated outputs in the same change set. The same table covers
   generated/shaders_gen.c (tools/shader_bake_check.sh) and the font
   bakes (tools/bake_font*).
+
+THE AUTHORITATIVE-ARTIFACT TABLE (the authoring chain, in order)
+  Per file: what produces it, whether a human ever edits it, and what
+  must be regenerated when it changes. Everything right of the DCC
+  export is GENERATED; regenerating rightward is the only legal move.
+
+    artifact                produced by            human edits?   regenerate when IT changes
+    ----------------------- ---------------------- -------------- ---------------------------
+    1. level.blend          the artist / DCC       YES (source)   - (it IS the source)
+    2. level.obj            headless DCC export    NEVER          on every .blend change
+                               (tools/blender_to_obj.py,
+                                bpy.ops.wm.obj_export)
+    3. generated C level    tools/level_to_c.py    NEVER          on every .obj change
+       (level_gen.c/h)      or tools/assimp2c                       (same change set, #220)
+    4. scene sidecar        the designer/script    YES (tunables) -
+       (scene_vars.toml)    (data beside the scene)
+    5. scene_ids.h /        gen tool codegen       NEVER          on every sidecar change
+       scene_vars.h         (examples/authoring_                   (gen_sidecar.py --check)
+                            pipeline/gen_sidecar.py)
+    6. prefab registry      game C code            yes (it is     -
+       (register_prefix)                             code)
+
+  Names live ONLY in (1)-(2) and the sidecar; the runtime sees ids and
+  structs. When two artifacts disagree, the LEFTMOST is right and the
+  right ones are stale - regenerate and commit them together
+  (tools/generated_check.sh enforces this in CI).
 
 BANNED
   - Parsing YAML/JSON at runtime to build a scene graph.
