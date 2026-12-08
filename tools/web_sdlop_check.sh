@@ -28,11 +28,21 @@ ROOT="${1:-$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)}"
 
 SDLOP_REPO="https://github.com/SodoMita/SDLop.git"
 # pinned by COMMIT SHA, not a branch (a live upstream; see
-# tools/sdlop_platform_check.sh for why). SDLop #30's head (WebGL 2:
-# 245 entry points, 71/71 of our GL table - verified by
-# tools/web_gl_check.sh at this SHA): the pin moves to #30's merge SHA
-# when it lands on SDLop main. One pin shared by the web gates.
-SDLOP_SHA="6ee1473fb30a06f3c723be4e2bb782d452158101"
+# tools/sdlop_platform_check.sh for why). THE GL-PATH PIN IS #30's
+# HEAD (38de63a): #30 CLOSED UNMERGED, and SDLop main's own WebGL tier
+# resolves only 65/71 of rp_gl_funcs.h (glDeleteVertexArrays,
+# glDrawBuffers, glBlitFramebuffer and three more are missing -
+# measured at 0091ec7 with tools/web_gl_check.sh). This SHA is ref'd
+# as PR #30's head and the gate below re-verifies 71/71 at it. The
+# WebGPU-path gates pin SDLop main instead (two needs, two pins - the
+# re-audit on #274 caught the pins disagreeing; they now say WHY).
+# Converge on main when its WebGL tier closes the six-name gap.
+# This is the NEWEST GREEN commit on #30's branch (bisected 2026-12-08):
+# 79e60ec (glGen* names reserved until first bind) breaks SDLop's own
+# test_web_gl_browser under HeadlessChrome 156 (name-identity checks at
+# tests/test_web_gl.c:2047,2049), and its child 38de63a with it -
+# reported upstream. Move the pin past that when upstream fixes it.
+SDLOP_SHA="99455bbf770b6c5eaac78e80a0c562aa781d3fd5"
 
 # Deterministic default (NOT TMPDIR-based): tools/web_gl_check.sh reuses
 # this work dir, and the two must agree across invocations - some sandboxes
@@ -74,6 +84,13 @@ if [ ! -d "$SDLOP_SRC/.git" ]; then
     git -C "$SDLOP_SRC" checkout -q FETCH_HEAD
 fi
 got="$(git -C "$SDLOP_SRC" rev-parse HEAD)"
+if [ "$got" != "$SDLOP_SHA" ]; then
+    # A moved pin must RE-PIN the cached checkout, not fail on it: the
+    # work dir outlives pin changes (the sibling gates reuse it).
+    git -C "$SDLOP_SRC" fetch -q --depth 1 origin "$SDLOP_SHA"
+    git -C "$SDLOP_SRC" checkout -q --detach FETCH_HEAD
+    got="$(git -C "$SDLOP_SRC" rev-parse HEAD)"
+fi
 [ "$got" = "$SDLOP_SHA" ] || fail "SDLop checkout is $got, expected $SDLOP_SHA"
 
 # ---------------------------------------------------------------------------

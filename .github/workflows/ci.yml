@@ -13,7 +13,8 @@ on:
     # named it, so the trunk tip was unverified between pull requests and the
     # first PR on this lineage (2026-11-20, the first run since 2026-09-09)
     # inherited two months of untested drift as seven red jobs.
-    branches: [main, master, ame-next-trunk, agent/ame-next-20260905-4ad0fd06]
+    branches: [main, master, ame-next-trunk, agent/ame-next-20260905-4ad0fd06,
+               feature/web-no-emscripten]
   pull_request:
   # On demand: run the matrix against a chosen ref - a baseline for a branch
   # that has none, or a re-run after a runner-image change.

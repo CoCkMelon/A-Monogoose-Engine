@@ -389,7 +389,16 @@ int rhi_texture_create(int w, int h, int format) {
     texs[t].tex = wgpuDeviceCreateTexture(g_device, &d);
     if (!texs[t].tex) return 0;
     texs[t].view = wgpuTextureCreateView(texs[t].tex, NULL);
+    /* EVERY sampler enum must be a real member: SDLop's bridge treats a
+     * zero enum in a sampler descriptor as a defect (it cannot tell an
+     * unset field from memory it does not own) and refuses the create.
+     * rhi_texture_params rebuilds this one with the core's settings. */
     WGPUSamplerDescriptor s = WGPU_SAMPLER_DESCRIPTOR_INIT;
+    s.addressModeU = s.addressModeV = s.addressModeW =
+        WGPUAddressMode_ClampToEdge;
+    s.magFilter = s.minFilter = WGPUFilterMode_Nearest;
+    s.mipmapFilter = WGPUMipmapFilterMode_Nearest;
+    s.maxAnisotropy = 1;
     texs[t].samp = wgpuDeviceCreateSampler(g_device, &s);
     texs[t].w = w;
     texs[t].h = h;
@@ -419,8 +428,11 @@ void rhi_texture_params(int tex, bool linear, bool clamp) {
     WGPUSamplerDescriptor s = WGPU_SAMPLER_DESCRIPTOR_INIT;
     s.magFilter = linear ? WGPUFilterMode_Linear : WGPUFilterMode_Nearest;
     s.minFilter = linear ? WGPUFilterMode_Linear : WGPUFilterMode_Nearest;
+    s.mipmapFilter = WGPUMipmapFilterMode_Nearest;
     s.addressModeU = clamp ? WGPUAddressMode_ClampToEdge : WGPUAddressMode_Repeat;
     s.addressModeV = clamp ? WGPUAddressMode_ClampToEdge : WGPUAddressMode_Repeat;
+    s.addressModeW = clamp ? WGPUAddressMode_ClampToEdge : WGPUAddressMode_Repeat;
+    s.maxAnisotropy = 1;
     forget_texture_groups(tex);
     wgpuSamplerRelease(texs[tex].samp);
     texs[tex].samp = wgpuDeviceCreateSampler(g_device, &s);
@@ -1984,6 +1996,9 @@ static bool record_blit(WGPUTextureView src, WGPUTextureView dst,
     WGPUSamplerDescriptor ss = WGPU_SAMPLER_DESCRIPTOR_INIT;
     ss.magFilter = ss.minFilter = WGPUFilterMode_Nearest;
     ss.mipmapFilter = WGPUMipmapFilterMode_Nearest;
+    ss.addressModeU = ss.addressModeV = ss.addressModeW =
+        WGPUAddressMode_ClampToEdge;
+    ss.maxAnisotropy = 1;
     sampler = wgpuDeviceCreateSampler(g_device, &ss);
     if (!sampler) goto done;
     WGPUBindGroupEntry entries[] = {
