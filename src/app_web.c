@@ -147,6 +147,12 @@ static SDL_Window *g_window;
 static SDL_GLContext g_gl;
 static float g_mouse_scale = 1.0f;
 static int g_running = 1;
+static int g_paused; /* page-shell PARKED state (ame_set_running): the loop
+                      * stays alive and does nothing - the loader pauses
+                      * off-screen games "so one rAF loop runs at a time"
+                      * and must be able to resume them, and the profile
+                      * test parks the app while it queues imports. This is
+                      * NOT a quit: g_running is the quit channel. */
 static int g_quit_called;
 static double g_last_time;
 static int g_argc;
@@ -199,7 +205,7 @@ static void sync_mouse_scale(void) {
  * LINKER (--export=ame_set_running --export=ame_audio_resume in
  * web/build.sh), not by a toolchain attribute: the source stays free of
  * any one toolchain's export spelling. */
-void ame_set_running(int r) { g_running = r ? 1 : 0; }
+void ame_set_running(int r) { g_paused = r ? 0 : 1; }
 void ame_audio_resume(void) {
     /* idempotent: covers attach-before-gesture. On this target the audio
      * device is the wasm web sink; the UNLOCK gesture is the page's
@@ -562,6 +568,8 @@ SDL_AppResult SDL_AppIterate(void *appstate) {
     (void)appstate;
     if (!g_running)
         return SDL_APP_SUCCESS;
+    if (g_paused)
+        return SDL_APP_CONTINUE; /* parked: alive but idle until resumed */
 
     double now = ame_time_seconds();
     double dt = g_last_time > 0.0 ? now - g_last_time : 0.0;
