@@ -230,7 +230,9 @@ set(AME_COMPONENT_LAYERS
     tilemap:render
     debug_watch:render,text
     text:render
-    kinematic:geometry)
+    kinematic:geometry
+    follow:geometry,camera
+    level:geometry)
 
 set(AME_ABSENT_CHANGED TRUE)
 while(AME_ABSENT_CHANGED)
@@ -469,7 +471,7 @@ if(AME_APP_BACKEND_CHOICE STREQUAL "sdlpull")
                          "${CMAKE_CURRENT_SOURCE_DIR}/src/app_runtime.c")
 endif()
 
-set(AME_COMPONENT_SRC audio audio_ray geometry kinematic camera render text
+set(AME_COMPONENT_SRC audio audio_ray geometry kinematic camera follow level render text
                       app_platform
                        time events prefab input input_asyncinput input_sdl
                        app_ime mesh
@@ -650,6 +652,22 @@ function(ame_components_for dim)
     ame_component(camera ${dim})
     if(TARGET ame_comp_camera_${dim}d)
         target_link_libraries(ame_comp_camera_${dim}d PUBLIC ame_core_${dim}d)
+    endif()
+    # follow: the S18 third-person spring-arm camera. Assembly on geometry
+    # (the SOLID-only occlusion cast) and camera_make (the guarded projection).
+    ame_component_available(follow ${dim} _fo_ok)
+    if(_fo_ok)
+        ame_component(follow ${dim})
+        target_link_libraries(ame_comp_follow_${dim}d PUBLIC
+                              ame_core_${dim}d ame_comp_geometry_${dim}d
+                              ame_comp_camera_${dim}d)
+    endif()
+    # level: the OBJ tier -> world bake (WP6). Core owns obj/prefab.
+    ame_component_available(level ${dim} _lv_ok)
+    if(_lv_ok)
+        ame_component(level ${dim})
+        target_link_libraries(ame_comp_level_${dim}d PUBLIC
+                              ame_core_${dim}d ame_comp_geometry_${dim}d)
     endif()
     # render: 3338 lines, and dependencies only on core + the GL platform.
     # NOTE the ordering this proves: text.c calls rp_* , render.c never calls

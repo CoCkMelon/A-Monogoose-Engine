@@ -1,0 +1,54 @@
+ame-next ENGINE SPEC
+File: follow.txt - third-person follow camera (S18)
+
+GOAL
+A spring-arm camera that tracks a target: yaw/pitch look, an arm that
+pulls in INSTANTLY on occlusion and returns SMOOTHLY when clear. Like
+kinematic.txt this is ASSEMBLY on existing modules - geometry for the
+occlusion cast, camera_make for the projection - never a second camera
+maths implementation (camera.h owns that).
+
+TWO-LAYER SHAPE
+  SETUP  ame_follow_desc: arm_length, arm_height, pitch_min/max_deg,
+         fov_deg, zn/zf, return_speed, skin. Validated once by
+         ame_follow_make, which places the camera on the target at a
+         starting (yaw, pitch) and names the offending field on refusal.
+  HOT    ame_follow: yaw, pitch, arm (the live arm length), and the
+         finished ame_camera value every update rebuilds.
+  PER CALL: ame_follow_look (look input in radians, pitch clamped) and
+  ame_follow_update (target pos, viewport, dt - from app_render or the
+  fixed step, with that call's dt).
+
+THE ARM RULE
+  Shrink INSTANTLY to the clear distance when a SOLID occludes the
+  pivot -> camera line; grow SMOOTHLY toward the target at return_speed
+  otherwise. One rule covers "pull in on hit" and "smooth return"; the
+  minimum arm is the skin width, the maximum is arm_length.
+  Only AME_GEO_FLAG_SOLID statics occlude - a trigger volume between the
+  player and the camera is a volume, not a wall (the cast checks the
+  per-shape flags and the exact ray, never a bounding box).
+
+THE GUARDS STAY WHERE THEY WERE SETTLED
+  The projection is camera_make's: fov/zn/zf pass through the descriptor
+  and are re-validated there (s3a/s7). follow_make refuses zf <= zn
+  itself so the refusal names the field. There is no projection maths in
+  follow.c - a follow camera that "knows" its own matrix is how the
+  zn/zf traps come back. (2D note: the ortho zoom guards are camera.h's;
+  this module has no 2D mode at all.)
+
+3D ONLY
+  AME_2D builds refuse at ame_follow_make ("a side-scroller has no
+  spring arm"); test_follow_2d pins the refusal.
+
+WHAT IT DOES NOT DO
+  No input reading (the app scales mouse/stick deltas and calls
+  _look - deadzone and sensitivity are input.txt's game). No smoothing
+  of the look itself (WP11 feel). No shake, no collision padding of the
+  near plane beyond skin. The target is a POSITION: the caller moves it
+  (kinematic.h's actor is the intended source).
+
+CENSUS
+Consumes geometry.h's per-shape ray + flags (the S17/S18 census surface)
+and camera_make. Implementation: src/follow.c. Tests:
+tests/test_follow.c - placement, look clamps, the pull-in distance, the
+return rate, trigger-volumes-dont-occlude, and the zn/zf refusal.

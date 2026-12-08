@@ -1,0 +1,51 @@
+ame-next ENGINE SPEC
+File: level.txt - the level bake (S18 / WP6)
+
+GOAL
+ONE authored mesh is the level's single source. The same OBJ groups that
+draw the wall bake the wall: ame_level_bake walks a loaded ame_mesh and
+turns its named tiers into the live world.
+
+THE TIERS (mesh.h / levels.txt MARKERS)
+  K_col_*  geometry groups (they HAVE faces) -> SOLID colliders. The
+           kind after the prefix picks the shape: "box"/"sph" prefixes
+           (K_col_box_floor, K_col_sph_boulder) add the named primitive
+           from the group's bounds through geometry.h's adders;
+           anything else - including "cyl"/"cap" until geometry.h grows
+           those world adders - bakes mesh proxies
+           (ame_geo_add_mesh_proxies: the spec's "baked colliders").
+  T_*      geometry groups -> TRIGGER volumes (AME_GEO_FLAG_TRIGGER,
+           never SOLID). The actor's sweeps skip them and its trigger
+           mask reports touches - that mask IS the trigger event surface
+           ("trigger volumes -> events").
+  POINT markers (locator verts, no faces) -> ame_prefab_spawn through
+           the registered name/prefix table ("marker spawns -> prefab",
+           prefab.h). A marker no prefab claims is COUNTED (unclaimed),
+           never dropped silently - the audit trail for a typo'd DCC
+           name.
+  Visual-only groups (faces, no tier prefix) -> nothing here; the
+  renderer owns them.
+
+WHY BAKE AT LOAD
+Markers and collision proxies resolve at LOAD time into integer ids and
+static shapes (levels.txt MARKERS); nothing looks names up per frame.
+The bake is setup assembly over the geometry world + prefab registry -
+same shape as the trace/ray runtime it feeds: assembly on geometry.h,
+never a second collision implementation.
+
+3D ONLY
+AME_2D builds refuse ("the level bake is 3D-only") - a side-scroller's
+tilemap is a different authoring path (tilemap.txt).
+
+WHAT IT DOES NOT DO
+No runtime glTF (out of campaign scope), no dynamic bodies (no rigid
+solver in v0), no transform hierarchy on groups (markers carry a point;
+prefab.h owns the richer spawn transform). proxy_cells bounds the mesh
+proxy grid (clamped [1,64], default 4).
+
+CENSUS
+Consumes obj.h (ame_mesh tiers), geometry.h adders + mesh proxies +
+flags, prefab.h spawn registry. Implementation: src/level.c. Tests:
+tests/test_level.c - tier routing, flag correctness, unclaimed markers,
+the no-groups refusal. The walker slice (examples/walker) is the
+end-to-end demonstration.
