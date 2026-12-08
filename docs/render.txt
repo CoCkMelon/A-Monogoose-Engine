@@ -289,6 +289,13 @@ WINDOW's clear belongs to the frame: rp_frame_clear(rgba),
 rp_frame_clear_mode(mode), rp_frame_depth_clear(on) - or ame_rp_desc at
 init.
 
+Why "explicit and optional" is the shape and not laziness - the rule and
+the measured reasons (the s6-clear-depth-trap and s6-gl-abi-cleardepthf
+history) are in principles.txt, "CLEARS ARE EXPLICIT". And the COLOUR of
+a clear is not "what glClearColor stores": it is an authored display
+value the pipeline decodes - color.txt, INPUT DECODE (clears join that
+point with no exception).
+
 THE DEPTH COMPARE IS PER PASS, AND IT IS RESTORED
 .depthfunc takes an ame_rp_depthfunc: INHERIT (0, the zeroed default, == the
 frame's GL_LEQUAL), LESS, LEQUAL, GREATER, ALWAYS. rp_pass_depthfunc(pass,
