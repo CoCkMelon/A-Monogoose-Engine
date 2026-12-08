@@ -229,7 +229,8 @@ set(AME_COMPONENT_LAYERS
     particles:render
     tilemap:render
     debug_watch:render,text
-    text:render)
+    text:render
+    kinematic:geometry)
 
 set(AME_ABSENT_CHANGED TRUE)
 while(AME_ABSENT_CHANGED)
@@ -468,7 +469,7 @@ if(AME_APP_BACKEND_CHOICE STREQUAL "sdlpull")
                          "${CMAKE_CURRENT_SOURCE_DIR}/src/app_runtime.c")
 endif()
 
-set(AME_COMPONENT_SRC audio audio_ray geometry camera render text
+set(AME_COMPONENT_SRC audio audio_ray geometry kinematic camera render text
                       app_platform
                        time events prefab input input_asyncinput input_sdl
                        app_ime mesh
@@ -636,6 +637,14 @@ function(ame_components_for dim)
     ame_component(geometry ${dim})
     if(TARGET ame_comp_geometry_${dim}d)
         target_link_libraries(ame_comp_geometry_${dim}d PUBLIC ame_core_${dim}d)
+    endif()
+    # kinematic: the S17 character controller. Assembly on geometry's queries
+    # (plan-3d-puzzle decision 2), so the edge is geometry and nothing else.
+    ame_component_available(kinematic ${dim} _kn_ok)
+    if(_kn_ok)
+        ame_component(kinematic ${dim})
+        target_link_libraries(ame_comp_kinematic_${dim}d PUBLIC
+                              ame_core_${dim}d ame_comp_geometry_${dim}d)
     endif()
     # camera: validation + the four kind-blind queries. Needs only core.
     ame_component(camera ${dim})
