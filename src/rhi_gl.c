@@ -99,6 +99,17 @@ void rhi_set_loader(void *(*getproc)(const char *name)) {
     g_getproc = getproc;
 }
 
+static void *g_window;
+
+void rhi_start(void *window) {
+    g_window = window; /* the GL context already came with it */
+}
+
+bool rhi_ready(void) {
+    (void)g_window;
+    return true; /* GL comes up synchronously */
+}
+
 static bool load_gl(void) {
     if (!g_getproc) {
         ame_set_error(AME_ERR_GL_LOADER,
@@ -148,6 +159,17 @@ static bool load_gl(void) {
 #else /* AME_GL_DIRECT */
 void rhi_set_loader(void *(*getproc)(const char *name)) {
     (void)getproc; /* entry points are linked; nothing to resolve */
+}
+
+static void *g_window;
+
+void rhi_start(void *window) {
+    g_window = window; /* the GL context already came with it */
+}
+
+bool rhi_ready(void) {
+    (void)g_window;
+    return true; /* GL comes up synchronously */
 }
 
 static bool load_gl(void) {

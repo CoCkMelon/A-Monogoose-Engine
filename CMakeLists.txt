@@ -154,6 +154,10 @@ list(FILTER AME_ENGINE_SRC EXCLUDE REGEX ".*/app_sdlpull\.c$")
 # the Emscripten bootstrap is web-only (needs <emscripten/*>, built by
 # web/build.sh, never by desktop CMake): keep it out of the glob too
 list(FILTER AME_ENGINE_SRC EXCLUDE REGEX ".*/app_web\.c$")
+# the WebGPU backend (W3b) needs SDLop's headers (<SDL3/SDLop_webgpu.h>),
+# which no desktop or Emscripten build has: it joins ONLY the wasm
+# builds that carry SDLop, and tools/web_rhi_wgpu_check.sh is its gate.
+list(FILTER AME_ENGINE_SRC EXCLUDE REGEX ".*/rhi_wgpu\.c$")
 # The bootstrap a game compiles (build.txt rule 7) follows the app
 # backend choice - selected BELOW, after AME_WITH_APP_BACKEND is parsed
 # (a condition on a variable set later in the file is always false: that

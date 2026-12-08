@@ -65,7 +65,8 @@ for _f in src/*.c; do
     _b=${_f#src/}
     case "$_b" in
         app_sdl.c|app_web.c|app_sdlpull.c|app_runtime.c|input_asyncinput.c|\
-        dialogue.c|audio_backend_sdl3.c|audio_backend_miniaudio.c) continue;;
+        dialogue.c|audio_backend_sdl3.c|audio_backend_miniaudio.c|\
+        rhi_wgpu.c) continue;;
     esac
     ENGINE="$ENGINE $_f"
 done

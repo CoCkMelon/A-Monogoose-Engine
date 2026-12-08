@@ -278,4 +278,16 @@ const char *rhi_string(int which);
  * backend that needs no external proc source ignores it. */
 void rhi_set_loader(void *(*getproc)(const char *name));
 
+/* --- async bring-up + surface window --------------------------------- */
+/* The bootstrap starts the backend BEFORE the engine inits and waits
+ * for it: a WebGPU device only exists after the host's event loop has
+ * turned (the requestAdapter/requestDevice callbacks), while GL comes
+ * up synchronously. rhi_start(window) begins bring-up and records the
+ * window the backend draws into (the canvas hangs off it - the N-games-
+ * one-page case names its canvas through the window); rhi_ready() says
+ * resource creation can begin (rhi_init follows). GL: start stores the
+ * window, ready is immediately true. */
+void rhi_start(void *window);
+bool rhi_ready(void);
+
 #endif /* rhi_h_ */

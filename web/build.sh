@@ -59,7 +59,7 @@ fi
 # app_runtime.c / app_sdlpull.c: the shared runtime and the pull glue
 # belong to the desktop bootstraps - app_web.c carries its own loop
 # accessors and main, so sweeping them in duplicates symbols
-WEB_EXCLUDE="app_sdl.c app_web.c app_sdlpull.c app_runtime.c input_asyncinput.c dialogue.c audio_backend_miniaudio.c"
+WEB_EXCLUDE="app_sdl.c app_web.c app_sdlpull.c app_runtime.c input_asyncinput.c dialogue.c audio_backend_miniaudio.c rhi_wgpu.c"
 ENGINE=""
 for _f in src/*.c; do
     _b=${_f#src/}

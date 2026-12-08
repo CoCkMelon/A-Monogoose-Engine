@@ -590,6 +590,8 @@ jobs:
         run: sh tools/render_gl_surface_check.sh
       - name: the S3 GL coverage gate (the renderer's table, 71/71)
         run: sh tools/web_gl_check.sh
+      - name: the W3b.1 WebGPU backend gate (the resource layer)
+        run: sh tools/web_rhi_wgpu_check.sh
 
   web-shaders:
     name: "web (build-time GLSL -> WGSL bake, whole corpus)"
