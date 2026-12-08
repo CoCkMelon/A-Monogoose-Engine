@@ -140,3 +140,26 @@ STEP POLICY - THE APP DECLARES ITS RATE (fixed step RECOMMENDED)
       deliberately declared VARIABLE.
   The split-thread model keeps both safe: the step thread owns sim
   state, and input writes atomics the realtime/render/sim layers read.
+
+CLEARS ARE EXPLICIT - A FEATURE, NOT OVERHEAD
+  Rule: nothing is implicitly cleared. The window's clear belongs to
+  the FRAME (rp_frame_clear* / ame_rp_desc at init); a target pass's
+  clear belongs to that PASS (.clear / rp_pass_clear). An omitted
+  .clear is "clear nothing", never "the right colour". (API surface:
+  render.txt "CLEARS ARE EXPLICIT AND OPTIONAL"; the COLOUR of a clear
+  is an authored display value the pipeline decodes - color.txt
+  INPUT DECODE.)
+  Why: an implicit clear hides target-inheritance bugs - the clear
+  would belong to "the frame" while draws land on targets the frame
+  never sees, so a pass that forgets its clear silently accumulates
+  and one that inherits another's silently reuses it. S3 measured the
+  seed-inheritance version of that cost (.clear dropped in a setter
+  migration changed pixels on 6 of 9 goldens - THE TWO-LAYER RULE),
+  and the explicit contract is load-bearing in the GL layer too: the
+  s6-clear-depth-trap history (PR #63) - an omitted .clear_depth meant
+  "whatever GL had" instead of the documented 1.0 until the call was
+  validated - and s6-gl-abi-cleardepthf (issue #37) - the depth clear
+  went through the WRONG FUNCTION PROTOTYPE (glClearDepthf bound as
+  GLdouble) until the loader ABI was gated. Both were silent until
+  pixels. Explicit, validated clears are what turn a missing or wrong
+  clear into a loud error instead of a haunted frame.

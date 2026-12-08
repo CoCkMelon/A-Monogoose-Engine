@@ -42,7 +42,10 @@ Exactly three, named, and nowhere else:
      the engine decodes the authored colour and the spec's encode stores
      exactly the authored display value. tests/test_srgb.c pins the round
      trip; the naive assumption "clears store what you pass" was measured
-     wrong on Mesa and is wrong per spec.
+     wrong on Mesa and is wrong per spec. (This point says what COLOUR a
+     clear is; why clears are explicit at all is the clear-pattern rule -
+     principles.txt "CLEARS ARE EXPLICIT", render.txt "CLEARS ARE EXPLICIT
+     AND OPTIONAL".)
 
   2. TEXTURE DECODE. Colour texture uploads (rp_load_texture and
      rp_load_texture_file, comps 3/4) are stored with an sRGB internal
