@@ -1,16 +1,19 @@
 #!/usr/bin/env node
-/* tools/web_rhi_wgpu_check_run.mjs - drive the W3b.1 rhi_wgpu probe
- * under node with a small navigator.gpu mock (the web_gpu_check
- * mock's shape, extended to the resource layer). SDLop's REAL
+/* tools/web_rhi_wgpu_check_run.mjs - drive the rhi_wgpu probe under
+ * node with a small navigator.gpu mock (the web_gpu_check mock's
+ * shape, extended to the resource layer and now the raster layer:
+ * render passes, pipelines, bind groups, draws). SDLop's REAL
  * web/sdlop.mjs + web/webgpu.mjs do the host work; only the browser
  * API is faked. The probe prints its own report and its exit code is
- * the verdict - the runner asserts it and echoes the report.
+ * the verdict - the runner asserts lower bounds on the mock's activity
+ * and then that code.
  *
  *   node tools/web_rhi_wgpu_check_run.mjs probe.wasm   (cwd = SDLop build) */
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
 let submits = 0, writes = 0, textures = 0;
+let draws = 0, passes = 0, pipelines = 0, bindGroups = 0;
 
 class MockBuffer {
     constructor(desc) {
@@ -38,14 +41,43 @@ class MockTexture {
 }
 class MockTextureView { destroy() {} set label(v) { this._label = v; } }
 class MockSampler { destroy() {} set label(v) { this._label = v; } }
+/* the shapes the creators hand back: no browser validation, just the
+ * destroy() the bridge's release paths call and the label it sets */
+class MockObject { destroy() {} set label(v) { this._label = v; } }
 
-const encoder = {
-    copyBufferToBuffer() {},
-    beginRenderPass() { return { setPipeline() {}, draw() {}, end() {} }; },
-    finish() { return {}; },
-    release() {},
-    set label(v) { this._label = v; },
-};
+/* The bridge's render handlers resolve an id and call the method on
+ * whatever object it names (wgpu_render_draw*, wgpu_render_set_vertex_
+ * buffer/set_index_buffer all take the id they are handed); a render
+ * pass is what the backend hands them, and both the pass and its
+ * encoder carry the set so no handler can meet a missing method and
+ * have its throw swallowed into a null handle. */
+function drawSurface() {
+    return {
+        setPipeline() {},
+        setBindGroup() {},
+        setVertexBuffer() {},
+        setIndexBuffer() {},
+        setViewport() {},
+        setScissorRect() {},
+        draw() { draws += 1; },
+        drawIndexed() { draws += 1; },
+        end() {},
+        set label(v) { this._label = v; },
+    };
+}
+
+/* A FRESH encoder per createCommandEncoder: the backend creates,
+ * finishes and releases encoders across submit_before_write and
+ * frame_end, and a singleton would alias the two */
+function drawEncoder() {
+    const enc = drawSurface();
+    enc.copyBufferToBuffer = () => {};
+    enc.beginRenderPass = () => { passes += 1; return drawSurface(); };
+    enc.finish = () => ({});
+    enc.release = () => {};
+    return enc;
+}
+
 const queue = {
     submit() { submits += 1; },
     writeBuffer() { writes += 1; },
@@ -60,9 +92,16 @@ const device = {
     createBuffer(desc) { return new MockBuffer(desc); },
     createTexture(desc) { return new MockTexture(desc); },
     createSampler() { return new MockSampler(); },
-    createCommandEncoder() { return encoder; },
-    createShaderModule() { return {}; },
-    createRenderPipeline() { return {}; },
+    createShaderModule() { return new MockObject(); },
+    createBindGroupLayout() { return new MockObject(); },
+    createPipelineLayout() { return new MockObject(); },
+    createBindGroup() { bindGroups += 1; return new MockObject(); },
+    createRenderPipeline() { pipelines += 1; return new MockObject(); },
+    createCommandEncoder() { return drawEncoder(); },
+    /* the mock validates nothing, so every scope pops clean - the
+     * bridge awaits the result, hence the promise */
+    pushErrorScope() {},
+    popErrorScope() { return Promise.resolve(null); },
     destroy() {},
     set label(v) { this._label = v; },
     set onuncapturederror(v) { this._onuncapturederror = v; },
@@ -116,16 +155,28 @@ async function main() {
     const app = await runtime.loadSDLop({ wasm: bytes, allowEval: true });
     const code = await app.start();
     if (app.error) { console.error(app.error); return 2; }
-    console.log(`mock totals: submits=${submits} writes=${writes} textures=${textures}`);
-    if (submits < 1) {
-        console.error("FAIL no queue submissions went through the mock");
+    console.log(`mock totals: draws=${draws} passes=${passes} pipelines=${pipelines} ` +
+                `bindGroups=${bindGroups} submits=${submits} writes=${writes} ` +
+                `textures=${textures}`);
+    let short = false;
+    for (const [name, got, want] of [["draws", draws, 4], ["passes", passes, 3],
+                                     ["pipelines", pipelines, 2],
+                                     ["bindGroups", bindGroups, 1],
+                                     ["submits", submits, 1]]) {
+        if (got < want) {
+            console.error(`FAIL ${name}: ${got} < ${want} - the raster layer ` +
+                          `did not reach the mock`);
+            short = true;
+        }
+    }
+    if (short) {
         return 1;
     }
     if (code !== 0) {
         console.error(`FAIL the probe reported failures (exit ${code})`);
         return 1;
     }
-    console.log("PASS web_rhi_wgpu_check: the backend's resource layer works end to end");
+    console.log("PASS web_rhi_wgpu_check: the backend's raster layer works end to end");
     return 0;
 }
 

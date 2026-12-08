@@ -223,8 +223,14 @@ STEP 7 - the WebGPU pivot: another renderer for another API
             a module even for bad WGSL - the honest compute refusal,
             the per-binding uniform scratch's multi-draw limit).
             13/13 still green                                    DONE
-    W3b.2b  passes, pipelines keyed on draw state, draws, present,
-            the uniform ring, reflect storage/image/depth kinds   OPEN
+    W3b.2b.1  the raster layer: lazy passes + clears, GL-verbatim
+            vertex/index capture, the pipeline cache keyed on draw
+            state, bind groups with a uniform ring (dynamic offsets),
+            draws, the offscreen blit - 22/22 in
+            tools/web_rhi_wgpu_check.sh                        DONE
+    W3b.2b.2  the surface: configure/current-texture/target-0 passes
+            + present, the uniform ring's depth kind, the compute
+            reflect kinds + dispatch                          OPEN
     W3c   app wiring (app_web.c on rhi_wgpu: rhi_start/rhi_ready)
           + capture parity                                       OPEN
   GATES: web_sdlop_check / web_gl_check / web_boot_check (S2-S4),

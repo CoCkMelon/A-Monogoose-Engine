@@ -1,5 +1,6 @@
-/* tools/web_rhi_wgpu_check_main.c - W3b.1's gate probe (#241): drive
- * the rhi_wgpu backend's RESOURCE layer under the node mock.
+/* tools/web_rhi_wgpu_check_main.c - the rhi_wgpu backend's gate probe
+ * (#241): drive its RESOURCE layer (W3b.1) and its RASTER layer
+ * (W3b.2b) under the node mock.
  *
  * The shape IS the bootstrap's future bring-up (app_web.c, W3c):
  * SDL_MAIN_USE_CALLBACKS, kick rhi_start(window) in AppInit, poll
@@ -13,8 +14,16 @@
  *   - textures: RGBA8 / sRGB / DEPTH24 create + upload + params;
  *   - targets: COLOR / COLOR_DEPTH / DEPTH_ONLY assembly + complete;
  *   - fences: the token cycle is harmless;
- *   - honest refusals: readback and draws report AME_ERR_UNSUPPORTED
- *     (an absent feature must be ABSENT, not a stub that lies). */
+ *   - shaders/programs: WGSL modules, the two-phase link, the
+ *     //ame-reflect uniform map (bindings, not declaration order), an
+ *     empty log on success;
+ *   - the raster layer: create-time vertex capture, offscreen draws
+ *     (lazy pass + pipeline + bind group + uniform ring), a mid-pass
+ *     clear, the pipeline cache's miss and hit paths, the offscreen
+ *     blit, and the surface draw's refusal;
+ *   - honest refusals: readback and surface draws report
+ *     AME_ERR_UNSUPPORTED (an absent feature must be ABSENT, not a
+ *     stub that lies). */
 #include <SDL3/SDL.h>
 #define SDL_MAIN_USE_CALLBACKS
 #include <SDL3/SDL_main.h>
@@ -28,7 +37,7 @@
 
 static SDL_Window *window;
 static int checks, failed, done;
-static char report[2048];
+static char report[4096];
 
 static void ok(const char *name, int cond) {
     checks += 1;
@@ -82,16 +91,146 @@ static void run_checks(void) {
     ok("fence token cycle", f != 0 && rhi_wait(f));
     rhi_fence_destroy(f);
 
-    /* honest refusals: the readback cannot be synchronous on this
-     * backend and the draws land with W3b.2 - both must SAY so */
+    /* honest refusal: the readback cannot be synchronous on this
+     * backend - it must SAY so */
     ame_clear_error();
     rhi_buffer_read(vbo, px, sizeof data);
     ok("readback refuses with AME_ERR_UNSUPPORTED",
        ame_last_error_code() == AME_ERR_UNSUPPORTED);
+
+    /* --- the raster layer ---------------------------------------------
+     * Set up EXACTLY as the engine's sites do: rhi_layout_create binds
+     * the new layout, rhi_buffer_create binds the new buffer (the
+     * element target for RHI_USAGE_INDEX while a layout is bound), and
+     * rhi_attrib snapshots the currently bound ARRAY buffer. That order
+     * is the create-time capture under test. */
+    int layout = rhi_layout_create();
+    int tvbo = rhi_buffer_create(6 * sizeof(float), RHI_USAGE_STATIC);
+    static const float tri[6] = { -1, -1, 3, -1, -1, 3 };
+    rhi_buffer_update(tvbo, 0, tri, sizeof tri);
+    int tibo = rhi_buffer_create(3 * sizeof(uint32_t), RHI_USAGE_INDEX);
+    static const uint32_t tri_idx[3] = { 0, 1, 2 };
+    rhi_buffer_update(tibo, 0, tri_idx, sizeof tri_idx);
+    rhi_attrib(layout, 0, 2, RHI_TYPE_F32, false, 8, 0);
+    rhi_bind_layout(0);
+
+    /* Hand-written WGSL carrying the bake's //ame-reflect format. The
+     * mock compiles no WGSL: the map parsing and the call sequence are
+     * what this gate tests. */
+    static const char vs_src[] =
+        "@group(0) @binding(0) var<uniform> u_scale: f32;\n"
+        "@vertex fn main(@location(0) pos: vec2f) -> @builtin(position) vec4f\n"
+        "{ return vec4f(pos * u_scale, 0.0, 1.0); }\n"
+        "//ame-reflect: u_scale 0 uniform float\n";
+    static const char fs_src[] =
+        "@group(0) @binding(32) var<uniform> u_mix: f32;\n"
+        "@group(0) @binding(33) var tex: texture_2d<f32>;\n"
+        "@group(0) @binding(34) var smp: sampler;\n"
+        "@fragment fn main() -> @location(0) vec4f\n"
+        "{ return textureSampleLevel(tex, smp, vec2f(0.5), 0.0) * u_mix; }\n"
+        "//ame-reflect: u_mix 32 uniform float\n"
+        "//ame-reflect: tex 33 texture2d\n";
+
     ame_clear_error();
+    const char *const vs_parts[1] = { vs_src };
+    const char *const fs_parts[1] = { fs_src };
+    int vs = rhi_shader_create(RHI_STAGE_VERTEX, 1, vs_parts);
+    int fs = rhi_shader_create(RHI_STAGE_FRAGMENT, 1, fs_parts);
+    ok("vertex and fragment WGSL modules create and report ok",
+       vs != 0 && fs != 0 && rhi_shader_ok(vs) && rhi_shader_ok(fs) &&
+       ame_last_error_code() == AME_ERR_OK);
+
+    /* two-phase on purpose: create+attach, the attrib binds, then link */
+    int prog = rhi_program_create(vs, fs);
+    rhi_program_bind_attrib(prog, 0, "pos");
+    bool linked = rhi_program_link(prog);
+    char plog[256] = { 0 };
+    rhi_program_log(prog, plog, sizeof plog);
+    ok("program links with the a_pos attribute and reports an empty log",
+       prog != 0 && linked && rhi_program_ok(prog) && strlen(plog) == 0);
+
+    int loc_scale = rhi_uniform_loc(prog, "u_scale");
+    int loc_mix = rhi_uniform_loc(prog, "u_mix");
+    int loc_tex = rhi_uniform_loc(prog, "tex");
+    ok("uniform locations come from the //ame-reflect map (0, 32, 33)",
+       loc_scale == 0 && loc_mix == 32 && loc_tex == 33);
+    /* the GL contract: a miss is -1 AND no error */
+    ame_clear_error();
+    int loc_unknown = rhi_uniform_loc(prog, "u_nowhere");
+    ok("an unknown uniform name returns -1 and leaves the error state clean",
+       loc_unknown == -1 && ame_last_error_code() == AME_ERR_OK);
+
+    ame_clear_error();
+    rhi_use(prog);
+    rhi_uniform_1f(loc_scale, 1.0f);
+    rhi_uniform_1f(loc_mix, 1.0f);
+    rhi_uniform_1i(loc_tex, 1);
+    rhi_bind_texture(1, rgba);
+    ok("uniform writes and the unit-1 texture bind record no error",
+       ame_last_error_code() == AME_ERR_OK);
+
+    ame_clear_error();
+    rhi_frame_begin();
+    rhi_begin(tc);
+    rhi_draw_buffers(1, 0);
+    rhi_clear_color(0.1f, 0.2f, 0.3f, 1.0f);
+    rhi_clear_depth(1.0);
+    rhi_clear_mask(RHI_CLEAR_COLOR | RHI_CLEAR_DEPTH);
+    rhi_bind_layout(layout);
+    rhi_draw_indexed(3, 0);
+    rhi_end();
+    rhi_frame_end();
+    ok("draw to an offscreen target records through the encoder",
+       ame_last_error_code() == AME_ERR_OK);
+
+    ame_clear_error();
+    rhi_frame_begin();
+    rhi_begin(tc);
+    rhi_clear_color(0.5f, 0.25f, 0.125f, 1.0f);
+    rhi_clear_mask(RHI_CLEAR_COLOR | RHI_CLEAR_DEPTH);
+    rhi_use(prog);
+    rhi_uniform_1f(loc_scale, 2.0f); /* a DIFFERENT ring slice */
+    rhi_draw_indexed(3, 0);
+    rhi_clear_mask(RHI_CLEAR_COLOR); /* a clear INSIDE an open pass */
     rhi_draw_fullscreen();
-    ok("draw refuses with AME_ERR_UNSUPPORTED",
+    rhi_end();
+    rhi_frame_end();
+    ok("a second draw with a new uniform value, a mid-pass clear and a "
+       "fullscreen draw",
+       ame_last_error_code() == AME_ERR_OK);
+
+    ame_clear_error();
+    rhi_blit(tc, td, 0, 0, 8, 8, 0, 0, 8, 8);
+    ok("a blit between two offscreen colour targets records no error",
+       ame_last_error_code() == AME_ERR_OK);
+
+    /* 0x0205 = GL_NOTEQUAL: a new pipeline key, then the same key again */
+    ame_clear_error();
+    rhi_depth_func(0x0205);
+    rhi_frame_begin();
+    rhi_begin(tc);
+    rhi_clear_mask(RHI_CLEAR_COLOR | RHI_CLEAR_DEPTH);
+    rhi_bind_layout(layout);
+    rhi_draw_indexed(3, 0); /* cache miss: builds the second pipeline */
+    rhi_draw_indexed(3, 0); /* cache hit: the identical key */
+    rhi_end();
+    rhi_frame_end();
+    ok("a changed depth func builds a new pipeline and the next draw reuses it",
+       ame_last_error_code() == AME_ERR_OK);
+
+    ame_clear_error();
+    rhi_frame_begin();
+    rhi_begin(0); /* the surface: lands with the bootstrap (W3c) */
+    rhi_draw_fullscreen();
+    ok("surface draws refuse with AME_ERR_UNSUPPORTED",
        ame_last_error_code() == AME_ERR_UNSUPPORTED);
+
+    rhi_program_destroy(prog);
+    rhi_shader_destroy(vs);
+    rhi_shader_destroy(fs);
+    rhi_layout_destroy(layout);
+    rhi_buffer_destroy(tvbo);
+    rhi_buffer_destroy(tibo);
 
     rhi_target_destroy(tc);
     rhi_target_destroy(td);

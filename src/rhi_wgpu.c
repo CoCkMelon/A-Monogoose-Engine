@@ -8,12 +8,13 @@
  * content is the BAKE'S WGSL (tools/shader_wgsl_bake.py), never GLSL
  * (the W2 ruling: API-specific shaders, translated at build time).
  *
- * SLICE 2a: shaders, programs, the bake's reflect map, and typed uniform
- * writes land on top of slice 1's bring-up, resources, fences and state
- * capture. Passes, pipelines keyed on draw state, draws and present
- * remain W3b.2b; the slice 1 refusals stay rather than reporting success
- * for work the backend did not do. THREE LIMITS of this slice are
- * contract-visible, named here and again where they bite:
+ * SLICE 2b.1: offscreen passes, pipelines, draws and nearest blits use
+ * slice 2a's programs and reflect map. Each draw snapshots its uniforms
+ * into a ring; queue writes to one shared block would give every draw
+ * the last value. Surface passes and present remain W3b.2b.2; compute
+ * still needs the storage/image reflect kinds and dispatch. texture2d
+ * still means a filterable float sample, not a depth sample. The
+ * viewport y-orientation question remains W3c capture parity.
  *  - shader status is ASYNC in WebGPU: bad WGSL still returns a module
  *    object (the bridge's createShaderModule cannot fail on it), so
  *    rhi_shader_ok means "created, no error observed yet" - NOT the
@@ -21,14 +22,7 @@
  *    rhi_shader_log when the real verdict lands;
  *  - compute kernels are REFUSED: the core passes GLSL kernel source
  *    (the W2 ruling wants API-specific source) and the //ame-reflect map
- *    does not cover the kernel's explicit std430/image bindings;
- *  - the uniform setters write per-binding SCRATCH buffers, correct for a
- *    frame whose uniforms are written once before one draw - a frame with
- *    several draws changing uniforms needs W3b.2b's ring (see
- *    write_uniform's note).
- * Still to come for 2b: the reflect vocabulary's storage/image kinds (and
- * a depth kind - texture2d is a filterable float sample today), then the
- * pipelines, passes, draws and present.
+ *    does not cover the kernel's explicit std430/image bindings.
  *
  * ASYNC REALITIES, stated up front:
  *  - the device only exists after the host's event loop turns, so
@@ -53,19 +47,58 @@
 #include <SDL3/SDLop_webgpu.h>
 
 /* ---- handle tables (the same shape as rhi_gl.c) --------------------- */
-enum { RW_FIRST_CAP = 64 };
+enum { RW_FIRST_CAP = 64, RW_UNIFORM_SLOT = 256 };
 
 static struct { bool used; WGPUBuffer buf; size_t bytes; int usage; } *bufs;
 static int bufs_n, bufs_cap;
 static struct { bool used; WGPUTexture tex; WGPUTextureView view;
                 WGPUSampler samp; int w, h, format; } *texs;
 static int texs_n, texs_cap;
-static struct { bool used; WGPUTextureView color, depth; int w, h, kind; } *tgts;
+static struct { bool used; WGPUTextureView color, depth; int w, h, kind;
+                int color_tex; WGPUTextureFormat format; } *tgts;
 static int tgts_n, tgts_cap;
+
+typedef struct {
+    int index, size, type, buf;
+    bool normalized;
+    size_t stride, offset;
+} rw_attrib;
+typedef struct {
+    bool used;
+    int index_buf;
+    size_t n, cap;
+    rw_attrib *attribs;
+} rw_layout;
+static rw_layout *layouts;
+static int layouts_n, layouts_cap;
+static int g_layout, g_array_binding, g_index_type = RHI_TYPE_U32;
 
 enum { RW_FLOAT, RW_INT, RW_VEC2, RW_VEC3, RW_VEC4, RW_MAT4, RW_TEXTURE2D };
 typedef struct { char *name; int binding, type; } rw_reflect;
-typedef struct { const rw_reflect *entry; WGPUBuffer buf; int unit; } rw_binding;
+typedef struct {
+    const rw_reflect *entry;
+    unsigned char data[64];
+    size_t len;
+    int unit;
+} rw_binding;
+
+typedef struct {
+    int layout, depth_on, func, mask, blend_on, src, dst, cull_on, face;
+    int color_mask, colors, fb_srgb;
+    WGPUTextureFormat color, depth;
+} rw_pipeline_key;
+typedef struct rw_pipeline {
+    struct rw_pipeline *next;
+    rw_pipeline_key key;
+    WGPURenderPipeline pipeline;
+    bool owned, pending, failed;
+} rw_pipeline;
+typedef struct rw_group {
+    struct rw_group *next;
+    WGPUBindGroup group;
+    uint64_t generation;
+    int textures[];
+} rw_group;
 
 static struct { bool used, alive; WGPUShaderModule module; int stage;
                 size_t refs, map_n; rw_reflect *map; char *diag; } *shaders;
@@ -79,14 +112,23 @@ typedef struct {
     WGPUBindGroupLayout group;
     WGPUPipelineLayout layout;
     char *diag;
+    rw_pipeline *pipelines;
+    rw_group *groups;
+    WGPUBuffer ring;
+    size_t ring_slots, cursor, uniforms;
+    uint64_t generation;
 } rw_program;
 static rw_program *programs;
 static int programs_n, programs_cap;
 static int g_program;
 
-/* Texture slots are draw-time inputs (W3b.2b); changing a unit does not
- * change a program's sampler-to-unit assignment. */
+/* Texture slots are draw-time inputs; changing a unit does not change
+ * a program's sampler-to-unit assignment. */
 static struct { int active; int *tex; size_t cap; } units;
+
+static void raster_shutdown(void);
+static void submit_before_write(void);
+static void forget_texture_groups(int tex);
 
 static int alloc_slot(void **p, int *cap, int *n, size_t esz) {
     char *tbl = *p;
@@ -215,6 +257,7 @@ int rhi_init(void) {
 }
 
 void rhi_shutdown(void) {
+    raster_shutdown();
     for (int i = 1; i <= programs_n; i++)
         rhi_program_destroy(i);
     for (int i = 1; i <= shaders_n; i++)
@@ -258,20 +301,30 @@ int rhi_buffer_create(size_t bytes, int usage) {
     if (!(usage & RHI_USAGE_INDEX) && !(usage & RHI_USAGE_STORAGE))
         d.usage |= WGPUBufferUsage_Vertex;
     bufs[h].buf = wgpuDeviceCreateBuffer(g_device, &d);
-    if (!bufs[h].buf) return 0;
+    if (!bufs[h].buf) {
+        bufs[h].used = false;
+        return 0;
+    }
     bufs[h].bytes = bytes;
     bufs[h].usage = usage;
+    if (usage & RHI_USAGE_INDEX) {
+        if (g_layout) layouts[g_layout].index_buf = h;
+    } else if (!(usage & RHI_USAGE_STORAGE)) {
+        g_array_binding = h;
+    }
     return h;
 }
 
 void rhi_buffer_update(int buf, size_t offset, const void *data, size_t bytes) {
     if (!buf || !data) return;
+    submit_before_write();
     wgpuQueueWriteBuffer(g_queue, bufs[buf].buf, offset, data, bytes);
 }
 
 bool rhi_buffer_copy(int dst, size_t dst_off, int src, size_t src_off,
                      size_t bytes) {
     if (!dst || !src) return false;
+    submit_before_write();
     WGPUCommandEncoder e = wgpuDeviceCreateCommandEncoder(g_device, NULL);
     wgpuCommandEncoderCopyBufferToBuffer(e, bufs[src].buf, src_off,
                                          bufs[dst].buf, dst_off, bytes);
@@ -294,6 +347,15 @@ void rhi_buffer_read(int buf, void *out, size_t bytes) {
 
 void rhi_buffer_destroy(int buf) {
     if (!buf) return;
+    if (g_array_binding == buf) g_array_binding = 0;
+    /* A reused buffer slot must not retarget an old VAO capture. */
+    for (int l = 1; l <= layouts_n; l++) {
+        if (!layouts[l].used) continue;
+        if (layouts[l].index_buf == buf) layouts[l].index_buf = 0;
+        for (size_t i = 0; i < layouts[l].n; i++)
+            if (layouts[l].attribs[i].buf == buf)
+                layouts[l].attribs[i].buf = 0;
+    }
     if (bufs[buf].buf) wgpuBufferRelease(bufs[buf].buf);
     bufs[buf].buf = NULL;
     bufs[buf].used = false;
@@ -318,9 +380,9 @@ int rhi_texture_create(int w, int h, int format) {
     d.size.width = (uint32_t)w;
     d.size.height = (uint32_t)h;
     d.format = tex_format(format);
-    d.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
-    if (format != RHI_TEX_DEPTH24)
-        d.usage |= WGPUTextureUsage_RenderAttachment;
+    /* A depth-only target attaches the core's texture, not a renderbuffer. */
+    d.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst |
+              WGPUTextureUsage_RenderAttachment;
     if (format == RHI_TEX_RGBA8 || format == RHI_TEX_COVERAGE ||
         format == RHI_TEX_RGB8)
         d.usage |= WGPUTextureUsage_StorageBinding;
@@ -347,6 +409,7 @@ void rhi_texture_upload(int tex, int x, int y, int w, int h,
     dst.texture = texs[tex].tex;
     dst.origin = (WGPUOrigin3D){ (uint32_t)x, (uint32_t)y, 0 };
     WGPUExtent3D size = { (uint32_t)w, (uint32_t)h, 1 };
+    submit_before_write();
     wgpuQueueWriteTexture(g_queue, &dst, pixels, (size_t)w * (size_t)h * 4,
                           &l, &size);
 }
@@ -358,12 +421,16 @@ void rhi_texture_params(int tex, bool linear, bool clamp) {
     s.minFilter = linear ? WGPUFilterMode_Linear : WGPUFilterMode_Nearest;
     s.addressModeU = clamp ? WGPUAddressMode_ClampToEdge : WGPUAddressMode_Repeat;
     s.addressModeV = clamp ? WGPUAddressMode_ClampToEdge : WGPUAddressMode_Repeat;
+    forget_texture_groups(tex);
     wgpuSamplerRelease(texs[tex].samp);
     texs[tex].samp = wgpuDeviceCreateSampler(g_device, &s);
 }
 
 void rhi_texture_destroy(int tex) {
     if (!tex) return;
+    forget_texture_groups(tex);
+    for (size_t i = 0; i < units.cap; i++)
+        if (units.tex[i] == tex) units.tex[i] = 0;
     if (texs[tex].view) wgpuTextureViewRelease(texs[tex].view);
     if (texs[tex].samp) wgpuSamplerRelease(texs[tex].samp);
     if (texs[tex].tex) wgpuTextureRelease(texs[tex].tex);
@@ -377,10 +444,14 @@ int rhi_target_create(int w, int h, int tex, int kind) {
     tgts[t].w = w;
     tgts[t].h = h;
     tgts[t].kind = kind;
+    /* Own the attachment views separately: destroying a target must not
+     * release the texture unit's sampling view. */
     if (kind == RHI_TGT_DEPTH_ONLY) {
-        tgts[t].depth = texs[tex].view;
+        tgts[t].depth = wgpuTextureCreateView(texs[tex].tex, NULL);
     } else {
-        tgts[t].color = texs[tex].view;
+        tgts[t].color = wgpuTextureCreateView(texs[tex].tex, NULL);
+        tgts[t].color_tex = tex;
+        tgts[t].format = tex_format(texs[tex].format);
         if (kind == RHI_TGT_COLOR_DEPTH) {
             /* the depth attachment is the backend's own texture (the GL
              * backend owned a renderbuffer here) */
@@ -394,21 +465,26 @@ int rhi_target_create(int w, int h, int tex, int kind) {
             if (dt) wgpuTextureRelease(dt);
         }
     }
+    if (!rhi_target_complete(t)) {
+        rhi_target_destroy(t);
+        ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: target attachment creation failed");
+        return 0;
+    }
     return t;
 }
 
 void rhi_target_destroy(int t) {
     if (!t) return;
-    if (tgts[t].depth && tgts[t].kind == RHI_TGT_COLOR_DEPTH)
-        wgpuTextureViewRelease(tgts[t].depth);
+    if (rhi_query_int(RHI_Q_FRAMEBUFFER) == t) rhi_end();
+    if (tgts[t].depth) wgpuTextureViewRelease(tgts[t].depth);
     if (tgts[t].color) wgpuTextureViewRelease(tgts[t].color);
     tgts[t].used = false;
 }
 
 bool rhi_target_complete(int t) {
-    /* WebGPU validates at draw time; a target assembled from live views
-     * is complete as constructed */
-    return t && tgts[t].used && (tgts[t].color || tgts[t].depth);
+    return t > 0 && t <= tgts_n && tgts[t].used &&
+           (tgts[t].kind == RHI_TGT_DEPTH_ONLY || tgts[t].color) &&
+           (tgts[t].kind == RHI_TGT_COLOR || tgts[t].depth);
 }
 
 /* ---- fences (submission tokens; see the header) --------------------- */
@@ -428,28 +504,145 @@ void rhi_fence_destroy(int fence) {
     (void)fence;
 }
 
-/* ---- slice 2 surface: honest refusals ------------------------------- */
-void rhi_frame_begin(void) { }
-void rhi_frame_end(void) {
-    ame_set_error(AME_ERR_UNSUPPORTED,
-                  "rhi_wgpu: rhi_frame_end/present lands with the draw pass "
-                  "(W3b.2)");
-}
-
-void rhi_begin(int target) { (void)target; }
-void rhi_end(void) { }
-void rhi_blit(int src, int dst, int sx, int sy, int sw, int sh,
-              int dx, int dy, int dw, int dh) {
-    (void)src; (void)dst; (void)sx; (void)sy; (void)sw; (void)sh;
-    (void)dx; (void)dy; (void)dw; (void)dh;
-    ame_set_error(AME_ERR_UNSUPPORTED, "rhi_wgpu: blit lands with the draw pass");
-}
-void rhi_draw_buffers(int n, int attachment0) { (void)n; (void)attachment0; }
-
-/* the state capture is the pipeline key's input (W3b.2); today it is
- * stored and no GPU object changes */
+/* ---- state capture and lazy render passes --------------------------- */
 static struct { int depth_on, func, blend_on, src, dst, cull_on, face;
-                int mask; int vp[4]; int fb_srgb; } st;
+                int mask; int vp[4]; int fb_srgb; int color_mask; } st = {
+    .func = 0x0201, .src = 1, .face = 0x0405, .mask = 1, .color_mask = 15,
+};
+static WGPUColor g_clear_color;
+static double g_clear_depth = 1.0;
+
+static WGPUCommandEncoder g_encoder;
+static WGPURenderPassEncoder g_pass;
+static struct {
+    bool active, pending, dmask;
+    int target, colors, clear;
+    unsigned cmask;
+    WGPUColor color;
+    float depth;
+} pass;
+
+static void refuse_surface(void) {
+    ame_set_error(AME_ERR_UNSUPPORTED,
+                  "rhi_wgpu: the surface lands with W3b.2b.2");
+}
+
+static bool ensure_encoder(void) {
+    if (!g_encoder && g_device)
+        g_encoder = wgpuDeviceCreateCommandEncoder(g_device, NULL);
+    if (g_encoder) return true;
+    ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: command encoder creation failed");
+    return false;
+}
+
+static bool open_pass(void) {
+    if (g_pass) return true;
+    int t = pass.target;
+    if (!pass.active || !t) {
+        refuse_surface();
+        return false;
+    }
+    if (!rhi_target_complete(t)) {
+        ame_set_errorf(AME_ERR_NOT_FOUND, "rhi_wgpu: incomplete offscreen target %d", t);
+        return false;
+    }
+    WGPURenderPassColorAttachment c = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    c.view = pass.colors ? tgts[t].color : NULL;
+    /* the write masks were snapshotted at clear time: glClear honours
+     * glColorMask/glDepthMask and a fully masked clear writes nothing */
+    c.loadOp = pass.clear & RHI_CLEAR_COLOR && pass.cmask ? WGPULoadOp_Clear
+                                                         : WGPULoadOp_Load;
+    c.storeOp = WGPUStoreOp_Store;
+    c.clearValue = pass.color;
+    WGPURenderPassDepthStencilAttachment z =
+        WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+    z.view = tgts[t].depth;
+    z.depthLoadOp = pass.clear & RHI_CLEAR_DEPTH && pass.dmask ? WGPULoadOp_Clear
+                                                              : WGPULoadOp_Load;
+    z.depthStoreOp = WGPUStoreOp_Store;
+    z.depthClearValue = pass.depth;
+    WGPURenderPassDescriptor d = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    d.colorAttachmentCount = c.view ? 1 : 0;
+    d.colorAttachments = c.view ? &c : NULL;
+    d.depthStencilAttachment = z.view ? &z : NULL;
+    if (!c.view && !z.view) {
+        ame_set_error(AME_ERR_UNSUPPORTED,
+                      "rhi_wgpu: offscreen pass has no selected attachments");
+        return false;
+    }
+    if (!ensure_encoder()) return false;
+    g_pass = wgpuCommandEncoderBeginRenderPass(g_encoder, &d);
+    if (!g_pass) {
+        ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: offscreen pass creation failed");
+        return false;
+    }
+    pass.pending = false;
+    pass.clear = 0;
+    return true;
+}
+
+static void close_pass(void) {
+    if (!g_pass) return;
+    wgpuRenderPassEncoderEnd(g_pass);
+    wgpuRenderPassEncoderRelease(g_pass);
+    g_pass = NULL;
+}
+
+static void submit_encoder(void) {
+    if (!g_encoder) return;
+    WGPUCommandBuffer cb = wgpuCommandEncoderFinish(g_encoder, NULL);
+    if (cb) {
+        wgpuQueueSubmit(g_queue, 1, &cb);
+        wgpuCommandBufferRelease(cb);
+    } else {
+        ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: command encoder finish failed");
+    }
+    wgpuCommandEncoderRelease(g_encoder);
+    g_encoder = NULL;
+}
+
+static void submit_before_write(void) {
+    /* The batch can overwrite its VBO before frame end. A queue write
+     * must follow the submit of earlier readers, not merely their encoding. */
+    if (pass.clear) (void)open_pass();
+    close_pass();
+    submit_encoder();
+}
+
+void rhi_frame_begin(void) {
+    if (g_encoder || pass.active) rhi_frame_end();
+    /* Queue writes to reused slots follow the previous frame's submit. */
+    for (int i = 1; i <= programs_n; i++)
+        if (programs[i].used) programs[i].cursor = 0;
+}
+
+void rhi_frame_end(void) {
+    rhi_end();
+    submit_encoder();
+}
+
+void rhi_begin(int target) {
+    rhi_end();
+    pass.active = pass.pending = true;
+    pass.target = target;
+    pass.colors = 1;
+}
+
+void rhi_end(void) {
+    if (pass.pending && pass.target) (void)open_pass();
+    close_pass();
+    pass.active = pass.pending = false;
+    pass.target = pass.clear = 0;
+}
+
+void rhi_draw_buffers(int n, int attachment0) {
+    (void)attachment0; /* the core's only shapes: none, or attachment 0 */
+    int colors = n > 0 ? 1 : 0;
+    if (colors == pass.colors) return;
+    if (pass.clear) (void)open_pass();
+    close_pass();
+    pass.colors = colors;
+}
 
 void rhi_enable(int cap) {
     if (cap == RHI_DEPTH_TEST) st.depth_on = 1;
@@ -468,20 +661,48 @@ void rhi_depth_mask(bool write) { st.mask = write ? 1 : 0; }
 void rhi_blend_fn(int src, int dst) { st.src = src; st.dst = dst; }
 void rhi_cull_face(int face) { st.face = face; }
 void rhi_color_mask(bool r, bool g, bool b, bool a) {
-    (void)r; (void)g; (void)b; (void)a; /* pipeline-independent on wgpu
-                                         * (per-draw write mask) - slice 2 */
+    st.color_mask = (r ? 1 : 0) | (g ? 2 : 0) | (b ? 4 : 0) | (a ? 8 : 0);
 }
 void rhi_viewport(int x, int y, int w, int h) {
     st.vp[0] = x; st.vp[1] = y; st.vp[2] = w; st.vp[3] = h;
 }
 
 void rhi_clear_color(float r, float g, float b, float a) {
-    (void)r; (void)g; (void)b; (void)a;
+    g_clear_color = (WGPUColor){ r, g, b, a };
 }
-void rhi_clear_depth(double d) { (void)d; }
+void rhi_clear_depth(double d) {
+    g_clear_depth = d < 0.0 ? 0.0 : d > 1.0 ? 1.0 : d;
+}
 void rhi_clear_mask(int mask) {
-    (void)mask;
-    ame_set_error(AME_ERR_UNSUPPORTED, "rhi_wgpu: clears land with the draw pass");
+    mask &= RHI_CLEAR_COLOR | RHI_CLEAR_DEPTH;
+    if (!mask) return;
+    if (!pass.active || !pass.target) {
+        refuse_surface();
+        return;
+    }
+    if (mask & RHI_CLEAR_COLOR && st.color_mask && st.color_mask != 15) {
+        /* A PARTIAL colour mask has no loadOp mapping: Clear writes every
+         * channel and Load preserves every one. The honest answers are a
+         * masked clear-draw (W3b.2b.2) or this refusal - never a clear
+         * that silently writes the channels the mask disabled. */
+        ame_set_error(AME_ERR_UNSUPPORTED,
+                      "rhi_wgpu: a partial color-mask clear needs a masked "
+                      "clear-draw (W3b.2b.2)");
+        mask &= ~RHI_CLEAR_COLOR;
+        if (!mask) return;
+    }
+    /* A load op cannot change once the earlier draws have been encoded. */
+    close_pass();
+    pass.pending = true;
+    pass.clear |= mask;
+    if (mask & RHI_CLEAR_COLOR) pass.color = g_clear_color;
+    if (mask & RHI_CLEAR_DEPTH) pass.depth = (float)g_clear_depth;
+    /* glClear honours the write masks: snapshotted now, applied at the
+     * pass the clear folds into - a fully masked bit just does not fire */
+    if (st.color_mask == 0) pass.clear &= ~RHI_CLEAR_COLOR;
+    if (!st.mask) pass.clear &= ~RHI_CLEAR_DEPTH;
+    pass.cmask = (unsigned)st.color_mask;
+    pass.dmask = st.mask != 0;
 }
 
 /* ---- shaders and the bake's reflect map ----------------------------- */
@@ -616,7 +837,9 @@ static void free_reflect(rw_reflect *map, size_t n) {
  * a shader's validation verdict asynchronously. u1 is the MODULE the
  * scope wrapped - the lookup is by module, never by handle, because a
  * destroyed handle can be reused before the callback lands and a stale
- * verdict must never poison its successor. */
+ * verdict must never poison its successor. The bridge delivers the
+ * verdict on the HOST'S event loop - the same thread as the core (rhi.h's
+ * one-threaded contract) - so the latch never races renderer reads. */
 static void on_shader_scope(WGPUPopErrorScopeStatus status, WGPUErrorType type,
                             WGPUStringView msg, void *u1, void *u2) {
     (void)u2;
@@ -788,13 +1011,56 @@ void rhi_program_bind_attrib(int program, int index, const char *name) {
     ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: could not store an attrib name");
 }
 
+/* The program owns its pipelines; layout edits and destruction evict
+ * the dependent entries before that handle can describe other attribs. */
+static void forget_pipelines(rw_program *p, int layout) {
+    rw_pipeline **link = &p->pipelines;
+    while (*link) {
+        rw_pipeline *q = *link;
+        if (layout && q->key.layout != layout) {
+            link = &q->next;
+            continue;
+        }
+        *link = q->next;
+        if (q->pipeline) wgpuRenderPipelineRelease(q->pipeline);
+        q->owned = false;
+        if (!q->pending) free(q);
+    }
+}
+
+static void forget_groups(rw_program *p, int tex) {
+    rw_group **link = &p->groups;
+    while (*link) {
+        rw_group *q = *link;
+        bool match = !tex;
+        for (size_t i = 0; !match && i < p->map_n; i++)
+            match = q->textures[i] == tex;
+        if (!match) {
+            link = &q->next;
+            continue;
+        }
+        *link = q->next;
+        wgpuBindGroupRelease(q->group);
+        free(q);
+    }
+}
+
+static void forget_texture_groups(int tex) {
+    /* A sampler replacement or a reused texture handle must miss the cache. */
+    for (int i = 1; i <= programs_n; i++)
+        if (programs[i].used) forget_groups(&programs[i], tex);
+}
+
 static void program_unlink(rw_program *p) {
+    forget_pipelines(p, 0);
+    forget_groups(p, 0);
+    if (p->ring) wgpuBufferRelease(p->ring);
     if (p->layout) wgpuPipelineLayoutRelease(p->layout);
     if (p->group) wgpuBindGroupLayoutRelease(p->group);
-    for (size_t i = 0; i < p->map_n; i++)
-        if (p->map[i].buf) wgpuBufferRelease(p->map[i].buf);
     free(p->map);
     free(p->diag);
+    p->ring = NULL;
+    p->ring_slots = p->cursor = p->uniforms = 0;
     p->layout = NULL;
     p->group = NULL;
     p->map = NULL;
@@ -825,6 +1091,7 @@ static size_t describe_binding(const rw_reflect *entry, bool compute,
         return 2;
     }
     e.buffer.type = WGPUBufferBindingType_Uniform;
+    e.buffer.hasDynamicOffset = true;
     e.buffer.minBindingSize = uniform_block_size(entry->type);
     out[0] = e;
     return 1;
@@ -859,6 +1126,7 @@ bool rhi_program_link(int program) {
             const rw_reflect *entry = i < vn ? &shaders[vs].map[i] :
                                               &shaders[fs].map[i - vn];
             p->map[i].entry = entry;
+            if (entry->type != RW_TEXTURE2D) p->uniforms++;
             size_t added = describe_binding(entry, !fs, entries + en);
             for (size_t j = 0; j < en; j++)
                 for (size_t k = 0; k < added; k++)
@@ -882,7 +1150,6 @@ bool rhi_program_link(int program) {
     p->layout = wgpuDeviceCreatePipelineLayout(g_device, &l);
     why = "wgpuDeviceCreatePipelineLayout failed";
     if (!p->layout) goto fail;
-    /* The render/compute pipeline keys on draw-time state (W3b.2b). */
     free(entries);
     return true;
 
@@ -901,8 +1168,7 @@ bool rhi_program_ok(int program) {
 
 void rhi_program_log(int program, char *buf, size_t cap) {
     /* rhi.h: empty when the backend has none to report - the link
-     * failure's reason is the report (pipeline validation is async and
-     * lands with W3b.2b's pipelines) */
+     * failure's reason is the report, not a draw-time pipeline verdict. */
     rw_program *p = get_program(program);
     if (buf && cap) buf[0] = '\0';
     if (p && p->diag)
@@ -960,27 +1226,8 @@ static void write_uniform(rw_binding *u, int type, const void *v, size_t bytes) 
                        "rhi_wgpu: invalid uniform value for %s", u->entry->name);
         return;
     }
-    /* PER-BINDING SCRATCH (header limit 3): one buffer per binding,
-     * written here with wgpuQueueWriteBuffer. Queue writes land before
-     * every command buffer submitted after them, so in a frame that
-     * DRAWS MORE THAN ONCE with changing uniforms every draw would read
-     * the LAST write. These setters therefore define the value of a
-     * one-write-per-binding frame and no more; W3b.2b's pass machinery
-     * replaces this storage with a per-frame ring (or dynamic offsets)
-     * before it records a second draw. */
-    if (!u->buf) {
-        WGPUBufferDescriptor d = WGPU_BUFFER_DESCRIPTOR_INIT;
-        d.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
-        d.size = uniform_block_size(type);
-        u->buf = wgpuDeviceCreateBuffer(g_device, &d);
-        if (!u->buf) {
-            ame_set_errorf(AME_ERR_PLATFORM,
-                           "rhi_wgpu: could not allocate uniform buffer for %s",
-                           u->entry->name);
-            return;
-        }
-    }
-    wgpuQueueWriteBuffer(g_queue, u->buf, 0, v, bytes);
+    memcpy(u->data, v, bytes);
+    u->len = bytes;
 }
 
 void rhi_uniform_1f(int loc, float v) {
@@ -1023,18 +1270,72 @@ void rhi_uniform_m4(int loc, const float *m, int count) {
     write_uniform_vector(loc, RW_MAT4, m, count, 64);
 }
 
-int rhi_layout_create(void) { return 0; }
-void rhi_layout_destroy(int layout) { (void)layout; }
-void rhi_bind_layout(int layout) { (void)layout; }
+/* ---- vertex layouts ------------------------------------------------- */
+static rw_layout *get_layout(int l) {
+    return l > 0 && l <= layouts_n && layouts[l].used ? &layouts[l] : NULL;
+}
+
+static void forget_layout_pipelines(int layout) {
+    for (int i = 1; i <= programs_n; i++)
+        if (programs[i].used) forget_pipelines(&programs[i], layout);
+}
+
+int rhi_layout_create(void) {
+    int l = alloc_slot((void **)&layouts, &layouts_cap, &layouts_n, sizeof *layouts);
+    if (!l) {
+        ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: could not allocate a vertex layout");
+        return 0;
+    }
+    g_layout = l;
+    return l;
+}
+
+void rhi_layout_destroy(int layout) {
+    rw_layout *l = get_layout(layout);
+    if (!l) return;
+    if (g_layout == layout) g_layout = 0;
+    forget_layout_pipelines(layout);
+    free(l->attribs);
+    l->used = false;
+}
+
+void rhi_bind_layout(int layout) { g_layout = get_layout(layout) ? layout : 0; }
+
 void rhi_attrib(int layout, int index, int size, int type, bool normalized,
                 size_t stride, size_t offset) {
-    (void)layout; (void)index; (void)size; (void)type; (void)normalized;
-    (void)stride; (void)offset;
+    rw_layout *l = get_layout(layout);
+    if (!l || index < 0) return;
+    size_t i = 0;
+    while (i < l->n && l->attribs[i].index != index) i++;
+    if (i == l->n) {
+        rw_attrib *q = grow_array(l->attribs, &l->cap, l->n + 1, sizeof *q);
+        if (!q) {
+            ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: could not store vertex attrib");
+            return;
+        }
+        l->attribs = q;
+        l->n++;
+    }
+    /* The layout handle keys these fields until the next attrib edit. */
+    forget_layout_pipelines(layout);
+    l->attribs[i] = (rw_attrib){ index, size, type, g_array_binding,
+                                normalized, stride, offset };
+    g_layout = layout;
 }
+
 void rhi_bind_vertex(int stream, int buf, size_t offset, size_t stride) {
-    (void)stream; (void)buf; (void)offset; (void)stride;
+    (void)stream; (void)offset; (void)stride;
+    g_array_binding = buf;
 }
-void rhi_bind_index(int buf, int type) { (void)buf; (void)type; }
+
+void rhi_bind_index(int buf, int type) {
+    g_index_type = type;
+    if (g_layout) layouts[g_layout].index_buf = buf;
+    if (buf && type != RHI_TYPE_U16 && type != RHI_TYPE_U32)
+        ame_set_errorf(AME_ERR_UNSUPPORTED,
+                       "rhi_wgpu: index type %d is unsupported (need U16 or U32)", type);
+}
+
 void rhi_bind_texture(int unit, int tex) {
     if (unit < 0) {
         ame_set_error(AME_ERR_UNSUPPORTED, "rhi_wgpu: negative texture unit");
@@ -1047,9 +1348,9 @@ void rhi_bind_texture(int unit, int tex) {
         return;
     }
     units.tex = q;
-    units.active = unit;
     units.tex[unit] = tex;
 }
+
 void rhi_active_texture(int unit) {
     if (unit < 0) {
         ame_set_error(AME_ERR_UNSUPPORTED, "rhi_wgpu: negative texture unit");
@@ -1057,17 +1358,770 @@ void rhi_active_texture(int unit) {
     }
     units.active = unit;
 }
+
+/* ---- draw-time pipelines -------------------------------------------- */
+static WGPUVertexFormat vertex_format(const rw_attrib *a, size_t *bytes) {
+    static const WGPUVertexFormat formats[][4] = {
+        [RHI_TYPE_F32] = { WGPUVertexFormat_Float32, WGPUVertexFormat_Float32x2,
+                          WGPUVertexFormat_Float32x3, WGPUVertexFormat_Float32x4 },
+        [RHI_TYPE_U8] = { WGPUVertexFormat_Uint8, WGPUVertexFormat_Uint8x2,
+                         0, WGPUVertexFormat_Uint8x4 },
+        [RHI_TYPE_U16] = { WGPUVertexFormat_Uint16, WGPUVertexFormat_Uint16x2,
+                          0, WGPUVertexFormat_Uint16x4 },
+        [RHI_TYPE_U32] = { WGPUVertexFormat_Uint32, WGPUVertexFormat_Uint32x2,
+                          WGPUVertexFormat_Uint32x3, WGPUVertexFormat_Uint32x4 },
+        [RHI_TYPE_I32] = { WGPUVertexFormat_Sint32, WGPUVertexFormat_Sint32x2,
+                          WGPUVertexFormat_Sint32x3, WGPUVertexFormat_Sint32x4 },
+        [RHI_TYPE_I8] = { WGPUVertexFormat_Sint8, WGPUVertexFormat_Sint8x2,
+                         0, WGPUVertexFormat_Sint8x4 },
+    };
+    static const WGPUVertexFormat norm[][4] = {
+        [RHI_TYPE_F32] = { WGPUVertexFormat_Float32, WGPUVertexFormat_Float32x2,
+                          WGPUVertexFormat_Float32x3, WGPUVertexFormat_Float32x4 },
+        [RHI_TYPE_U8] = { WGPUVertexFormat_Unorm8, WGPUVertexFormat_Unorm8x2,
+                         0, WGPUVertexFormat_Unorm8x4 },
+        [RHI_TYPE_U16] = { WGPUVertexFormat_Unorm16, WGPUVertexFormat_Unorm16x2,
+                          0, WGPUVertexFormat_Unorm16x4 },
+        [RHI_TYPE_I8] = { WGPUVertexFormat_Snorm8, WGPUVertexFormat_Snorm8x2,
+                         0, WGPUVertexFormat_Snorm8x4 },
+    };
+    static const size_t width[] = { 4, 1, 2, 4, 4, 1 };
+    if (a->type < RHI_TYPE_F32 || a->type > RHI_TYPE_I8 ||
+        a->size < 1 || a->size > 4)
+        return 0;
+    *bytes = width[a->type] * (size_t)a->size;
+    return a->normalized ? norm[a->type][a->size - 1] :
+                           formats[a->type][a->size - 1];
+}
+
+static WGPUCompareFunction depth_compare(int func) {
+    static const WGPUCompareFunction funcs[] = {
+        WGPUCompareFunction_Never, WGPUCompareFunction_Less,
+        WGPUCompareFunction_Equal, WGPUCompareFunction_LessEqual,
+        WGPUCompareFunction_Greater, WGPUCompareFunction_NotEqual,
+        WGPUCompareFunction_GreaterEqual, WGPUCompareFunction_Always,
+    };
+    return func >= 0x0200 && func <= 0x0207 ? funcs[func - 0x0200] :
+                                            WGPUCompareFunction_Undefined;
+}
+
+static WGPUBlendFactor blend_factor(int factor) {
+    switch (factor) {
+    case 0: return WGPUBlendFactor_Zero;
+    case 1: return WGPUBlendFactor_One;
+    case 0x0300: return WGPUBlendFactor_Src;
+    case 0x0301: return WGPUBlendFactor_OneMinusSrc;
+    case 0x0302: return WGPUBlendFactor_SrcAlpha;
+    case 0x0303: return WGPUBlendFactor_OneMinusSrcAlpha;
+    case 0x0304: return WGPUBlendFactor_DstAlpha;
+    case 0x0305: return WGPUBlendFactor_OneMinusDstAlpha;
+    case 0x0306: return WGPUBlendFactor_Dst;
+    case 0x0307: return WGPUBlendFactor_OneMinusDst;
+    case 0x0308: return WGPUBlendFactor_SrcAlphaSaturated;
+    case 0x8001:
+    case 0x8003: return WGPUBlendFactor_Constant;
+    case 0x8002:
+    case 0x8004: return WGPUBlendFactor_OneMinusConstant;
+    default: return WGPUBlendFactor_Undefined;
+    }
+}
+
+static bool pipeline_key_is(const rw_pipeline_key *a, const rw_pipeline_key *b) {
+    return a->layout == b->layout && a->depth_on == b->depth_on &&
+           a->func == b->func && a->mask == b->mask &&
+           a->blend_on == b->blend_on && a->src == b->src && a->dst == b->dst &&
+           a->cull_on == b->cull_on && a->face == b->face &&
+           a->color_mask == b->color_mask && a->colors == b->colors &&
+           a->fb_srgb == b->fb_srgb && a->color == b->color && a->depth == b->depth;
+}
+
+/* The bake enters at main (glslang -e main, and naga keeps the name). */
+static const WGPUStringView raster_entry = { "main", sizeof "main" - 1 };
+
+static void on_pipeline_scope(WGPUPopErrorScopeStatus status, WGPUErrorType type,
+                              WGPUStringView msg, void *u1, void *u2) {
+    (void)u2;
+    rw_pipeline *q = u1;
+    q->pending = false;
+    if (!q->owned) {
+        free(q);
+        return;
+    }
+    if (status != WGPUPopErrorScopeStatus_Success || type != WGPUErrorType_NoError) {
+        q->failed = true;
+        ame_set_errorf(AME_ERR_PLATFORM, "rhi_wgpu: render pipeline validation failed: %.*s",
+                       msg.data ? (int)(msg.length > 1024 ? 1024 : msg.length) : 0,
+                       msg.data ? msg.data : "");
+    }
+}
+
+static WGPURenderPipeline draw_pipeline(rw_program *p, const rw_layout *l) {
+    int t = pass.target;
+    rw_pipeline_key key = {
+        .layout = g_layout, .depth_on = st.depth_on,
+        .func = st.func, .mask = st.mask,
+        .blend_on = st.blend_on, .src = st.src, .dst = st.dst,
+        .cull_on = st.cull_on, .face = st.face, .color_mask = st.color_mask,
+        .colors = pass.colors,
+        /* WebGPU encodes sRGB by attachment format, even with this bit off. */
+        .fb_srgb = st.fb_srgb,
+        .color = pass.colors ? tgts[t].format : WGPUTextureFormat_Undefined,
+        .depth = tgts[t].depth ? WGPUTextureFormat_Depth32Float :
+                                WGPUTextureFormat_Undefined,
+    };
+    for (rw_pipeline *q = p->pipelines; q; q = q->next)
+        if (pipeline_key_is(&q->key, &key)) {
+            if (!q->failed) return q->pipeline;
+            ame_set_errorf(AME_ERR_PLATFORM,
+                           "rhi_wgpu: render pipeline failed for program %d layout %d",
+                           g_program, g_layout);
+            return NULL;
+        }
+
+    /* ONE VERTEX SLOT PER CAPTURED BUFFER. GL's per-attrib pointers may
+     * name different buffers; a single slot would silently read every
+     * attrib from the first one. Slots are assigned in first-use order
+     * (attrib index ascending); the draw binds them the same way. */
+    WGPUVertexBufferLayout *verts = NULL;
+    WGPUVertexAttribute *attrs = NULL;
+    int *slot_bufs = NULL;
+    size_t *slot_base = NULL, *slot_cnt = NULL;
+    size_t slot_n = 0;
+    const char *why = "could not allocate vertex attributes";
+    if (l && l->n) {
+        verts = calloc(l->n, sizeof *verts);
+        attrs = calloc(l->n, sizeof *attrs);
+        slot_bufs = calloc(l->n, sizeof *slot_bufs);
+        slot_base = calloc(l->n, sizeof *slot_base);
+        slot_cnt = calloc(l->n, sizeof *slot_cnt);
+        if (!verts || !attrs || !slot_bufs || !slot_base || !slot_cnt)
+            goto fail;
+    }
+    if (attrs) {
+        for (size_t i = 0; i < l->n; i++) {
+            const rw_attrib *a = &l->attribs[i];
+            size_t bytes = 0;
+            WGPUVertexFormat fmt = vertex_format(a, &bytes);
+            size_t stride = a->stride ? a->stride : bytes;
+            why = "unsupported vertex format, offset or per-slot stride";
+            if (!fmt || stride % 4 || a->offset % (bytes < 4 ? bytes : 4) ||
+                a->offset > stride || bytes > stride - a->offset)
+                goto fail;
+            size_t slot = 0;
+            while (slot < slot_n && slot_bufs[slot] != a->buf) slot++;
+            if (slot == slot_n) {
+                slot_bufs[slot_n] = a->buf;
+                verts[slot_n].stepMode = WGPUVertexStepMode_Vertex;
+                verts[slot_n].arrayStride = stride;
+                slot_n++;
+            } else if (verts[slot].arrayStride != stride) {
+                goto fail; /* one slot cannot carry two strides */
+            }
+            slot_cnt[slot]++;
+        }
+        for (size_t slot = 0; slot < slot_n; slot++)
+            slot_base[slot] = slot ? slot_base[slot - 1] + slot_cnt[slot - 1] : 0;
+        memset(slot_cnt, 0, slot_n * sizeof *slot_cnt);
+        for (size_t i = 0; i < l->n; i++) {
+            const rw_attrib *a = &l->attribs[i];
+            size_t bytes = 0;
+            WGPUVertexFormat fmt = vertex_format(a, &bytes);
+            (void)bytes;
+            size_t slot = 0;
+            while (slot < slot_n && slot_bufs[slot] != a->buf) slot++;
+            attrs[slot_base[slot] + slot_cnt[slot]++] = (WGPUVertexAttribute){
+                .format = fmt, .offset = a->offset,
+                .shaderLocation = (uint32_t)a->index,
+            };
+        }
+        for (size_t slot = 0; slot < slot_n; slot++) {
+            verts[slot].attributes = attrs + slot_base[slot];
+            verts[slot].attributeCount = slot_cnt[slot];
+        }
+    }
+
+    WGPUBlendComponent component = {
+        .operation = WGPUBlendOperation_Add,
+        .srcFactor = blend_factor(key.src), .dstFactor = blend_factor(key.dst),
+    };
+    WGPUBlendState blend = { .color = component, .alpha = component };
+    WGPUColorTargetState c = WGPU_COLOR_TARGET_STATE_INIT;
+    c.format = key.color;
+    c.blend = key.blend_on ? &blend : NULL;
+    c.writeMask = (key.color_mask & 1 ? WGPUColorWriteMask_Red : 0) |
+                  (key.color_mask & 2 ? WGPUColorWriteMask_Green : 0) |
+                  (key.color_mask & 4 ? WGPUColorWriteMask_Blue : 0) |
+                  (key.color_mask & 8 ? WGPUColorWriteMask_Alpha : 0);
+    why = "unsupported blend factor";
+    if (c.format && c.blend && (!component.srcFactor || !component.dstFactor))
+        goto fail;
+
+    WGPUDepthStencilState z = WGPU_DEPTH_STENCIL_STATE_INIT;
+    z.format = key.depth;
+    /* GL: a disabled depth test is "always passes" AND stops depth writes
+     * whatever depthMask says - the enable bit belongs in the key */
+    z.depthCompare = key.depth_on ? depth_compare(key.func)
+                                  : WGPUCompareFunction_Always;
+    z.depthWriteEnabled = key.depth_on && key.mask ? WGPUOptionalBool_True
+                                                   : WGPUOptionalBool_False;
+    why = "unsupported depth comparison";
+    if (z.format && !z.depthCompare) goto fail;
+
+    WGPUFragmentState f = WGPU_FRAGMENT_STATE_INIT;
+    f.module = shaders[p->fs].module;
+    f.entryPoint = raster_entry;
+    f.targetCount = c.format ? 1 : 0;
+    f.targets = c.format ? &c : NULL;
+    WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    d.layout = p->layout;
+    d.vertex.module = shaders[p->vs].module;
+    d.vertex.entryPoint = raster_entry;
+    d.vertex.bufferCount = slot_n;
+    d.vertex.buffers = slot_n ? verts : NULL;
+    d.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    d.primitive.frontFace = WGPUFrontFace_CCW;
+    d.primitive.cullMode = WGPUCullMode_None;
+    if (key.cull_on) {
+        why = "unsupported cull face";
+        if (key.face == 0x0404) d.primitive.cullMode = WGPUCullMode_Front;
+        else if (key.face == 0x0405) d.primitive.cullMode = WGPUCullMode_Back;
+        else goto fail;
+    }
+    d.multisample.count = 1;
+    d.multisample.mask = ~0u;
+    d.fragment = &f;
+    d.depthStencil = z.format ? &z : NULL;
+
+    why = "could not allocate a pipeline cache entry";
+    rw_pipeline *q = calloc(1, sizeof *q);
+    if (!q) goto fail;
+    q->key = key;
+    q->owned = q->pending = true;
+    q->next = p->pipelines;
+    p->pipelines = q;
+    free(slot_cnt); slot_cnt = NULL;
+    free(slot_base); slot_base = NULL;
+    /* A browser can return an error object before its verdict arrives.
+     * The latch outlives cache eviction and refuses later uses of that key.
+     * THE FRAME A BAD PIPELINE IS FIRST BOUND IN IS ALREADY LOST: binding
+     * an error pipeline invalidates the encoder and its other passes, and
+     * WebGPU cannot resolve validation synchronously (create* always hands
+     * back an object; the verdict is one event-loop turn away at best).
+     * Deferring the draw would silently drop it - the honest sequence is
+     * bind, lose the frame, refuse every later draw with the verdict. */
+    wgpuDevicePushErrorScope(g_device, WGPUErrorFilter_Validation);
+    q->pipeline = wgpuDeviceCreateRenderPipeline(g_device, &d);
+    if (!q->pipeline) q->failed = true;
+    WGPUPopErrorScopeCallbackInfo cb = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
+    cb.mode = WGPUCallbackMode_AllowSpontaneous;
+    cb.callback = on_pipeline_scope;
+    cb.userdata1 = q;
+    (void)wgpuDevicePopErrorScope(g_device, cb);
+    if (!q->failed) {
+        free(attrs);
+        free(verts);
+        free(slot_bufs);
+        return q->pipeline;
+    }
+    why = "wgpuDeviceCreateRenderPipeline failed";
+
+fail:
+    free(attrs);
+    free(verts);
+    free(slot_bufs);
+    free(slot_base);
+    free(slot_cnt);
+    ame_set_errorf(AME_ERR_PLATFORM,
+                   "rhi_wgpu: pipeline creation failed for program %d layout %d: %s",
+                   g_program, g_layout, why);
+    return NULL;
+}
+
+/* ---- draw-time bind groups and uniform ring -------------------------- */
+static bool ensure_ring(rw_program *p) {
+    if (!p->uniforms) return true;
+    const size_t max_slots = UINT32_MAX / RW_UNIFORM_SLOT + 1u;
+    if (p->cursor >= max_slots / p->uniforms) {
+        ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: uniform ring offset overflow");
+        return false;
+    }
+    size_t need = (p->cursor + 1) * p->uniforms;
+    if (need <= p->ring_slots) return true;
+    size_t slots = p->ring_slots ? p->ring_slots : 1;
+    while (slots < need) slots *= 2;
+    WGPUBufferDescriptor d = WGPU_BUFFER_DESCRIPTOR_INIT;
+    d.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    d.size = (uint64_t)slots * RW_UNIFORM_SLOT;
+    WGPUBuffer ring = wgpuDeviceCreateBuffer(g_device, &d);
+    if (!ring) {
+        ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: uniform ring allocation failed");
+        return false;
+    }
+    /* Recorded draws retain the old bind groups and their buffer. Writes
+     * for the new generation need not copy the already recorded slots. */
+    forget_groups(p, 0);
+    if (p->ring) wgpuBufferRelease(p->ring);
+    p->ring = ring;
+    p->ring_slots = slots;
+    p->generation++;
+    return true;
+}
+
+static WGPUBindGroup draw_group(rw_program *p) {
+    size_t n = p->map_n;
+    int *textures = n ? calloc(n, sizeof *textures) : NULL;
+    WGPUBindGroupEntry *entries = NULL;
+    WGPUBindGroup group = NULL;
+    if (n && !textures) goto fail;
+    for (size_t i = 0; i < n; i++) {
+        rw_binding *u = &p->map[i];
+        if (u->entry->type != RW_TEXTURE2D) continue;
+        int unit = u->unit;
+        int t = unit >= 0 && (size_t)unit < units.cap ? units.tex[unit] : 0;
+        if (t <= 0 || t > texs_n || !texs[t].used || !texs[t].view || !texs[t].samp) {
+            ame_set_errorf(AME_ERR_NOT_FOUND,
+                           "rhi_wgpu: texture %s is unbound on unit %d", u->entry->name, unit);
+            goto done;
+        }
+        if (texs[t].format == RHI_TEX_DEPTH24) {
+            ame_set_errorf(AME_ERR_UNSUPPORTED,
+                           "rhi_wgpu: texture2d binding %s cannot sample depth", u->entry->name);
+            goto done;
+        }
+        textures[i] = t;
+    }
+    if (!ensure_ring(p)) goto done;
+    for (rw_group *q = p->groups; q; q = q->next)
+        if (q->generation == p->generation &&
+            (!n || memcmp(q->textures, textures, n * sizeof *textures) == 0)) {
+            group = q->group;
+            goto done;
+        }
+    if (n > SIZE_MAX / sizeof *entries / 2 ||
+        n > (SIZE_MAX - sizeof(rw_group)) / sizeof *textures)
+        goto fail;
+    entries = n ? calloc(2 * n, sizeof *entries) : NULL;
+    if (n && !entries) goto fail;
+    size_t en = 0;
+    for (size_t i = 0; i < n; i++) {
+        const rw_reflect *r = p->map[i].entry;
+        uint32_t binding = (uint32_t)r->binding;
+        int t = textures[i];
+        if (t) {
+            entries[en++] = (WGPUBindGroupEntry){ .binding = binding,
+                                                 .textureView = texs[t].view };
+            entries[en++] = (WGPUBindGroupEntry){ .binding = binding + 1,
+                                                 .sampler = texs[t].samp };
+        } else {
+            entries[en++] = (WGPUBindGroupEntry){ .binding = binding,
+                                                 .buffer = p->ring,
+                                                 .size = uniform_block_size(r->type) };
+        }
+    }
+    rw_group *q = malloc(sizeof *q + n * sizeof *textures);
+    if (!q) goto fail;
+    WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    d.layout = p->group;
+    d.entryCount = en;
+    d.entries = entries;
+    group = wgpuDeviceCreateBindGroup(g_device, &d);
+    if (!group) {
+        free(q);
+        goto fail;
+    }
+    q->group = group;
+    q->generation = p->generation;
+    if (n) memcpy(q->textures, textures, n * sizeof *textures);
+    q->next = p->groups;
+    p->groups = q;
+    goto done;
+
+fail:
+    ame_set_errorf(AME_ERR_PLATFORM, "rhi_wgpu: bind group creation failed for program %d",
+                   g_program);
+done:
+    free(entries);
+    free(textures);
+    return group;
+}
+
+static void set_draw_group(rw_program *p, WGPUBindGroup group, uint32_t *offsets) {
+    size_t slot = p->cursor * p->uniforms;
+    for (size_t i = 0; i < p->map_n; i++) {
+        const rw_binding *u = &p->map[i];
+        if (u->entry->type == RW_TEXTURE2D) continue;
+        uint32_t offset = (uint32_t)(slot++ * RW_UNIFORM_SLOT);
+        /* Slots follow the map; WebGPU consumes offsets in binding order
+         * even if the reflect lines were not emitted in that order. */
+        size_t rank = 0;
+        for (size_t j = 0; j < p->map_n; j++)
+            if (p->map[j].entry->type != RW_TEXTURE2D &&
+                p->map[j].entry->binding < u->entry->binding)
+                rank++;
+        offsets[rank] = offset;
+        /* A fresh block must get zero padding too: this slot may have
+         * held a different value in the preceding frame. */
+        unsigned char block[64] = { 0 };
+        memcpy(block, u->data, u->len);
+        wgpuQueueWriteBuffer(g_queue, p->ring, offset, block,
+                             uniform_block_size(u->entry->type));
+    }
+    wgpuRenderPassEncoderSetBindGroup(g_pass, 0, group, p->uniforms, offsets);
+    if (p->uniforms) p->cursor++;
+}
+
+/* ---- draws ---------------------------------------------------------- */
+static bool live_buffer(int buf) {
+    return buf > 0 && buf <= bufs_n && bufs[buf].used && bufs[buf].buf;
+}
+
+static void draw(size_t count, size_t first, bool indexed) {
+    if (!pass.active || !pass.target) {
+        refuse_surface();
+        return;
+    }
+    if (!rhi_target_complete(pass.target)) {
+        ame_set_errorf(AME_ERR_NOT_FOUND, "rhi_wgpu: incomplete offscreen target %d",
+                       pass.target);
+        return;
+    }
+    rw_program *p = get_program(g_program);
+    if (!p || !p->layout || p->fs <= 0) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "rhi_wgpu: draw needs a linked raster program");
+        return;
+    }
+    if (shaders[p->vs].diag || shaders[p->fs].diag) {
+        ame_set_errorf(AME_ERR_PLATFORM,
+                       "rhi_wgpu: draw refused after shader validation for program %d",
+                       g_program);
+        return;
+    }
+    if (count > UINT32_MAX || first > UINT32_MAX) {
+        ame_set_error(AME_ERR_UNSUPPORTED, "rhi_wgpu: draw range exceeds uint32_t");
+        return;
+    }
+
+    const rw_layout *l = get_layout(g_layout);
+    /* Every captured buffer must be live: a missing capture is a named
+     * refusal, never a draw reading buffer 0 like GL's disabled attrib */
+    if (l && l->n) {
+        for (size_t i = 0; i < l->n; i++) {
+            int vbuf = l->attribs[i].buf;
+            if (!live_buffer(vbuf) ||
+                (bufs[vbuf].usage & (RHI_USAGE_INDEX | RHI_USAGE_STORAGE))) {
+                ame_set_error(AME_ERR_NOT_FOUND,
+                              "rhi_wgpu: layout has an uncaptured vertex attrib");
+                return;
+            }
+        }
+    }
+
+    int ibuf = l ? l->index_buf : 0;
+    WGPUIndexFormat index_format = WGPUIndexFormat_Undefined;
+    if (indexed) {
+        if (g_index_type == RHI_TYPE_U16) index_format = WGPUIndexFormat_Uint16;
+        else if (g_index_type == RHI_TYPE_U32) index_format = WGPUIndexFormat_Uint32;
+        else {
+            ame_set_errorf(AME_ERR_UNSUPPORTED,
+                           "rhi_wgpu: index type %d is unsupported (need U16 or U32)",
+                           g_index_type);
+            return;
+        }
+        if (!live_buffer(ibuf) || !(bufs[ibuf].usage & RHI_USAGE_INDEX)) {
+            ame_set_error(AME_ERR_NOT_FOUND, "rhi_wgpu: layout has no captured index buffer");
+            return;
+        }
+        size_t limit = bufs[ibuf].bytes / (g_index_type == RHI_TYPE_U16 ? 2u : 4u);
+        if (first > limit || count > limit - first) {
+            ame_set_error(AME_ERR_UNSUPPORTED, "rhi_wgpu: indexed draw exceeds its buffer");
+            return;
+        }
+    }
+
+    /* WebGPU has no FrontAndBack cull mode; triangle draws emit nothing. */
+    if (st.cull_on && st.face == 0x0408) return;
+    WGPURenderPipeline pipeline = draw_pipeline(p, l);
+    if (!pipeline) return;
+    WGPUBindGroup group = draw_group(p);
+    if (!group) return;
+    uint32_t *offsets = p->uniforms ? calloc(p->uniforms, sizeof *offsets) : NULL;
+    if (p->uniforms && !offsets) {
+        ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: could not allocate uniform offsets");
+        return;
+    }
+    if (open_pass()) {
+        /* The viewport passes through verbatim; y-origin parity is W3c. */
+        wgpuRenderPassEncoderSetViewport(g_pass, (float)st.vp[0], (float)st.vp[1],
+                                         (float)st.vp[2], (float)st.vp[3], 0, 1);
+        wgpuRenderPassEncoderSetPipeline(g_pass, pipeline);
+        set_draw_group(p, group, offsets);
+        /* Slots follow the pipeline's first-use order over the captures:
+         * the slot index of a buffer is the number of DISTINCT buffers
+         * first captured before it; a buffer seen earlier is already bound. */
+        for (size_t i = 0; l && i < l->n; i++) {
+            int vbuf = l->attribs[i].buf;
+            size_t slot = 0;
+            bool dup = false;
+            for (size_t k = 0; k < i; k++) {
+                if (l->attribs[k].buf == vbuf) { dup = true; break; }
+                bool first = true;
+                for (size_t m = 0; m < k; m++)
+                    if (l->attribs[m].buf == l->attribs[k].buf) {
+                        first = false;
+                        break;
+                    }
+                if (first) slot++;
+            }
+            if (dup) continue;
+            wgpuRenderPassEncoderSetVertexBuffer(g_pass, (uint32_t)slot,
+                                                 bufs[vbuf].buf, 0,
+                                                 bufs[vbuf].bytes);
+        }
+        if (indexed) {
+            wgpuRenderPassEncoderSetIndexBuffer(g_pass, bufs[ibuf].buf, index_format,
+                                                0, bufs[ibuf].bytes);
+            wgpuRenderPassEncoderDrawIndexed(g_pass, (uint32_t)count, 1,
+                                              (uint32_t)first, 0, 0);
+        } else {
+            wgpuRenderPassEncoderDraw(g_pass, (uint32_t)count, 1, (uint32_t)first, 0);
+        }
+    }
+    free(offsets);
+}
+
+void rhi_draw_indexed(size_t count, size_t first_index) {
+    draw(count, first_index, true);
+}
+void rhi_draw(size_t count, size_t first) { draw(count, first, false); }
+void rhi_draw_fullscreen(void) { rhi_draw(3, 0); }
+
+/* ---- offscreen colour blit ------------------------------------------ */
+static const char blit_wgsl[] =
+    "struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f }\n"
+    "@vertex fn vs(@builtin(vertex_index) i: u32) -> V {\n"
+    "  let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));\n"
+    "  return V(vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 0.0, 1.0), uv);\n"
+    "}\n"
+    "@group(0) @binding(0) var src: texture_2d<f32>;\n"
+    "@group(0) @binding(1) var nearest: sampler;\n"
+    "@group(0) @binding(2) var<uniform> rect: vec4f;\n"
+    "@fragment fn fs(v: V) -> @location(0) vec4f {\n"
+    "  let uv = rect.xy + rect.zw * v.uv;\n"
+    "  if (any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0))) { discard; }\n"
+    "  return textureSampleLevel(src, nearest, uv, 0.0);\n"
+    "}\n";
+
+static bool record_blit(WGPUTextureView src, WGPUTextureView dst,
+                        WGPUTextureFormat format, const float vp[4],
+                        const float uv[4], bool preserve) {
+    WGPUShaderModule module = NULL;
+    WGPUBindGroupLayout group_layout = NULL;
+    WGPUPipelineLayout layout = NULL;
+    WGPURenderPipeline pipeline = NULL;
+    WGPUBuffer block = NULL;
+    WGPUSampler sampler = NULL;
+    WGPUBindGroup group = NULL;
+    bool ok = false;
+
+    WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wgsl.code = (WGPUStringView){ blit_wgsl, sizeof blit_wgsl - 1 };
+    WGPUShaderModuleDescriptor sd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    sd.nextInChain = &wgsl.chain;
+    module = wgpuDeviceCreateShaderModule(g_device, &sd);
+    if (!module) goto done;
+
+    WGPUBindGroupLayoutEntry bindings[3] = {
+        WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
+        WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
+    };
+    for (uint32_t i = 0; i < 3; i++) {
+        bindings[i].binding = i;
+        bindings[i].visibility = WGPUShaderStage_Fragment;
+    }
+    bindings[0].texture.sampleType = WGPUTextureSampleType_Float;
+    bindings[0].texture.viewDimension = WGPUTextureViewDimension_2D;
+    bindings[1].sampler.type = WGPUSamplerBindingType_NonFiltering;
+    bindings[2].buffer.type = WGPUBufferBindingType_Uniform;
+    bindings[2].buffer.minBindingSize = 16;
+    WGPUBindGroupLayoutDescriptor gd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    gd.entryCount = 3;
+    gd.entries = bindings;
+    group_layout = wgpuDeviceCreateBindGroupLayout(g_device, &gd);
+    if (!group_layout) goto done;
+    WGPUPipelineLayoutDescriptor ld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    ld.bindGroupLayoutCount = 1;
+    ld.bindGroupLayouts = &group_layout;
+    layout = wgpuDeviceCreatePipelineLayout(g_device, &ld);
+    if (!layout) goto done;
+
+    WGPUColorTargetState c = WGPU_COLOR_TARGET_STATE_INIT;
+    c.format = format;
+    c.writeMask = WGPUColorWriteMask_All;
+    WGPUFragmentState f = WGPU_FRAGMENT_STATE_INIT;
+    f.module = module;
+    f.entryPoint = (WGPUStringView){ "fs", 2 };
+    f.targetCount = 1;
+    f.targets = &c;
+    WGPURenderPipelineDescriptor pd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    pd.layout = layout;
+    pd.vertex.module = module;
+    pd.vertex.entryPoint = (WGPUStringView){ "vs", 2 };
+    pd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    pd.primitive.frontFace = WGPUFrontFace_CCW;
+    pd.primitive.cullMode = WGPUCullMode_None;
+    pd.multisample.count = 1;
+    pd.multisample.mask = ~0u;
+    pd.fragment = &f;
+    pipeline = wgpuDeviceCreateRenderPipeline(g_device, &pd);
+    if (!pipeline) goto done;
+
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    bd.size = 16;
+    block = wgpuDeviceCreateBuffer(g_device, &bd);
+    if (!block) goto done;
+    WGPUSamplerDescriptor ss = WGPU_SAMPLER_DESCRIPTOR_INIT;
+    ss.magFilter = ss.minFilter = WGPUFilterMode_Nearest;
+    ss.mipmapFilter = WGPUMipmapFilterMode_Nearest;
+    sampler = wgpuDeviceCreateSampler(g_device, &ss);
+    if (!sampler) goto done;
+    WGPUBindGroupEntry entries[] = {
+        { .binding = 0, .textureView = src },
+        { .binding = 1, .sampler = sampler },
+        { .binding = 2, .buffer = block, .size = 16 },
+    };
+    WGPUBindGroupDescriptor g = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    g.layout = group_layout;
+    g.entryCount = 3;
+    g.entries = entries;
+    group = wgpuDeviceCreateBindGroup(g_device, &g);
+    if (!group || !ensure_encoder()) goto done;
+    wgpuQueueWriteBuffer(g_queue, block, 0, uv, 16);
+
+    WGPURenderPassColorAttachment a = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    a.view = dst;
+    a.loadOp = preserve ? WGPULoadOp_Load : WGPULoadOp_Clear;
+    a.storeOp = WGPUStoreOp_Store;
+    WGPURenderPassDescriptor d = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    d.colorAttachmentCount = 1;
+    d.colorAttachments = &a;
+    WGPURenderPassEncoder e = wgpuCommandEncoderBeginRenderPass(g_encoder, &d);
+    if (!e) goto done;
+    wgpuRenderPassEncoderSetViewport(e, vp[0], vp[1], vp[2], vp[3], 0, 1);
+    wgpuRenderPassEncoderSetPipeline(e, pipeline);
+    wgpuRenderPassEncoderSetBindGroup(e, 0, group, 0, NULL);
+    wgpuRenderPassEncoderDraw(e, 3, 1, 0, 0);
+    wgpuRenderPassEncoderEnd(e);
+    wgpuRenderPassEncoderRelease(e);
+    ok = true;
+
+done:
+    if (group) wgpuBindGroupRelease(group);
+    if (sampler) wgpuSamplerRelease(sampler);
+    if (block) wgpuBufferRelease(block);
+    if (pipeline) wgpuRenderPipelineRelease(pipeline);
+    if (layout) wgpuPipelineLayoutRelease(layout);
+    if (group_layout) wgpuBindGroupLayoutRelease(group_layout);
+    if (module) wgpuShaderModuleRelease(module);
+    if (!ok)
+        ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: offscreen blit setup failed");
+    return ok;
+}
+
+static bool blit_axis(int s, int sw, int extent, int d, int dw, int limit,
+                      float *pos, float *size, float *base, float *scale) {
+    if (!sw || !dw || extent <= 0 || limit <= 0) return false;
+    int64_t end = (int64_t)d + dw;
+    int64_t lo = d < end ? d : end, hi = d > end ? d : end;
+    if (lo < 0) lo = 0;
+    if (hi > limit) hi = limit;
+    if (hi <= lo) return false;
+    /* Clipping the destination viewport must not stretch the source rect.
+     * Signed extents keep the same endpoint mapping as glBlitFramebuffer. */
+    *pos = (float)lo;
+    *size = (float)(hi - lo);
+    *base = (float)((s + ((double)lo - d) * sw / dw) / extent);
+    *scale = (float)(((double)(hi - lo) * sw / dw) / extent);
+    return true;
+}
+
+void rhi_blit(int src, int dst, int sx, int sy, int sw, int sh,
+              int dx, int dy, int dw, int dh) {
+    rhi_end();
+    if (!src || !dst) {
+        refuse_surface();
+        return;
+    }
+    if (!rhi_target_complete(src) || !rhi_target_complete(dst) ||
+        !tgts[src].color || !tgts[dst].color) {
+        ame_set_error(AME_ERR_UNSUPPORTED, "rhi_wgpu: blit needs two offscreen colour targets");
+        return;
+    }
+    /* Both axes pass through like GL's rects; the y-origin question is
+     * the W3c parity one (named at the viewport), and this map stays
+     * orientation-preserving between two engine textures either way. */
+    float vp[4], uv[4];
+    if (!blit_axis(sx, sw, tgts[src].w, dx, dw, tgts[dst].w,
+                   &vp[0], &vp[2], &uv[0], &uv[2]) ||
+        !blit_axis(sy, sh, tgts[src].h, dy, dh, tgts[dst].h,
+                   &vp[1], &vp[3], &uv[1], &uv[3])) {
+        /* a degenerate or fully clipped rect: glBlitFramebuffer raises
+         * INVALID_OPERATION for zero extents - say so rather than
+         * silently preserving the dst */
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rhi_wgpu: blit rect is degenerate or fully clipped");
+        return;
+    }
+
+    WGPUTextureView view = tgts[src].color;
+    WGPUTextureView scratch = NULL;
+    if (tgts[src].color_tex == tgts[dst].color_tex) {
+        /* Even disjoint rects on one texture cannot sample an attachment
+         * in its own pass. Snapshot the source in a separate pass. */
+        WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;
+        d.size.width = (uint32_t)tgts[src].w;
+        d.size.height = (uint32_t)tgts[src].h;
+        d.format = tgts[src].format;
+        d.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
+        WGPUTexture tex = wgpuDeviceCreateTexture(g_device, &d);
+        if (tex) {
+            scratch = wgpuTextureCreateView(tex, NULL);
+            wgpuTextureRelease(tex);
+        }
+        if (!scratch) {
+            ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: self-blit snapshot allocation failed");
+            return;
+        }
+        float full[] = { 0, 0, (float)tgts[src].w, (float)tgts[src].h };
+        float identity[] = { 0, 0, 1, 1 };
+        if (!record_blit(view, scratch, tgts[src].format, full, identity, false)) {
+            wgpuTextureViewRelease(scratch);
+            return;
+        }
+        view = scratch;
+    }
+    (void)record_blit(view, tgts[dst].color, tgts[dst].format, vp, uv, true);
+    if (scratch) wgpuTextureViewRelease(scratch);
+}
+
+static void raster_shutdown(void) {
+    close_pass();
+    if (g_encoder) wgpuCommandEncoderRelease(g_encoder);
+    g_encoder = NULL;
+    pass.active = pass.pending = false;
+    pass.target = pass.clear = 0;
+    for (int i = 1; i <= layouts_n; i++)
+        if (layouts[i].used) free(layouts[i].attribs);
+    free(layouts); layouts = NULL; layouts_n = layouts_cap = 0;
+    g_layout = g_array_binding = 0;
+    g_index_type = RHI_TYPE_U32;
+}
+
+/* ---- compute, readback and state queries ----------------------------- */
 void rhi_bind_storage(int slot, int buf) { (void)slot; (void)buf; }
 void rhi_bind_image(int slot, int tex, bool write, unsigned format) {
     (void)slot; (void)tex; (void)write; (void)format;
-}
-void rhi_draw_indexed(size_t count, size_t first_index) {
-    (void)count; (void)first_index;
-    ame_set_error(AME_ERR_UNSUPPORTED, "rhi_wgpu: draws land with the draw pass");
-}
-void rhi_draw(size_t count, size_t first) { (void)count; (void)first; }
-void rhi_draw_fullscreen(void) {
-    ame_set_error(AME_ERR_UNSUPPORTED, "rhi_wgpu: draws land with the draw pass");
 }
 void rhi_dispatch(unsigned gx, unsigned gy, unsigned gz) {
     (void)gx; (void)gy; (void)gz;
@@ -1082,12 +2136,21 @@ bool rhi_read_pixels(int target, int x, int y, int w, int h, void *out) {
 }
 
 int rhi_query_int(int what) {
-    (void)what;
-    return 0; /* the save/restore queries are GL-state; the wgpu backend
-               * owns its state and the core's restores are no-ops */
+    switch (what) {
+    case RHI_Q_FRAMEBUFFER: return pass.target;
+    case RHI_Q_ACTIVE_TEXTURE: return units.active;
+    case RHI_Q_TEXTURE_BINDING:
+        return (size_t)units.active < units.cap ? units.tex[units.active] : 0;
+    case RHI_Q_DEPTH_WRITEMASK: return st.mask;
+    case RHI_Q_DEPTH_FUNC: return st.func;
+    case RHI_Q_MAX_TEXTURE: return g_caps.max_texture;
+    default: return 0;
+    }
 }
-bool rhi_query_bool(int what) { (void)what; return false; }
-float rhi_query_float(int what) { (void)what; return 0.0f; }
+bool rhi_query_bool(int what) { return what == RHI_Q_DEPTH_WRITEMASK && st.mask; }
+float rhi_query_float(int what) {
+    return what == RHI_Q_DEPTH_CLEAR ? (float)g_clear_depth : 0.0f;
+}
 unsigned rhi_error(void) { return 0; }
 void rhi_finish(void) {
     if (g_queue)
