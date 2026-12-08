@@ -424,6 +424,45 @@ target_compile_definitions(test_prefab PRIVATE
     AME_MARKER_EXPECT="${CMAKE_SOURCE_DIR}/tests/assets/marker_names.expected")
 add_test(NAME prefab COMMAND test_prefab)
 
+# #219 SHIP STRIP: AME_PREFAB_DEBUG=0 must compile the name surface out
+# ENTIRELY. Two configure-time probes are the enforcement: the stripped
+# form must build (probe A: header + src/prefab.c under the flag), and
+# any TU that TOUCHES the name API under the flag must NOT (probe B).
+# A leak fails configuration, not some later review.
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/prefab_strip_ok.c"
+    "#include <ame/prefab.h>\n#if AME_PREFAB_DEBUG\n#error flag not applied\n#endif\nint main(void){return 0;}\n")
+try_compile(AME_PREFAB_STRIP_BUILDS
+    "${CMAKE_CURRENT_BINARY_DIR}/prefab_strip_ok_build"
+    SOURCES "${CMAKE_CURRENT_BINARY_DIR}/prefab_strip_ok.c"
+            "${CMAKE_SOURCE_DIR}/src/prefab.c"
+    CMAKE_FLAGS "-DINCLUDE_DIRECTORIES=${CMAKE_SOURCE_DIR}/include"
+    COMPILE_DEFINITIONS -DAME_3D=1 -DAME_PREFAB_DEBUG=0
+    OUTPUT_VARIABLE AME_PREFAB_STRIP_A_OUT)
+if(NOT AME_PREFAB_STRIP_BUILDS)
+    message(FATAL_ERROR
+        "AME_PREFAB_DEBUG=0 does not build (prefab.h #219):\n${AME_PREFAB_STRIP_A_OUT}")
+endif()
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/prefab_strip_leak.c"
+    "#include <ame/prefab.h>\nint main(void){ (void)&ame_prefab_spawn; (void)&ame_prefab_match; (void)&ame_prefab_validate_name; return 0; }\n")
+try_compile(AME_PREFAB_STRIP_LEAKS
+    "${CMAKE_CURRENT_BINARY_DIR}/prefab_strip_leak_build"
+    SOURCES "${CMAKE_CURRENT_BINARY_DIR}/prefab_strip_leak.c"
+    CMAKE_FLAGS "-DINCLUDE_DIRECTORIES=${CMAKE_SOURCE_DIR}/include"
+    COMPILE_DEFINITIONS -DAME_3D=1 -DAME_PREFAB_DEBUG=0
+    OUTPUT_VARIABLE AME_PREFAB_STRIP_B_OUT)
+if(AME_PREFAB_STRIP_LEAKS)
+    message(FATAL_ERROR
+        "AME_PREFAB_DEBUG=0 still exposes the name surface (prefab.h #219):"
+        "the ship strip leaked\n${AME_PREFAB_STRIP_B_OUT}")
+endif()
+
+# the stripped configuration, compiled and run (its source makes NO
+# reference to the name API - doing so is the probe-B compile error)
+add_executable(test_prefab_ship test_prefab_ship.c "${CMAKE_SOURCE_DIR}/src/prefab.c")
+target_link_libraries(test_prefab_ship PRIVATE ame::3d)
+target_compile_definitions(test_prefab_ship PRIVATE AME_PREFAB_DEBUG=0)
+add_test(NAME prefab_ship COMMAND test_prefab_ship)
+
 # step policy + sim clock (time.h): due steps, the overload gate, pause,
 # scale, variable mode, long-run drift. Pure arithmetic - drives the loop
 # contract headless with synthetic wall-clock deltas.

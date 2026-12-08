@@ -96,12 +96,12 @@ static void register_marker_kinds(void)
     if (done)
         return;
     done = 1;
-    ame_prefab_register_prefix("C_cookie_", mk_fuel, NULL);
-    ame_prefab_register_prefix("J_jump_", mk_jump, NULL);
-    ame_prefab_register_prefix("M_mine_", mk_mine, NULL);
-    ame_prefab_register_prefix("W_saw_", mk_saw, NULL);
-    ame_prefab_register_prefix("S_spawn_", mk_spawn, NULL);
-    ame_prefab_register_prefix("G_goal_", mk_goal, NULL);
+    ame_prefab_register_prefix("C_cookie_", mk_fuel, NULL, NULL);
+    ame_prefab_register_prefix("J_jump_", mk_jump, NULL, NULL);
+    ame_prefab_register_prefix("M_mine_", mk_mine, NULL, NULL);
+    ame_prefab_register_prefix("W_saw_", mk_saw, NULL, NULL);
+    ame_prefab_register_prefix("S_spawn_", mk_spawn, NULL, NULL);
+    ame_prefab_register_prefix("G_goal_", mk_goal, NULL, NULL);
 }
 
 static int build_markers_from_obj(void)
