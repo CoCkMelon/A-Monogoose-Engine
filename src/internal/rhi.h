@@ -180,19 +180,32 @@ void rhi_blit(int src, int dst, int sx, int sy, int sw, int sh,
 /* colour attachment selection: n = 0 draws to none (the depth-only
  * pass's glDrawBuffers(1, {GL_NONE})), n = 1 attachment 0 */
 void rhi_draw_buffers(int n, int attachment0);
-enum { RHI_CLEAR_COLOR = 1, RHI_CLEAR_DEPTH = 2 };
-void rhi_clear(int mask, const float rgba[4], float depth);
+
+/* STATE IS GRANULAR because the call sites are: pass state sets depth/
+ * blend/cull together, but the restore paths and the shadow/present
+ * code toggle one piece at a time - and the tests pin the resulting
+ * state (GL_DEPTH_WRITEMASK, GL_DEPTH_FUNC queries round-trip). The
+ * wgpu backend captures this state and folds it into its pipeline key
+ * at draw time. func/src/dst/face keep the GL spellings today (the
+ * same precedent as rhi_bind_image's format); the wgpu backend maps. */
+enum { RHI_DEPTH_TEST = 0, RHI_BLEND, RHI_CULL_FACE,
+       RHI_FRAMEBUFFER_SRGB };
+void rhi_enable(int cap);
+void rhi_disable(int cap);
+void rhi_depth_func(int func);
+void rhi_depth_mask(bool write);
+void rhi_blend_fn(int src, int dst);
+void rhi_cull_face(int face);
+void rhi_color_mask(bool r, bool g, bool b, bool a);
 void rhi_viewport(int x, int y, int w, int h);
 
-/* state is SET-WHEN-CHANGED at pass granularity; the GL backend folds
- * it into glEnable/glBlendFunc calls, the wgpu backend keys its
- * pipeline cache on it. The shapes are the CORE's today (2-factor
- * blend, one cull face, no scissor, no front-face override - the
- * renderer never asked for more; the interface grows when it does) */
-void rhi_depth(bool test, int func, bool write);
-void rhi_blend(bool on, int src, int dst);
-void rhi_cull(bool on, int face);
-void rhi_color_mask(bool r, bool g, bool b, bool a);
+/* the clear is three calls in the core (value, value, mask) and stays
+ * three here; the depth-value op carries the EGL glClearDepthf trap
+ * workaround verbatim */
+enum { RHI_CLEAR_COLOR = 1, RHI_CLEAR_DEPTH = 2 };
+void rhi_clear_color(float r, float g, float b, float a);
+void rhi_clear_depth(double d);
+void rhi_clear_mask(int mask);
 
 /* --- binding + draws -------------------------------------------------- */
 void rhi_use(int program);
@@ -231,8 +244,11 @@ void rhi_barrier(void);
 /* the capture path (AME_SHOT_PPM): RGBA8 rows, bottom-up like
  * glReadPixels; false when the backend cannot read that target */
 bool rhi_read_pixels(int target, int x, int y, int w, int h, void *out);
+/* the vbo fence: rhi_wait loops until the signal lands and returns
+ * false ONLY on the failure case (the core then drains synchronously -
+ * the glClientWaitSync contract, with the timeout loop inside) */
 int rhi_fence(void);
-void rhi_wait(int fence);
+bool rhi_wait(int fence);
 void rhi_fence_destroy(int fence);
 
 /* --- state queries + errors ------------------------------------------- */

@@ -837,40 +837,47 @@ static void clear_depth_value(double d) {
 #endif
 }
 
-void rhi_clear(int mask, const float rgba[4], float depth) {
+void rhi_clear_color(float r, float g, float b, float a) {
+    glClearColor(r, g, b, a);
+}
+
+void rhi_clear_depth(double d) {
+    clear_depth_value(d);
+}
+
+void rhi_clear_mask(int mask) {
     GLbitfield bits = 0;
-    if (mask & RHI_CLEAR_COLOR) {
-        glClearColor(rgba[0], rgba[1], rgba[2], rgba[3]);
-        bits |= GL_COLOR_BUFFER_BIT;
-    }
-    if (mask & RHI_CLEAR_DEPTH) {
-        clear_depth_value(depth);
-        bits |= GL_DEPTH_BUFFER_BIT;
-    }
+    if (mask & RHI_CLEAR_COLOR) bits |= GL_COLOR_BUFFER_BIT;
+    if (mask & RHI_CLEAR_DEPTH) bits |= GL_DEPTH_BUFFER_BIT;
     glClear(bits);
 }
 
 void rhi_viewport(int x, int y, int w, int h) { glViewport(x, y, w, h); }
 
-void rhi_depth(bool test, int func, bool write) {
-    if (test) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
-    static const unsigned fns[] = { GL_NEVER, GL_LESS, GL_EQUAL, GL_LEQUAL,
-                                    GL_GREATER, GL_NOTEQUAL, GL_GEQUAL,
-                                    GL_ALWAYS };
-    glDepthFunc(fns[func & 7]);
-    glDepthMask(write ? GL_TRUE : GL_FALSE);
+void rhi_enable(int cap) {
+    switch (cap) {
+    case RHI_DEPTH_TEST: glEnable(GL_DEPTH_TEST); break;
+    case RHI_BLEND: glEnable(GL_BLEND); break;
+    case RHI_CULL_FACE: glEnable(GL_CULL_FACE); break;
+    case RHI_FRAMEBUFFER_SRGB: glEnable(GL_FRAMEBUFFER_SRGB); break;
+    default: break;
+    }
 }
 
-void rhi_blend(bool on, int src, int dst) {
-    if (on) glEnable(GL_BLEND); else glDisable(GL_BLEND);
-    glBlendFunc(src, dst);
+void rhi_disable(int cap) {
+    switch (cap) {
+    case RHI_DEPTH_TEST: glDisable(GL_DEPTH_TEST); break;
+    case RHI_BLEND: glDisable(GL_BLEND); break;
+    case RHI_CULL_FACE: glDisable(GL_CULL_FACE); break;
+    case RHI_FRAMEBUFFER_SRGB: glDisable(GL_FRAMEBUFFER_SRGB); break;
+    default: break;
+    }
 }
 
-void rhi_cull(bool on, int face) {
-    if (on) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
-    glCullFace(face);
-}
-
+void rhi_depth_func(int func) { glDepthFunc(func); }
+void rhi_depth_mask(bool write) { glDepthMask(write ? GL_TRUE : GL_FALSE); }
+void rhi_blend_fn(int src, int dst) { glBlendFunc(src, dst); }
+void rhi_cull_face(int face) { glCullFace(face); }
 void rhi_color_mask(bool r, bool g, bool b, bool a) {
     glColorMask(r, g, b, a);
 }
@@ -916,10 +923,17 @@ void rhi_barrier(void) {
 
 /* --- readback + sync --------------------------------------------------- */
 bool rhi_read_pixels(int target, int x, int y, int w, int h, void *out) {
+    /* the read CHANGES NO BINDING STATE: the core's capture reads
+     * whatever is bound (the frame's own target) and the callers keep
+     * drawing afterwards as if nothing happened - leaving the default
+     * framebuffer bound here silently moved every later draw to the
+     * window (caught by the pixel tests: frames after a capture drew
+     * into the wrong surface) */
+    int prev_fb = rhi_query_int(RHI_Q_FRAMEBUFFER);
     glBindFramebuffer(GL_FRAMEBUFFER, target ? tgts[target].fbo : 0);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, out);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    rhi_begin(prev_fb);
     return true;
 }
 
@@ -936,13 +950,23 @@ int rhi_fence(void) {
 #endif
 }
 
-void rhi_wait(int fence) {
+bool rhi_wait(int fence) {
 #ifndef AME_GL_DIRECT
-    if (!fence || !fences[fence].sync || !glClientWaitSync_) return;
-    glClientWaitSync_(fences[fence].sync, GL_SYNC_FLUSH_COMMANDS_BIT,
-                      1000000000ull);
+    /* the core's loop, moved: spin on 1s timeouts until the signal
+     * lands; ONLY ALREADY_SIGNALED / CONDITION_SATISFIED prove GPU
+     * completion, and anything else (GL_WAIT_FAILED) is the caller's
+     * fallback case */
+    if (!fence || !fences[fence].sync || !glClientWaitSync_) return true;
+    unsigned wr = 0x911B; /* GL_TIMEOUT_EXPIRED */
+    while (wr == 0x911B)
+        wr = (unsigned)(uintptr_t)glClientWaitSync_(
+            fences[fence].sync, 0x0001 /* GL_SYNC_FLUSH_COMMANDS_BIT */,
+            1000000000ull);
+    return wr == 0x911A /* ALREADY_SIGNALED */
+        || wr == 0x911C /* CONDITION_SATISFIED */;
 #else
     (void)fence;
+    return true;
 #endif
 }
 

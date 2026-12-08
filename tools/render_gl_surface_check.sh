@@ -8,14 +8,15 @@
 # the interface exists, fails here instead of silently growing the
 # surface the flip has to walk.
 #
-# Counting rule: call sites only (`gl[A-Z]...(`), comments excluded by
-# construction - a prose mention has no paren. The pin is the count at
-# the G4/G5 checkpoint; lower the pin as groups land; the gate's end
-# state is 0 and the pin removed (the table lives in rhi_gl.c).
+# Counting rule: call sites (`gl[A-Z]...(`) on NON-COMMENT lines - prose
+# in comments and message strings may name gl* freely, code may not call
+# it. The pin is ZERO: the flip is complete, the table lives in
+# rhi_gl.c, and any gl* call that reappears in render.c is a regression
+# of the split.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-PIN=81
-n=$(grep -oE '\bgl[A-Z][A-Za-z0-9_]*\s*\(' "$ROOT/src/render.c" | wc -l | tr -d ' ')
+PIN=0
+n=$(grep -nE '\bgl[A-Z][A-Za-z0-9_]*\s*\(' "$ROOT/src/render.c" | grep -vE ':[[:space:]]*\*|:[[:space:]]*/\*|:[[:space:]]*//' | wc -l | tr -d ' ')
 echo "render.c GL call sites: $n (pin $PIN)"
 if [ "$n" -gt "$PIN" ]; then
     echo "::error::render.c's GL call surface GREW ($n > $PIN). The rhi flip" >&2
@@ -23,4 +24,4 @@ if [ "$n" -gt "$PIN" ]; then
     echo "  back. If a new GPU need appeared, grow rhi.h and this count falls." >&2
     exit 1
 fi
-echo "OK: monotonic (target 0 when the flip completes)"
+echo "OK: the split holds (render.c calls no gl*; the table lives in rhi_gl.c)"

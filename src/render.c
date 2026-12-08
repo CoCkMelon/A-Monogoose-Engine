@@ -104,92 +104,15 @@
 /* ------------------------------------------------------------------ */
 /* The list itself lives in src/internal/rp_gl_funcs.h: the wasm GL
  * check (#241 S3) iterates the SAME names, so the two cannot drift. */
-#include "internal/rp_gl_funcs.h"
-
-/* NAME is the Khronos UPPERCASE token, fn the exported glFunction name.
- * Web: no loader table at all — gl##fn resolves to the real GLES3 symbol,
- * so every call site below compiles unchanged for all targets. */
-#ifdef AME_GL_DIRECT
-#define AME_GL_DECL(NAME, fn) /* direct bind: nothing to declare */
-#else
-#define AME_GL_DECL(NAME, fn) static PFNGL##NAME##PROC gl##fn;
-#endif
-AME_GL_FUNCS(AME_GL_DECL)
-#undef AME_GL_DECL
-static ame_gl_getproc_fn g_getproc;
+/* The GL TABLE (rp_gl_funcs.h) and every gl* call live in rhi_gl.c now
+ * (the W3a flip): this file speaks rhi.h's vocabulary only. The header
+ * split above stays for the GL *types* the structs use (GLuint, GLint). */
 
 /* defined below, next to the capability block; load_gl() calls it, so the
  * prototype has to precede BOTH - a forward declaration placed inside the
  * desktop-only branch is invisible to the shared call site. */
 static void load_compute_gl(void);
 
-/* glClearDepth (the double-precision spelling) is OPTIONAL: GLES3 and WebGL2
- * do not have it at all, so it is not in AME_GL_FUNCS and a target without it
- * still initialises. It is preferred on desktop for a measured reason - see
- * clear_depth_value() below. */
-#ifndef AME_GL_DIRECT
-static PFNGLCLEARDEPTHPROC glClearDepthD;
-#endif
-
-/* COMPUTE ENTRY POINTS, COMMON SCOPE, on every target.
- *
- * Typed by hand rather than with PFNGL*PROC, because those typedefs do not
- * exist on the GLES3/Apple headers this file also builds against. They are
- * declared OUTSIDE the AME_GL_DIRECT split on purpose: on those targets they
- * stay NULL forever, every call site is behind compute_ready(), and the
- * storage-buffer code still has to COMPILE - which it did not, at first,
- * because these declarations were one `#ifndef` too deep. CI found that on
- * the emscripten and android jobs while the desktop build was clean. */
-typedef void (*rp_get_buffer_sub_data_fn)(unsigned, long long, long long, void *);
-/* Immutable-buffer storage + explicit flush, the pieces a persistently mapped
- * VBO needs. Optional in exactly the same sense as the compute entry points:
- * absent on GLES3/WebGL2 and on GL < 4.4, resolved by name on desktop. */
-typedef void (*rp_buffer_storage_fn)(unsigned, long long, const void *,
-                                     unsigned);
-typedef void (*rp_flush_mapped_fn)(unsigned, long long, long long);
-typedef void (*rp_dispatch_compute_fn)(unsigned, unsigned, unsigned);
-typedef void (*rp_memory_barrier_fn)(unsigned);
-typedef void (*rp_bind_buffer_base_fn)(unsigned, unsigned, unsigned);
-/* GL 1.5, but resolved through the injected loader like everything else: the
- * direct-bind (GLES3/WebGL2/Apple) build has no declaration for it, so a direct
- * call would not compile there and a NULL pointer is the honest runtime test. */
-typedef void (*rp_copy_buffer_sub_data_fn)(unsigned, unsigned, long long,
-                                           long long, long long);
-/* Compute writing a TEXTURE. Without this a kernel can only fill a buffer, so
- * "generate the texture on the GPU" was impossible until it existed: an app
- * could synthesise pixel data but had nowhere to put it that a sampler reads. */
-/* unit, texture, level, layered, layer, access, format - SEVEN, matching
- * glBindImageTexture. (Declared with eight first, which the compiler caught.) */
-typedef void (*rp_bind_image_texture_fn)(unsigned, unsigned, int, unsigned,
-                                         int, unsigned, unsigned);
-
-/* "possibly unused" is the correct state on the targets where compute cannot
- * exist (they are referenced only from the desktop loader and the call sites
- * behind compute_ready()). Silencing that here is narrower than dropping
- * -Wunused-variable for the file. */
-/* Storage/flush enums. <GLES3/gl3.h> defines none of these, and the direct-bind
- * build compiles against it; the guard is the same pattern used below. */
-#ifndef GL_MAP_READ_BIT
-#define GL_MAP_READ_BIT  0x0001
-#endif
-#ifndef GL_MAP_WRITE_BIT
-#define GL_MAP_WRITE_BIT 0x0002
-#endif
-#ifndef GL_MAP_PERSISTENT_BIT
-#define GL_MAP_PERSISTENT_BIT 0x0040
-#endif
-#ifndef GL_MAP_COHERENT_BIT
-#define GL_MAP_COHERENT_BIT   0x0080
-#endif
-#ifndef GL_MAP_FLUSH_EXPLICIT_BIT
-#define GL_MAP_FLUSH_EXPLICIT_BIT 0x0010
-#endif
-#ifndef GL_DYNAMIC_STORAGE_BIT
-#define GL_DYNAMIC_STORAGE_BIT 0x0100
-#endif
-#ifndef GL_CLIENT_STORAGE_BIT
-#define GL_CLIENT_STORAGE_BIT 0x0200
-#endif
 #define RP_MAYBE_UNUSED __attribute__((unused))
 /* defined below load_gl(); declared here because load_gl() calls it */
 static void gl_drain_errors(const char *who);
@@ -211,17 +134,6 @@ static RP_MAYBE_UNUSED PFNGLDELETESYNCPROC     glDeleteSync_;
  * DEPTH_ONLY target asked for clear_depth = 0.5 and got 0.0. glClearDepth
  * (double) works on the same context, and GLES3/WebGL2 keep glClearDepthf
  * because they are the targets where glClearDepth does not exist. */
-static void clear_depth_value(double d) {
-#ifdef AME_GL_DIRECT
-    glClearDepthf((float)d);   /* GLES3 / WebGL2 / Apple: one spelling */
-#else
-    if (glClearDepthD)
-        glClearDepthD(d);
-    else
-        glClearDepthf((float)d);
-#endif
-}
-
 /* Set ONCE, before rp_init: rp_init resolves every GL entry point through
  * this loader, so a call afterwards changes nothing that is already resolved
  * - previously it was accepted silently and the app kept whatever it had
@@ -240,42 +152,16 @@ void rp_set_gl_loader(ame_gl_getproc_fn get_proc) {
                 "ame rp: ignored rp_set_gl_loader() after rp_init");
         return;
     }
-    g_getproc = get_proc;
-    rhi_set_loader(get_proc); /* the GL backend loads its table too */
+    rhi_set_loader(get_proc); /* the GL backend owns the table + loading */
 }
 
 static bool load_gl(void) {
-    if (!rhi_init())   /* rhi_gl.c's table + caps, from the same getter */
+    /* rhi_gl.c owns the table AND the loading now: it reports the
+     * missing name ("missing glX") exactly as this file used to. */
+    if (!rhi_init())
         return false;
-#ifdef AME_GL_DIRECT
-    (void)g_getproc; /* entry points are linked; nothing to resolve */
-    return true;
-#else
-    if (!g_getproc) {
-        ame_set_error(AME_ERR_GL_LOADER, "no OpenGL procedure loader was installed");
-        return false;
-    }
-#define AME_GL_LOAD(NAME, fn)                                                 \
-    gl##fn = (PFNGL##NAME##PROC)g_getproc("gl" #fn);                          \
-    if (!gl##fn) {                                                             \
-        ame_set_errorf(AME_ERR_GL_LOADER, "missing gl" #fn);                  \
-        LOGD("ame rp: missing gl" #fn);                                       \
-        return false;                                                          \
-    }
-    AME_GL_FUNCS(AME_GL_LOAD)
-#undef AME_GL_LOAD
-    /* best effort: absent on GLES3-style contexts, which is not an error */
-    glClearDepthD = (PFNGLCLEARDEPTHPROC)g_getproc("glClearDepth");
-    /* The vbo fence path (S.vbo_fence) still owns its syncs until G7;
-     * everything else the extras used to load - the compute set, buffer
-     * storage, readback - is loaded inside rhi_gl.c now, behind rhi.h's
-     * vocabulary (rhi_vbo_init, rhi_get_caps()->compute and friends). */
-    glFenceSync_ = (PFNGLFENCESYNCPROC)g_getproc("glFenceSync");
-    glClientWaitSync_ = (PFNGLCLIENTWAITSYNCPROC)g_getproc("glClientWaitSync");
-    glDeleteSync_ = (PFNGLDELETESYNCPROC)g_getproc("glDeleteSync");
     load_compute_gl(); /* the CAPABILITY probes (the entry points moved to rhi) */
     return true;
-#endif
 }
 
 /* ------------------------------------------------------------------ */
@@ -655,7 +541,7 @@ typedef struct {
     void  *vbo_mapped;
     int    vbo_mapped_bytes;
     bool   vbo_coherent;
-    void  *vbo_fence;
+    int     vbo_fence;
     /* WHICH SORT THE BATCH USES THIS SESSION (ame_rp_desc.sort_mode). Latched
      * at init and never re-read: the sort a frame runs must not depend on when
      * the frame happens to start, or the draw order becomes a timing artifact.
@@ -673,12 +559,12 @@ static rp_state S;
  * coverage and passes through (docs/color.txt). */
 static void clear_color_srgb(const float c[4]) {
     if (!S.live.srgb) {
-        glClearColor(c[0], c[1], c[2], c[3]);
+        rhi_clear_color(c[0], c[1], c[2], c[3]);
         return;
     }
     float lin[3];
     srgb_to_lin3(lin, c);
-    glClearColor(lin[0], lin[1], lin[2], c[3]);
+    rhi_clear_color(lin[0], lin[1], lin[2], c[3]);
 }
 
 /* ORDER-1: is there a camera a draw could actually use?
@@ -1367,19 +1253,19 @@ void rp_pass_clear(int pass, int clear, const float *color, float depth) {
 static void apply_blend_mode(int blend) {
     switch (blend) {
     case AME_RP_BLEND_NONE:
-        glDisable(GL_BLEND);
+        rhi_disable(RHI_BLEND);
         break;
     case AME_RP_BLEND_ALPHA:
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        rhi_enable(RHI_BLEND);
+        rhi_blend_fn(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         break;
     case AME_RP_BLEND_ADD:
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+        rhi_enable(RHI_BLEND);
+        rhi_blend_fn(GL_SRC_ALPHA, GL_ONE);
         break;
     case AME_RP_BLEND_MULT:
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_DST_COLOR, GL_ZERO);
+        rhi_enable(RHI_BLEND);
+        rhi_blend_fn(GL_DST_COLOR, GL_ZERO);
         break;
     default:
         break;
@@ -1613,9 +1499,9 @@ void rp_frame_depth(bool on) {
     }
     S.live.depth_test = on;
     if (on)
-        glEnable(GL_DEPTH_TEST);
+        rhi_enable(RHI_DEPTH_TEST);
     else
-        glDisable(GL_DEPTH_TEST);
+        rhi_disable(RHI_DEPTH_TEST);
 }
 
 void rp_frame_blend(int blend) {
@@ -2094,7 +1980,7 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     S.live.srgb = desc->srgb;
     for (int i = 0; i < 4; i++) S.live.clear[i] = desc->clear[i];
     if (S.live.srgb && !S.live.gles)
-        glEnable(GL_FRAMEBUFFER_SRGB); /* sRGB attachments convert; the
+        rhi_enable(RHI_FRAMEBUFFER_SRGB); /* sRGB attachments convert; the
                                         * window (non-sRGB) is unaffected */
     if (S.live.srgb) {
         S.pr_prog = make_program("post.vert", "post.frag", false, false);
@@ -2250,16 +2136,16 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     /* (the unpack alignment the texture uploads assumed is set per
      * upload by the backend now) */
     if (S.live.depth_test) {
-        glEnable(GL_DEPTH_TEST);
-        glDepthFunc(GL_LEQUAL);
+        rhi_enable(RHI_DEPTH_TEST);
+        rhi_depth_func(GL_LEQUAL);
     } else {
-        glDisable(GL_DEPTH_TEST);
+        rhi_disable(RHI_DEPTH_TEST);
     }
     if (S.live.blend) {
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        rhi_enable(RHI_BLEND);
+        rhi_blend_fn(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     } else {
-        glDisable(GL_BLEND);
+        rhi_disable(RHI_BLEND);
     }
 
     /* white 1x1 texture = id 0 (always) */
@@ -2323,17 +2209,15 @@ static void rp_shutdown_resources(void) {
      * enable exactly - a shutdown without a matching init frees NULL and
      * must not call into GL at all. */
     if (S.live.srgb && !S.live.gles)
-        glDisable(GL_FRAMEBUFFER_SRGB);
+        rhi_disable(RHI_FRAMEBUFFER_SRGB);
     for (int i = 0; i < S.target_cap; i++)
         rhi_target_destroy(S.target_fbo ? S.target_fbo[i] : 0);
     for (int i = 0; i < S.tex_count; i++)
         rhi_texture_destroy(S.tex ? S.tex[i] : 0);
     rhi_texture_destroy(S.unit1_dummy);
 #ifndef AME_GL_DIRECT
-    if (S.vbo_fence && glDeleteSync_) {
-        glDeleteSync_((GLsync)S.vbo_fence);
-        S.vbo_fence = NULL;
-    }
+    rhi_fence_destroy(S.vbo_fence);
+    S.vbo_fence = 0;
 #endif
     if (S.vbo) rhi_buffer_destroy(S.vbo);
     if (S.ibo) rhi_buffer_destroy(S.ibo);
@@ -2382,7 +2266,7 @@ void rp_viewport(int w, int h) {
     if (w > 0 && h > 0) {
         S.vw = w;
         S.vh = h;
-        glViewport(0, 0, w, h);
+        rhi_viewport(0, 0, w, h);
     }
 }
 
@@ -3064,10 +2948,10 @@ void rp_begin_frame(void) {
     if (S.frame_blend != -1) {
         S.frame_blend = -1;
         if (S.live.blend) {
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            rhi_enable(RHI_BLEND);
+            rhi_blend_fn(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         } else {
-            glDisable(GL_BLEND);
+            rhi_disable(RHI_BLEND);
         }
     }
 
@@ -3130,10 +3014,10 @@ void rp_begin_frame(void) {
         GLbitfield bits = 0;
         if (S.frame_clear_mode == AME_RP_CLEAR_COLOR
             || S.frame_clear_mode == AME_RP_CLEAR_ALL)
-            bits |= GL_COLOR_BUFFER_BIT;
+            bits |= RHI_CLEAR_COLOR;
         if (S.frame_clear_mode == AME_RP_CLEAR_DEPTH
             || S.frame_clear_mode == AME_RP_CLEAR_ALL)
-            bits |= GL_DEPTH_BUFFER_BIT;
+            bits |= RHI_CLEAR_DEPTH;
         if (bits) {
             clear_color_srgb(S.frame_clear);
             /* glClear respects the depth mask, and a frame that turned depth
@@ -3141,10 +3025,10 @@ void rp_begin_frame(void) {
              * "clear depth, do not write" is silently "clear nothing". */
             GLboolean had_mask = GL_TRUE;
             had_mask = rhi_query_bool(RHI_Q_DEPTH_WRITEMASK);
-            if (bits & GL_DEPTH_BUFFER_BIT)
-                glDepthMask(GL_TRUE);
-            glClear(bits);
-            glDepthMask(had_mask);
+            if (bits & RHI_CLEAR_DEPTH)
+                rhi_depth_mask(GL_TRUE);
+            rhi_clear_mask(bits);
+            rhi_depth_mask(had_mask);
         }
     }
     /* ONE FRAME ONLY: the colour is used above, then put back, so the next
@@ -3260,23 +3144,23 @@ static void pass_state_apply(int h) {
     if (P->depth != AME_RP_DEPTH_INHERIT) {
         switch (P->depth) {
         case AME_RP_DEPTH_OFF:
-            glDisable(GL_DEPTH_TEST);
+            rhi_disable(RHI_DEPTH_TEST);
             break;
         case AME_RP_DEPTH_TEST:
-            glEnable(GL_DEPTH_TEST);
-            glDepthMask(GL_TRUE);
+            rhi_enable(RHI_DEPTH_TEST);
+            rhi_depth_mask(GL_TRUE);
             break;
         case AME_RP_DEPTH_READ:
-            glEnable(GL_DEPTH_TEST);
-            glDepthMask(GL_FALSE);   /* read, do not write */
+            rhi_enable(RHI_DEPTH_TEST);
+            rhi_depth_mask(GL_FALSE);   /* read, do not write */
             break;
         default: break;
         }
     }
     if (P->depthfunc != AME_RP_DEPTHFUNC_INHERIT)
-        glDepthFunc(gl_depthfunc(P->depthfunc));
-    if (P->cull == 1) { glEnable(GL_CULL_FACE); glCullFace(GL_BACK); }
-    else if (P->cull == 2) { glEnable(GL_CULL_FACE); glCullFace(GL_FRONT); }
+        rhi_depth_func(gl_depthfunc(P->depthfunc));
+    if (P->cull == 1) { rhi_enable(RHI_CULL_FACE); rhi_cull_face(GL_BACK); }
+    else if (P->cull == 2) { rhi_enable(RHI_CULL_FACE); rhi_cull_face(GL_FRONT); }
 }
 
 static void pass_state_restore(int h) {
@@ -3285,18 +3169,18 @@ static void pass_state_restore(int h) {
         restore_frame_blend_state();
     if (P->depth != AME_RP_DEPTH_INHERIT) {
         if (S.live.depth_test) {
-            glEnable(GL_DEPTH_TEST);
-            glDepthFunc(GL_LEQUAL);
+            rhi_enable(RHI_DEPTH_TEST);
+            rhi_depth_func(GL_LEQUAL);
         } else {
-            glDisable(GL_DEPTH_TEST);
+            rhi_disable(RHI_DEPTH_TEST);
         }
-        glDepthMask(GL_TRUE);   /* the frame's own state always writes */
+        rhi_depth_mask(GL_TRUE);   /* the frame's own state always writes */
     } else if (P->depthfunc != AME_RP_DEPTHFUNC_INHERIT) {
         /* a pass may set the compare without touching the depth MODE; the
          * restore is keyed on what was changed, not on one of the two */
-        glDepthFunc(GL_LEQUAL);
+        rhi_depth_func(GL_LEQUAL);
     }
-    if (P->cull) glDisable(GL_CULL_FACE);
+    if (P->cull) rhi_disable(RHI_CULL_FACE);
 }
 
 /* bind a pass's program + arm its uniforms (absent uniforms are -1 and
@@ -3384,7 +3268,7 @@ static void bind_pass_target(int h) {
             return;  /* already on the frame's target: no rebind, no viewport
                       * change - the pre-target path, byte-identical */
         rhi_begin(FRAME_TARGET_FBO());
-        glViewport(0, 0, S.vw, S.vh);
+        rhi_viewport(0, 0, S.vw, S.vh);
         S.frame_fbo_pass = -1;
         return;
     }
@@ -3433,13 +3317,13 @@ static void bind_pass_target(int h) {
             }
             P->target_fell_back = true;
             rhi_begin(FRAME_TARGET_FBO());
-            glViewport(0, 0, S.vw, S.vh);
+            rhi_viewport(0, 0, S.vw, S.vh);
             S.frame_fbo_pass = -1;
             return;
         }
     }
     rhi_begin(S.target_fbo[want]);
-    glViewport(0, 0, S.tex_w[want], S.tex_h[want]);
+    rhi_viewport(0, 0, S.tex_w[want], S.tex_h[want]);
     S.frame_fbo_pass = want;
 
     /* THE CLEAR, on the bind. Only for an app target: the frame's own target
@@ -3452,7 +3336,7 @@ static void bind_pass_target(int h) {
      *    clear and the pass's own mask is restored after it, not coerced.
      *  - the depth clear VALUE is the one piece of clear state the engine did
      *    not already load; it is saved/restored around the call for the same
-     *    reason as the colour. It goes through clear_depth_value() and not
+     *    reason as the colour. It goes through rhi_clear_depth() and not
      *    glClearDepthf: resolving that name through eglGetProcAddress on a
      *    desktop EGL context gives a pointer that silently does nothing, so
      *    every clear_depth other than the default 1.0 was ignored. */
@@ -3462,22 +3346,22 @@ static void bind_pass_target(int h) {
         GLfloat had_depth = 1.0f;
         had_mask = rhi_query_bool(RHI_Q_DEPTH_WRITEMASK);
         had_depth = rhi_query_float(RHI_Q_DEPTH_CLEAR);
-        glDepthMask(GL_TRUE);
+        rhi_depth_mask(GL_TRUE);
         if (P->clear != AME_RP_CLEAR_DEPTH) {
             clear_color_srgb(P->clear_color);
         }
         if (P->clear != AME_RP_CLEAR_COLOR)
-            clear_depth_value(P->clear_depth);
+            rhi_clear_depth(P->clear_depth);
         GLbitfield bits = 0;
-        if (P->clear != AME_RP_CLEAR_DEPTH) bits |= GL_COLOR_BUFFER_BIT;
-        if (P->clear != AME_RP_CLEAR_COLOR) bits |= GL_DEPTH_BUFFER_BIT;
-        glClear(bits);
+        if (P->clear != AME_RP_CLEAR_DEPTH) bits |= RHI_CLEAR_COLOR;
+        if (P->clear != AME_RP_CLEAR_COLOR) bits |= RHI_CLEAR_DEPTH;
+        rhi_clear_mask(bits);
         /* restore everything: the frame's colour, the pass's mask, the depth
          * clear value. A leaked clear colour is the exact class of bug the
          * per-pass blend work already found once. */
         clear_color_srgb(S.live.clear);
-        clear_depth_value(had_depth);
-        glDepthMask(had_mask);
+        rhi_clear_depth(had_depth);
+        rhi_depth_mask(had_mask);
     }
 }
 
@@ -3694,25 +3578,18 @@ order_ready:
 
     /* 1. vertices: contiguous runs of dirty, non-GPU slots */
     if (S.batch.dirty_count > 0) {
-#ifndef AME_GL_DIRECT
         if (S.vbo_mapped && S.vbo_fence) {
-            GLsync sync = (GLsync)S.vbo_fence;
-            GLenum wr = GL_TIMEOUT_EXPIRED;
-            while (wr == GL_TIMEOUT_EXPIRED)
-                wr = glClientWaitSync_(sync, GL_SYNC_FLUSH_COMMANDS_BIT,
-                                       1000000000ULL);
-            glDeleteSync_(sync);
-            S.vbo_fence = NULL;
-            /* Only ALREADY_SIGNALED / CONDITION_SATISFIED prove GPU completion;
-             * on GL_WAIT_FAILED fall back to a synchronous drain before writing
-             * into the shared persistent mapping. */
-            if (wr != GL_ALREADY_SIGNALED && wr != GL_CONDITION_SATISFIED) {
+            /* the wait loops internally; only a real signal proves GPU
+             * completion, and on failure fall back to a synchronous
+             * drain before writing into the shared persistent mapping */
+            if (!rhi_wait(S.vbo_fence)) {
                 ame_set_error(AME_ERR_PLATFORM,
                               "render: glClientWaitSync failed; draining with glFinish");
                 rhi_finish();
             }
+            rhi_fence_destroy(S.vbo_fence);
+            S.vbo_fence = 0;
         }
-#endif
         sort_u32(S.batch.dirty, S.batch.dirty_count);
         int i = 0;
         while (i < S.batch.dirty_count) {
@@ -3789,31 +3666,31 @@ order_ready:
              * draw samples the attachment being written (feedback loop:
              * WebGL errors and skips the draw, desktop is silent UB). */
             rhi_bind_texture(1, 0);
-            glViewport(0, 0, S.shadow_res, S.shadow_res);
-            glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-            glDisable(GL_BLEND);
-            glEnable(GL_DEPTH_TEST);
+            rhi_viewport(0, 0, S.shadow_res, S.shadow_res);
+            rhi_color_mask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+            rhi_disable(RHI_BLEND);
+            rhi_enable(RHI_DEPTH_TEST);
             /* the caster compare is LEQUAL, and it is SAVED rather than
              * assumed: a pass that ran before this one may have set it to
              * GL_LESS or GL_ALWAYS through .depthfunc, and this branch used
              * to set the default and never put back whatever it found (audit
              * #7 - the invariant was real, the guarantee was implicit). */
             prev_depthfunc = rhi_query_int(RHI_Q_DEPTH_FUNC);
-            glDepthFunc(GL_LEQUAL);
-            glClear(GL_DEPTH_BUFFER_BIT);
+            rhi_depth_func(GL_LEQUAL);
+            rhi_clear_mask(RHI_CLEAR_DEPTH);
             rp_pass *DP = &S.passes[S.shadow_pass];
             rhi_use(DP->prog);
             rhi_uniform_m4(DP->u_svp, S.svp.m, 1);
             draw_span(S.passes[src].span_first, S.passes[src].span_count);
-            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-            glDepthFunc((GLenum)prev_depthfunc);
+            rhi_color_mask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            rhi_depth_func((GLenum)prev_depthfunc);
             restore_frame_blend_state();
             if (!S.live.depth_test)
-                glDisable(GL_DEPTH_TEST);
+                rhi_disable(RHI_DEPTH_TEST);
             /* re-arm the shadow sampler for the main passes below */
             rhi_bind_texture(1, S.shadow_tex);
             rhi_begin(prev_fb);
-            glViewport(0, 0, S.vw, S.vh);
+            rhi_viewport(0, 0, S.vw, S.vh);
             S.shadow_armed = true;
         }
     }
@@ -3845,25 +3722,22 @@ skip_batch:
      * nothing was drawn, and reporting n would tell the debug counters a frame
      * rendered that did not. */
     S.quads = drawn_quads;
-#ifndef AME_GL_DIRECT
-    if (S.vbo_mapped && drawn_quads > 0 && glFenceSync_) {
-        if (S.vbo_fence)
-            glDeleteSync_((GLsync)S.vbo_fence);
-        S.vbo_fence = (void *)glFenceSync_(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (S.vbo_mapped && drawn_quads > 0) {
+        rhi_fence_destroy(S.vbo_fence);
+        S.vbo_fence = rhi_fence();
         if (!S.vbo_fence) {
             ame_set_error(AME_ERR_PLATFORM,
                           "render: glFenceSync returned NULL; draining with glFinish");
             rhi_finish();
         }
     }
-#endif
     /* every pass has drawn: put the frame's own target back, whatever the
      * last pass chose. Without this, a frame whose final pass drew into an
      * app target would leave THAT bound, and rp_end_frame's compose (or the
      * next begin_frame's present_fbo capture) would go to the wrong place. */
     if (S.frame_fbo_pass >= 0) {
         rhi_begin(FRAME_TARGET_FBO());
-        glViewport(0, 0, S.vw, S.vh);
+        rhi_viewport(0, 0, S.vw, S.vh);
         S.frame_fbo_pass = -1;
     }
     if (S.post_pass >= 0 || S.live.srgb) {
@@ -3888,9 +3762,9 @@ skip_batch:
                                 ? S.target_fbo[S.present_target]
                                 : (GLuint)S.present_fbo;
         rhi_begin(compose_fb);
-        glViewport(0, 0, S.vw, S.vh);
-        glDisable(GL_DEPTH_TEST);
-        glDisable(GL_BLEND);
+        rhi_viewport(0, 0, S.vw, S.vh);
+        rhi_disable(RHI_DEPTH_TEST);
+        rhi_disable(RHI_BLEND);
         rhi_use(prog);
         /* #248 item 2: an app target is GL_SRGB8_ALPHA8 under the sRGB
          * pipeline and the hardware encodes on write - the shader's own
@@ -3919,7 +3793,7 @@ skip_batch:
         /* restore pipeline state for the next begin_frame */
         rhi_use(S.passes[0].prog);
         if (S.live.depth_test)
-            glEnable(GL_DEPTH_TEST);
+            rhi_enable(RHI_DEPTH_TEST);
         restore_frame_blend_state();
     }
     /* PRESENT THE FRAME FROM AN APP TARGET (audit #8).
@@ -3950,12 +3824,12 @@ skip_batch:
          * has no such enable (blits there convert unconditionally) and is
          * served by the compose encoding instead (u_dst_srgb stays 0). */
         if (S.live.srgb && !S.live.gles)
-            glDisable(GL_FRAMEBUFFER_SRGB);
+            rhi_disable(RHI_FRAMEBUFFER_SRGB);
         rhi_blit(S.target_fbo[S.present_target], S.present_fbo,
                  0, 0, S.vw, S.vh, 0, 0, S.vw, S.vh);
         rhi_begin(S.present_fbo); /* the blit leaves the present bound */
         if (S.live.srgb && !S.live.gles)
-            glEnable(GL_FRAMEBUFFER_SRGB);
+            rhi_enable(RHI_FRAMEBUFFER_SRGB);
         S.presented_frames++;
     } else if (S.present_active && S.present_mode == AME_RP_PRESENT_MANUAL) {
         /* the frame IS in the app's target; the app blits it out itself */
@@ -4112,7 +3986,8 @@ bool rp_read_pixels(uint8_t *rgba_out, int w, int h) {
                       "readback requires an output buffer and positive dimensions");
         return false;
     }
-    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba_out);
+    rhi_read_pixels(rhi_query_int(RHI_Q_FRAMEBUFFER), 0, 0, w, h,
+                    rgba_out);
     /* flip rows to top-down */
     for (int y = 0; y < h / 2; y++) {
         uint8_t *a = rgba_out + (size_t)y * (size_t)w * 4;
@@ -4815,7 +4690,7 @@ int rp_compute_buffer(size_t bytes) {
         if (ge != GL_NO_ERROR) {
             rhi_buffer_destroy(id);
             ame_set_errorf(AME_ERR_OUT_OF_MEMORY,
-                           "rp_compute_buffer: glBufferData(%zu) failed (GL 0x%04x)",
+                           "rp_compute_buffer: storing %zu bytes failed (GL 0x%04x)",
                            bytes, (unsigned)ge);
             return -1;
         }
