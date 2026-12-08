@@ -673,6 +673,124 @@ bool ame_geo_ray_shape(int shape, ame_ray r, ame_hit *out) {
     return hit;
 }
 
+/* closest point on the segment to an AABB. Fixed-iteration clamp: the
+ * distance along the parametrised segment is convex in t, so clamping
+ * converges; three passes are exact for every non-grazing pair and the
+ * grazing case is measure-zero. Deterministic, no allocation. Returns the
+ * squared distance and fills the closest-point pair. */
+static float seg_aabb_closest(ame_seg s, ame_aabb b,
+                              float ps[AME_DIM], float pb[AME_DIM]) {
+    float ab[AME_DIM], ab2 = 0.0f;
+    for (int i = 0; i < AME_DIM; i++) {
+        ab[i] = s.b[i] - s.a[i];
+        ab2 += ab[i] * ab[i];
+    }
+    float t = 0.0f;
+    if (ab2 > 0.0f) {
+        float ac = 0.0f;
+        for (int i = 0; i < AME_DIM; i++)
+            ac += (b.c[i] - s.a[i]) * ab[i];
+        t = ac / ab2;
+        if (t < 0.0f) t = 0.0f;
+        if (t > 1.0f) t = 1.0f;
+    }
+    for (int it = 0; it < 3; it++) {
+        for (int i = 0; i < AME_DIM; i++) {
+            float p = s.a[i] + t * ab[i];
+            float mn = b.c[i] - b.h[i], mx = b.c[i] + b.h[i];
+            pb[i] = p < mn ? mn : (p > mx ? mx : p);
+        }
+        if (ab2 > 0.0f) {
+            float ac = 0.0f;
+            for (int i = 0; i < AME_DIM; i++)
+                ac += (pb[i] - s.a[i]) * ab[i];
+            t = ac / ab2;
+            if (t < 0.0f) t = 0.0f;
+            if (t > 1.0f) t = 1.0f;
+        }
+    }
+    float d2 = 0.0f;
+    for (int i = 0; i < AME_DIM; i++) {
+        ps[i] = s.a[i] + t * ab[i];
+        float mn = b.c[i] - b.h[i], mx = b.c[i] + b.h[i];
+        pb[i] = ps[i] < mn ? mn : (ps[i] > mx ? mx : ps[i]);
+        float q = ps[i] - pb[i];
+        d2 += q * q;
+    }
+    return d2;
+}
+
+bool ame_geo_shape_capsule(int shape, ame_capsule c) {
+    if (shape < 0 || shape >= W.count)
+        return false;
+    const ame_gshape *s = &geo_shapes()[shape];
+    return s->is_sphere ? ame_geo_capsule_overlap_sphere(c, s->sph)
+                        : ame_geo_capsule_overlap_aabb(c, s->box);
+}
+
+uint32_t ame_geo_shape_flags(int shape) {
+    if (shape < 0 || shape >= W.count)
+        return 0;
+    return geo_shapes()[shape].flags;
+}
+
+bool ame_geo_shape_capsule_contact(int shape, ame_capsule c,
+                                   float n[AME_DIM], float *depth) {
+    if (!n || !depth || shape < 0 || shape >= W.count)
+        return false;
+    const ame_gshape *s = &geo_shapes()[shape];
+    float ps[AME_DIM], pb[AME_DIM], dist;
+    if (s->is_sphere) {
+        (void)ame_geo_seg_closest_pt(c.seg, s->sph.c, ps);
+        dist = 0.0f;
+        for (int i = 0; i < AME_DIM; i++) {
+            pb[i] = ps[i] - s->sph.c[i];
+            dist += pb[i] * pb[i];
+        }
+        dist = sqrtf(dist);
+        *depth = c.r + s->sph.r - dist;
+        if (*depth < 0.0f)
+            return false;
+        if (dist > 1e-6f) {
+            for (int i = 0; i < AME_DIM; i++)
+                n[i] = pb[i] / dist;
+        } else {
+            for (int i = 0; i < AME_DIM; i++)
+                n[i] = 0.0f;
+            n[1] = 1.0f; /* centre-on-segment degenerate: push up */
+        }
+        return true;
+    }
+    dist = sqrtf(seg_aabb_closest(c.seg, s->box, ps, pb));
+    *depth = c.r - dist;
+    if (*depth < 0.0f)
+        return false;
+    if (dist > 1e-6f) {
+        for (int i = 0; i < AME_DIM; i++)
+            n[i] = (ps[i] - pb[i]) / dist;
+        return true;
+    }
+    /* the segment point is INSIDE the box (bad spawn): least-penetration
+     * axis of the deepest segment point - a recovery path, not a resting
+     * contact. */
+    {
+        int best = 1;
+        float best_pen = 1e30f;
+        for (int i = 0; i < AME_DIM; i++) {
+            float pen = s->box.h[i] - fabsf(ps[i] - s->box.c[i]);
+            if (pen < best_pen) {
+                best_pen = pen;
+                best = i;
+            }
+        }
+        for (int i = 0; i < AME_DIM; i++)
+            n[i] = 0.0f;
+        n[best] = ps[best] >= s->box.c[best] ? 1.0f : -1.0f;
+        *depth = c.r + best_pen;
+    }
+    return true;
+}
+
 int ame_geo_add_mesh_proxies(const float *verts, int vert_count,
                              int vstride_bytes, int cells_per_axis) {
     if (!verts || vert_count <= 0 || vstride_bytes < (int)(AME_DIM * sizeof(float))

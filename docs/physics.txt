@@ -112,6 +112,8 @@ CHECK
 
 CENSUS (S1, tests-only surface)
   Intended consumers for geometry.h tests-only query functions
-  (20 functions: ame_geo_* overlap, dist, ray, OBB, capsule, static
-  world queries): S17 kinematic character controller and S18 camera
+  (23 functions: ame_geo_* overlap, dist, ray, OBB, capsule, static
+  world queries, plus the per-shape capsule pair + flags accessor the
+  S17 controller sweeps with): S17 kinematic character controller
+  (DELIVERED: src/kinematic.c, test_kinematic) and S18 camera
   occlusion / trigger volumes.

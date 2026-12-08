@@ -163,6 +163,26 @@ bool ame_geo_raycast(ame_ray r, ame_hit *out);
  * NEVER tested as their bounding box */
 bool  ame_geo_ray_shape(int shape, ame_ray r, ame_hit *out);
 
+/* exact capsule test against ONE static shape (the capsule half of the
+ * per-shape dispatch ame_geo_ray_shape does for rays - the S17 kinematic
+ * controller sweeps with it, so spheres are NEVER tested as their bounding
+ * box). False for an out-of-range shape. */
+bool  ame_geo_shape_capsule(int shape, ame_capsule c);
+
+/* the static shape's user flags (AME_GEO_FLAG_*, 0 for out of range) - the
+ * per-shape accessor the S17 controller filters SOLID blockers with */
+uint32_t ame_geo_shape_flags(int shape);
+
+/* closest contact between the capsule and ONE static shape. True while the
+ * shapes touch or penetrate (depth >= 0); n is the unit direction that
+ * PUSHES THE CAPSULE OUT of the shape, depth the overlap along n (0 = exact
+ * touch). Well-defined from inside a box too (least-penetration axis) - a
+ * recovery path for a bad spawn, not a normal resting state. False when they
+ * are separated (depth would be negative). S17 slides and de-penetrates from
+ * this. */
+bool  ame_geo_shape_capsule_contact(int shape, ame_capsule c,
+                                    float n[AME_DIM], float *depth);
+
 /* collect the static shapes overlapping `box` into YOUR buffer
  * (ascending index order — deterministic). `max` is how many entries
  * out_indices can hold; max <= 0 with a buffer returns 0.

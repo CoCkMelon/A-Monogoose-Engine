@@ -900,6 +900,92 @@ static int t_hit_buffer(void) {
     return 0;
 }
 
+/* per-shape capsule queries: the S17 controller's sweep + contact pair */
+static int t_shape_capsule(void) {
+    UT_CASE("per-shape capsule: exact overlap + contact normal/depth");
+    UT_ASSERT(ame_geo_init(8));
+    ame_aabb box;
+    ame_sphere sph;
+    for (int i = 0; i < AME_DIM; i++) {
+        box.c[i] = 0.0f;
+        box.h[i] = 1.0f;
+        sph.c[i] = 0.0f;
+    }
+    sph.c[0] = 4.0f;
+    sph.r = 1.0f;
+    int ib = ame_geo_add_aabb(box, AME_GEO_FLAG_SOLID);
+    int is = ame_geo_add_sphere(sph, AME_GEO_FLAG_SOLID);
+    UT_ASSERT(ib >= 0 && is >= 0);
+    ame_geo_rebuild_broadphase();
+
+    /* above the box, touching its top face (y=1): n = up, depth = r-1 */
+    ame_capsule c;
+    memset(&c, 0, sizeof c);
+    for (int i = 0; i < AME_DIM; i++) {
+        c.seg.a[i] = 0.0f;
+        c.seg.b[i] = 0.0f;
+    }
+    c.seg.a[1] = 2.0f;
+    c.seg.b[1] = 3.0f;
+    c.r = 1.02f;
+    float n[AME_DIM], depth;
+    UT_ASSERT(ame_geo_shape_capsule(ib, c));
+    UT_ASSERT(ame_geo_shape_capsule_contact(ib, c, n, &depth));
+    UT_ASSERT_NEAR(depth, 0.02f, 1e-4f);
+    UT_ASSERT_NEAR(n[1], 1.0f, 1e-5f);
+    UT_ASSERT_NEAR(n[0], 0.0f, 1e-5f);
+    /* lifted clear: no overlap, no contact */
+    c.seg.a[1] = 2.5f;
+    c.seg.b[1] = 3.5f;
+    UT_ASSERT(!ame_geo_shape_capsule(ib, c));
+    UT_ASSERT(!ame_geo_shape_capsule_contact(ib, c, n, &depth));
+
+    /* beside the box: n = +x */
+    memset(&c, 0, sizeof c);
+    c.seg.a[0] = 2.0f;
+    c.seg.b[0] = 2.0f;
+    c.seg.a[1] = 0.0f;
+    c.seg.b[1] = 1.0f;
+    c.r = 1.05f;
+    UT_ASSERT(ame_geo_shape_capsule_contact(ib, c, n, &depth));
+    UT_ASSERT_NEAR(depth, 0.05f, 1e-4f);
+    UT_ASSERT_NEAR(n[0], 1.0f, 1e-5f);
+
+    /* on the sphere: the radial normal IS the surface normal */
+    memset(&c, 0, sizeof c);
+    c.seg.a[0] = 4.0f;
+    c.seg.b[0] = 4.0f;
+    c.seg.a[1] = 2.0f;
+    c.seg.b[1] = 3.0f;
+    c.r = 1.02f;
+    UT_ASSERT(ame_geo_shape_capsule(is, c));
+    UT_ASSERT(ame_geo_shape_capsule_contact(is, c, n, &depth));
+    UT_ASSERT_NEAR(depth, 0.02f, 1e-4f);
+    UT_ASSERT_NEAR(n[1], 1.0f, 1e-5f);
+
+    /* inside the box (bad spawn): least-penetration axis recovery */
+    memset(&c, 0, sizeof c);
+    c.seg.a[1] = 0.0f;
+    c.seg.b[1] = 0.5f;
+    c.r = 0.1f;
+    UT_ASSERT(ame_geo_shape_capsule_contact(ib, c, n, &depth));
+    UT_ASSERT(depth > 1.0f); /* r + the box half-extent */
+    float nsum = 0.0f;
+    for (int i = 0; i < AME_DIM; i++)
+        nsum += fabsf(n[i]);
+    UT_ASSERT_NEAR(nsum, 1.0f, 1e-5f); /* unit, one axis */
+
+    /* flags + out-of-range are quiet */
+    UT_ASSERT(ame_geo_shape_flags(ib) == AME_GEO_FLAG_SOLID);
+    UT_ASSERT(ame_geo_shape_flags(-1) == 0);
+    UT_ASSERT(ame_geo_shape_flags(99) == 0);
+    UT_ASSERT(!ame_geo_shape_capsule(-1, c));
+    UT_ASSERT(!ame_geo_shape_capsule_contact(99, c, n, &depth));
+    ame_geo_shutdown();
+    UT_OK();
+    return 0;
+}
+
 int main(void) {
     printf("=== test_geometry (%dD) ===\n", AME_DIM);
     if (t_prims()) return 1;
@@ -908,6 +994,7 @@ int main(void) {
     if (t_seg2d()) return 1;
 #endif
     if (t_world()) return 1;
+    if (t_shape_capsule()) return 1;
     if (t_audit()) return 1;
     if (t_world2()) return 1;
     if (t_big_world()) return 1;
