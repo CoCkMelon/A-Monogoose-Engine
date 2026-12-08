@@ -6,6 +6,13 @@ window.addEventListener('beforeunload', function (event) {
   if (Module.ameBiscuitDirty) {
     event.preventDefault();
     event.returnValue = '';
+    // The dialog this raises can be CANCELLED - and if the user stays, the
+    // app must still be alive. SDL's main-callback glue force-quits on the
+    // beforeunload TERMINATING event (SDL_sysmain_callbacks.c), so the event
+    // must not reach it while we are blocking the close: a cancelled close
+    // is not a close. (An uncancelled close unloads the page regardless;
+    // the browser releases the Web Lock itself.)
+    event.stopImmediatePropagation();
   }
 });
 Module.preRun.push(function () {
