@@ -12,7 +12,17 @@
  * prefix wins ("K_col_" over "K_"), so kinds can nest.
  *
  * Resolution happens ONCE at load time; games keep the returned handles
- * and never look names up per frame.
+ * and never look names up per frame. That guarantee is now ENFORCED, not
+ * merely documented (issue #219): see AME_PREFAB_DEBUG below.
+ *
+ * MARKER TRANSFORMS CARRY POSITION + YAW AND NOTHING ELSE (#219
+ * corollary). The builder signature is the contract: pos is the object
+ * origin in world units (may be NULL for name-only spawns), angle is the
+ * authored yaw in radians. No scale, no roll, no pitch, no matrix. An
+ * authoring path that needs more bakes it into the kind (a "big" prefix)
+ * or into the generated tunables twin - it does not grow this signature
+ * silently, and a game hand-rolling a richer spawn to avoid saying so is
+ * exactly the string-at-runtime drift the registry exists to prevent.
  */
 #ifndef AME_PREFAB_H
 #define AME_PREFAB_H
@@ -23,35 +33,85 @@
 extern "C" {
 #endif
 
+/* BUILD SPLIT (#219). AME_PREFAB_DEBUG = 1 (the default) is the dev/
+ * authoring configuration: the name table, the name-resolving spawn (the
+ * "verbose" path - it resolves strings and every refusal names one) and
+ * the match query all exist. Define AME_PREFAB_DEBUG=0 for a SHIP
+ * configuration: the string table and every name-taking entry point
+ * compile out ENTIRELY - calling them is a compile error, which is the
+ * point. The "resolution happens ONCE at load time" rule stops being a
+ * convention a code review has to notice and becomes a property of the
+ * build. Ship gameplay refers to markers by integer kind id through
+ * baked tables and its own pools (examples/biscuit's cook path is the
+ * reference: a switch on LevelMarker.kind, no strings consulted for
+ * resolution). The baked marker-id strings that survive into ship are
+ * IDENTITY for saves and diagnostics, never lookup keys.
+ *
+ * This flag guards the API surface only. It has no opinion about phases
+ * or loops: prefab.c stays free of app/SDL state (test_prefab links it
+ * standalone), so "load time" remains a documented calling window, not a
+ * runtime check. */
+#ifndef AME_PREFAB_DEBUG
+#define AME_PREFAB_DEBUG 1
+#endif
+
+#if AME_PREFAB_DEBUG
+
 /* Returns a handle into the game's own pool; AME_HANDLE_INVALID to
  * reject the instance (unknown kind, pool full, ...).
  * pos/angle carry the marker transform (Unity's Instantiate takes one):
  * pos is the object origin in world units, angle the authored yaw in
- * radians; pos may be NULL for name-only spawns. */
+ * radians; pos may be NULL for name-only spawns. THE TRANSFORM STOPS
+ * THERE - position + yaw, nothing else (see the header top). */
 typedef ame_handle (*ame_prefab_fn)(void *user, const char *instance_name,
                                     const float pos[3], float angle);
+
+/* Pre-flight predicate (#219): "would this builder accept this
+ * instance?" WITHOUT touching anything. 0 = accept, nonzero = refuse.
+ * It receives exactly what the builder would, so a capacity check that
+ * knows the game's pools (via user) can make a mid-load reject
+ * predictable BEFORE any of them have been mutated. NULL on a
+ * registration means "no pre-check" and always accepts. */
+typedef int (*ame_prefab_validate_fn)(void *user, const char *instance_name,
+                                      const float pos[3], float angle);
 
 /* Drops every registered key. Safe at any time by design: the registry holds
  * borrowed (non-owned) keys, so resetting between levels is the CONTRACT, not
  * a phase violation - a loader that owns its strings must keep them alive
- * until the reset. Listed in state-audit.txt #5 and left unenforced because
- * there is no phase to violate: only staleness, which the docs cover. */
+ * until the next ame_prefab_reset(). Listed in state-audit.txt #5 and left
+ * unenforced because there is no phase to violate: only staleness, which the
+ * docs cover. */
 void ame_prefab_reset(void);
 
 /* 0 on success, -1 on bad args / duplicate key / full registry.
  * Keys are BORROWED (string literals in practice): they must outlive
- * the registry, i.e. until the next ame_prefab_reset(). */
-int ame_prefab_register(const char *name, ame_prefab_fn fn, void *user);
+ * the registry, i.e. until the next ame_prefab_reset().
+ * validate may be NULL (see ame_prefab_validate_fn above). */
+int ame_prefab_register(const char *name, ame_prefab_fn fn,
+                        ame_prefab_validate_fn validate, void *user);
 int ame_prefab_register_prefix(const char *prefix, ame_prefab_fn fn,
-                               void *user);
+                               ame_prefab_validate_fn validate, void *user);
 
 /* The registry key that would match this object name (exact first, then
- * longest prefix); NULL when nothing matches. */
+ * longest prefix); NULL when nothing matches.
+ *
+ * LOAD-TIME ONLY (#219). This query exists so a loader can tell "marker
+ * tier member" from "plain geometry group" before it starts spawning.
+ * Per-frame use is the banned pattern of levels.txt BANNED: a runtime
+ * that needs a kind out of a name at frame N has lost the handle it was
+ * supposed to keep. It is compiled out of ship builds with the rest of
+ * the name surface (AME_PREFAB_DEBUG=0), and a game that needs kind
+ * information at runtime keeps the integer id, not the string. */
 const char *ame_prefab_match(const char *object_name);
 
 /* Resolves object_name and calls the builder with instance_name (the
  * full object name, so the game can keep stable ids). AME_HANDLE_INVALID
- * when nothing matches or the builder rejects.
+ * when nothing matches, the validator refuses, or the builder rejects.
+ *
+ * Order per instance: resolve -> validate (if any) -> builder. A
+ * validator refusal calls NO builder and mutates NOTHING - the
+ * abort-safe half of #219's pre-flight; run ame_prefab_preflight() over
+ * a whole tier first for the all-or-nothing half.
  *
  * EVERY REFUSAL SETS A DIAGNOSTIC (errors.txt: "a low-level failure sets
  * the error and returns"), and it names the offending string:
@@ -61,6 +121,9 @@ const char *ame_prefab_match(const char *object_name);
  *     marker name, or a kind the game forgot to register. Before, both
  *     refusals collapsed into one silent AME_HANDLE_INVALID and the
  *     author only saw "my level is missing objects".
+ *   - the validator refused -> the VALIDATOR'S OWN diagnostic when it set
+ *     one; a silent validator gets AME_ERR_INVALID_ARGUMENT naming the
+ *     kind key and the instance (same rule as the builder below).
  *   - the builder refused -> the BUILDER'S OWN diagnostic when it set
  *     one. Only the builder knows why it said no (pool full, unknown
  *     sub-kind), so a builder that cares should raise its own code and
@@ -76,6 +139,22 @@ const char *ame_prefab_match(const char *object_name);
 ame_handle ame_prefab_spawn(const char *object_name,
                            const char *instance_name, const float pos[3],
                            float angle);
+
+/* PRE-FLIGHT (#219): resolve + run the validator for ONE marker without
+ * calling any builder. 0 = the instance would be accepted; -1 = it would
+ * not, with the same diagnostic rules as ame_prefab_spawn() above.
+ *
+ * The loader loop this exists for: walk the marker tier calling this for
+ * every instance FIRST, and nothing has been spawned when the tier
+ * fails - no half-built level, no "rejected on marker 37 of 40". Spawn
+ * still runs the validator itself (it cannot know a loader skipped the
+ * pre-flight), so the guarantee is not opt-in.
+ *
+ * Preflight answers "would the VALIDATOR accept". The builder may still
+ * refuse at spawn for state only it can see (pool full mid-run); a
+ * validator that checks capacity makes that predictable too. */
+int ame_prefab_preflight(const char *object_name, const char *instance_name,
+                         const float pos[3], float angle);
 
 /* MARKER-NAME GRAMMAR CHECK (levels.txt MARKERS v1, issue #221).
  *
@@ -117,9 +196,15 @@ ame_handle ame_prefab_spawn(const char *object_name,
  * naming the string - a typo like "Turet_01" is a resolve failure and
  * must keep saying so. The grammar check is what the LEVEL LOADER runs
  * over its marker tier before spawning (see examples/biscuit and
- * tests/assets/marker_names.obj for the reference use). */
+ * tests/assets/marker_names.obj for the reference use).
+ *
+ * Authoring/load-time surface like the rest of this block: compiled out
+ * of ship builds (AME_PREFAB_DEBUG=0), where names were already
+ * validated at bake time. */
 int ame_prefab_validate_name(const char *name);
 int ame_prefab_validate_names(const char *const *names, int count);
+
+#endif /* AME_PREFAB_DEBUG */
 
 #ifdef __cplusplus
 }

@@ -3,11 +3,14 @@
 
 #include <string.h>
 
+#if AME_PREFAB_DEBUG
+
 enum { AME_PREFAB_MAX = 64 };
 
 typedef struct {
     const char *key;
     ame_prefab_fn fn;
+    ame_prefab_validate_fn validate; /* NULL = accept (#219) */
     void *user;
     int is_prefix;
 } ame_prefab_entry;
@@ -21,7 +24,8 @@ void ame_prefab_reset(void)
     memset(g_reg, 0, sizeof g_reg);
 }
 
-static int register_key(const char *key, ame_prefab_fn fn, void *user,
+static int register_key(const char *key, ame_prefab_fn fn,
+                        ame_prefab_validate_fn validate, void *user,
                         int is_prefix)
 {
     if (!key || !key[0] || !fn || g_n >= AME_PREFAB_MAX) {
@@ -36,21 +40,23 @@ static int register_key(const char *key, ame_prefab_fn fn, void *user,
         }
     g_reg[g_n].key = key;
     g_reg[g_n].fn = fn;
+    g_reg[g_n].validate = validate;
     g_reg[g_n].user = user;
     g_reg[g_n].is_prefix = is_prefix;
     g_n++;
     return 0;
 }
 
-int ame_prefab_register(const char *name, ame_prefab_fn fn, void *user)
+int ame_prefab_register(const char *name, ame_prefab_fn fn,
+                        ame_prefab_validate_fn validate, void *user)
 {
-    return register_key(name, fn, user, 0);
+    return register_key(name, fn, validate, user, 0);
 }
 
 int ame_prefab_register_prefix(const char *prefix, ame_prefab_fn fn,
-                               void *user)
+                               ame_prefab_validate_fn validate, void *user)
 {
-    return register_key(prefix, fn, user, 1);
+    return register_key(prefix, fn, validate, user, 1);
 }
 
 static const ame_prefab_entry *find(const char *object_name)
@@ -81,6 +87,22 @@ const char *ame_prefab_match(const char *object_name)
     return e ? e->key : NULL;
 }
 
+/* A refusal should always carry a diagnostic that names the key and the
+ * instance. When the refusing callback (validator or builder) raised its
+ * own, that one wins - only the callback knows why it said no. A silent
+ * callback still gets a diagnostic: "refused" is better than silence, and
+ * strictly better than a stale error from an unrelated earlier failure. */
+static void refusal_diag(ame_error_code before, const ame_prefab_entry *e,
+                         const char *instance_name, const char *object_name,
+                         const char *what)
+{
+    if (ame_last_error_code() == before)
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "prefab: %s for '%s' rejected '%s'", what, e->key,
+                       instance_name ? instance_name
+                                     : (object_name ? object_name : "(null)"));
+}
+
 ame_handle ame_prefab_spawn(const char *object_name, const char *instance_name,
                            const float pos[3], float angle)
 {
@@ -95,24 +117,42 @@ ame_handle ame_prefab_spawn(const char *object_name, const char *instance_name,
                        object_name ? object_name : "(null)");
         return AME_HANDLE_INVALID;
     }
-    /* The builder owns WHY it rejected (pool full, unknown sub-kind,
-     * malformed id), and only the builder knows. So its diagnostic wins:
-     * remember what was in the slot and fill it ourselves ONLY when the
-     * builder left it exactly as it found it. A silent builder still gets
-     * a diagnostic naming the key and the instance - "the builder said no"
-     * is better than silence, and it is strictly better than a stale
-     * error from an unrelated earlier failure.
-     *
-     * find() stays silent: ame_prefab_match() is a QUERY and its NULL is a
-     * legitimate answer, so the diagnostic belongs to spawn() only. */
+    /* resolve -> validate -> builder (#219). The validator is the
+     * no-mutation gate: its refusal calls no builder and leaves every
+     * game pool exactly as it was. find() stays silent (match() is a
+     * QUERY); the diagnostics below belong to spawn() only. */
     const ame_error_code before = ame_last_error_code();
+    if (e->validate
+        && e->validate(e->user, instance_name ? instance_name : object_name,
+                       pos, angle) != 0) {
+        refusal_diag(before, e, instance_name, object_name, "validator");
+        return AME_HANDLE_INVALID;
+    }
     ame_handle h = e->fn(e->user, instance_name ? instance_name : object_name,
-                          pos, angle);
-    if (!ame_handle_valid(h) && ame_last_error_code() == before)
-        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
-                       "prefab: builder for '%s' rejected '%s'",
-                       e->key, instance_name ? instance_name : object_name);
+                         pos, angle);
+    if (!ame_handle_valid(h))
+        refusal_diag(before, e, instance_name, object_name, "builder");
     return h;
+}
+
+int ame_prefab_preflight(const char *object_name, const char *instance_name,
+                         const float pos[3], float angle)
+{
+    const ame_prefab_entry *e = find(object_name);
+    if (!e) {
+        ame_set_errorf(AME_ERR_NOT_FOUND,
+                       "prefab: no kind matches object name '%s'",
+                       object_name ? object_name : "(null)");
+        return -1;
+    }
+    const ame_error_code before = ame_last_error_code();
+    if (e->validate
+        && e->validate(e->user, instance_name ? instance_name : object_name,
+                       pos, angle) != 0) {
+        refusal_diag(before, e, instance_name, object_name, "validator");
+        return -1;
+    }
+    return 0;
 }
 
 /* Marker-name grammar (levels.txt MARKERS v1, issue #221). The rules and
@@ -205,3 +245,14 @@ int ame_prefab_validate_names(const char *const *names, int count)
     }
     return 0;
 }
+
+#endif /* AME_PREFAB_DEBUG */
+
+#if !AME_PREFAB_DEBUG
+/* The ship configuration compiles the string table and every name-taking
+ * entry point out entirely (prefab.h, #219): this TU intentionally holds
+ * no code. The anchor keeps the translation unit non-empty, which ISO C
+ * requires and which also pins that the build switch is really plumbed
+ * through (tests/test_prefab_ship.c asserts the flag state). */
+typedef int ame_prefab_ship_tu;
+#endif

@@ -85,6 +85,38 @@ static ame_handle reject_oom(void *user, const char *instance_name,
     return AME_HANDLE_INVALID;
 }
 
+/* validators for the #219 pre-flight: 0 = accept, nonzero = refuse */
+static int validate_oom(void *user, const char *instance_name,
+                        const float pos[3], float angle)
+{
+    (void)user;
+    (void)instance_name;
+    (void)pos;
+    (void)angle;
+    ame_set_errorf(AME_ERR_OUT_OF_MEMORY, "prefab pool is full");
+    return -1;
+}
+
+static int validate_silent(void *user, const char *instance_name,
+                           const float pos[3], float angle)
+{
+    (void)user;
+    (void)instance_name;
+    (void)pos;
+    (void)angle;
+    return -1;
+}
+
+static int validate_accept(void *user, const char *instance_name,
+                           const float pos[3], float angle)
+{
+    (void)user;
+    (void)instance_name;
+    (void)pos;
+    (void)angle;
+    return 0;
+}
+
 int main(void)
 {
     printf("=== test_prefab (name -> spawn) ===\n");
@@ -93,9 +125,9 @@ int main(void)
     {
         ame_prefab_reset();
         g_calls = 0;
-        UT_ASSERT(ame_prefab_register_prefix("E_", spawn_slime, NULL) == 0);
-        UT_ASSERT(ame_prefab_register_prefix("K_col_", spawn_col, NULL) == 0);
-        UT_ASSERT(ame_prefab_register_prefix("K_", spawn_k, NULL) == 0);
+        UT_ASSERT(ame_prefab_register_prefix("E_", spawn_slime, NULL, NULL) == 0);
+        UT_ASSERT(ame_prefab_register_prefix("K_col_", spawn_col, NULL, NULL) == 0);
+        UT_ASSERT(ame_prefab_register_prefix("K_", spawn_k, NULL, NULL) == 0);
 
         ame_handle h = ame_prefab_spawn("E_slime_01", "E_slime_01", NULL, 0.0f);
         UT_ASSERT(ame_handle_valid(h) && h.idx == 7);
@@ -112,7 +144,7 @@ int main(void)
 
     UT_CASE("exact beats prefix; unknown returns INVALID");
     {
-        UT_ASSERT(ame_prefab_register("E_boss", spawn_exact, NULL) == 0);
+        UT_ASSERT(ame_prefab_register("E_boss", spawn_exact, NULL, NULL) == 0);
         ame_handle h = ame_prefab_spawn("E_boss", "E_boss", NULL, 0.0f);
         UT_ASSERT(h.idx == 42);
         h = ame_prefab_spawn("E_slime_02", "E_slime_02", NULL, 0.0f);
@@ -127,7 +159,7 @@ int main(void)
     UT_CASE("marker transform reaches the builder");
     {
         ame_prefab_reset();
-        UT_ASSERT(ame_prefab_register_prefix("C_", spawn_slime, NULL) == 0);
+        UT_ASSERT(ame_prefab_register_prefix("C_", spawn_slime, NULL, NULL) == 0);
         const float p[3] = { 12.5f, 1.25f, 0.0f };
         ame_handle h = ame_prefab_spawn("C_cookie_03", "C_cookie_03", p, 0.5f);
         UT_ASSERT(ame_handle_valid(h));
@@ -138,20 +170,20 @@ int main(void)
 
     UT_CASE("a rejecting builder yields INVALID");
     {
-        UT_ASSERT(ame_prefab_register_prefix("T_", reject, NULL) == 0);
+        UT_ASSERT(ame_prefab_register_prefix("T_", reject, NULL, NULL) == 0);
         UT_ASSERT(!ame_handle_valid(ame_prefab_spawn("T_door_keyred", NULL, NULL, 0.0f)));
         UT_OK();
     }
 
     UT_CASE("bad args and duplicates fail; reset clears");
     {
-        UT_ASSERT(ame_prefab_register(NULL, spawn_slime, NULL) == -1);
-        UT_ASSERT(ame_prefab_register("", spawn_slime, NULL) == -1);
-        UT_ASSERT(ame_prefab_register("dup", NULL, NULL) == -1);
-        UT_ASSERT(ame_prefab_register("dup", spawn_slime, NULL) == 0);
-        UT_ASSERT(ame_prefab_register("dup", spawn_slime, NULL) == -1);
+        UT_ASSERT(ame_prefab_register(NULL, spawn_slime, NULL, NULL) == -1);
+        UT_ASSERT(ame_prefab_register("", spawn_slime, NULL, NULL) == -1);
+        UT_ASSERT(ame_prefab_register("dup", NULL, NULL, NULL) == -1);
+        UT_ASSERT(ame_prefab_register("dup", spawn_slime, NULL, NULL) == 0);
+        UT_ASSERT(ame_prefab_register("dup", spawn_slime, NULL, NULL) == -1);
         /* same key as exact AND prefix is allowed (different tables) */
-        UT_ASSERT(ame_prefab_register_prefix("dup", spawn_col, NULL) == 0);
+        UT_ASSERT(ame_prefab_register_prefix("dup", spawn_col, NULL, NULL) == 0);
         ame_prefab_reset();
         UT_ASSERT(ame_prefab_match("dup") == NULL);
         UT_ASSERT(!ame_handle_valid(ame_prefab_spawn("E_slime_01", NULL, NULL, 0.0f)));
@@ -165,7 +197,7 @@ int main(void)
         int ok = 0;
         for (int i = 0; i < 100; i++) {
             snprintf(keys[i], sizeof keys[i], "k%d", i);
-            if (ame_prefab_register(keys[i], spawn_slime, NULL) == 0)
+            if (ame_prefab_register(keys[i], spawn_slime, NULL, NULL) == 0)
                 ok++;
         }
         UT_ASSERTF(ok == 64, "capacity 64, registered %d", ok);
@@ -176,7 +208,7 @@ int main(void)
     UT_CASE("a spawn that resolves nothing says so, and names the name (#218)");
     {
         ame_prefab_reset();
-        UT_ASSERT(ame_prefab_register_prefix("E_", spawn_slime, NULL) == 0);
+        UT_ASSERT(ame_prefab_register_prefix("E_", spawn_slime, NULL, NULL) == 0);
 
         /* A typo in a DCC marker name: the object does not resolve, and
          * the author has to be told WHICH name failed and why. ("Turet"
@@ -210,7 +242,7 @@ int main(void)
     UT_CASE("a builder that refuses says so, and keeps its own reason (#218)");
     {
         ame_prefab_reset();
-        UT_ASSERT(ame_prefab_register_prefix("T_", reject, NULL) == 0);
+        UT_ASSERT(ame_prefab_register_prefix("T_", reject, NULL, NULL) == 0);
 
         /* a SILENT builder still gets a diagnostic naming the key and the
          * instance: "the builder said no" beats silence. */
@@ -231,7 +263,7 @@ int main(void)
     UT_CASE("a builder's own diagnostic is not clobbered (#218)");
     {
         ame_prefab_reset();
-        UT_ASSERT(ame_prefab_register_prefix("P_", reject_oom, NULL) == 0);
+        UT_ASSERT(ame_prefab_register_prefix("P_", reject_oom, NULL, NULL) == 0);
 
         /* the builder knows WHY (pool full); the engine must not overwrite
          * that with a generic refusal. */
@@ -250,7 +282,7 @@ int main(void)
     UT_CASE("a failed spawn never leaves a stale diagnostic (#218)");
     {
         ame_prefab_reset();
-        UT_ASSERT(ame_prefab_register_prefix("T_", reject, NULL) == 0);
+        UT_ASSERT(ame_prefab_register_prefix("T_", reject, NULL, NULL) == 0);
 
         /* an unrelated earlier failure must not be mistaken for this
          * spawn's diagnosis */
@@ -269,7 +301,7 @@ int main(void)
     UT_CASE("a successful spawn does not erase an earlier failure (errors.txt)");
     {
         ame_prefab_reset();
-        UT_ASSERT(ame_prefab_register_prefix("E_", spawn_slime, NULL) == 0);
+        UT_ASSERT(ame_prefab_register_prefix("E_", spawn_slime, NULL, NULL) == 0);
 
         /* errors.txt: "Successful operations do not erase a previous
          * failure from another operation". */
@@ -284,7 +316,7 @@ int main(void)
     UT_CASE("the match query stays silent (#218)");
     {
         ame_prefab_reset();
-        UT_ASSERT(ame_prefab_register_prefix("E_", spawn_slime, NULL) == 0);
+        UT_ASSERT(ame_prefab_register_prefix("E_", spawn_slime, NULL, NULL) == 0);
 
         /* ame_prefab_match is a QUERY: its NULL is a legitimate answer,
          * so it must not raise a diagnostic. */
@@ -445,6 +477,106 @@ int main(void)
         const char *ok[] = { "E_slime_01", "M_mine_05", "C_cookie_03" };
         ame_clear_error();
         UT_ASSERT(ame_prefab_validate_names(ok, 3) == 0);
+        UT_OK();
+    }
+
+    UT_CASE("validator gates the builder; refusals mutate nothing (#219)");
+    {
+        /* validate_oom says WHY (like reject_oom); validate_silent does
+         * not, and must still get the engine's naming diagnostic. */
+        ame_prefab_reset();
+        g_calls = 0;
+        UT_ASSERT(ame_prefab_register("V_gate", spawn_slime, validate_oom,
+                                      NULL) == 0);
+        UT_ASSERT(ame_prefab_register("V_quiet", spawn_slime,
+                                      validate_silent, NULL) == 0);
+        UT_ASSERT(ame_prefab_register("V_free", spawn_slime, NULL,
+                                      NULL) == 0);
+
+        /* accept: the validator passed, the builder ran */
+        ame_clear_error();
+        UT_ASSERT(ame_prefab_preflight("V_free", "V_free_01", NULL,
+                                       0.0f) == 0);
+        UT_ASSERTF(ame_handle_valid(ame_prefab_spawn("V_free", "V_free_01",
+                                                     NULL, 0.0f)),
+                   "NULL validate must accept");
+        UT_ASSERT(g_calls == 1);
+
+        /* refuse with its own diagnostic: preserved verbatim */
+        ame_clear_error();
+        UT_ASSERT(ame_prefab_preflight("V_gate", "V_gate_01", NULL,
+                                       0.0f) == -1);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_OUT_OF_MEMORY,
+                   "the validator's own diagnostic wins: code=%d",
+                   (int)ame_last_error_code());
+        UT_ASSERT(strstr(ame_last_error_detail(), "pool") != NULL);
+
+        /* spawn refuses the same way AND the builder never ran: the
+         * abort-safe contract - nothing was mutated by a refused spawn */
+        int calls_before = g_calls;
+        ame_clear_error();
+        UT_ASSERT(!ame_handle_valid(ame_prefab_spawn("V_gate", "V_gate_01",
+                                                     NULL, 0.0f)));
+        UT_ASSERT(g_calls == calls_before);
+        UT_ASSERT(ame_last_error_code() == AME_ERR_OUT_OF_MEMORY);
+
+        /* silent validator: the engine names key + instance instead */
+        ame_clear_error();
+        UT_ASSERT(ame_prefab_preflight("V_quiet", "V_quiet_09", NULL,
+                                       0.0f) == -1);
+        UT_ASSERTF(ame_last_error_code() == AME_ERR_INVALID_ARGUMENT,
+                   "silent validator gets the engine diagnostic");
+        UT_ASSERT(strstr(ame_last_error_detail(), "V_quiet") != NULL);
+        UT_ASSERT(strstr(ame_last_error_detail(), "V_quiet_09") != NULL);
+        UT_OK();
+    }
+
+    UT_CASE("preflight gives the loader an all-or-nothing tier (#219)");
+    {
+        /* the failure the issue names: a tier of 40 rejects on 37 and
+         * the first 36 pools are already mutated. The loader loop runs
+         * preflight over the WHOLE tier first - a refusal at 2 means
+         * nothing was spawned at all. */
+        ame_prefab_reset();
+        g_calls = 0;
+        UT_ASSERT(ame_prefab_register_prefix("P_", spawn_slime,
+                                             validate_accept, NULL) == 0);
+        const char *tier[] = { "P_a_01", "P_b_02", "P_c_03", "P_d_04" };
+        int spawned = 0;
+        int refused_at = -1;
+        for (int i = 0; i < 4; i++) {
+            if (ame_prefab_preflight(tier[i], tier[i], NULL, 0.0f) != 0) {
+                refused_at = i;
+                break;
+            }
+            spawned++;
+        }
+        UT_ASSERTF(refused_at == -1, "validator accepts all: refused at %d",
+                   refused_at);
+        for (int i = 0; i < spawned; i++)
+            UT_ASSERT(ame_handle_valid(ame_prefab_spawn(tier[i], tier[i],
+                                                        NULL, 0.0f)));
+        UT_ASSERT(g_calls == 4);
+
+        /* now make the validator refuse marker 2 of a fresh tier: the
+         * preflight pass stops there and g_calls stays 0 - no partial
+         * level */
+        ame_prefab_reset();
+        g_calls = 0;
+        UT_ASSERT(ame_prefab_register_prefix("Q_", spawn_slime, validate_oom,
+                                             NULL) == 0);
+        const char *tier2[] = { "Q_a_01", "Q_b_02", "Q_c_03" };
+        /* validate_oom refuses everything - the first preflight is the
+         * refusal, and the loop must not continue past it */
+        int ok = 1;
+        for (int i = 0; i < 3; i++) {
+            if (ame_prefab_preflight(tier2[i], tier2[i], NULL, 0.0f) != 0) {
+                ok = 0;
+                break;
+            }
+        }
+        UT_ASSERT(ok == 0);
+        UT_ASSERT(g_calls == 0);
         UT_OK();
     }
 

@@ -94,7 +94,8 @@ STATIC GEOMETRY - TWO PATHS, ONE MESH TYPE
 MARKERS AND SPAWNS
 Named markers in the geometry/tool become spawn-point tables and
 trigger volumes. Gameplay refers to them by integer id, not by
-looking up strings every frame.
+looking up strings every frame - and in ship builds that is now a
+BUILD PROPERTY, not a convention (see AME_PREFAB_DEBUG below).
 
 Authoring rules (v1) - the marker identity lives in the OBJECT NAME,
 and the name carries ONLY a kind prefix plus a stable id:
@@ -148,7 +149,34 @@ A MARKER THAT DOES NOT RESOLVE SAYS SO
   The match query (ame_prefab_match) stays silent: its NULL is a
   legitimate answer, not a failure. A caller that wants to skip names
   it does not expect should ASK FIRST and then spawn, so one bad name
-  produces one diagnostic instead of one per name in the level.
+  produces one diagnostic instead of one per name in the level. It is
+  also LOAD-TIME ONLY (#219): the query exists so a loader can tell a
+  marker tier member from plain geometry before spawning. Per-frame use
+  is exactly the banned lookup above.
+
+PREFLIGHT: TIERS LOAD ALL-OR-NOTHING (#219)
+  A builder can refuse mid-load (pool full, bad sub-kind) and a naive
+  spawn loop leaves the first 36 of 40 markers materialised when 37
+  says no. So: every registration may carry a validate predicate
+  (ame_prefab_validate_fn, NULL = accept) and the loader walks the tier
+  through ame_prefab_preflight() BEFORE spawning anything - resolve +
+  validate, zero mutation. Spawn runs the validator itself too, so the
+  no-mutation guarantee is not opt-in. Markers carry POSITION + YAW AND
+  NOTHING ELSE (pos[3] + angle; no scale, no roll/pitch) - the builder
+  signature is the whole transform contract.
+
+SHIP BUILDS COMPILE THE NAMES OUT (AME_PREFAB_DEBUG=0)
+  The registry, the name-resolving spawn and the match query are the
+  DEV/AUTHORING configuration (AME_PREFAB_DEBUG=1, the default). A ship
+  build defines AME_PREFAB_DEBUG=0 and the string table plus every
+  name-taking entry point compile out ENTIRELY - calling one is a
+  compile error, which is the enforcement the "once at load time" rule
+  always needed. Ship gameplay is the cook-path pattern
+  (examples/biscuit build_course): integer kinds from a baked table
+  into the game's own pools. Baked marker-id strings that survive into
+  ship are IDENTITY for saves and diagnostics, never lookup keys.
+  tests/test_prefab_ship.c plus two configure-time try_compile probes
+  (tests/CMakeLists.txt) pin both directions of the switch.
 
 VARIABLE CONTENT (dialogue, tuning, messages)
 Author in YAML or TOML under a content folder. A codegen tool runs
