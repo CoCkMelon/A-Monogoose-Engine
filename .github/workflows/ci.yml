@@ -559,11 +559,15 @@ jobs:
       # it needs the Wayland/XKB/GBM headers it dlopen()s its drivers from -
       # and, unlike stock SDL3, it needs them at BUILD time, not just at
       # run time.
-      - name: SDLop build dependencies
-        run: |
-          sudo apt-get install -y --no-install-recommends \
-            libwayland-dev wayland-protocols libxkbcommon-dev \
-            libgbm-dev libdrm-dev libegl1-mesa-dev
+      # Pooled like everything else, and that is also what makes the toolchain
+      # step's no-network hit path safe: this step used to inherit the previous
+      # step's `apt-get update`, which a cache hit no longer runs.
+      - name: SDLop build dependencies (deb pool cached)
+        uses: ./.github/actions/apt-cache
+        with:
+          packages: >-
+            libwayland-dev wayland-protocols libxkbcommon-dev libgbm-dev
+            libdrm-dev libegl1-mesa-dev
 
       - name: build + test + consume the sdlop platform backend
         run: sh tools/sdlop_platform_check.sh
@@ -582,11 +586,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: toolchain (cmake/ninja/chromium + zig)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+      # Chromium from apt is ~500 MB of debs: the most network-dependent install
+      # in the workflow (390 s on one run, 79 s on the next). Pooled like the
+      # rest, and split from zig so the cache key tracks the apt list only.
+      - name: toolchain (cmake/ninja/chromium; deb pool cached)
+        uses: ./.github/actions/apt-cache
+        with:
+          packages: >-
             cmake ninja-build chromium
+      - name: toolchain (zig, via pip)
+        run: |
           pip3 install --user --break-system-packages ziglang
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: the S2 gate
@@ -612,10 +621,13 @@ jobs:
     # translating, not a sample of it.
     steps:
       - uses: actions/checkout@v4
-      - name: toolchain (glslang + pinned naga)
+      - name: toolchain (glslang; deb pool cached)
+        uses: ./.github/actions/apt-cache
+        with:
+          packages: >-
+            glslang-tools
+      - name: toolchain (rust + pinned naga)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends glslang-tools
           curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
           "$HOME/.cargo/bin/cargo" install naga-cli --version 31.0.1
       - name: the W2 bake
@@ -1091,11 +1103,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - name: toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build libegl1 libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev libxxf86vm-dev libxss-dev libxtst-dev libfyaml-dev libfreetype-dev libassimp-dev
+      # 788 s in run 47918500365 - a small package list on a bad mirror. Same
+      # cached pool; on a hit this installs with dpkg and no network at all.
+      - name: toolchain (deb pool cached)
+        uses: ./.github/actions/apt-cache
+        with:
+          packages: >-
+            cmake ninja-build libegl1 libgl1-mesa-dri libgles-dev libx11-dev
+            libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev
+            libxinerama-dev libxxf86vm-dev libxss-dev libxtst-dev libfyaml-dev
+            libfreetype-dev libassimp-dev
       # SDL3 from cache. This job was the last one still building it from
       # source, on the argument that its prefix ends up inside the shipped
       # tarball - which is not true: pack.sh copies the SHARED LIBRARY FILE into
@@ -1177,10 +1194,10 @@ jobs:
           path: dist
       # runtime packages ONLY - no -dev, no toolchain: this is the
       # "runs on a machine with no dev environment" check (deploy.txt)
-      - name: runtime deps only
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+      - name: runtime deps only (deb pool cached)
+        uses: ./.github/actions/apt-cache
+        with:
+          packages: >-
             libegl1 libgl1-mesa-dri libgles2
       - name: smoke (unpack, dep audit, headless PNG, seed replay)
         run: tools/smoke.sh dist/ame-next-stage0-linux-amd64.tar.gz
