@@ -1,0 +1,70 @@
+ame-next ENGINE SPEC
+File: kinematic.txt - kinematic character controller (S17)
+
+GOAL
+A capsule actor that MOVES ITSELF against the static geometry world:
+swept move-and-slide, ground probe, step-up, slope limit, gravity.
+This is ASSEMBLY on the geometry module (plan-3d-puzzle decision 2),
+not a physics engine: physics.txt v0 stands - geometry only, no
+solver, no bodies, no callbacks. The game feeds input-derived velocity
+and reads position; nothing here resolves contacts for anyone else.
+
+THE TWO-LAYER RULE, HONESTLY
+  SETUP  ame_kin_desc: one struct literal per actor kind (radius,
+         height, step_height, slope_deg, gravity, max_fall, skin),
+         validated once by ame_kin_make - which places the actor at a
+         marker position (pos = FEET, the capsule base centre) and
+         returns the diagnostic naming the offending field.
+  HOT    ame_kin: plain pos/vel/grounded/walkable/ground_n, owned by
+         the app (a field of a pooled entity, or a global in a small
+         app). One fixed step: ame_kin_step(k, d, wish, jump_y, dt).
+
+WHAT ONE STEP DOES
+  1. velocity: gravity / jump / the game's HORIZONTAL wish velocity.
+     Grounded on a walkable slope, wish is conformed to the ground
+     plane (the slope carries the actor). Grounded on an UNWALKABLE
+     slope, wish is ignored and the actor slides along the slope-parallel
+     gravity (AME_KIN_SLID). In the air, wish steers horizontally and
+     gravity applies, clamped by max_fall.
+  2. movement: the velocity delta is swept in substeps of at most
+     radius/2 (a thin solid thinner than radius/2 can be tunneled at
+     high speed - greybox and baked colliders are thick), each substep
+     bisection-swept and slide-projected against contact normals, with
+     the classic step-up retry (raise by step_height, move, drop).
+  3. ground probe + snap: a short down-sweep (step_height + skin while
+     grounded, so stairs and slopes stay glued; skin only while
+     airborne, so ledges and cliffs still fall). grounded = a contact
+     under the actor; walkable = its normal within slope_deg.
+
+RULES THE TESTS FORCED (and the reasons)
+  - ONLY A CONTACT WHOSE NORMAL OPPOSES THE MOTION blocks a sweep. A
+    resting touch - the floor under horizontal walking - is tangential
+    and must not block; treating touch as block froze all walking.
+    The blocker reported for a sweep is the MOST-OPPOSING contact: a
+    resting floor is not "the blocker" of a wall hit.
+  - A STEP-UP IS A STEP ONLY WHEN THE DROP LANDS HIGHER. A raise-move-
+    drop that creeps forward and returns to the same floor is the
+    step-too-high overshoot - the classic way a controller walks
+    through tall walls.
+  - Determinism is a contract: fixed iteration counts everywhere (15
+    bisections, 4 slide planes, 64 substep cap), no allocation, no
+    hidden state. The same inputs give the same trajectory, bit for
+    bit (test_kinematic pins it with memcmp).
+
+WHAT IT DOES NOT DO (and who does)
+  No rigid-body dynamics, joints, stacking (physics.txt BANNED list).
+  No trigger semantics: only AME_GEO_FLAG_SOLID statics block; HAZARD
+  and TRIGGER volumes are the GAME's to query and react to. No
+  animation, no camera - S18 (third-person camera + baked colliders)
+  consumes this and hosts the playable walker demo.
+
+DIMENSIONS
+AME_DIM generic like geometry: UP is axis 1 (y) in both 2D (x,y) and
+3D (x,y,z). The tests run in both builds (test_kinematic_2d/3d).
+
+CENSUS
+Consumes geometry.h's per-shape capsule pair (ame_geo_shape_capsule,
+ame_geo_shape_capsule_contact) and ame_geo_shape_flags - the S17
+surface the physics.txt census names. Implementation: src/kinematic.c.
+Tests: tests/test_kinematic.c - the greybox level (floor, wall, step,
+ledge, overhang, spheres for true inclined normals).
