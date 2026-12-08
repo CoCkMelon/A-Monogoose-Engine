@@ -51,6 +51,15 @@
 
 #include "internal/rp_gl_funcs.h"
 
+/* GLES3/WebGL2 have no GL_FRAMEBUFFER_SRGB - sRGB attachments convert
+ * automatically there, and the engine only issues the enable when the
+ * live context is desktop GL (S.live.gles gates it). The fallback keeps
+ * the enum COMPILING on the direct-bind targets where the call is never
+ * made - the same define render.c carried when it owned these calls. */
+#ifndef GL_FRAMEBUFFER_SRGB
+#define GL_FRAMEBUFFER_SRGB 0x8DB9
+#endif
+
 #ifdef AME_GL_DIRECT
 #define AME_GL_DECL(NAME, fn) /* direct bind: nothing to declare */
 #else
