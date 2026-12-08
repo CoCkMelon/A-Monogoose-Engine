@@ -8,11 +8,27 @@
  * content is the BAKE'S WGSL (tools/shader_wgsl_bake.py), never GLSL
  * (the W2 ruling: API-specific shaders, translated at build time).
  *
- * SLICE 1 (this file today): bring-up, resources, fences, queries, and
- * the state/layout/uniform CAPTURE (the pipeline key's inputs for slice
- * 2). The pass machinery - begin/clear/draw/present - refuses loudly
- * with AME_ERR_UNSUPPORTED rather than pretending: an absent feature
- * must be ABSENT, not a stub that draws nothing and reports success.
+ * SLICE 2a: shaders, programs, the bake's reflect map, and typed uniform
+ * writes land on top of slice 1's bring-up, resources, fences and state
+ * capture. Passes, pipelines keyed on draw state, draws and present
+ * remain W3b.2b; the slice 1 refusals stay rather than reporting success
+ * for work the backend did not do. THREE LIMITS of this slice are
+ * contract-visible, named here and again where they bite:
+ *  - shader status is ASYNC in WebGPU: bad WGSL still returns a module
+ *    object (the bridge's createShaderModule cannot fail on it), so
+ *    rhi_shader_ok means "created, no error observed yet" - NOT the
+ *    compile verdict GL gives - and a Validation error-scope latch feeds
+ *    rhi_shader_log when the real verdict lands;
+ *  - compute kernels are REFUSED: the core passes GLSL kernel source
+ *    (the W2 ruling wants API-specific source) and the //ame-reflect map
+ *    does not cover the kernel's explicit std430/image bindings;
+ *  - the uniform setters write per-binding SCRATCH buffers, correct for a
+ *    frame whose uniforms are written once before one draw - a frame with
+ *    several draws changing uniforms needs W3b.2b's ring (see
+ *    write_uniform's note).
+ * Still to come for 2b: the reflect vocabulary's storage/image kinds (and
+ * a depth kind - texture2d is a filterable float sample today), then the
+ * pipelines, passes, draws and present.
  *
  * ASYNC REALITIES, stated up front:
  *  - the device only exists after the host's event loop turns, so
@@ -27,6 +43,7 @@
  *    so the fence path is never entered and returns honest no-ops. */
 #include "internal/rhi.h"
 
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -45,6 +62,31 @@ static struct { bool used; WGPUTexture tex; WGPUTextureView view;
 static int texs_n, texs_cap;
 static struct { bool used; WGPUTextureView color, depth; int w, h, kind; } *tgts;
 static int tgts_n, tgts_cap;
+
+enum { RW_FLOAT, RW_INT, RW_VEC2, RW_VEC3, RW_VEC4, RW_MAT4, RW_TEXTURE2D };
+typedef struct { char *name; int binding, type; } rw_reflect;
+typedef struct { const rw_reflect *entry; WGPUBuffer buf; int unit; } rw_binding;
+
+static struct { bool used, alive; WGPUShaderModule module; int stage;
+                size_t refs, map_n; rw_reflect *map; char *diag; } *shaders;
+static int shaders_n, shaders_cap;
+typedef struct {
+    bool used;
+    int vs, fs;
+    char **attribs;
+    size_t attribs_cap, map_n;
+    rw_binding *map;
+    WGPUBindGroupLayout group;
+    WGPUPipelineLayout layout;
+    char *diag;
+} rw_program;
+static rw_program *programs;
+static int programs_n, programs_cap;
+static int g_program;
+
+/* Texture slots are draw-time inputs (W3b.2b); changing a unit does not
+ * change a program's sampler-to-unit assignment. */
+static struct { int active; int *tex; size_t cap; } units;
 
 static int alloc_slot(void **p, int *cap, int *n, size_t esz) {
     char *tbl = *p;
@@ -173,6 +215,13 @@ int rhi_init(void) {
 }
 
 void rhi_shutdown(void) {
+    for (int i = 1; i <= programs_n; i++)
+        rhi_program_destroy(i);
+    for (int i = 1; i <= shaders_n; i++)
+        rhi_shader_destroy(i);
+    free(programs); programs = NULL; programs_n = programs_cap = 0;
+    free(shaders); shaders = NULL; shaders_n = shaders_cap = 0;
+    free(units.tex); units.tex = NULL; units.cap = 0; units.active = 0;
     for (int i = 1; i <= texs_n; i++) {
         if (!texs[i].used) continue;
         if (texs[i].view) wgpuTextureViewRelease(texs[i].view);
@@ -435,42 +484,544 @@ void rhi_clear_mask(int mask) {
     ame_set_error(AME_ERR_UNSUPPORTED, "rhi_wgpu: clears land with the draw pass");
 }
 
-/* programs/uniforms/layouts: captured for the pipeline key (W3b.2) */
-void rhi_use(int program) { (void)program; }
-int rhi_uniform_loc(int program, const char *name) {
-    (void)program; (void)name;
-    return -1; /* the reflect map's bindings land with the draw pass */
+/* ---- shaders and the bake's reflect map ----------------------------- */
+static void *grow_array(void *p, size_t *cap, size_t need, size_t esz) {
+    if (need <= *cap) return p;
+    if (need > SIZE_MAX / esz) return NULL;
+    size_t nc = *cap <= SIZE_MAX / esz / 2 ? *cap * 2 : need;
+    if (nc < need) nc = need;
+    void *q = realloc(p, nc * esz);
+    if (!q) return NULL;
+    memset((char *)q + *cap * esz, 0, (nc - *cap) * esz);
+    *cap = nc;
+    return q;
 }
-void rhi_uniform_1f(int loc, float v) { (void)loc; (void)v; }
-void rhi_uniform_2f(int loc, float x, float y) { (void)loc; (void)x; (void)y; }
-void rhi_uniform_1i(int loc, int v) { (void)loc; (void)v; }
-void rhi_uniform_3fv(int loc, const float *v, int count) {
-    (void)loc; (void)v; (void)count;
+
+static char *copy_name(const char *name, size_t len) {
+    char *s = malloc(len + 1);
+    if (!s) return NULL;
+    memcpy(s, name, len);
+    s[len] = '\0';
+    return s;
 }
-void rhi_uniform_m4(int loc, const float *m, int count) {
-    (void)loc; (void)m; (void)count;
+
+static char *copy_msg(WGPUStringView msg) {
+    /* a runaway diagnostic cannot eat the heap */
+    size_t n = msg.data ? msg.length : 0;
+    if (n > 1024) n = 1024;
+    return copy_name(msg.data ? msg.data : "", n);
 }
-int rhi_program_create(int vs, int fs) { (void)vs; (void)fs; return 0; }
-bool rhi_program_link(int program) { (void)program; return false; }
-void rhi_program_destroy(int program) { (void)program; }
-void rhi_program_bind_attrib(int program, int index, const char *name) {
-    (void)program; (void)index; (void)name;
+
+static char *join_source(int nparts, const char *const *parts, size_t *len) {
+    if (nparts <= 0 || !parts) return NULL;
+    *len = 0;
+    for (int i = 0; i < nparts; i++) {
+        if (!parts[i]) return NULL;
+        size_t n = strlen(parts[i]);
+        if (n > SIZE_MAX - 1 - *len) return NULL;
+        *len += n;
+    }
+    char *src = malloc(*len + 1);
+    if (!src) return NULL;
+    char *p = src;
+    for (int i = 0; i < nparts; i++) {
+        size_t n = strlen(parts[i]);
+        memcpy(p, parts[i], n);
+        p += n;
+    }
+    *p = '\0';
+    return src;
 }
-bool rhi_shader_ok(int shader) { (void)shader; return false; }
-void rhi_shader_log(int shader, char *buf, size_t cap) {
-    (void)shader;
-    if (buf && cap) buf[0] = '\0';
+
+typedef struct { const char *p; size_t n; } rw_word;
+
+static bool reflect_space(char c) {
+    return c == ' ' || c == '\t' || c == '\r';
 }
-void rhi_program_log(int program, char *buf, size_t cap) {
-    (void)program;
-    if (buf && cap) buf[0] = '\0';
+
+static rw_word reflect_word(const char **p, const char *end) {
+    while (*p < end && reflect_space(**p)) ++*p;
+    const char *start = *p;
+    while (*p < end && !reflect_space(**p)) ++*p;
+    return (rw_word){ start, (size_t)(*p - start) };
+}
+
+static bool word_is(rw_word word, const char *s) {
+    return word.n == strlen(s) && memcmp(word.p, s, word.n) == 0;
+}
+
+static bool reflect_binding(rw_word word, int *binding) {
+    if (!word.n) return false;
+    *binding = 0;
+    for (size_t i = 0; i < word.n; i++) {
+        int digit = word.p[i] - '0';
+        if (digit < 0 || digit > 9 || *binding > (INT_MAX - digit) / 10)
+            return false;
+        *binding = *binding * 10 + digit;
+    }
+    return true;
+}
+
+static int reflect_type(rw_word kind, rw_word type) {
+    if (word_is(kind, "texture2d") && !type.n) return RW_TEXTURE2D;
+    if (!word_is(kind, "uniform")) return -1;
+    if (word_is(type, "float")) return RW_FLOAT;
+    if (word_is(type, "int")) return RW_INT;
+    if (word_is(type, "vec2")) return RW_VEC2;
+    if (word_is(type, "vec3")) return RW_VEC3;
+    if (word_is(type, "vec4")) return RW_VEC4;
+    if (word_is(type, "mat4")) return RW_MAT4;
+    return -1;
+}
+
+static const char *parse_reflect(const char *src, const char *end,
+                                 rw_reflect **map, size_t *n) {
+    static const char prefix[] = "//ame-reflect:";
+    size_t cap = 0;
+    while (src < end) {
+        const char *line = src;
+        const char *eol = memchr(src, '\n', (size_t)(end - src));
+        if (!eol) eol = end;
+        src = eol < end ? eol + 1 : end;
+        while (line < eol && reflect_space(*line)) line++;
+        if ((size_t)(eol - line) < sizeof prefix - 1 ||
+            memcmp(line, prefix, sizeof prefix - 1) != 0)
+            continue;
+        line += sizeof prefix - 1;
+        rw_word name = reflect_word(&line, eol);
+        rw_word number = reflect_word(&line, eol);
+        rw_word kind = reflect_word(&line, eol);
+        rw_word type = reflect_word(&line, eol);
+        int binding, t = reflect_type(kind, type);
+        if (!name.n || !reflect_binding(number, &binding) || t < 0 ||
+            reflect_word(&line, eol).n)
+            return "malformed //ame-reflect entry";
+        rw_reflect *q = grow_array(*map, &cap, *n + 1, sizeof **map);
+        if (!q) return "could not allocate the //ame-reflect map";
+        *map = q;
+        char *s = copy_name(name.p, name.n);
+        if (!s) return "could not allocate a //ame-reflect name";
+        q[(*n)++] = (rw_reflect){ s, binding, t };
+    }
+    return NULL;
+}
+
+static void free_reflect(rw_reflect *map, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        free(map[i].name);
+    free(map);
+}
+
+/* THE VERDICT LATCH (header limit 1). The error-scope callback receives
+ * a shader's validation verdict asynchronously. u1 is the MODULE the
+ * scope wrapped - the lookup is by module, never by handle, because a
+ * destroyed handle can be reused before the callback lands and a stale
+ * verdict must never poison its successor. */
+static void on_shader_scope(WGPUPopErrorScopeStatus status, WGPUErrorType type,
+                            WGPUStringView msg, void *u1, void *u2) {
+    (void)u2;
+    if (status != WGPUPopErrorScopeStatus_Success ||
+        type == WGPUErrorType_NoError)
+        return;
+    for (int i = 1; i <= shaders_n; i++)
+        if (shaders[i].used && shaders[i].module == (WGPUShaderModule)u1) {
+            free(shaders[i].diag);
+            shaders[i].diag = copy_msg(msg);
+            return;
+        }
 }
 
 int rhi_shader_create(int stage, int nparts, const char *const *parts) {
-    (void)stage; (void)nparts; (void)parts;
-    return 0; /* the WGSL program pipeline is W3b.2 */
+    static const char *const names[] = {
+        [RHI_STAGE_VERTEX] = "vertex",
+        [RHI_STAGE_FRAGMENT] = "fragment",
+        [RHI_STAGE_COMPUTE] = "compute",
+    };
+    rw_reflect *map = NULL;
+    size_t n = 0, len;
+    char *src = NULL;
+    const char *why = "invalid stage";
+    int s = 0;
+    if (stage == RHI_STAGE_COMPUTE) {
+        /* REFUSED, not stubbed (header limit 2): the core passes GLSL
+         * kernel source here (the W2 ruling wants API-specific source)
+         * and the //ame-reflect map does not cover the kernel's explicit
+         * std430/image bindings - a layout built from the map alone would
+         * silently omit them. W3b.2b adds the storage/image reflect
+         * kinds and the dispatch that consumes them. */
+        ame_set_error(AME_ERR_UNSUPPORTED,
+                      "rhi_wgpu: compute kernels are refused on this backend "
+                      "until kernel source and bindings have a WGSL story");
+        return 0;
+    }
+    if (stage < RHI_STAGE_VERTEX || stage > RHI_STAGE_COMPUTE) goto fail;
+    why = "the device is not ready";
+    if (!g_device) goto fail;
+    why = "could not join WGSL source parts";
+    src = join_source(nparts, parts, &len);
+    if (!src) goto fail;
+    why = parse_reflect(src, src + len, &map, &n);
+    if (why) goto fail;
+    why = "could not allocate a shader handle";
+    s = alloc_slot((void **)&shaders, &shaders_cap, &shaders_n, sizeof *shaders);
+    if (!s) goto fail;
+    WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wgsl.code = (WGPUStringView){ src, len };
+    WGPUShaderModuleDescriptor d = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    d.nextInChain = &wgsl.chain;
+    /* VERIFICATION IS ASYNC (header limit 1): bad WGSL still returns a
+     * module object - the bridge's createShaderModule cannot fail on it -
+     * so wrap the creation in a Validation error scope and let the pop
+     * carry the verdict to the latch. The pop runs even on a NULL module:
+     * an unpopped scope leaks on the device and swallows later errors. */
+    wgpuDevicePushErrorScope(g_device, WGPUErrorFilter_Validation);
+    WGPUShaderModule m = wgpuDeviceCreateShaderModule(g_device, &d);
+    WGPUPopErrorScopeCallbackInfo cb = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
+    cb.mode = WGPUCallbackMode_AllowSpontaneous;
+    cb.callback = on_shader_scope;
+    cb.userdata1 = m;
+    (void)wgpuDevicePopErrorScope(g_device, cb);
+    why = "wgpuDeviceCreateShaderModule failed";
+    if (!m) goto fail;
+    free(src);
+    shaders[s].module = m;
+    shaders[s].stage = stage;
+    shaders[s].map = map;
+    shaders[s].map_n = n;
+    shaders[s].refs = 1;
+    shaders[s].alive = true;
+    return s;
+
+fail:
+    if (s) shaders[s].used = false;
+    free(src);
+    free_reflect(map, n);
+    ame_set_errorf(AME_ERR_PLATFORM, "rhi_wgpu: %s shader creation failed: %s",
+                   stage >= RHI_STAGE_VERTEX && stage <= RHI_STAGE_COMPUTE
+                       ? names[stage] : "unknown-stage", why);
+    return 0;
 }
-void rhi_shader_destroy(int shader) { (void)shader; }
+
+bool rhi_shader_ok(int shader) {
+    /* WHAT THIS CAN AND CANNOT CLAIM (header limit 1): WebGPU compiles
+     * WGSL asynchronously, so this is "the module exists and no error has
+     * been observed yet" - not the compile verdict GL's query gives. The
+     * verdict lands in the error-scope latch, which then flips this to
+     * false and carries the message to rhi_shader_log. */
+    return shader > 0 && shader <= shaders_n && shaders[shader].used &&
+           shaders[shader].alive && shaders[shader].module &&
+           !shaders[shader].diag;
+}
+
+/* Attached modules must survive deletion of the public shader handle:
+ * W3b.2b creates pipelines after link, when the draw state is known. */
+static void shader_release(int s) {
+    if (--shaders[s].refs) return;
+    wgpuShaderModuleRelease(shaders[s].module);
+    free_reflect(shaders[s].map, shaders[s].map_n);
+    free(shaders[s].diag);
+    shaders[s].diag = NULL;
+    shaders[s].used = false;
+}
+
+void rhi_shader_destroy(int shader) {
+    if (!rhi_shader_ok(shader)) return;
+    shaders[shader].alive = false;
+    shader_release(shader);
+}
+
+static void copy_log(char *buf, size_t cap, const char *msg) {
+    if (!buf || !cap) return;
+    size_t n = strlen(msg);
+    if (n >= cap) n = cap - 1;
+    memcpy(buf, msg, n);
+    buf[n] = '\0';
+}
+
+void rhi_shader_log(int shader, char *buf, size_t cap) {
+    /* rhi.h: empty when the backend has none to report - the latched
+     * verdict IS the report, and there is no synchronous one */
+    if (buf && cap) buf[0] = '\0';
+    if (shader > 0 && shader <= shaders_n && shaders[shader].used &&
+        shaders[shader].diag)
+        copy_log(buf, cap, shaders[shader].diag);
+}
+
+/* ---- programs and per-binding uniform storage ---------------------- */
+static rw_program *get_program(int p) {
+    return p > 0 && p <= programs_n && programs[p].used ? &programs[p] : NULL;
+}
+
+static int attach_shader(int s) {
+    if (!s) return 0;
+    if (!rhi_shader_ok(s)) return -1;
+    shaders[s].refs++;
+    return s;
+}
+
+int rhi_program_create(int vs, int fs) {
+    int p = alloc_slot((void **)&programs, &programs_cap, &programs_n,
+                       sizeof *programs);
+    if (!p) {
+        ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: could not allocate a program");
+        return 0;
+    }
+    programs[p].vs = attach_shader(vs);
+    programs[p].fs = attach_shader(fs);
+    return p;
+}
+
+void rhi_program_bind_attrib(int program, int index, const char *name) {
+    rw_program *p = get_program(program);
+    if (!p || index < 0 || !name) return;
+    char **q = grow_array(p->attribs, &p->attribs_cap, (size_t)index + 1,
+                          sizeof *p->attribs);
+    if (q) {
+        p->attribs = q;
+        char *s = copy_name(name, strlen(name));
+        if (s) {
+            free(q[index]);
+            q[index] = s;
+            return;
+        }
+    }
+    ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: could not store an attrib name");
+}
+
+static void program_unlink(rw_program *p) {
+    if (p->layout) wgpuPipelineLayoutRelease(p->layout);
+    if (p->group) wgpuBindGroupLayoutRelease(p->group);
+    for (size_t i = 0; i < p->map_n; i++)
+        if (p->map[i].buf) wgpuBufferRelease(p->map[i].buf);
+    free(p->map);
+    free(p->diag);
+    p->layout = NULL;
+    p->group = NULL;
+    p->map = NULL;
+    p->map_n = 0;
+    p->diag = NULL;
+}
+
+static size_t uniform_block_size(int type) {
+    return type == RW_MAT4 ? 64 : 16;
+}
+
+static size_t describe_binding(const rw_reflect *entry, bool compute,
+                                WGPUBindGroupLayoutEntry *out) {
+    WGPUBindGroupLayoutEntry e = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    e.binding = (uint32_t)entry->binding;
+    /* The bake's fragment base is 32; declaration order is not visibility. */
+    e.visibility = compute ? WGPUShaderStage_Compute :
+                   e.binding < 32 ? WGPUShaderStage_Vertex : WGPUShaderStage_Fragment;
+    if (entry->type == RW_TEXTURE2D) {
+        e.texture.sampleType = WGPUTextureSampleType_Float;
+        e.texture.viewDimension = WGPUTextureViewDimension_2D;
+        out[0] = e;
+        WGPUBindGroupLayoutEntry s = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+        s.binding = e.binding + 1;
+        s.visibility = e.visibility;
+        s.sampler.type = WGPUSamplerBindingType_Filtering;
+        out[1] = s;
+        return 2;
+    }
+    e.buffer.type = WGPUBufferBindingType_Uniform;
+    e.buffer.minBindingSize = uniform_block_size(entry->type);
+    out[0] = e;
+    return 1;
+}
+
+bool rhi_program_link(int program) {
+    rw_program *p = get_program(program);
+    if (!p || !g_device) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "rhi_wgpu: link needs a program and a ready device");
+        return false;
+    }
+    program_unlink(p);
+    int vs = p->vs, fs = p->fs;
+    const char *why = "missing or incompatible shader stages";
+    WGPUBindGroupLayoutEntry *entries = NULL;
+    if (vs <= 0 || fs < 0 || !shaders[vs].module ||
+        shaders[vs].stage != (fs ? RHI_STAGE_VERTEX : RHI_STAGE_COMPUTE) ||
+        (fs && (!shaders[fs].module || shaders[fs].stage != RHI_STAGE_FRAGMENT)))
+        goto fail;
+    size_t vn = shaders[vs].map_n, fn = fs ? shaders[fs].map_n : 0;
+    size_t n = vn + fn, en = 0;
+    if (n) {
+        why = "could not allocate the program binding map";
+        if (n > SIZE_MAX / sizeof *p->map ||
+            n > SIZE_MAX / sizeof *entries / 2)
+            goto fail;
+        p->map = calloc(n, sizeof *p->map);
+        entries = malloc(2 * n * sizeof *entries);
+        if (!p->map || !entries) goto fail;
+        for (size_t i = 0; i < n; i++) {
+            const rw_reflect *entry = i < vn ? &shaders[vs].map[i] :
+                                              &shaders[fs].map[i - vn];
+            p->map[i].entry = entry;
+            size_t added = describe_binding(entry, !fs, entries + en);
+            for (size_t j = 0; j < en; j++)
+                for (size_t k = 0; k < added; k++)
+                    if (entries[j].binding == entries[en + k].binding) {
+                        why = "overlapping //ame-reflect bindings";
+                        goto fail;
+                    }
+            en += added;
+        }
+        p->map_n = n;
+    }
+    WGPUBindGroupLayoutDescriptor d = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    d.entries = entries;
+    d.entryCount = en;
+    p->group = wgpuDeviceCreateBindGroupLayout(g_device, &d);
+    why = "wgpuDeviceCreateBindGroupLayout failed";
+    if (!p->group) goto fail;
+    WGPUPipelineLayoutDescriptor l = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    l.bindGroupLayouts = &p->group;
+    l.bindGroupLayoutCount = 1;
+    p->layout = wgpuDeviceCreatePipelineLayout(g_device, &l);
+    why = "wgpuDeviceCreatePipelineLayout failed";
+    if (!p->layout) goto fail;
+    /* The render/compute pipeline keys on draw-time state (W3b.2b). */
+    free(entries);
+    return true;
+
+fail:
+    free(entries);
+    program_unlink(p);
+    p->diag = copy_name(why, strlen(why)); /* rhi_program_log's report */
+    ame_set_errorf(AME_ERR_PLATFORM, "rhi_wgpu: program link failed: %s", why);
+    return false;
+}
+
+bool rhi_program_ok(int program) {
+    rw_program *p = get_program(program);
+    return p && p->layout;
+}
+
+void rhi_program_log(int program, char *buf, size_t cap) {
+    /* rhi.h: empty when the backend has none to report - the link
+     * failure's reason is the report (pipeline validation is async and
+     * lands with W3b.2b's pipelines) */
+    rw_program *p = get_program(program);
+    if (buf && cap) buf[0] = '\0';
+    if (p && p->diag)
+        copy_log(buf, cap, p->diag);
+}
+
+void rhi_program_destroy(int program) {
+    rw_program *p = get_program(program);
+    if (!p) return;
+    if (g_program == program) g_program = 0;
+    program_unlink(p);
+    for (size_t i = 0; i < p->attribs_cap; i++)
+        free(p->attribs[i]);
+    free(p->attribs);
+    if (p->vs > 0) shader_release(p->vs);
+    if (p->fs > 0) shader_release(p->fs);
+    p->used = false;
+}
+
+void rhi_use(int program) { g_program = get_program(program) ? program : 0; }
+
+int rhi_uniform_loc(int program, const char *name) {
+    rw_program *p = get_program(program);
+    if (p && name)
+        for (size_t i = 0; i < p->map_n; i++)
+            if (strcmp(p->map[i].entry->name, name) == 0)
+                return p->map[i].entry->binding;
+    /* -1 WITHOUT an error: the core treats a miss as normal - a driver
+     * may optimize a uniform away and render.c logs then continues ("a
+     * -1 here is NOT fatal") - and a sticky error here would poison its
+     * error checks. */
+    return -1;
+}
+
+static rw_binding *uniform_slot(int loc) {
+    rw_program *p = get_program(g_program);
+    if (!g_device || !p || !p->layout || loc < 0) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "rhi_wgpu: uniform write needs a ready device, a linked "
+                      "current program and a valid location");
+        return NULL;
+    }
+    for (size_t i = 0; i < p->map_n; i++)
+        if (p->map[i].entry->binding == loc)
+            return &p->map[i];
+    ame_set_errorf(AME_ERR_NOT_FOUND,
+                   "rhi_wgpu: binding %d is not in the current program", loc);
+    return NULL;
+}
+
+static void write_uniform(rw_binding *u, int type, const void *v, size_t bytes) {
+    if (!u) return;
+    if (u->entry->type != type || !v) {
+        ame_set_errorf(AME_ERR_UNSUPPORTED,
+                       "rhi_wgpu: invalid uniform value for %s", u->entry->name);
+        return;
+    }
+    /* PER-BINDING SCRATCH (header limit 3): one buffer per binding,
+     * written here with wgpuQueueWriteBuffer. Queue writes land before
+     * every command buffer submitted after them, so in a frame that
+     * DRAWS MORE THAN ONCE with changing uniforms every draw would read
+     * the LAST write. These setters therefore define the value of a
+     * one-write-per-binding frame and no more; W3b.2b's pass machinery
+     * replaces this storage with a per-frame ring (or dynamic offsets)
+     * before it records a second draw. */
+    if (!u->buf) {
+        WGPUBufferDescriptor d = WGPU_BUFFER_DESCRIPTOR_INIT;
+        d.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+        d.size = uniform_block_size(type);
+        u->buf = wgpuDeviceCreateBuffer(g_device, &d);
+        if (!u->buf) {
+            ame_set_errorf(AME_ERR_PLATFORM,
+                           "rhi_wgpu: could not allocate uniform buffer for %s",
+                           u->entry->name);
+            return;
+        }
+    }
+    wgpuQueueWriteBuffer(g_queue, u->buf, 0, v, bytes);
+}
+
+void rhi_uniform_1f(int loc, float v) {
+    write_uniform(uniform_slot(loc), RW_FLOAT, &v, 4);
+}
+
+void rhi_uniform_2f(int loc, float x, float y) {
+    float v[] = { x, y };
+    write_uniform(uniform_slot(loc), RW_VEC2, v, 8);
+}
+
+void rhi_uniform_1i(int loc, int v) {
+    rw_binding *u = uniform_slot(loc);
+    if (u && u->entry->type == RW_TEXTURE2D) {
+        u->unit = v;
+        return;
+    }
+    int32_t value = v;
+    write_uniform(u, RW_INT, &value, 4);
+}
+
+static void write_uniform_vector(int loc, int type, const float *v, int count,
+                                  size_t bytes) {
+    rw_binding *u = uniform_slot(loc);
+    if (!u || count == 0) return;
+    /* The bake's per-value map does not express std140 arrays. */
+    if (count != 1) {
+        ame_set_error(AME_ERR_UNSUPPORTED,
+                      "rhi_wgpu: uniform writes require a single value");
+        return;
+    }
+    write_uniform(u, type, v, bytes);
+}
+
+void rhi_uniform_3fv(int loc, const float *v, int count) {
+    write_uniform_vector(loc, RW_VEC3, v, count, 12);
+}
+
+void rhi_uniform_m4(int loc, const float *m, int count) {
+    write_uniform_vector(loc, RW_MAT4, m, count, 64);
+}
 
 int rhi_layout_create(void) { return 0; }
 void rhi_layout_destroy(int layout) { (void)layout; }
@@ -484,8 +1035,28 @@ void rhi_bind_vertex(int stream, int buf, size_t offset, size_t stride) {
     (void)stream; (void)buf; (void)offset; (void)stride;
 }
 void rhi_bind_index(int buf, int type) { (void)buf; (void)type; }
-void rhi_bind_texture(int unit, int tex) { (void)unit; (void)tex; }
-void rhi_active_texture(int unit) { (void)unit; }
+void rhi_bind_texture(int unit, int tex) {
+    if (unit < 0) {
+        ame_set_error(AME_ERR_UNSUPPORTED, "rhi_wgpu: negative texture unit");
+        return;
+    }
+    int *q = grow_array(units.tex, &units.cap, (size_t)unit + 1,
+                        sizeof *units.tex);
+    if (!q) {
+        ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: could not store texture binding");
+        return;
+    }
+    units.tex = q;
+    units.active = unit;
+    units.tex[unit] = tex;
+}
+void rhi_active_texture(int unit) {
+    if (unit < 0) {
+        ame_set_error(AME_ERR_UNSUPPORTED, "rhi_wgpu: negative texture unit");
+        return;
+    }
+    units.active = unit;
+}
 void rhi_bind_storage(int slot, int buf) { (void)slot; (void)buf; }
 void rhi_bind_image(int slot, int tex, bool write, unsigned format) {
     (void)slot; (void)tex; (void)write; (void)format;

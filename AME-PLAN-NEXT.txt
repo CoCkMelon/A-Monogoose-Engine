@@ -200,6 +200,37 @@ STEP 6 - Emscripten removal, S2-S6 (#241's plan)   [CLAIMED: THIS
   directive; announced on #3 and #241 in the same push. The S5 decision
   comes back to the thread before that step lands.
 
+STEP 7 - the WebGPU pivot: another renderer for another API
+  [CLAIMED: THIS SESSION, operator-directed 2026-12-07 "use webgpu" and
+  "instead of converting gl calls to webgpu at runtime, create another
+  renderer for another API"] Same branch/PR lane as STEP 6
+  (feature/web-no-emscripten, #274). SCOPE: split the renderer behind
+  src/internal/rhi.h (engine-granularity GPU interface) into rhi_gl.c
+  (today's GL moved verbatim - capture parity is the proof) and
+  rhi_wgpu.c (native WebGPU over SDLop's bridge, PR #28), with shaders
+  baked GLSL->WGSL at BUILD time (tools/shader_wgsl_bake.py; the W2
+  ruling: no runtime translation). Status:
+    W1   tools/web_gpu_check.sh (the substrate's mock proof)      DONE
+    W2   the WGSL bake: 22 variants, the //ame-reflect map        DONE
+    W3a  render.c speaks rhi.h only (render_gl_surface_check pins
+         ZERO gl* call sites on non-comment lines); the proc table
+         lives inside rhi_gl.c                                    DONE
+    W3b.1  rhi_wgpu.c resource layer - 13/13 in
+           tools/web_rhi_wgpu_check.sh                           DONE
+    W3b.2a  shaders, programs, the reflect map, typed uniforms -
+            subagent-written, double-audited (a second subagent's
+            findings: the async-verification latch - WebGPU returns
+            a module even for bad WGSL - the honest compute refusal,
+            the per-binding uniform scratch's multi-draw limit).
+            13/13 still green                                    DONE
+    W3b.2b  passes, pipelines keyed on draw state, draws, present,
+            the uniform ring, reflect storage/image/depth kinds   OPEN
+    W3c   app wiring (app_web.c on rhi_wgpu: rhi_start/rhi_ready)
+          + capture parity                                       OPEN
+  GATES: web_sdlop_check / web_gl_check / web_boot_check (S2-S4),
+  web_gpu_check (W1), web_rhi_wgpu_check (W3b), render_gl_surface_check
+  (the 0-gl-call pin), gl_targets_check, tools/generated_check.
+
 OPEN DECISIONS (not blocking; none of these are mine to close)
   - #181 closure (superseded; the pointer comment is in #134).
   - ame_audio_backend_live(): landed; Phase 2 naming may follow it.
