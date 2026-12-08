@@ -18,6 +18,16 @@ kind prefix, ASCII spelling and 63-character limit, and emits the same name
 into OBJ and baked markers. Keep IDs unchanged when inserting or reordering
 markers; renaming/removing one is a schema/content migration decision.
 
+## The level load chain
+
+Biscuit is the same marker chain described in `docs/levels.txt` (SOURCES
+OF TRUTH, MARKERS AND SPAWNS) running in a real game: the JSON authoring
+source bakes to OBJ + generated C, `bf_level_obj_path()` resolves the
+dev-path mesh, the `bf_level_*_id` symbols are the generated identity
+header, and the six prefab registries are the game side of the fence.
+For the chain as one small runnable example - including the failure
+output a bad export produces - see `examples/authoring_pipeline/`.
+
 Schema version 2 stores the level identity, a separate content revision,
 a canonical marker-ID manifest, checkpoint's stable marker name, car hop
 unlock, win flag, fuel and car/human HP, plus a collected flag for each pickup
