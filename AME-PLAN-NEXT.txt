@@ -245,6 +245,21 @@ STEP 7 - the WebGPU pivot: another renderer for another API
             (web_boot_check.sh --gpu boots line_draw on the WebGPU
             mock; web/build.sh --gpu threads to it)            DONE
     W3c.2  capture parity + the async readback                    OPEN
+            DESIGN (2026-12-09): deferred capture. WebGPU cannot
+            satisfy rp_read_pixels' synchronous contract (mapAsync
+            needs the host's event loop - spinning inside wasm can
+            never resolve it), and the frame-latency trick is wrong
+            (goldens animate; frame K-1 is not frame K). Instead:
+            rhi_read_pixels on wgpu ENCODES copyTextureToBuffer +
+            starts mapAsync and reports AME_ERR_ASYNC_PENDING; the
+            shot flow requests at its due frame, keeps the loop alive
+            one more frame, polls rp_read_pixels_poll(out) until the
+            map lands, then writes the PPM and exits - byte-exact
+            frame-K pixels, and GL keeps its synchronous one-shot.
+            Row order: the wgpu readback FLIPS rows at the copy (the
+            one-flip-point rule pairs with 2b.6's upload flip) so
+            rp_read_pixels' bottom-up contract holds on both backends
+            and its own top-down flip is backend-neutral.
   GATES: web_sdlop_check / web_gl_check / web_boot_check (S2-S4),
   web_gpu_check (W1), web_rhi_wgpu_check (W3b), render_gl_surface_check
   (the 0-gl-call pin), gl_targets_check, tools/generated_check.
