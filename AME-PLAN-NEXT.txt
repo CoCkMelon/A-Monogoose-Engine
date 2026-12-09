@@ -229,12 +229,16 @@ STEP 7 - the WebGPU pivot: another renderer for another API
             draws, the offscreen blit - 22/22 in
             tools/web_rhi_wgpu_check.sh                        DONE
     W3b.2b.2  the surface: configure/current-texture/target-0 passes
-            + present, the uniform ring's depth kind, the compute
-            reflect kinds + dispatch                          OPEN
-            surface/present + the partial-mask clear-draw: in the
-            tree, 24/24 in tools/web_rhi_wgpu_check.sh (awaiting the
-            operator's commit); the ring's depth kind OPEN
-    W3b.2b.3  compute reflect kinds + dispatch            [CLAIMED: THIS SESSION]
+            + present, the partial-mask clear-draw             DONE
+            (39853d8, 24/24)
+    W3b.2b.3  compute reflect kinds + dispatch                DONE
+            (4525091, 28/28 + the reflect round trip)
+    W3b.2b.4  the depth2d binding kind: the bake's depth-
+            sampler markers + the WGSL depth rewrite (textureLoad
+            fetch, vec4-shaped like GL's depth read), backend
+            depth2d entries (Depth sample type, no sampler),
+            kind/format mismatch refusal                    DONE
+            (this commit, 29/29 + the round trip + 81/81)
     W3c   app wiring (app_web.c on rhi_wgpu: rhi_start/rhi_ready)
           + capture parity                                       OPEN
   GATES: web_sdlop_check / web_gl_check / web_boot_check (S2-S4),

@@ -131,10 +131,13 @@ static void run_checks(void) {
         "@group(0) @binding(32) var<uniform> u_mix: f32;\n"
         "@group(0) @binding(33) var tex: texture_2d<f32>;\n"
         "@group(0) @binding(34) var smp: sampler;\n"
+        "@group(0) @binding(35) var u_shadow_img: texture_depth_2d;\n"
         "@fragment fn main() -> @location(0) vec4f\n"
-        "{ return textureSampleLevel(tex, smp, vec2f(0.5), 0.0) * u_mix; }\n"
+        "{ return textureSampleLevel(tex, smp, vec2f(0.5), 0.0) * u_mix\n"
+        "         + vec4f(textureLoad(u_shadow_img, vec2i(0), 0)); }\n"
         "//ame-reflect: u_mix 32 uniform float\n"
-        "//ame-reflect: tex 33 texture2d\n";
+        "//ame-reflect: tex 33 texture2d\n"
+        "//ame-reflect: u_shadow 35 depth2d\n";
 
     ame_clear_error();
     const char *const vs_parts[1] = { vs_src };
@@ -157,8 +160,9 @@ static void run_checks(void) {
     int loc_scale = rhi_uniform_loc(prog, "u_scale");
     int loc_mix = rhi_uniform_loc(prog, "u_mix");
     int loc_tex = rhi_uniform_loc(prog, "tex");
-    ok("uniform locations come from the //ame-reflect map (0, 32, 33)",
-       loc_scale == 0 && loc_mix == 32 && loc_tex == 33);
+    int loc_shadow = rhi_uniform_loc(prog, "u_shadow");
+    ok("uniform locations come from the //ame-reflect map (0, 32, 33, 35)",
+       loc_scale == 0 && loc_mix == 32 && loc_tex == 33 && loc_shadow == 35);
     /* the GL contract: a miss is -1 AND no error */
     ame_clear_error();
     int loc_unknown = rhi_uniform_loc(prog, "u_nowhere");
@@ -171,7 +175,10 @@ static void run_checks(void) {
     rhi_uniform_1f(loc_mix, 1.0f);
     rhi_uniform_1i(loc_tex, 1);
     rhi_bind_texture(1, rgba);
-    ok("uniform writes and the unit-1 texture bind record no error",
+    /* the depth2d slot takes a DEPTH texture on its unit */
+    rhi_uniform_1i(loc_shadow, 2);
+    rhi_bind_texture(2, depth);
+    ok("uniform writes and the texture binds record no error",
        ame_last_error_code() == AME_ERR_OK);
 
     /* This is the baked kernel's map shape: binding numbers in the
@@ -245,6 +252,20 @@ static void run_checks(void) {
     rhi_frame_end();
     ok("draw to an offscreen target records through the encoder",
        ame_last_error_code() == AME_ERR_OK);
+
+    /* the map's kind and the texture's real format must agree */
+    ame_clear_error();
+    rhi_bind_texture(2, rgba); /* a colour texture at the depth2d slot */
+    rhi_frame_begin();
+    rhi_begin(tc);
+    rhi_draw_buffers(1, 0);
+    rhi_bind_layout(layout);
+    rhi_draw_indexed(3, 0);
+    rhi_end();
+    rhi_frame_end();
+    ok("a colour texture at a depth2d slot refuses with AME_ERR_UNSUPPORTED",
+       ame_last_error_code() == AME_ERR_UNSUPPORTED);
+    rhi_bind_texture(2, depth);
 
     ame_clear_error();
     rhi_frame_begin();

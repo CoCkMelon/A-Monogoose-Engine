@@ -113,6 +113,16 @@ FRAG_BINDING_BASE = 32  # fragment-stage bindings live here (see below)
 
 def wrap_uniforms(src: str, module_stage: str) -> str:
     plain, opaque = [], []
+    # DEPTH SAMPLERS. GLSL cannot say "this sampler2D holds depth" and
+    # WGSL cannot float-sample a depth texture (texture_depth_2d takes
+    # textureLoad/textureSampleCompare only), so the knowledge is
+    # DECLARED where it lives - in the shader source:
+    #   //ame-sampler-kind NAME depth
+    # Read the markers BEFORE the token rewrites below - those rewrite the
+    # marker's own name. The pair-split still runs (valid GLSL needs the
+    # combined sampler); depth_wgsl_rewrite() collapses the pair in the
+    # WGSL afterwards.
+    depth_names = set(re.findall(r'//ame-sampler-kind\s+(\w+)\s+depth\b', src))
     for ty, name in re.findall(r'^uniform\s+(\w+)\s+(\w+)\s*;', src, re.M):
         (opaque if ty.startswith("sampler") else plain).append((ty, name))
     src = re.sub(r'^uniform\s+\w+\s+\w+\s*;', '', src, flags=re.M)
@@ -226,12 +236,78 @@ def wrap_uniforms(src: str, module_stage: str) -> str:
         b = next_binding()
         block += f"layout(binding={b}) uniform texture2D {name}_img;\n"
         block += f"layout(binding={next_binding()}) uniform sampler {name}_smp;\n"
-        reflect.append(f"{name} {b} texture2d")
+        # depth2d carries NO sampler at B+1 in the final WGSL (the pair is
+        # collapsed post-naga; the hole in the binding space is harmless)
+        reflect.append(f"{name} {b} {'depth2d' if name in depth_names else 'texture2d'}")
     block += "".join(f"//ame-reflect: {r}\n" for r in reflect)
     # the reflect map is appended to the WGSL OUTPUT (naga regenerates
     # the text and drops GLSL comments) - the shim reads it there
     wrap_uniforms.last_reflect = reflect
+    wrap_uniforms.last_depth = sorted(depth_names)
     return inject_top(src, block) if block else src
+
+
+def _depth_load(img: str, uv: str) -> str:
+    # GL's plain depth read on a NEAREST sampler is a clamped point fetch;
+    # textureLoad is the only float fetch texture_depth_2d allows
+    # textureDimensions is vec2<u32>; the load wants vec2<i32> coords
+    dim = f"vec2<i32>(textureDimensions({img}))"
+    # textureLoad returns f32; GL's texture(depth, uv) returned a vec4
+    # whose .r/.x the corpus reads - wrap it so every swizzle still works
+    return (f"vec4<f32>(textureLoad({img}, clamp(vec2<i32>(({uv}) * "
+            f"vec2<f32>({dim})), vec2<i32>(0), {dim} - vec2<i32>(1)), 0), "
+            f"0.0, 0.0, 1.0)")
+
+
+def depth_wgsl_rewrite(wgsl: str, depth_names) -> str:
+    """Collapse each depth sampler's (texture, sampler) pair in naga's
+    WGSL output: the sampler var/param/argument goes away, the texture
+    becomes texture_depth_2d, and every textureSample(...) becomes the
+    clamped textureLoad(...) above. naga's output shape is deterministic
+    for the pinned version - and every variant is re-parsed afterwards,
+    so a shape change fails the bake instead of shipping broken WGSL."""
+    for name in depth_names:
+        img, smp = f"{name}_img", f"{name}_smp"
+        wgsl = wgsl.replace(f"var {img}: texture_2d<f32>;",
+                            f"var {img}: texture_depth_2d;")
+        # naga puts @group/@binding on their own lines above the var: an
+        # orphaned attribute would duplicate onto the next declaration
+        # ("repeated attribute") - swallow the attribute run with it
+        wgsl = re.sub(rf"(?:@\w+[^\n]*\n\s*)*var {smp}: sampler;\s*\n",
+                      "", wgsl)
+        # parameter lists (naga emits img then smp; cover the reverse too)
+        wgsl = wgsl.replace(f"{img}: texture_2d<f32>, {smp}: sampler,",
+                            f"{img}: texture_depth_2d,")
+        wgsl = wgsl.replace(f"{smp}: sampler, {img}: texture_2d<f32>,",
+                            f"{img}: texture_depth_2d,")
+        wgsl = wgsl.replace(f"{img}: texture_2d<f32>", f"{img}: texture_depth_2d")
+        # textureSample(img, smp, UV) -> textureLoad(img, clamp(...), 0)
+        out = []
+        i = 0
+        call = f"textureSample({img}, {smp},"
+        while True:
+            j = wgsl.find(call, i)
+            if j < 0:
+                out.append(wgsl[i:])
+                break
+            out.append(wgsl[i:j])
+            k = j + len(call)
+            depth = 1
+            while k < len(wgsl) and depth:
+                if wgsl[k] == "(":
+                    depth += 1
+                elif wgsl[k] == ")":
+                    depth -= 1
+                k += 1
+            uv = wgsl[j + len(call):k - 1].strip()
+            out.append(_depth_load(img, uv))
+            i = k
+        wgsl = "".join(out)
+        # call arguments LAST: dropping them earlier would destroy the
+        # textureSample pattern the rewrite above matches on
+        wgsl = re.sub(rf"\b{img}, {smp},", f"{img},", wgsl)
+        wgsl = re.sub(rf"\b{img}, {smp}\)", f"{img})", wgsl)
+    return wgsl
 
 
 def inject_top(src: str, block: str) -> str:
@@ -311,6 +387,18 @@ def main() -> None:
                 print(f"  FAIL: {wpath.name}: naga", file=sys.stderr)
                 failed.append(wpath.name)
                 continue
+            if getattr(wrap_uniforms, "last_depth", None):
+                final = depth_wgsl_rewrite(wpath.read_text(),
+                                           wrap_uniforms.last_depth)
+                with wpath.open("w") as f:
+                    f.write(final)
+                # text surgery is only trusted because it re-parses
+                chk = subprocess.run(["naga", str(wpath), str(wpath) + ".re"],
+                                     capture_output=True, text=True)
+                if chk.returncode != 0:
+                    print(chk.stdout + chk.stderr, file=sys.stderr)
+                    fail(f"{wpath.name}: depth rewrite left invalid WGSL")
+                (wpath.parent / (wpath.name + ".re")).unlink(missing_ok=True)
             with wpath.open("a") as f:
                 for r in wrap_uniforms.last_reflect:
                     f.write(f"//ame-reflect: {r}\n")

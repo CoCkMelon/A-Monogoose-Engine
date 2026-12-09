@@ -80,7 +80,7 @@ static int g_layout, g_array_binding, g_index_type = RHI_TYPE_U32;
 
 /* the uniform kinds come first: is_uniform() is a range test */
 enum { RW_FLOAT, RW_INT, RW_VEC2, RW_VEC3, RW_VEC4, RW_MAT4, RW_TEXTURE2D,
-       RW_STORAGE, RW_IMAGE2D };
+       RW_DEPTH2D, RW_STORAGE, RW_IMAGE2D };
 typedef struct { char *name; int binding, type; WGPUTextureFormat format; } rw_reflect;
 
 /* image2d's FORMAT words (the bake's WGSL spellings) and the GL sized
@@ -1082,6 +1082,7 @@ static bool reflect_binding(rw_word word, int *binding) {
 
 static int reflect_type(rw_word kind, rw_word type) {
     if (word_is(kind, "texture2d") && !type.n) return RW_TEXTURE2D;
+    if (word_is(kind, "depth2d") && !type.n) return RW_DEPTH2D;
     if (word_is(kind, "storage") && !type.n) return RW_STORAGE;
     if (word_is(kind, "image2d") && type.n) return RW_IMAGE2D;
     if (!word_is(kind, "uniform")) return -1;
@@ -1406,10 +1407,15 @@ static size_t describe_binding(const rw_reflect *entry, bool compute,
     /* The bake's fragment base is 32; declaration order is not visibility. */
     e.visibility = compute ? WGPUShaderStage_Compute :
                    e.binding < 32 ? WGPUShaderStage_Vertex : WGPUShaderStage_Fragment;
-    if (entry->type == RW_TEXTURE2D) {
-        e.texture.sampleType = WGPUTextureSampleType_Float;
+    if (entry->type == RW_TEXTURE2D || entry->type == RW_DEPTH2D) {
+        /* depth2d is textureLoad-fetched (the bake collapses its sampler
+         * pair away): Depth sample type, and NO sampler at BINDING+1 */
+        e.texture.sampleType = entry->type == RW_DEPTH2D
+                                   ? WGPUTextureSampleType_Depth
+                                   : WGPUTextureSampleType_Float;
         e.texture.viewDimension = WGPUTextureViewDimension_2D;
         out[0] = e;
+        if (entry->type == RW_DEPTH2D) return 1;
         WGPUBindGroupLayoutEntry s = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
         s.binding = e.binding + 1;
         s.visibility = e.visibility;
@@ -1470,8 +1476,9 @@ bool rhi_program_link(int program) {
             if ((entry->type == RW_STORAGE || entry->type == RW_IMAGE2D) &&
                 (fs || entry->binding >= RW_COMPUTE_SLOTS))
                 goto fail;
-            why = "texture2d bindings in a compute program are unsupported";
-            if (!fs && entry->type == RW_TEXTURE2D) goto fail;
+            why = "sampled-texture bindings in a compute program are unsupported";
+            if (!fs && (entry->type == RW_TEXTURE2D ||
+                        entry->type == RW_DEPTH2D)) goto fail;
             p->map[i].entry = entry;
             if (is_uniform(entry->type)) p->uniforms++;
             size_t added = describe_binding(entry, !fs, entries + en);
@@ -1588,7 +1595,8 @@ void rhi_uniform_2f(int loc, float x, float y) {
 
 void rhi_uniform_1i(int loc, int v) {
     rw_binding *u = uniform_slot(loc);
-    if (u && u->entry->type == RW_TEXTURE2D) {
+    if (u && (u->entry->type == RW_TEXTURE2D ||
+              u->entry->type == RW_DEPTH2D)) {
         u->unit = v;
         return;
     }
@@ -2023,7 +2031,8 @@ static WGPUBindGroup draw_group(rw_program *p) {
     if (n && !textures) goto fail;
     for (size_t i = 0; i < n; i++) {
         rw_binding *u = &p->map[i];
-        if (u->entry->type != RW_TEXTURE2D) continue;
+        if (u->entry->type != RW_TEXTURE2D &&
+            u->entry->type != RW_DEPTH2D) continue;
         int unit = u->unit;
         int t = unit >= 0 && (size_t)unit < units.cap ? units.tex[unit] : 0;
         if (t <= 0 || t > texs_n || !texs[t].used || !texs[t].view || !texs[t].samp) {
@@ -2031,9 +2040,18 @@ static WGPUBindGroup draw_group(rw_program *p) {
                            "rhi_wgpu: texture %s is unbound on unit %d", u->entry->name, unit);
             goto done;
         }
-        if (texs[t].format == RHI_TEX_DEPTH24) {
+        /* the map's kind and the texture's real format must agree: a
+         * depth texture cannot back a texture2d binding (WebGPU rejects
+         * it), and a colour texture cannot back a depth2d one */
+        if ((u->entry->type == RW_DEPTH2D) !=
+            (texs[t].format == RHI_TEX_DEPTH24)) {
             ame_set_errorf(AME_ERR_UNSUPPORTED,
-                           "rhi_wgpu: texture2d binding %s cannot sample depth", u->entry->name);
+                           "rhi_wgpu: binding %s: the map declares %s but "
+                           "the bound texture is %s", u->entry->name,
+                           u->entry->type == RW_DEPTH2D ? "depth2d"
+                                                        : "texture2d",
+                           texs[t].format == RHI_TEX_DEPTH24 ? "a depth texture"
+                                                             : "a colour texture");
             goto done;
         }
         textures[i] = t;

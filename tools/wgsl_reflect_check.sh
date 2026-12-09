@@ -93,6 +93,10 @@ def check(name: str, wgsl: str) -> list:
             ok = not rest and "texture_2d<f32>" in decl and \
                 ": sampler" in decls.get(b + 1, "")
             claimed.add(b + 1)
+        elif kind == "depth2d":
+            # textureLoad-fetched depth: texture_depth_2d, and the bake
+            # collapses the sampler pair away - nothing at b+1
+            ok = not rest and "texture_depth_2d" in decl
         elif kind == "storage":
             ok = not rest and decl.startswith("var<storage")
         elif kind == "image2d":
