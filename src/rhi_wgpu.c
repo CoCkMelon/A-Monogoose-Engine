@@ -8,10 +8,12 @@
  * content is the BAKE'S WGSL (tools/shader_wgsl_bake.py), never GLSL
  * (the W2 ruling: API-specific shaders, translated at build time).
  *
- * SLICE 2b.1: offscreen passes, pipelines, draws and nearest blits use
- * slice 2a's programs and reflect map. Each draw snapshots its uniforms
- * into a ring; queue writes to one shared block would give every draw
- * the last value. Surface passes and present remain W3b.2b.2; compute
+ * SLICE 2b: offscreen and surface passes, pipelines, draws and nearest
+ * blits use slice 2a's programs and reflect map. Each draw snapshots its
+ * uniforms into a ring; queue writes to one shared block would give every
+ * draw the last value. Target 0 is the window's surface, acquired lazily
+ * per frame and presented by rhi_frame_end; reading it back (blit source,
+ * read_pixels) is refused. Compute
  * still needs the storage/image reflect kinds and dispatch. texture2d
  * still means a filterable float sample, not a depth sample. The
  * viewport y-orientation question remains W3c capture parity.
@@ -127,6 +129,8 @@ static int g_program;
 static struct { int active; int *tex; size_t cap; } units;
 
 static void raster_shutdown(void);
+static bool configure_surface(void);
+static void release_surface_texture(void);
 static void submit_before_write(void);
 static void forget_texture_groups(int tex);
 
@@ -162,6 +166,15 @@ static WGPUSurface g_surface;
 static WGPUTextureFormat g_surface_format;
 static rhi_caps g_caps;
 static bool g_failed;
+/* Target 0. GL's default framebuffer carries a depth buffer (the
+ * bootstraps ask for 24 bits), so the backbuffer gets the backend's own
+ * depth texture, sized with the surface configuration. */
+static struct {
+    WGPUTexture tex;
+    WGPUTextureView view, depth;
+    int w, h;
+    bool drew;
+} surf;
 
 static void on_device(WGPURequestDeviceStatus st, WGPUDevice dev,
                       WGPUStringView msg, void *u1, void *u2) {
@@ -253,11 +266,15 @@ int rhi_init(void) {
         g_caps.max_texture = (int)lim.maxTextureDimension2D;
     else
         g_caps.max_texture = 2048;
-    return 1;
+    return configure_surface() ? 1 : 0;
 }
 
 void rhi_shutdown(void) {
     raster_shutdown();
+    release_surface_texture();
+    if (surf.depth) wgpuTextureViewRelease(surf.depth);
+    surf.depth = NULL;
+    surf.w = surf.h = 0;
     for (int i = 1; i <= programs_n; i++)
         rhi_program_destroy(i);
     for (int i = 1; i <= shaders_n; i++)
@@ -527,16 +544,108 @@ static double g_clear_depth = 1.0;
 static WGPUCommandEncoder g_encoder;
 static WGPURenderPassEncoder g_pass;
 static struct {
-    bool active, pending, dmask;
+    bool active, pending;
     int target, colors, clear;
-    unsigned cmask;
     WGPUColor color;
     float depth;
 } pass;
 
-static void refuse_surface(void) {
-    ame_set_error(AME_ERR_UNSUPPORTED,
-                  "rhi_wgpu: the surface lands with W3b.2b.2");
+static const char *surface_status_name(WGPUSurfaceGetCurrentTextureStatus s) {
+    switch (s) {
+    case WGPUSurfaceGetCurrentTextureStatus_Timeout: return "Timeout";
+    case WGPUSurfaceGetCurrentTextureStatus_Outdated: return "Outdated";
+    case WGPUSurfaceGetCurrentTextureStatus_Lost: return "Lost";
+    case WGPUSurfaceGetCurrentTextureStatus_Error: return "Error";
+    default: return "unknown";
+    }
+}
+
+/* The canvas backing store follows the window (devicePixelRatio, resize);
+ * a configuration or depth texture of another size fails pass validation,
+ * so the size is re-read before every acquire, never only at init. Once a
+ * frame holds its texture the size is fixed: reconfiguring would swap the
+ * depth texture under passes that already attach the old colour view. */
+static bool configure_surface(void) {
+    if (surf.tex) return true;
+    /* on_device publishes the device before it creates the surface, so a
+     * failed surface still reads as ready - target 0 must say so here */
+    if (!g_surface) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED, "rhi_wgpu: the window has no WebGPU surface");
+        return false;
+    }
+    int w = 0, h = 0;
+    if (!SDL_GetWindowSizeInPixels((SDL_Window *)g_window, &w, &h) ||
+        w <= 0 || h <= 0) {
+        ame_set_errorf(AME_ERR_PLATFORM,
+                       "rhi_wgpu: the window has no drawable size for its surface: %s",
+                       SDL_GetError());
+        return false;
+    }
+    if (w == surf.w && h == surf.h && surf.depth) return true;
+    if (g_surface_format == WGPUTextureFormat_Undefined) {
+        ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: no preferred surface format");
+        return false;
+    }
+    WGPUSurfaceConfiguration c = WGPU_SURFACE_CONFIGURATION_INIT;
+    c.device = g_device;
+    c.format = g_surface_format;
+    c.usage = WGPUTextureUsage_RenderAttachment;
+    c.width = (uint32_t)w;
+    c.height = (uint32_t)h;
+    c.presentMode = WGPUPresentMode_Fifo;
+    c.alphaMode = WGPUCompositeAlphaMode_Opaque;
+    wgpuSurfaceConfigure(g_surface, &c);
+    WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    d.size.width = (uint32_t)w;
+    d.size.height = (uint32_t)h;
+    d.format = WGPUTextureFormat_Depth32Float;
+    d.usage = WGPUTextureUsage_RenderAttachment;
+    WGPUTexture dt = wgpuDeviceCreateTexture(g_device, &d);
+    WGPUTextureView depth = dt ? wgpuTextureCreateView(dt, NULL) : NULL;
+    if (dt) wgpuTextureRelease(dt);
+    if (!depth) {
+        ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: backbuffer depth creation failed");
+        return false;
+    }
+    if (surf.depth) wgpuTextureViewRelease(surf.depth);
+    surf.depth = depth;
+    surf.w = w;
+    surf.h = h;
+    return true;
+}
+
+/* One surface texture per frame: acquiring again would hand back the same
+ * canvas texture under a second handle, and present consumes it. */
+static WGPUTextureView surface_view(void) {
+    if (surf.view) return surf.view;
+    if (!configure_surface()) return NULL;
+    WGPUSurfaceTexture got = WGPU_SURFACE_TEXTURE_INIT;
+    wgpuSurfaceGetCurrentTexture(g_surface, &got);
+    if (got.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
+        got.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
+        if (got.texture) wgpuTextureRelease(got.texture);
+        ame_set_errorf(AME_ERR_PLATFORM,
+                       "rhi_wgpu: the surface has no current texture (status %s)",
+                       surface_status_name(got.status));
+        return NULL;
+    }
+    WGPUTextureView view = got.texture ? wgpuTextureCreateView(got.texture, NULL) : NULL;
+    if (!view) {
+        if (got.texture) wgpuTextureRelease(got.texture);
+        ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: surface texture view creation failed");
+        return NULL;
+    }
+    surf.tex = got.texture;
+    surf.view = view;
+    return view;
+}
+
+static void release_surface_texture(void) {
+    if (surf.view) wgpuTextureViewRelease(surf.view);
+    if (surf.tex) wgpuTextureRelease(surf.tex);
+    surf.view = NULL;
+    surf.tex = NULL;
+    surf.drew = false;
 }
 
 static bool ensure_encoder(void) {
@@ -550,27 +659,25 @@ static bool ensure_encoder(void) {
 static bool open_pass(void) {
     if (g_pass) return true;
     int t = pass.target;
-    if (!pass.active || !t) {
-        refuse_surface();
+    if (!pass.active) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED, "rhi_wgpu: no pass has begun");
         return false;
     }
-    if (!rhi_target_complete(t)) {
+    if (t && !rhi_target_complete(t)) {
         ame_set_errorf(AME_ERR_NOT_FOUND, "rhi_wgpu: incomplete offscreen target %d", t);
         return false;
     }
     WGPURenderPassColorAttachment c = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-    c.view = pass.colors ? tgts[t].color : NULL;
-    /* the write masks were snapshotted at clear time: glClear honours
-     * glColorMask/glDepthMask and a fully masked clear writes nothing */
-    c.loadOp = pass.clear & RHI_CLEAR_COLOR && pass.cmask ? WGPULoadOp_Clear
-                                                         : WGPULoadOp_Load;
+    c.view = !pass.colors ? NULL : t ? tgts[t].color : surface_view();
+    if (!t && pass.colors && !c.view) return false;
+    if (!t && !pass.colors && !configure_surface()) return false;
+    c.loadOp = pass.clear & RHI_CLEAR_COLOR ? WGPULoadOp_Clear : WGPULoadOp_Load;
     c.storeOp = WGPUStoreOp_Store;
     c.clearValue = pass.color;
     WGPURenderPassDepthStencilAttachment z =
         WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
-    z.view = tgts[t].depth;
-    z.depthLoadOp = pass.clear & RHI_CLEAR_DEPTH && pass.dmask ? WGPULoadOp_Clear
-                                                              : WGPULoadOp_Load;
+    z.view = t ? tgts[t].depth : surf.depth;
+    z.depthLoadOp = pass.clear & RHI_CLEAR_DEPTH ? WGPULoadOp_Clear : WGPULoadOp_Load;
     z.depthStoreOp = WGPUStoreOp_Store;
     z.depthClearValue = pass.depth;
     WGPURenderPassDescriptor d = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
@@ -579,15 +686,16 @@ static bool open_pass(void) {
     d.depthStencilAttachment = z.view ? &z : NULL;
     if (!c.view && !z.view) {
         ame_set_error(AME_ERR_UNSUPPORTED,
-                      "rhi_wgpu: offscreen pass has no selected attachments");
+                      "rhi_wgpu: render pass has no selected attachments");
         return false;
     }
     if (!ensure_encoder()) return false;
     g_pass = wgpuCommandEncoderBeginRenderPass(g_encoder, &d);
     if (!g_pass) {
-        ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: offscreen pass creation failed");
+        ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: render pass creation failed");
         return false;
     }
+    if (!t && c.view && c.loadOp == WGPULoadOp_Clear) surf.drew = true;
     pass.pending = false;
     pass.clear = 0;
     return true;
@@ -600,8 +708,8 @@ static void close_pass(void) {
     g_pass = NULL;
 }
 
-static void submit_encoder(void) {
-    if (!g_encoder) return;
+static bool submit_encoder(void) {
+    if (!g_encoder) return true;
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(g_encoder, NULL);
     if (cb) {
         wgpuQueueSubmit(g_queue, 1, &cb);
@@ -611,6 +719,7 @@ static void submit_encoder(void) {
     }
     wgpuCommandEncoderRelease(g_encoder);
     g_encoder = NULL;
+    return cb != NULL;
 }
 
 static void submit_before_write(void) {
@@ -622,7 +731,7 @@ static void submit_before_write(void) {
 }
 
 void rhi_frame_begin(void) {
-    if (g_encoder || pass.active) rhi_frame_end();
+    if (g_encoder || pass.active || surf.tex) rhi_frame_end();
     /* Queue writes to reused slots follow the previous frame's submit. */
     for (int i = 1; i <= programs_n; i++)
         if (programs[i].used) programs[i].cursor = 0;
@@ -630,7 +739,15 @@ void rhi_frame_begin(void) {
 
 void rhi_frame_end(void) {
     rhi_end();
-    submit_encoder();
+    /* drew is set only when a clear, draw or blit was recorded into the
+     * acquired texture, and a failed submit dropped what was recorded (its
+     * error is already set); presenting either would show a frame that
+     * never reached the queue, so the texture is released instead. */
+    bool submitted = submit_encoder();
+    if (submitted && surf.drew &&
+        wgpuSurfacePresent(g_surface) != WGPUStatus_Success)
+        ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: surface present failed");
+    release_surface_texture();
 }
 
 void rhi_begin(int target) {
@@ -641,7 +758,9 @@ void rhi_begin(int target) {
 }
 
 void rhi_end(void) {
-    if (pass.pending && pass.target) (void)open_pass();
+    /* A bare begin/end on target 0 must not acquire the canvas texture -
+     * only a pending clear materializes the backbuffer's empty pass. */
+    if (pass.pending && (pass.target || pass.clear)) (void)open_pass();
     close_pass();
     pass.active = pass.pending = false;
     pass.target = pass.clear = 0;
@@ -685,36 +804,153 @@ void rhi_clear_color(float r, float g, float b, float a) {
 void rhi_clear_depth(double d) {
     g_clear_depth = d < 0.0 ? 0.0 : d > 1.0 ? 1.0 : d;
 }
+static const char masked_clear_wgsl[] =
+    "@group(0) @binding(0) var<uniform> clear_color: vec4f;\n"
+    "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n"
+    "  let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));\n"
+    "  return vec4f(p * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 0.0, 1.0);\n"
+    "}\n"
+    "@fragment fn fs() -> @location(0) vec4f { return clear_color; }\n";
+
+static bool masked_clear(WGPUTextureView view, WGPUTextureFormat format,
+                         unsigned mask, WGPUColor color, int w, int h) {
+    WGPUShaderSourceWGSL code = WGPU_SHADER_SOURCE_WGSL_INIT;
+    code.code = (WGPUStringView){ masked_clear_wgsl, sizeof masked_clear_wgsl - 1 };
+    WGPUShaderModuleDescriptor sd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    sd.nextInChain = &code.chain;
+    WGPUShaderModule module = wgpuDeviceCreateShaderModule(g_device, &sd);
+    WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    entry.binding = 0;
+    entry.visibility = WGPUShaderStage_Fragment;
+    entry.buffer.type = WGPUBufferBindingType_Uniform;
+    entry.buffer.minBindingSize = 16;
+    WGPUBindGroupLayoutDescriptor gd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    gd.entryCount = 1;
+    gd.entries = &entry;
+    WGPUBindGroupLayout group_layout = module
+        ? wgpuDeviceCreateBindGroupLayout(g_device, &gd) : NULL;
+    WGPUPipelineLayoutDescriptor ld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    ld.bindGroupLayoutCount = 1;
+    ld.bindGroupLayouts = &group_layout;
+    WGPUPipelineLayout layout = group_layout
+        ? wgpuDeviceCreatePipelineLayout(g_device, &ld) : NULL;
+    WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
+    target.format = format;
+    target.writeMask = (mask & 1 ? WGPUColorWriteMask_Red : 0) |
+                       (mask & 2 ? WGPUColorWriteMask_Green : 0) |
+                       (mask & 4 ? WGPUColorWriteMask_Blue : 0) |
+                       (mask & 8 ? WGPUColorWriteMask_Alpha : 0);
+    WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
+    fragment.module = module;
+    fragment.entryPoint = (WGPUStringView){ "fs", 2 };
+    fragment.targetCount = 1;
+    fragment.targets = &target;
+    WGPURenderPipelineDescriptor pd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    pd.layout = layout;
+    pd.vertex.module = module;
+    pd.vertex.entryPoint = (WGPUStringView){ "vs", 2 };
+    pd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    pd.primitive.frontFace = WGPUFrontFace_CCW;
+    pd.primitive.cullMode = WGPUCullMode_None;
+    pd.multisample.count = 1;
+    pd.multisample.mask = ~0u;
+    pd.fragment = &fragment;
+    WGPURenderPipeline pipeline = layout
+        ? wgpuDeviceCreateRenderPipeline(g_device, &pd) : NULL;
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.size = 16;
+    bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    WGPUBuffer uniform = pipeline ? wgpuDeviceCreateBuffer(g_device, &bd) : NULL;
+    WGPUBindGroupEntry be = WGPU_BIND_GROUP_ENTRY_INIT;
+    be.binding = 0;
+    be.buffer = uniform;
+    be.size = 16;
+    WGPUBindGroupDescriptor bdesc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bdesc.layout = group_layout;
+    bdesc.entryCount = 1;
+    bdesc.entries = &be;
+    WGPUBindGroup bind = uniform ? wgpuDeviceCreateBindGroup(g_device, &bdesc) : NULL;
+    bool ok = false;
+    if (bind && ensure_encoder()) {
+        float rgba[4] = { (float)color.r, (float)color.g,
+                          (float)color.b, (float)color.a };
+        wgpuQueueWriteBuffer(g_queue, uniform, 0, rgba, sizeof rgba);
+        WGPURenderPassColorAttachment attachment = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        attachment.view = view;
+        attachment.loadOp = WGPULoadOp_Load;
+        attachment.storeOp = WGPUStoreOp_Store;
+        WGPURenderPassDescriptor desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        desc.colorAttachmentCount = 1;
+        desc.colorAttachments = &attachment;
+        WGPURenderPassEncoder clear_pass =
+            wgpuCommandEncoderBeginRenderPass(g_encoder, &desc);
+        if (clear_pass) {
+            wgpuRenderPassEncoderSetViewport(clear_pass, 0, 0, (float)w,
+                                             (float)h, 0, 1);
+            wgpuRenderPassEncoderSetPipeline(clear_pass, pipeline);
+            wgpuRenderPassEncoderSetBindGroup(clear_pass, 0, bind, 0, NULL);
+            wgpuRenderPassEncoderDraw(clear_pass, 3, 1, 0, 0);
+            wgpuRenderPassEncoderEnd(clear_pass);
+            wgpuRenderPassEncoderRelease(clear_pass);
+            ok = true;
+        }
+    }
+    if (bind) wgpuBindGroupRelease(bind);
+    if (uniform) wgpuBufferRelease(uniform);
+    if (pipeline) wgpuRenderPipelineRelease(pipeline);
+    if (layout) wgpuPipelineLayoutRelease(layout);
+    if (group_layout) wgpuBindGroupLayoutRelease(group_layout);
+    if (module) wgpuShaderModuleRelease(module);
+    if (!ok) ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: masked clear draw failed");
+    return ok;
+}
+
 void rhi_clear_mask(int mask) {
     mask &= RHI_CLEAR_COLOR | RHI_CLEAR_DEPTH;
     if (!mask) return;
-    if (!pass.active || !pass.target) {
-        refuse_surface();
+    if (!pass.active) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED, "rhi_wgpu: clear needs an active pass");
         return;
     }
-    if (mask & RHI_CLEAR_COLOR && st.color_mask && st.color_mask != 15) {
-        /* A PARTIAL colour mask has no loadOp mapping: Clear writes every
-         * channel and Load preserves every one. The honest answers are a
-         * masked clear-draw (W3b.2b.2) or this refusal - never a clear
-         * that silently writes the channels the mask disabled. */
-        ame_set_error(AME_ERR_UNSUPPORTED,
-                      "rhi_wgpu: a partial color-mask clear needs a masked "
-                      "clear-draw (W3b.2b.2)");
-        mask &= ~RHI_CLEAR_COLOR;
+    bool partial = (mask & RHI_CLEAR_COLOR) && st.color_mask && st.color_mask != 15;
+    if (partial) {
+        /* Load preserves the disabled channels only if earlier clears and
+         * draws have reached the attachment before the masked pass. */
+        int t = pass.target;
+        if (!pass.colors) mask &= ~RHI_CLEAR_COLOR;
+        if (pass.clear && !open_pass()) return;
+        close_pass();
+        if (mask & RHI_CLEAR_COLOR) {
+            if (t && !rhi_target_complete(t)) {
+                ame_set_errorf(AME_ERR_NOT_FOUND,
+                               "rhi_wgpu: incomplete offscreen target %d", t);
+                return;
+            }
+            WGPUTextureView view = t ? tgts[t].color : surface_view();
+            WGPUTextureFormat format = t ? tgts[t].format : g_surface_format;
+            int w = t ? tgts[t].w : surf.w;
+            int h = t ? tgts[t].h : surf.h;
+            /* a failed colour draw has set its error; the depth half of the
+             * clear still folds below, as glClear clears each buffer alone */
+            if (view && masked_clear(view, format, (unsigned)st.color_mask,
+                                     g_clear_color, w, h) && !t)
+                surf.drew = true;
+            mask &= ~RHI_CLEAR_COLOR;
+        }
         if (!mask) return;
     }
+    /* glClear honours the write masks AT THE CALL: a fully masked bit
+     * writes nothing. Filtered before folding, so a later clear under
+     * other masks cannot cancel a bit an earlier clear already folded. */
+    if (st.color_mask == 0) mask &= ~RHI_CLEAR_COLOR;
+    if (!st.mask) mask &= ~RHI_CLEAR_DEPTH;
+    if (!mask) return;
     /* A load op cannot change once the earlier draws have been encoded. */
     close_pass();
     pass.pending = true;
     pass.clear |= mask;
     if (mask & RHI_CLEAR_COLOR) pass.color = g_clear_color;
     if (mask & RHI_CLEAR_DEPTH) pass.depth = (float)g_clear_depth;
-    /* glClear honours the write masks: snapshotted now, applied at the
-     * pass the clear folds into - a fully masked bit just does not fire */
-    if (st.color_mask == 0) pass.clear &= ~RHI_CLEAR_COLOR;
-    if (!st.mask) pass.clear &= ~RHI_CLEAR_DEPTH;
-    pass.cmask = (unsigned)st.color_mask;
-    pass.dmask = st.mask != 0;
 }
 
 /* ---- shaders and the bake's reflect map ----------------------------- */
@@ -1477,9 +1713,10 @@ static WGPURenderPipeline draw_pipeline(rw_program *p, const rw_layout *l) {
         .colors = pass.colors,
         /* WebGPU encodes sRGB by attachment format, even with this bit off. */
         .fb_srgb = st.fb_srgb,
-        .color = pass.colors ? tgts[t].format : WGPUTextureFormat_Undefined,
-        .depth = tgts[t].depth ? WGPUTextureFormat_Depth32Float :
-                                WGPUTextureFormat_Undefined,
+        .color = pass.colors ? (t ? tgts[t].format : g_surface_format) :
+                               WGPUTextureFormat_Undefined,
+        .depth = (t ? tgts[t].depth : surf.depth) ? WGPUTextureFormat_Depth32Float :
+                                                    WGPUTextureFormat_Undefined,
     };
     for (rw_pipeline *q = p->pipelines; q; q = q->next)
         if (pipeline_key_is(&q->key, &key)) {
@@ -1788,11 +2025,11 @@ static bool live_buffer(int buf) {
 }
 
 static void draw(size_t count, size_t first, bool indexed) {
-    if (!pass.active || !pass.target) {
-        refuse_surface();
+    if (!pass.active) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED, "rhi_wgpu: draw needs an active pass");
         return;
     }
-    if (!rhi_target_complete(pass.target)) {
+    if (pass.target && !rhi_target_complete(pass.target)) {
         ame_set_errorf(AME_ERR_NOT_FOUND, "rhi_wgpu: incomplete offscreen target %d",
                        pass.target);
         return;
@@ -1851,6 +2088,10 @@ static void draw(size_t count, size_t first, bool indexed) {
         }
     }
 
+    /* The key below records the DEPTH attachment, so the backbuffer's must
+     * exist before the pipeline is chosen - a pipeline built without it
+     * cannot be used in a pass that has it. */
+    if (!pass.target && !configure_surface()) return;
     /* WebGPU has no FrontAndBack cull mode; triangle draws emit nothing. */
     if (st.cull_on && st.face == 0x0408) return;
     WGPURenderPipeline pipeline = draw_pipeline(p, l);
@@ -1898,6 +2139,7 @@ static void draw(size_t count, size_t first, bool indexed) {
         } else {
             wgpuRenderPassEncoderDraw(g_pass, (uint32_t)count, 1, (uint32_t)first, 0);
         }
+        if (!pass.target && pass.colors && count) surf.drew = true;
     }
     free(offsets);
 }
@@ -2040,7 +2282,7 @@ done:
     if (group_layout) wgpuBindGroupLayoutRelease(group_layout);
     if (module) wgpuShaderModuleRelease(module);
     if (!ok)
-        ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: offscreen blit setup failed");
+        ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: blit setup failed");
     return ok;
 }
 
@@ -2064,22 +2306,27 @@ static bool blit_axis(int s, int sw, int extent, int d, int dw, int limit,
 void rhi_blit(int src, int dst, int sx, int sy, int sw, int sh,
               int dx, int dy, int dw, int dh) {
     rhi_end();
-    if (!src || !dst) {
-        refuse_surface();
+    if (!src) {
+        ame_set_error(AME_ERR_UNSUPPORTED,
+                      "rhi_wgpu: blit from the surface is unsupported");
         return;
     }
-    if (!rhi_target_complete(src) || !rhi_target_complete(dst) ||
-        !tgts[src].color || !tgts[dst].color) {
-        ame_set_error(AME_ERR_UNSUPPORTED, "rhi_wgpu: blit needs two offscreen colour targets");
+    if (!rhi_target_complete(src) || !tgts[src].color ||
+        (dst && (!rhi_target_complete(dst) || !tgts[dst].color))) {
+        ame_set_error(AME_ERR_UNSUPPORTED,
+                      "rhi_wgpu: blit needs an offscreen colour source and colour destination");
         return;
     }
     /* Both axes pass through like GL's rects; the y-origin question is
      * the W3c parity one (named at the viewport), and this map stays
      * orientation-preserving between two engine textures either way. */
     float vp[4], uv[4];
-    if (!blit_axis(sx, sw, tgts[src].w, dx, dw, tgts[dst].w,
+    if (!dst && !configure_surface()) return;
+    int dst_w = dst ? tgts[dst].w : surf.w;
+    int dst_h = dst ? tgts[dst].h : surf.h;
+    if (!blit_axis(sx, sw, tgts[src].w, dx, dw, dst_w,
                    &vp[0], &vp[2], &uv[0], &uv[2]) ||
-        !blit_axis(sy, sh, tgts[src].h, dy, dh, tgts[dst].h,
+        !blit_axis(sy, sh, tgts[src].h, dy, dh, dst_h,
                    &vp[1], &vp[3], &uv[1], &uv[3])) {
         /* a degenerate or fully clipped rect: glBlitFramebuffer raises
          * INVALID_OPERATION for zero extents - say so rather than
@@ -2091,7 +2338,7 @@ void rhi_blit(int src, int dst, int sx, int sy, int sw, int sh,
 
     WGPUTextureView view = tgts[src].color;
     WGPUTextureView scratch = NULL;
-    if (tgts[src].color_tex == tgts[dst].color_tex) {
+    if (dst && tgts[src].color_tex == tgts[dst].color_tex) {
         /* Even disjoint rects on one texture cannot sample an attachment
          * in its own pass. Snapshot the source in a separate pass. */
         WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;
@@ -2116,7 +2363,10 @@ void rhi_blit(int src, int dst, int sx, int sy, int sw, int sh,
         }
         view = scratch;
     }
-    (void)record_blit(view, tgts[dst].color, tgts[dst].format, vp, uv, true);
+    WGPUTextureView destination = dst ? tgts[dst].color : surface_view();
+    WGPUTextureFormat format = dst ? tgts[dst].format : g_surface_format;
+    if (destination && record_blit(view, destination, format, vp, uv, true) && !dst)
+        surf.drew = true;
     if (scratch) wgpuTextureViewRelease(scratch);
 }
 

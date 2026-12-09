@@ -19,9 +19,11 @@
  *     empty log on success;
  *   - the raster layer: create-time vertex capture, offscreen draws
  *     (lazy pass + pipeline + bind group + uniform ring), a mid-pass
- *     clear, the pipeline cache's miss and hit paths, the offscreen
- *     blit, and the surface draw's refusal;
- *   - honest refusals: readback and surface draws report
+ *     clear, a partial-mask clear draw, the pipeline cache's miss and
+ *     hit paths, the offscreen blit;
+ *   - the surface: a target-0 draw and a blit to target 0, each
+ *     presented (the runner counts configure/acquire/pass/submit);
+ *   - honest refusals: readback and a blit FROM the surface report
  *     AME_ERR_UNSUPPORTED (an absent feature must be ABSENT, not a
  *     stub that lies). */
 #include <SDL3/SDL.h>
@@ -185,18 +187,28 @@ static void run_checks(void) {
 
     ame_clear_error();
     rhi_frame_begin();
-    rhi_begin(tc);
+    rhi_begin(td);
+    rhi_viewport(0, 0, 8, 8);
     rhi_clear_color(0.5f, 0.25f, 0.125f, 1.0f);
+    rhi_clear_mask(RHI_CLEAR_COLOR);
+    rhi_color_mask(false, false, false, false);
+    rhi_clear_depth(0.75);
     rhi_clear_mask(RHI_CLEAR_COLOR | RHI_CLEAR_DEPTH);
+    rhi_color_mask(true, true, true, true);
+    rhi_depth_mask(false);
+    rhi_clear_mask(RHI_CLEAR_COLOR);
+    rhi_depth_mask(true);
     rhi_use(prog);
     rhi_uniform_1f(loc_scale, 2.0f); /* a DIFFERENT ring slice */
     rhi_draw_indexed(3, 0);
+    rhi_color_mask(true, false, true, false);
+    rhi_clear_mask(RHI_CLEAR_COLOR); /* a separate masked clear draw */
+    rhi_color_mask(true, true, true, true);
     rhi_clear_mask(RHI_CLEAR_COLOR); /* a clear INSIDE an open pass */
     rhi_draw_fullscreen();
     rhi_end();
     rhi_frame_end();
-    ok("a second draw with a new uniform value, a mid-pass clear and a "
-       "fullscreen draw",
+    ok("a new uniform value, a masked clear and a mid-pass clear record without error",
        ame_last_error_code() == AME_ERR_OK);
 
     ame_clear_error();
@@ -220,9 +232,35 @@ static void run_checks(void) {
 
     ame_clear_error();
     rhi_frame_begin();
-    rhi_begin(0); /* the surface: lands with the bootstrap (W3c) */
+    /* Binding the backbuffer without writing must not acquire a texture. */
+    rhi_begin(0);
+    rhi_color_mask(false, false, false, false);
+    rhi_clear_mask(RHI_CLEAR_COLOR);
+    rhi_color_mask(true, true, true, true);
+    rhi_frame_end();
+
+    rhi_frame_begin();
+    rhi_begin(0);
+    rhi_bind_layout(layout);
+    rhi_viewport(0, 0, 64, 64);
     rhi_draw_fullscreen();
-    ok("surface draws refuse with AME_ERR_UNSUPPORTED",
+    rhi_end();
+    rhi_frame_end();
+    ok("target-0 draw and present record without error",
+       ame_last_error_code() == AME_ERR_OK);
+
+    ame_clear_error();
+    rhi_frame_begin();
+    rhi_blit(tc, 0, 0, 0, 8, 8, 0, 0, 64, 64);
+    rhi_frame_end();
+    ok("blit to the surface records and presents without error",
+       ame_last_error_code() == AME_ERR_OK);
+
+    /* the surface is configured RenderAttachment-only: nothing can
+     * sample it, so reading it back stays a named refusal */
+    ame_clear_error();
+    rhi_blit(0, tc, 0, 0, 8, 8, 0, 0, 8, 8);
+    ok("a blit from the surface refuses with AME_ERR_UNSUPPORTED",
        ame_last_error_code() == AME_ERR_UNSUPPORTED);
 
     rhi_program_destroy(prog);
