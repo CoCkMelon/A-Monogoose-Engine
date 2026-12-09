@@ -180,6 +180,16 @@ foreach(dim 2 3)
     target_link_libraries(test_geometry_${dim}d PRIVATE ame::${dim}d)
     target_compile_definitions(test_geometry_${dim}d PRIVATE AME_${dim}D=1)
 endforeach()
+# Compile a private copy with only the memoised query-scratch realloc
+# fault-injected (#264): both OOM branches stay reachable and return their
+# documented failure (0 / false + AME_ERR_OUT_OF_MEMORY), and a warm query
+# must not allocate at all.
+add_executable(test_geometry_oom test_geometry_oom.c)
+target_link_libraries(test_geometry_oom PRIVATE ame::core_3d)
+target_compile_definitions(test_geometry_oom PRIVATE AME_3D=1)
+target_compile_options(test_geometry_oom PRIVATE -Wall -Wextra -Werror)
+add_test(NAME geometry_oom COMMAND test_geometry_oom)
+
 foreach(dim 2 3)
     add_executable(test_kinematic_${dim}d test_kinematic.c)
     target_link_libraries(test_kinematic_${dim}d PRIVATE ame::${dim}d)
