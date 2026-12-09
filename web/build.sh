@@ -11,9 +11,34 @@
 # has a small pre-run script for its browser storage lifecycle.
 #
 # Requires: emcc on PATH (CI: emsdk setup step in pages.yml).
+#
+# RHI BACKEND VARIANT (W3c.1): the engine links exactly ONE rhi backend.
+#   (default)  src/rhi_gl.c   - the GL build, the bundle-bearing one
+#   --gpu      src/rhi_wgpu.c - the WebGPU pivot's backend
+# --gpu cannot be an Emscripten bundle: the WebGPU substrate is SDLop's
+# wasm32-wasi library and its <SDL3/SDLop_webgpu.h> headers, which the
+# Emscripten SDL3 port does not carry. The GPU web target's real home is
+# the SDLop build, so --gpu runs THAT (tools/web_boot_check.sh --gpu):
+# same engine, same game, same bootstrap, WebGPU instead of GL.
 set -eu
 
+GPU=0
+for _arg in "$@"; do
+    case "$_arg" in
+        --gpu) GPU=1 ;;
+        -h|--help)
+            printf 'usage: web/build.sh [--gpu]\n'
+            exit 0 ;;
+        *)
+            printf 'web/build.sh: unknown argument: %s\n' "$_arg" >&2
+            exit 2 ;;
+    esac
+done
+
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+if [ "$GPU" -eq 1 ]; then
+    exec sh "$ROOT/tools/web_boot_check.sh" --gpu "$ROOT"
+fi
 OUT="$ROOT/docs/games"
 
 # Audio device path: the web bundle's device is the SDL3 audio port - the

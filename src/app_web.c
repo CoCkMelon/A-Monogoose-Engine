@@ -37,6 +37,11 @@
 #include <ame/input.h>
 #include <ame/render.h>
 
+/* rhi_start/rhi_ready: the backend bring-up contract (src/internal/rhi.h).
+ * Internal on purpose - the bootstrap is engine code, and the PUBLIC headers
+ * do not grow a GPU-backend concept for one target's wiring. */
+#include "internal/rhi.h"
+
 #define SDL_MAIN_USE_CALLBACKS
 /* SDL_main.h is NOT pulled in by SDL.h (its own docs say so): it is the
  * single-header glue that GENERATES main() for this TU and runs the
@@ -158,7 +163,43 @@ static double g_last_time;
 static int g_argc;
 static char **g_argv;
 
+#if defined(AME_RHI_WGPU)
+/* The WebGPU backend's VBO rung (rhi.h's ladder contract). It has NO
+ * persistent maps - rhi_wgpu reports vbo_storage_mode 0 - so the core takes
+ * its subdata path and these are the honest mode-0 answers: the buffer store
+ * already exists (rhi_buffer_create made it), there is nothing to map, and
+ * there is nothing to flush. They live HERE only because this wiring slice's
+ * file boundary does not include src/rhi_wgpu.c, where the rest of the
+ * backend's rhi_* entry points are; W3c.2 moves them there. Without them the
+ * full engine does not LINK on the WebGPU variant (render.c's vbo path is
+ * unconditional), which is exactly what the GPU boot gate caught. */
+int rhi_vbo_init(int buf, size_t bytes) {
+    (void)buf; (void)bytes;
+    return 0; /* mode 0: plain buffer subdata writes */
+}
+void *rhi_vbo_mapped_ptr(int buf) {
+    (void)buf;
+    return NULL; /* no persistent map exists on this backend */
+}
+void rhi_vbo_flush(int buf, size_t offset, size_t bytes) {
+    (void)buf; (void)offset; (void)bytes; /* mode 2 only; never reached */
+}
+#endif
+
 static void web_shutdown(void);
+
+/* TWO-PHASE BACKEND BRING-UP (rhi.h: rhi_start/rhi_ready).
+ *
+ * rhi_start(window) kicks the backend right after the window exists. GL comes
+ * up synchronously, so on that backend the engine init below still runs inside
+ * SDL_AppInit exactly as it always did. A WebGPU device only exists after the
+ * host's event loop has turned (requestAdapter/requestDevice callbacks), so on
+ * that backend SDL_AppInit returns and SDL_AppIterate polls rhi_ready() before
+ * the FIRST render init (rp_init -> rhi_init) - the shape the W3b probe
+ * (tools/web_rhi_wgpu_check_main.c) proved. g_engine_inited is the once gate:
+ * the init runs exactly once, whichever callback got there first. */
+static int g_engine_inited;
+static int g_ready_polls;
 
 void ame_request_quit(void) {
     /* the host's loop ends at the NEXT iteration (SDLOP_MainFrame sees a
@@ -305,8 +346,15 @@ static SDL_AppResult on_event(SDL_Event *e) {
         /* event data can be POINTS; the drawable is PIXELS: re-query */
         int pw = 0, ph = 0;
         if (SDL_GetWindowSizeInPixels(g_window, &pw, &ph) && pw > 0 && ph > 0) {
-            rp_viewport(pw, ph);
-            app_resize(pw, ph);
+            /* app_resize is GAME code: it must not run before app_init. A
+             * resize that lands during the WebGPU bring-up wait is not lost -
+             * web_engine_init re-queries the pixel size when it runs. On GL
+             * the init already happened in SDL_AppInit, so this stays the
+             * same unconditional path it always was. */
+            if (g_engine_inited) {
+                rp_viewport(pw, ph);
+                app_resize(pw, ph);
+            }
         }
         sync_mouse_scale();
         return SDL_APP_CONTINUE;
@@ -422,6 +470,13 @@ static void web_shutdown(void) {
     for (int g = 0; g < AME_GAMEPAD_MAX; g++)
         web_gp_close(g);
     rp_shutdown();
+#if defined(AME_RHI_WGPU)
+    /* The WebGPU backend owns its device, surface and handle tables and
+     * rp_shutdown does NOT release them (the GL backend is torn down with
+     * its context below). Without this the device leaks on quit - harmless
+     * in a tab teardown, a real leak in the probe/embedding case. */
+    rhi_shutdown();
+#endif
     if (g_gl) {
         SDL_GL_DestroyContext(g_gl);
         g_gl = NULL;
@@ -432,6 +487,53 @@ static void web_shutdown(void) {
     }
     SDL_Quit();
     ame_log_close();
+}
+
+/* The engine half of bring-up, ONCE: everything that needs a live renderer
+ * (audio attach, app_init -> rp_init -> rhi_init, the camera/resize contract,
+ * the loop resolution). Called from SDL_AppInit when the backend is already
+ * ready (every GL build) and from SDL_AppIterate the first time rhi_ready()
+ * turns true (WebGPU, where the device lands asynchronously). */
+static SDL_AppResult web_engine_init(void) {
+    g_engine_inited = 1;
+    ame_time_init(&g_time); /* arithmetic defaults; app_loop() decides */
+    in_reset();
+    audio_init(48000, 2);
+    audio_attach_sdl();
+
+    if (app_init() != 0) {
+        if (ame_last_error_code() == AME_ERR_OK)
+            ame_set_error(AME_ERR_PLATFORM, "app_init returned failure");
+        ame_log_last_error();
+        return SDL_APP_FAILURE;
+    }
+    if (rp_has_camera() && app_resize_is_stub()) {
+        ame_set_error(AME_ERR_PLATFORM,
+                      "camera installed (rp_init desc or rp_set_camera) but "
+                      "app_resize() is not implemented - implement "
+                      "app_resize(int w, int h) to rebuild your camera on "
+                      "window resize (app.h)");
+        ame_log_last_error();
+        return SDL_APP_FAILURE;
+    }
+    /* sync the game to the canvas REAL pixel size from frame one */
+    {
+        int pw = 0, ph = 0;
+        if (SDL_GetWindowSizeInPixels(g_window, &pw, &ph) && pw > 0 && ph > 0
+            && (pw != AME_WEB_W || ph != AME_WEB_H)) {
+            rp_viewport(pw, ph);
+            app_resize(pw, ph);
+        }
+    }
+    sync_mouse_scale();
+    g_quit_called = 0;
+    g_last_time = 0.0;
+    resolve_loop();
+
+    /* SDL3 contract: CONTINUE enters the loop; SUCCESS here would mean
+     * "done, quit cleanly" and the app would exit after one frame (the
+     * mistake the capture-parity check caught in app_sdl.c). */
+    return g_running ? SDL_APP_CONTINUE : SDL_APP_SUCCESS;
 }
 
 /* --- the SDL_MAIN_USE_CALLBACKS entry (the shape app_sdl.c sets) --------- */
@@ -477,6 +579,7 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
 #endif
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD))
         ame_log(AME_LOG_WARN, "SDL_INIT_GAMEPAD failed: %s", SDL_GetError());
+#if !defined(AME_RHI_WGPU)
     /* WebGL 2 context = GLES3. The canvas is the page's #canvas - the
      * host owns canvas choice (sdlop_host_win_create), so there is no
      * selector hint and no Module['canvas'] lookup here. */
@@ -486,15 +589,32 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
                         SDL_GL_CONTEXT_PROFILE_ES);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+#endif
 
+#if defined(AME_RHI_WGPU)
+    /* WebGPU owns the canvas: SDLop_webgpu.h refuses SDL_WINDOW_OPENGL on a
+     * window used with WebGPU - a canvas holds ONE context kind, and asking
+     * for a GL one makes the WebGPU surface unobtainable. */
+    g_window = SDL_CreateWindow(AME_WEB_TITLE, AME_WEB_W, AME_WEB_H,
+                                SDL_WINDOW_RESIZABLE);
+#else
     g_window = SDL_CreateWindow(AME_WEB_TITLE, AME_WEB_W, AME_WEB_H,
                                 SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
+#endif
     if (!g_window) {
         ame_set_errorf(AME_ERR_PLATFORM, "window creation failed: %s",
                        SDL_GetError());
         ame_log_last_error();
         return SDL_APP_FAILURE;
     }
+
+    /* THE BRING-UP KICK, right after the window exists and before ANY
+     * renderer init (rp_init -> load_gl -> rhi_init): the backend records the
+     * window it draws into here. On GL this is just the record (ready at
+     * once); on WebGPU it starts the adapter/device chain. */
+    rhi_start(g_window);
+
+#if !defined(AME_RHI_WGPU)
     g_gl = SDL_GL_CreateContext(g_window);
     if (!g_gl) {
         ame_set_errorf(AME_ERR_PLATFORM, "GL context creation failed: %s",
@@ -518,45 +638,20 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
      * symbol lives in SDLop's generated glue. */
     rp_set_gl_loader((ame_gl_getproc_fn)SDL_GL_GetProcAddress);
 #endif
+#endif /* !AME_RHI_WGPU */
 
-    ame_time_init(&g_time); /* arithmetic defaults; app_loop() decides */
-    in_reset();
-    audio_init(48000, 2);
-    audio_attach_sdl();
-
-    if (app_init() != 0) {
-        if (ame_last_error_code() == AME_ERR_OK)
-            ame_set_error(AME_ERR_PLATFORM, "app_init returned failure");
-        ame_log_last_error();
-        return SDL_APP_FAILURE;
+    if (!rhi_ready()) {
+        /* WebGPU only (GL is ready the moment rhi_start returns): the device
+         * arrives through the host's event loop, so the engine init moves to
+         * SDL_AppIterate. This line is load-bearing for the boot gate: it is
+         * the observed "not ready yet" half of the transition the gate
+         * asserts (wait line BEFORE ready line BEFORE the app's rp_init line). */
+        ame_log(AME_LOG_INFO,
+                "web: rhi_start: device not ready at window creation - "
+                "engine init waits for the loop (rhi_ready)");
+        return SDL_APP_CONTINUE;
     }
-    if (rp_has_camera() && app_resize_is_stub()) {
-        ame_set_error(AME_ERR_PLATFORM,
-                      "camera installed (rp_init desc or rp_set_camera) but "
-                      "app_resize() is not implemented - implement "
-                      "app_resize(int w, int h) to rebuild your camera on "
-                      "window resize (app.h)");
-        ame_log_last_error();
-        return SDL_APP_FAILURE;
-    }
-    /* sync the game to the canvas REAL pixel size from frame one */
-    {
-        int pw = 0, ph = 0;
-        if (SDL_GetWindowSizeInPixels(g_window, &pw, &ph) && pw > 0 && ph > 0
-            && (pw != AME_WEB_W || ph != AME_WEB_H)) {
-            rp_viewport(pw, ph);
-            app_resize(pw, ph);
-        }
-    }
-    sync_mouse_scale();
-    g_quit_called = 0;
-    g_last_time = 0.0;
-    resolve_loop();
-
-    /* SDL3 contract: CONTINUE enters the loop; SUCCESS here would mean
-     * "done, quit cleanly" and the app would exit after one frame (the
-     * mistake the capture-parity check caught in app_sdl.c). */
-    return g_running ? SDL_APP_CONTINUE : SDL_APP_SUCCESS;
+    return web_engine_init();
 }
 
 SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event) {
@@ -568,6 +663,33 @@ SDL_AppResult SDL_AppIterate(void *appstate) {
     (void)appstate;
     if (!g_running)
         return SDL_APP_SUCCESS;
+    if (!g_engine_inited) {
+        /* The WebGPU bring-up gate: the device is delivered BETWEEN frames
+         * (rhi_start's callbacks run when the host's loop turns), so the
+         * FIRST render init must wait here - a C busy-wait could never see
+         * it. On GL this block never runs (web_engine_init ran in
+         * SDL_AppInit), so GL apps are untouched. */
+        if (!rhi_ready()) {
+            g_ready_polls++;
+            /* A device that never arrives must FAIL by name, not hang the
+             * page: 600 frames is ~10 s at 60 Hz. */
+            if (g_ready_polls > 600) {
+                ame_set_error(AME_ERR_PLATFORM,
+                              "rhi_ready() never became true - the WebGPU "
+                              "device request did not complete (no adapter?); "
+                              "engine init is refused rather than run against "
+                              "a dead backend");
+                ame_log_last_error();
+                return SDL_APP_FAILURE;
+            }
+            return SDL_APP_CONTINUE;
+        }
+        ame_log(AME_LOG_INFO, "web: rhi_ready after %d poll(s) - engine init",
+                g_ready_polls);
+        SDL_AppResult r = web_engine_init();
+        if (r != SDL_APP_CONTINUE)
+            return r;
+    }
     if (g_paused)
         return SDL_APP_CONTINUE; /* parked: alive but idle until resumed */
 
@@ -589,9 +711,21 @@ SDL_AppResult SDL_AppIterate(void *appstate) {
             return SDL_APP_SUCCESS;
     }
 
+#if defined(AME_RHI_WGPU)
+    /* The WebGPU backend submits and presents in rhi_frame_end, and the
+     * renderer core speaks only passes/blits (render.c never brackets a
+     * frame): without this bracket nothing reaches the queue - measured as
+     * 9 drawn surface passes, 0 submits, a canvas that never updates. */
+    rhi_frame_begin();
+#endif
     if (app_render() != 0)
         return SDL_APP_FAILURE;
+#if defined(AME_RHI_WGPU)
+    rhi_frame_end();
+#else
+    /* GL presents by swapping. */
     SDL_GL_SwapWindow(g_window);
+#endif
     return SDL_APP_CONTINUE;
 }
 

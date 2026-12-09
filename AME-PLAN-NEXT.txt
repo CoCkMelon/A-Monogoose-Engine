@@ -239,8 +239,12 @@ STEP 7 - the WebGPU pivot: another renderer for another API
             depth2d entries (Depth sample type, no sampler),
             kind/format mismatch refusal                    DONE
             (this commit, 29/29 + the round trip + 81/81)
-    W3c   app wiring (app_web.c on rhi_wgpu: rhi_start/rhi_ready)
-          + capture parity                                       OPEN
+    W3c.1  app wiring: rhi_start right after the window, the
+            rhi_ready gate before the first render init (GL stays
+            inline: ready is immediate there), the GPU build variant
+            (web_boot_check.sh --gpu boots line_draw on the WebGPU
+            mock; web/build.sh --gpu threads to it)            DONE
+    W3c.2  capture parity + the async readback                    OPEN
   GATES: web_sdlop_check / web_gl_check / web_boot_check (S2-S4),
   web_gpu_check (W1), web_rhi_wgpu_check (W3b), render_gl_surface_check
   (the 0-gl-call pin), gl_targets_check, tools/generated_check.

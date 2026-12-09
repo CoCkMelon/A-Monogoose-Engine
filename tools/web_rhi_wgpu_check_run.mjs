@@ -8,7 +8,16 @@
  * API is faked. The probe prints its own report and its exit code is
  * the verdict - the runner checks the mock's activity and then that code.
  *
- *   node tools/web_rhi_wgpu_check_run.mjs probe.wasm   (cwd = SDLop build) */
+ *   node tools/web_rhi_wgpu_check_run.mjs probe.wasm   (cwd = SDLop build)
+ *
+ * --boot app.wasm is the SAME mock for a REAL app (W3c.1's boot gate,
+ * tools/web_boot_check.sh --gpu): it runs the app for a bounded number of
+ * frames, stops it, and asserts the mock actually saw the bring-up and a
+ * rendered frame - navigator.gpu WAS asked for an adapter and a device
+ * (so rhi_start ran), and passes/draws/submits/surface submits happened
+ * (so the engine init and the frame loop reached the WebGPU backend). The
+ * bring-up ORDER (not-ready before ready before rp_init) is asserted from
+ * the app's log by the shell gate; this file owns the mock-activity half. */
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
@@ -17,6 +26,8 @@ let draws = 0, passes = 0, pipelines = 0, bindGroups = 0;
 let computePipelines = 0, computePasses = 0, dispatches = 0, computeBindGroups = 0;
 let surfaceConfigures = 0, surfaceAcquires = 0, surfaceSubmits = 0;
 let surfacePasses = 0, surfaceDraws = 0, maskedClearDraws = 0, foldedClears = 0;
+/* the bring-up chain: a run that never asked could never be ready */
+let adapterRequests = 0, deviceRequests = 0;
 /* the mapped values the backend hands the browser: SetViewport arguments
  * (with the attachment height they were mapped against) and the row
  * payloads of every writeTexture. Asserted at the end of main(). */
@@ -211,10 +222,10 @@ const device = {
 const adapter = {
     features: [],
     limits: { maxTextureDimension2D: 8192 },
-    async requestDevice() { return device; },
+    async requestDevice() { deviceRequests += 1; return device; },
 };
 const gpu = {
-    async requestAdapter() { return adapter; },
+    async requestAdapter() { adapterRequests += 1; return adapter; },
     getPreferredCanvasFormat() { return "bgra8unorm"; },
     wgslLanguageFeatures: { has: () => false },
 };
@@ -260,7 +271,71 @@ Object.defineProperty(globalThis, "navigator", {
     value: { ...(globalThis.navigator || {}), gpu, userAgent: "ame-rhi-wgpu-check" },
 });
 
+/* --boot: a real app, bounded. The app's callback loop runs forever by
+ * design, so the runner stops it through SDLop's own host object once
+ * enough frames have rendered - a fixed count, not a race: the gate's
+ * log-order assertions only need the loop to have run past rp_init. */
+async function bootMain(wasmPath) {
+    const BOOT_FRAMES = 10;
+    const DEADLINE_MS = 30000;
+    const bytes = await readFile(resolve(process.cwd(), wasmPath));
+    const runtime = await import(resolve(process.cwd(), "web/sdlop.mjs"));
+    const app = await runtime.loadSDLop({ wasm: bytes, allowEval: true });
+    const started = app.start();
+    const deadline = Date.now() + DEADLINE_MS;
+    const timer = setInterval(() => {
+        const host = globalThis.__sdlop;
+        if (!host || host.exitCode !== null) return;
+        if ((host.frameCount || 0) >= BOOT_FRAMES) {
+            host.finish(0);
+            return;
+        }
+        if (Date.now() > deadline) {
+            /* a loop that never gets a frame is a hang, not a pass */
+            console.error(`FAIL boot: no ${BOOT_FRAMES} frames within ${DEADLINE_MS} ms`);
+            host.finish(3);
+        }
+    }, 5);
+    const code = await started;
+    clearInterval(timer);
+    if (app.error) { console.error(app.error); return 2; }
+    console.log(`mock totals: draws=${draws} passes=${passes} pipelines=${pipelines} ` +
+                `bindGroups=${bindGroups} submits=${submits} writes=${writes} ` +
+                `textures=${textures} surfaceConfigures=${surfaceConfigures} ` +
+                `surfaceAcquires=${surfaceAcquires} surfacePasses=${surfacePasses} ` +
+                `surfaceDraws=${surfaceDraws} surfaceSubmits=${surfaceSubmits} ` +
+                `adapterRequests=${adapterRequests} deviceRequests=${deviceRequests}`);
+    let bad = code !== 0;
+    if (bad)
+        console.error(`FAIL boot: the app exited ${code}`);
+    /* rhi_start's chain reached the browser API */
+    if (adapterRequests < 1 || deviceRequests < 1) {
+        console.error(`FAIL bring-up: adapterRequests=${adapterRequests} ` +
+                      `deviceRequests=${deviceRequests} - rhi_start never reached navigator.gpu`);
+        bad = true;
+    }
+    /* the engine init and the frame loop reached the backend */
+    for (const [name, got, want] of [["passes", passes, 1], ["draws", draws, 1],
+                                     ["submits", submits, 1],
+                                     ["surfaceAcquires", surfaceAcquires, 1],
+                                     ["surfaceSubmits", surfaceSubmits, 1]]) {
+        if (got < want) {
+            console.error(`FAIL ${name}: ${got} < ${want} - the frame loop never reached the WebGPU backend`);
+            bad = true;
+        }
+    }
+    if (bad)
+        return 1;
+    console.log("PASS web_boot_gpu: the app booted on rhi_wgpu and rendered");
+    return 0;
+}
+
 async function main() {
+    if (process.argv[2] === "--boot") {
+        const bootPath = process.argv[3];
+        if (!bootPath) { console.error("usage: web_rhi_wgpu_check_run.mjs --boot app.wasm"); return 2; }
+        return bootMain(bootPath);
+    }
     const wasmPath = process.argv[2];
     if (!wasmPath) { console.error("usage: web_rhi_wgpu_check_run.mjs probe.wasm"); return 2; }
     const bytes = await readFile(resolve(process.cwd(), wasmPath));
