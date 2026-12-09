@@ -32,12 +32,13 @@
 #include <ame/render.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ---- the greybox level: tiers in one file ------------------------------- */
 static const char GREYBOX_OBJ[] =
     "o K_col_box_floor\n"
-    "v -15 -0.5 -15\nv 15 -0.5 -15\nv 15 -0.5 15\nv -15 -0.5 15\n"
+    "v -15 0 -15\nv 15 0 -15\nv 15 0 15\nv -15 0 15\n"
     "f 1 2 3\nf 1 3 4\n"
     "o K_col_box_wall_a\n"                       /* the camera-occluder wall */
     "v -4 0 -8\nv 4 0 -8\nv 4 3 -8\nv -4 3 -8\n"
@@ -84,6 +85,86 @@ static int g_pad_events;      /* trigger enter count (the demo's "event") */
 static bool g_on_pad;
 static int g_white;
 
+/* ---- QA input script (AME_WALKER_INPUT) ---------------------------------
+ * A scripted play-through drives the demo without a keyboard:
+ *   AME_WALKER_INPUT="STEP:CMD[:VAL];STEP:CMD[:VAL];..."
+ * CMD = UP | DOWN | LEFT | RIGHT | JUMP (VAL 1=press, 0=release, mapped to
+ * the keys bound above) or MX | MY (VAL = mouse delta in px for that step).
+ * Events injected at fixed step N take effect at step N+1 (the input
+ * atomics latch in in_begin_step). Entries must be listed in ascending
+ * step order. The play-through driver is tests/walker_playthrough.sh. */
+typedef struct { int step; int cmd; float val; } walk_ev;
+enum { WKEY_UP, WKEY_DOWN, WKEY_LEFT, WKEY_RIGHT, WKEY_JUMP, WKEY_MX, WKEY_MY };
+static const struct { const char *name; int key; } WALK_KEYS[] = {
+    { "UP", AME_KEY_W }, { "DOWN", AME_KEY_S }, { "LEFT", AME_KEY_A },
+    { "RIGHT", AME_KEY_D }, { "JUMP", AME_KEY_SPACE }
+};
+#define WALK_EV_MAX 256
+static walk_ev g_ev[WALK_EV_MAX];
+static int g_ev_n, g_ev_i, g_steps;
+
+static void walk_script_load(void) {
+    const char *s = getenv("AME_WALKER_INPUT");
+    if (!s || !s[0])
+        return;
+    char buf[1024];
+    size_t n = strlen(s);
+    if (n > sizeof buf - 1)
+        n = sizeof buf - 1;
+    memcpy(buf, s, n);
+    buf[n] = 0;
+    for (char *tok = strtok(buf, ";"); tok && g_ev_n < WALK_EV_MAX;
+         tok = strtok(NULL, ";")) {
+        int step;
+        char cmd[8];
+        float val = 0.0f;
+        if (sscanf(tok, "%d:%7[^:]:%f", &step, cmd, &val) < 2 || step < 0)
+            continue;
+        walk_ev e = { step, -1, val };
+        for (int k = 0; k < 5; k++)
+            if (strcmp(cmd, WALK_KEYS[k].name) == 0)
+                e.cmd = k;
+        if (strcmp(cmd, "MX") == 0) e.cmd = WKEY_MX;
+        if (strcmp(cmd, "MY") == 0) e.cmd = WKEY_MY;
+        if (e.cmd < 0)
+            continue;
+        g_ev[g_ev_n++] = e;
+    }
+    for (int i = 1; i < g_ev_n; i++) { /* insertion sort: keep it tiny */
+        walk_ev e = g_ev[i];
+        int j = i;
+        while (j > 0 && g_ev[j - 1].step > e.step) {
+            g_ev[j] = g_ev[j - 1];
+            j--;
+        }
+        g_ev[j] = e;
+    }
+    ame_log(AME_LOG_INFO, "walker: QA input script loaded (%d events)", g_ev_n);
+}
+
+static float g_walk_mx, g_walk_my; /* script's virtual cursor (position) */
+
+static void walk_script_step(void) {
+    while (g_ev_i < g_ev_n && g_ev[g_ev_i].step <= g_steps) {
+        const walk_ev *e = &g_ev[g_ev_i++];
+        if (e->cmd <= WKEY_JUMP)
+            in_on_key(WALK_KEYS[e->cmd].key, e->val != 0.0f);
+        else if (e->cmd == WKEY_MX || e->cmd == WKEY_MY) {
+            /* in_on_mouse_move feeds a POSITION (input.txt): deltas
+             * accumulate into the script's virtual cursor exactly like the
+             * asyncinput backend's bounded accumulator */
+            if (e->cmd == WKEY_MX) g_walk_mx += e->val;
+            else                   g_walk_my += e->val;
+            in_on_mouse_move(g_walk_mx, g_walk_my);
+        }
+    }
+    if (g_ev_n > 0 && g_steps % 60 == 0)
+        ame_log(AME_LOG_INFO, "walker: step %d pos %.2f %.2f %.2f yaw %.3f",
+                g_steps, (double)g_kin.pos[0], (double)g_kin.pos[1],
+                (double)g_kin.pos[2], (double)g_fol.yaw);
+    g_steps++;
+}
+
 /* spawn capture: the S_ tier lands the actor where the level says */
 static ame_handle spawn_at(void *user, const char *instance_name,
                            const float pos[3], float angle) {
@@ -99,6 +180,19 @@ static ame_handle spawn_at(void *user, const char *instance_name,
 ame_loop_desc app_loop(void) { return ame_loop_defaults(); }
 
 int app_init(void) {
+    /* every demo binds its actions (solar_cpu, raymarch_arcade, ...): with
+     * no bindings in_held() can never fire - the S19 play-through found this
+     * demo shipped input-dead. WASD + arrows + Space, refused loudly. */
+    if (!in_bind_key(AME_ACT_UP, AME_KEY_W) || !in_bind_key(AME_ACT_UP, AME_KEY_UP)
+        || !in_bind_key(AME_ACT_DOWN, AME_KEY_S) || !in_bind_key(AME_ACT_DOWN, AME_KEY_DOWN)
+        || !in_bind_key(AME_ACT_LEFT, AME_KEY_A) || !in_bind_key(AME_ACT_LEFT, AME_KEY_LEFT)
+        || !in_bind_key(AME_ACT_RIGHT, AME_KEY_D) || !in_bind_key(AME_ACT_RIGHT, AME_KEY_RIGHT)
+        || !in_bind_key(AME_ACT_JUMP, AME_KEY_SPACE)) {
+        ame_log(AME_LOG_ERROR, "walker: input bind refused: %s",
+                ame_last_error_detail());
+        return 1;
+    }
+    walk_script_load();
     if (ame_obj_parse(GREYBOX_OBJ, &g_level) != 0) {
         ame_log(AME_LOG_ERROR, "walker: level parse failed: %s",
                 ame_last_error_detail());
@@ -134,6 +228,23 @@ int app_init(void) {
         return 1;
     }
 
+    /* the render setup layer runs ONCE (render.txt): without rp_init every
+     * rp_* call is a silent no-op and rp_read_pixels refuses - the S19
+     * play-through found this demo shipped without it (blank frames, and
+     * the capture path swallowed the failure). */
+    ame_rp_desc d = {
+        .width = g_vw, .height = g_vh,
+        .max_quads = 32768,
+        .clear = { 0.42f, 0.47f, 0.55f, 1.0f },
+        .depth_test = true,
+        .cam = g_fol.cam,
+        .blend = false,
+    };
+    if (rp_init(&d) != AME_ERR_OK) {
+        ame_log(AME_LOG_ERROR, "walker: render init refused: %s",
+                ame_last_error_detail());
+        return 1;
+    }
     g_white = rp_white_texture();
     rp_lighting(&(ame_rp_light){
         .dir = { 0.4f, -0.8f, -0.45f },
@@ -169,9 +280,25 @@ static void wish_from_input(float wish[3]) {
 }
 
 int app_fixed(float dt) {
-    /* look: mouse deltas this step. Deadzone/sensitivity are input.txt's. */
-    float look_x = in_axis(AME_AXIS_MOUSE_X) * 0.0032f;
-    float look_y = in_axis(AME_AXIS_MOUSE_Y) * 0.0032f;
+    walk_script_step(); /* QA input script (AME_WALKER_INPUT), if any */
+    /* look: the per-step mouse DELTA. in_axis is the cursor POSITION (real
+     * window px on SDL, the bounded virtual accumulator on asyncinput -
+     * input.txt, test_input.c pins the value), so the delta a look needs is
+     * position minus the previous step's position. Feeding the position
+     * itself here made the camera rotate forever at 0.0032*position rad
+     * per step (found by the S19 scripted play-through). */
+    static float last_mx, last_my;
+    static bool look_init;
+    float mx = in_axis(AME_AXIS_MOUSE_X), my = in_axis(AME_AXIS_MOUSE_Y);
+    if (!look_init) {
+        last_mx = mx;
+        last_my = my;
+        look_init = true;
+    }
+    float look_x = (mx - last_mx) * 0.0032f;
+    float look_y = (my - last_my) * 0.0032f;
+    last_mx = mx;
+    last_my = my;
     ame_follow_look(&g_fol, &FOL, look_x, look_y);
 
     float wish[3];
@@ -185,7 +312,11 @@ int app_fixed(float dt) {
         at.c[i] = g_kin.pos[i];
         at.h[i] = 0.45f;
     }
+    /* full-height body box: a floor pad (T_pad is a quad at y=0.01) must
+     * overlap the actor standing ON it - a torso box (0.45..1.35 above the
+     * feet) never reaches floor level (S19 play-through) */
     at.c[1] = g_kin.pos[1] + 0.9f;
+    at.h[1] = 0.9f;
     int hits[32];
     int n = ame_geo_overlap_world(at, hits, 32);
     bool on = false;
@@ -194,8 +325,12 @@ int app_fixed(float dt) {
         if ((fl & AME_GEO_FLAG_TRIGGER) && !(fl & AME_GEO_FLAG_SOLID))
             on = true;
     }
-    if (on && !g_on_pad)
+    if (on && !g_on_pad) {
         g_pad_events++;
+        /* the demo's "event": visible so a scripted play-through can assert
+         * the trigger fired (tests/walker_playthrough.sh) */
+        ame_log(AME_LOG_INFO, "walker: pad enter %d", g_pad_events);
+    }
     g_on_pad = on;
 
     (void)ame_follow_update(&g_fol, &FOL, g_kin.pos, g_vw, g_vh, dt);
