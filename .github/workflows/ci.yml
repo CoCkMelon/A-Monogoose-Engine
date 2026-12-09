@@ -619,9 +619,11 @@ jobs:
     # and "the pinned SHA builds and ITS tests pass" moves to the
     # web-sdlop-from-source job below, which is the same script without a
     # dist. Do not delete that job: it is the half this one drops.
+    # AME_SDLOP_WORK is NOT set here: `runner` is not an available context in a
+    # job-level env, and GitHub rejects the whole workflow at startup for it
+    # (that is a 0-job failure, not a red build). The step below exports it.
     env:
       SDLOP_SHA: 2e3e6f35eb85e6b1653f8f8a1bdcc3c5bc5d2f43
-      AME_SDLOP_WORK: ${{ runner.temp }}/ame-sdlop-web-check
       AME_SDLOP_DIST: ""
     steps:
       - uses: actions/checkout@v4
@@ -644,6 +646,9 @@ jobs:
         env:
           SDLOP_ARTIFACT_TOKEN: ${{ secrets.SDLOP_ARTIFACT_TOKEN }}
         run: |
+          # The work dir the S2/S3/S4 gates share, set here rather than in the
+          # job env (see above).
+          echo "AME_SDLOP_WORK=$RUNNER_TEMP/ame-sdlop-web-check" >> "$GITHUB_ENV"
           if sh tools/sdlop_dist.sh "$SDLOP_SHA" web-wasm32-Release \
                  "$RUNNER_TEMP/sdlop-dist-web"; then
             echo "AME_SDLOP_DIST=$RUNNER_TEMP/sdlop-dist-web" >> "$GITHUB_ENV"
