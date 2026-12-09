@@ -10,6 +10,16 @@ INDIRECTLY here: the same two pieces it automates (sshd + a cloudflared
 quick TCP tunnel), started visibly from one Python cell, with a
 key-only sshd and everything the client needs printed in the notebook.
 
+## Runtime reality (measured 2026-12-09)
+
+**Closing the Colab tab destroys the runtime** - sshd, the tunnel, the
+opencode install and the repo clone all live in session storage and are
+gone with it. Nothing precious is lost (GitHub holds the code, the
+channel holds the history), and the notebook is now a ONE-CELL FULL
+REHYDRATION: it installs opencode + its config, clones the engine at the
+branch tip, and starts the relay every time it is run. Reopen the tab,
+run the cell, paste the channel URL - the whole pipeline is back.
+
 ## Flow
 
 1. Open https://colab.research.google.com (any notebook) and paste the
