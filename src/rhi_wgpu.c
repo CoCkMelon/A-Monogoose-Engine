@@ -273,7 +273,11 @@ void rhi_start(void *window) {
 }
 
 bool rhi_ready(void) {
-    return g_device != NULL;
+    /* a FAILED bring-up must not look ready: the surface half of
+     * on_device runs after the device lands, and a failure there used
+     * to leave g_device set - the engine then initialized against a
+     * backend with no surface (e81b62d review) */
+    return g_device != NULL && !g_failed;
 }
 
 const rhi_caps *rhi_get_caps(void) { return &g_caps; }
@@ -335,6 +339,12 @@ void rhi_shutdown(void) {
     free(bufs); bufs = NULL; bufs_n = bufs_cap = 0;
     free(texs); texs = NULL; texs_n = texs_cap = 0;
     free(tgts); tgts = NULL; tgts_n = tgts_cap = 0;
+    /* one-shot state goes too: a re-init after shutdown must not see a
+     * stale failure flag, a stale program, or last frame's surface
+     * bookkeeping (e81b62d review) */
+    g_failed = false;
+    g_program = 0;
+    surf.drew = false;
     if (g_surface) { wgpuSurfaceRelease(g_surface); g_surface = NULL; }
     if (g_device) { wgpuDeviceRelease(g_device); g_device = NULL; }
     if (g_adapter) { wgpuAdapterRelease(g_adapter); g_adapter = NULL; }

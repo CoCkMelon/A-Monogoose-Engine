@@ -477,6 +477,10 @@ static void web_shutdown(void) {
  * the loop resolution). Called from SDL_AppInit when the backend is already
  * ready (every GL build) and from SDL_AppIterate the first time rhi_ready()
  * turns true (WebGPU, where the device lands asynchronously). */
+static int g_engine_live; /* set only after app_init succeeds: teardown
+                           * must not run against a half-built engine
+                           * (e81b62d review) */
+
 static SDL_AppResult web_engine_init(void) {
     g_engine_inited = 1;
     ame_time_init(&g_time); /* arithmetic defaults; app_loop() decides */
@@ -490,6 +494,7 @@ static SDL_AppResult web_engine_init(void) {
         ame_log_last_error();
         return SDL_APP_FAILURE;
     }
+    g_engine_live = 1;
     if (rp_has_camera() && app_resize_is_stub()) {
         ame_set_error(AME_ERR_PLATFORM,
                       "camera installed (rp_init desc or rp_set_camera) but "
@@ -654,6 +659,15 @@ SDL_AppResult SDL_AppIterate(void *appstate) {
          * SDL_AppInit), so GL apps are untouched. */
         if (!rhi_ready()) {
             g_ready_polls++;
+            /* A DEFINITIVE bring-up failure must not spin to the
+             * timeout: the backend sets the error when the request is
+             * refused (no navigator.gpu, no adapter, no device, no
+             * surface) - fail now, with that error, instead of burning
+             * ~10 s of polls first (e81b62d review). */
+            if (ame_last_error_code() != AME_ERR_OK) {
+                ame_log_last_error();
+                return SDL_APP_FAILURE;
+            }
             /* A device that never arrives must FAIL by name, not hang the
              * page: 600 frames is ~10 s at 60 Hz. */
             if (g_ready_polls > 600) {
@@ -701,8 +715,15 @@ SDL_AppResult SDL_AppIterate(void *appstate) {
      * 9 drawn surface passes, 0 submits, a canvas that never updates. */
     rhi_frame_begin();
 #endif
-    if (app_render() != 0)
+    if (app_render() != 0) {
+#if defined(AME_RHI_WGPU)
+        /* the frame must CLOSE even on failure: abandoning the encoder
+         * and the acquired surface texture leaks the frame's GPU state
+         * (e81b62d review) */
+        rhi_frame_end();
+#endif
         return SDL_APP_FAILURE;
+    }
 #if defined(AME_RHI_WGPU)
     rhi_frame_end();
 #else
@@ -715,5 +736,10 @@ SDL_AppResult SDL_AppIterate(void *appstate) {
 void SDL_AppQuit(void *appstate, SDL_AppResult result) {
     (void)appstate;
     (void)result;
-    web_shutdown();
+    /* teardown only against a LIVE engine: SDL_AppInit may have failed
+     * before web_engine_init, or app_init itself may have failed -
+     * app_quit over a half-built engine is a use-after-failure
+     * (e81b62d review) */
+    if (g_engine_live)
+        web_shutdown();
 }
