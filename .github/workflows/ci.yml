@@ -539,10 +539,38 @@ jobs:
     # different library on every run. The configure output additionally
     # records the archive's own sha256 and the version its headers claim,
     # so a run says exactly which library it proved something about.
+    #
+    # THE LIBRARY COMES FROM SDLop'S OWN CI (tools/sdlop_dist.sh). That
+    # commit is already built and published by upstream's workflow on every
+    # push to main, so compiling it again here only re-derives the same
+    # archive. What this job claims to prove is about the ENGINE - it
+    # builds, links and runs against libsdlop.a, and a downstream project
+    # can consume the installed package - and none of that needs us to be
+    # the ones who compiled the library. The download is verified, not
+    # trusted: sdlop_dist.sh refuses unless BUILD_INFO.txt names the pinned
+    # commit, and the gate below refuses again if its own pin disagrees
+    # (so the SHA here cannot drift from the one in the script).
+    # A missing/expired artifact (they live 30 days) is not a red build: the
+    # step unsets AME_SDLOP_DIST and the gate compiles SDLop from source at
+    # the same pin, which is exactly what this job used to always do.
+    env:
+      SDLOP_SHA: 2e3e6f35eb85e6b1653f8f8a1bdcc3c5bc5d2f43
+      AME_SDLOP_DIST: ""
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+
+      - name: SDLop prebuilt for the pin (falls back to source)
+        env:
+          SDLOP_ARTIFACT_TOKEN: ${{ secrets.SDLOP_ARTIFACT_TOKEN }}
+        run: |
+          if sh tools/sdlop_dist.sh "$SDLOP_SHA" linux-x86_64-Release \
+                 "$RUNNER_TEMP/sdlop-dist-linux"; then
+            echo "AME_SDLOP_DIST=$RUNNER_TEMP/sdlop-dist-linux" >> "$GITHUB_ENV"
+          else
+            echo "::notice::no SDLop artifact for $SDLOP_SHA (token absent, expired, or the run is gone): the gate compiles SDLop from source at the same pin"
+          fi
 
       # Same apt line as the other clang-19 jobs, same cached pool.
       - name: toolchain (clang-19, same pin as the linux job; deb pool cached)
@@ -581,6 +609,20 @@ jobs:
     # its own toolchain file (zig), and its wasm32-wasi modules boot in
     # node and open a canvas in headless Chromium through web/sdlop.mjs -
     # the runtime shape our bundles will ride.
+    #
+    # Same artifact story as sdlop-platform: upstream publishes
+    # SDLop-web-wasm32-Release for exactly this commit, verified against
+    # BUILD_INFO.txt before it is used. Note what the prebuilt path does
+    # NOT carry - build_config, sdlop.mjs, webgl_glue.mjs and upstream's
+    # own suites are not in the dev package - so the source checkout at the
+    # pin stays, the WebGL glue is regenerated with upstream's generator,
+    # and "the pinned SHA builds and ITS tests pass" moves to the
+    # web-sdlop-from-source job below, which is the same script without a
+    # dist. Do not delete that job: it is the half this one drops.
+    env:
+      SDLOP_SHA: 2e3e6f35eb85e6b1653f8f8a1bdcc3c5bc5d2f43
+      AME_SDLOP_WORK: ${{ runner.temp }}/ame-sdlop-web-check
+      AME_SDLOP_DIST: ""
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -598,6 +640,16 @@ jobs:
         run: |
           pip3 install --user --break-system-packages ziglang
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: SDLop prebuilt for the pin (falls back to source)
+        env:
+          SDLOP_ARTIFACT_TOKEN: ${{ secrets.SDLOP_ARTIFACT_TOKEN }}
+        run: |
+          if sh tools/sdlop_dist.sh "$SDLOP_SHA" web-wasm32-Release \
+                 "$RUNNER_TEMP/sdlop-dist-web"; then
+            echo "AME_SDLOP_DIST=$RUNNER_TEMP/sdlop-dist-web" >> "$GITHUB_ENV"
+          else
+            echo "::notice::no SDLop artifact for $SDLOP_SHA: the S2 gate compiles SDLop from source at the same pin"
+          fi
       - name: the S2 gate
         run: sh tools/web_sdlop_check.sh
       - name: the S4 boot gate (engine + game + app_web link and boot)
@@ -610,6 +662,42 @@ jobs:
         run: sh tools/web_gl_check.sh
       - name: the W3b.1 WebGPU backend gate (the resource layer)
         run: sh tools/web_rhi_wgpu_check.sh
+
+  web-sdlop-from-source:
+    name: "web (SDLop: the pinned SHA builds from source, its own suites pass)"
+    runs-on: ubuntu-latest
+    # THE OTHER HALF OF web-sdlop, and the reason that job is allowed to
+    # download a library instead of compiling one. Two claims live in S2 and
+    # only one of them survives a prebuilt archive:
+    #
+    #   "SDLop <sha> builds for wasm32-wasi and its own tests pass"
+    #        - upstream's CMake build, its ctest suites under node and its
+    #          browser suites under Chromium. Consuming their artifact
+    #          proves the artifact, not the source: the pinned commit could
+    #          have stopped compiling and this workflow would never say so.
+    #   "our runtime links against it and boots"
+    #        - node + headless canvas, kept in web-sdlop.
+    #
+    # No AME_SDLOP_DIST here, on purpose and permanently: that is the whole
+    # difference from web-sdlop. If this job is ever "optimised" the same
+    # way, the pin stops being compiled anywhere and the artifact (30-day
+    # retention, one green run) becomes the only evidence the SHA is real.
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: toolchain (cmake/ninja/chromium; deb pool cached)
+        uses: ./.github/actions/apt-cache
+        with:
+          packages: >-
+            cmake ninja-build chromium
+      - name: toolchain (zig, via pip)
+        run: |
+          pip3 install --user --break-system-packages ziglang
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: the S2 gate, from source
+        run: sh tools/web_sdlop_check.sh
 
   web-shaders:
     name: "web (build-time GLSL -> WGSL bake, whole corpus)"

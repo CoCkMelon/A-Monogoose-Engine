@@ -26,7 +26,7 @@ OUT="$WORK/ame_gpu_check.wasm"
 # the pin, same discipline as the other gates - a live upstream pinned
 # by SHA, never by branch.
 SDLOP_REPO="https://github.com/SodoMita/SDLop.git"
-SDLOP_SHA="0091ec73a05eeda145cda2d1e9eb7f099a22840c"
+SDLOP_SHA="2e3e6f35eb85e6b1653f8f8a1bdcc3c5bc5d2f43"
 
 say() { printf '\n=== %s ===\n' "$1"; }
 fail() { printf '\n::error::%s\n' "$1" >&2; exit 1; }

@@ -42,7 +42,7 @@ SDLOP_REPO="https://github.com/SodoMita/SDLop.git"
 # test_web_gl_browser under HeadlessChrome 156 (name-identity checks at
 # tests/test_web_gl.c:2047,2049), and its child 38de63a with it -
 # reported upstream. Move the pin past that when upstream fixes it.
-SDLOP_SHA="99455bbf770b6c5eaac78e80a0c562aa781d3fd5"
+SDLOP_SHA="2e3e6f35eb85e6b1653f8f8a1bdcc3c5bc5d2f43"
 
 # Deterministic default (NOT TMPDIR-based): tools/web_gl_check.sh reuses
 # this work dir, and the two must agree across invocations - some sandboxes
@@ -94,13 +94,42 @@ fi
 [ "$got" = "$SDLOP_SHA" ] || fail "SDLop checkout is $got, expected $SDLOP_SHA"
 
 # ---------------------------------------------------------------------------
-say "the web target from SDLop's own toolchain file (cmake/wasm32-wasi.cmake)"
+if [ -n "${AME_SDLOP_DIST:-}" ]; then
+    say "SDLop's own CI build of the pinned SHA (no compile in this job)"
+else
+    say "the web target from SDLop's own toolchain file (cmake/wasm32-wasi.cmake)"
+fi
 # ---------------------------------------------------------------------------
 rm -rf "$BUILD"
-cmake -S "$SDLOP_SRC" -B "$BUILD" -G Ninja \
-    -DCMAKE_TOOLCHAIN_FILE=cmake/wasm32-wasi.cmake \
-    -DCMAKE_BUILD_TYPE=Release
-cmake --build "$BUILD" -j
+if [ -n "${AME_SDLOP_DIST:-}" ]; then
+    # ---------------------------------------------------------------
+    # PREBUILT: SDLop's CI has already built this exact commit.
+    # Until b8132ed every main run publishes one dev package per
+    # configuration, so the compile below is a download instead
+    # (tools/sdlop_dist.sh fetched it and verified BUILD_INFO's
+    # commit against the pin before this script ran).
+    #
+    # What this path keeps: the source checkout at the pin (headers,
+    # the node runner, the runtime), the generated WebGL glue (the
+    # same generator the CMake build runs), and the library's
+    # provenance. What it drops: upstream's OWN ctest and browser
+    # suites - they are the from-source job's job, because "the
+    # pinned SHA builds and its tests pass" cannot be demonstrated by
+    # compiling nothing.
+    # ---------------------------------------------------------------
+    mkdir -p "$BUILD/web" "$BUILD/generated"
+    cp "$AME_SDLOP_DIST/lib/libsdlop.a" "$BUILD/libsdlop.a"
+    cp "$SDLOP_SRC"/web/*.mjs "$BUILD/web/"
+    python3 "$SDLOP_SRC/tools/gen_webgl.py" \
+        "$SDLOP_SRC/src/video/web/webgl_api.def" "$BUILD/generated" >/dev/null
+    cp "$BUILD/generated/webgl_glue.mjs" "$BUILD/web/webgl_glue.mjs"
+    built="$(sed -n 's/^commit: *//p' "$AME_SDLOP_DIST/BUILD_INFO.txt" | head -1)"
+    echo "library: SDLop's own CI build of $built (no compile here)"
+else
+    cmake -S "$SDLOP_SRC" -B "$BUILD" -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE=cmake/wasm32-wasi.cmake \
+        -DCMAKE_BUILD_TYPE=Release
+    cmake --build "$BUILD" -j
 
 # The three examples are the shape our bundles take: a wasm32-wasi REACTOR
 # linked against libsdlop, booted by web/sdlop.mjs. One missing module here
@@ -123,8 +152,14 @@ CHROME="${CHROME_PATH:-}"
 [ -n "$CHROME" ] && [ -x "$CHROME" ] || fail "no Chromium (set CHROME_PATH) - opening a canvas is what S2 claims"
 export CHROME_PATH="$CHROME"
 # their runner drives puppeteer-core; the lockfile-free install is theirs
-( cd "$SDLOP_SRC/tests/web" && npm install --silent )
+ ( cd "$SDLOP_SRC/tests/web" && npm install --silent )
 (cd "$BUILD" && ctest -R _browser)
+fi  # AME_SDLOP_DIST: the from-source build and its suites live in this branch
 
-printf '\nweb sdlop check: OK (SDLop %s builds and boots on wasm32-wasi, node + browser)\n' \
-    "$(printf %.8s "$SDLOP_SHA")"
+if [ -n "${AME_SDLOP_DIST:-}" ]; then
+    printf '\nweb sdlop check: OK (SDLop %s: library from its own CI, runtime from the pin; upstream ctest + browser suites belong to the from-source job)\n' \
+        "$(printf %.8s "$SDLOP_SHA")"
+else
+    printf '\nweb sdlop check: OK (SDLop %s builds and boots on wasm32-wasi, node + browser)\n' \
+        "$(printf %.8s "$SDLOP_SHA")"
+fi
