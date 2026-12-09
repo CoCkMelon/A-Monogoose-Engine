@@ -30,6 +30,11 @@ straight path failed on it):
      locations/bindings; the GLSL corpus does not carry them);
   6. wgsl     - naga-cli (pinned in CI) spv -> wgsl.
 
+After naga, two text passes with a mandatory re-parse (a failed re-parse
+fails the bake): depth_wgsl_rewrite collapses depth sampler pairs, and
+vertex_z_remap maps every .vert entry point's clip z from GL's [-1, 1]
+to WebGPU's [0, 1] (z' = z * 0.5 + 0.5).
+
 Usage: tools/shader_wgsl_bake.py shaders_dir out_dir
 Writes out_dir/<name>.wgsl next to the intermediate .glsl/.spv (kept:
 they are the recipe's evidence). Exit != 0 if ANY module fails - a
@@ -326,6 +331,98 @@ def inject_top(src: str, block: str) -> str:
     return head + "\n" + block + rest
 
 
+def _matching(src: str, start: int, open_ch: str, close_ch: str) -> int:
+    depth = 0
+    for i in range(start, len(src)):
+        if src[i] == open_ch:
+            depth += 1
+        elif src[i] == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+Z_REMAP_HELPER = """fn ame_ndc_z_remap(p: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(p.x, p.y, p.z * 0.5 + 0.5, p.w);
+}
+"""
+
+
+def vertex_z_remap(wgsl: str) -> str:
+    """GL's NDC z is [-1, 1] and the rasterizer maps (z + 1) / 2 to depth;
+    WebGPU's clip space is z in [0, 1] directly and clips outside it. The
+    engine's vertex shaders do GLSL z math, so every @vertex entry point's
+    builtin(position) output is remapped z' = z * 0.5 + 0.5, after naga.
+    The caller re-parses the result: a shape naga no longer recognises
+    fails the bake instead of shipping broken WGSL."""
+    # naga names the position field per output struct; remember which
+    # field each struct declares so a struct return can be remapped.
+    pos_fields = {}
+    for m in re.finditer(r'\bstruct\s+(\w+)\s*\{', wgsl):
+        end = _matching(wgsl, m.end() - 1, "{", "}")
+        if end < 0:
+            fail(f"vertex z remap: unterminated struct {m.group(1)}")
+        fm = re.search(r'@builtin\(position\)\s+(\w+)\s*:\s*vec4<f32>',
+                       wgsl[m.end():end])
+        if fm:
+            pos_fields[m.group(1)] = fm.group(1)
+
+    # every @vertex entry point: its return type says where position is
+    # (a struct with the builtin field, or the builtin directly).
+    entries = []
+    for m in re.finditer(r'@vertex\b', wgsl):
+        fn = re.compile(r'\bfn\s+\w+\s*\(').search(wgsl, m.end())
+        if not fn:
+            fail("vertex z remap: @vertex without a following fn")
+        pclose = _matching(wgsl, fn.end() - 1, "(", ")")
+        arrow = wgsl.find("->", pclose)
+        brace = wgsl.find("{", arrow)
+        if pclose < 0 or arrow < 0 or brace < 0:
+            fail("vertex z remap: cannot read a @vertex signature")
+        ret = wgsl[arrow + 2:brace].strip()
+        bend = _matching(wgsl, brace, "{", "}")
+        if bend < 0:
+            fail("vertex z remap: unterminated @vertex body")
+        if "@builtin(position)" in ret:
+            entries.append((brace + 1, bend, None))
+        elif ret in pos_fields:
+            entries.append((brace + 1, bend, pos_fields[ret]))
+        else:
+            fail(f"vertex z remap: @vertex returns {ret!r}, which carries "
+                 f"no builtin(position) field")
+    if not entries:
+        fail("vertex z remap: a .vert module has no @vertex entry point")
+
+    # rewrite the LAST entry first so earlier spans stay valid
+    for start, end, field in reversed(entries):
+        body = wgsl[start:end]
+        out, i, n = [], 0, 0
+        for r in re.finditer(r'\breturn\s+([^;]+);', body):
+            line = body.rfind("\n", 0, r.start()) + 1
+            indent = re.match(r'[ \t]*', body[line:]).group(0)
+            expr = r.group(1).strip()
+            if field is None:
+                repl = f"return ame_ndc_z_remap({expr});"
+            else:
+                v = f"ame_out_{n}"
+                repl = (f"var {v} = {expr};\n"
+                        f"{indent}{v}.{field} = ame_ndc_z_remap({v}.{field});\n"
+                        f"{indent}return {v};")
+                n += 1
+            out.append(body[i:r.start()])
+            out.append(repl)
+            i = r.end()
+        out.append(body[i:])
+        wgsl = wgsl[:start] + "".join(out) + wgsl[end:]
+
+    # module scope, before the first entry point: unlike the GLSL inject_top
+    # path the WGSL's first line can be a struct header, so splitting on the
+    # first newline would cut a declaration in half.
+    at = wgsl.find("@vertex")
+    return wgsl[:at] + Z_REMAP_HELPER + wgsl[at:]
+
+
 def fail(msg: str) -> None:
     print(f"shader_wgsl_bake: {msg}", file=sys.stderr)
     sys.exit(1)
@@ -387,9 +484,15 @@ def main() -> None:
                 print(f"  FAIL: {wpath.name}: naga", file=sys.stderr)
                 failed.append(wpath.name)
                 continue
+            final = wpath.read_text()
+            rewritten = False
             if getattr(wrap_uniforms, "last_depth", None):
-                final = depth_wgsl_rewrite(wpath.read_text(),
-                                           wrap_uniforms.last_depth)
+                final = depth_wgsl_rewrite(final, wrap_uniforms.last_depth)
+                rewritten = True
+            if stage == "vert":
+                final = vertex_z_remap(final)
+                rewritten = True
+            if rewritten:
                 with wpath.open("w") as f:
                     f.write(final)
                 # text surgery is only trusted because it re-parses
@@ -397,7 +500,7 @@ def main() -> None:
                                      capture_output=True, text=True)
                 if chk.returncode != 0:
                     print(chk.stdout + chk.stderr, file=sys.stderr)
-                    fail(f"{wpath.name}: depth rewrite left invalid WGSL")
+                    fail(f"{wpath.name}: the post-naga rewrite left invalid WGSL")
                 (wpath.parent / (wpath.name + ".re")).unlink(missing_ok=True)
             with wpath.open("a") as f:
                 for r in wrap_uniforms.last_reflect:

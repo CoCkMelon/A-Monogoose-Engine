@@ -16,8 +16,9 @@
  * read_pixels) is refused. Slice 2b.3 adds COMPUTE: the bake's storage
  * and image2d reflect kinds preserve the kernel's explicit bindings,
  * so dispatch uses the same slots the core binds. texture2d still means
- * a filterable float sample, not a depth sample. The viewport
- * y-orientation question remains W3c capture parity.
+ * a filterable float sample, not a depth sample. GL remains the pixel
+ * specification: the viewport y origin and texture row order convert at
+ * this backend's boundary, and the bake remaps clip-space z.
  *  - shader status is ASYNC in WebGPU: bad WGSL still returns a module
  *    object (the bridge's createShaderModule cannot fail on it), so
  *    rhi_shader_ok means "created, no error observed yet" - NOT the
@@ -463,15 +464,36 @@ void rhi_texture_upload(int tex, int x, int y, int w, int h,
     (void)comps; /* the core expands coverage to RGBA and colour uploads
                   * are RGBA; the widening of 3-channel data is slice 2's
                   * staging detail, noted in rhi.h */
+    /* ROW ORDER. GL samples data row 0 at v = 0 (the engine's shaders take
+     * that as the lower edge); WebGPU's texture row 0 is the image TOP.
+     * Flip HERE, at the upload boundary: source row r lands on texture row
+     * y + h - 1 - r, within the uploaded sub-rectangle. Shaders and the
+     * blit keep GL's UV convention - this is the one flip point for rows. */
+    size_t row = (size_t)w * 4;
+    unsigned char *flipped = NULL;
+    const void *data = pixels;
+    if (h > 1) {
+        flipped = malloc(row * (size_t)h);
+        if (!flipped) {
+            ame_set_error(AME_ERR_OUT_OF_MEMORY,
+                          "rhi_wgpu: texture upload staging allocation failed");
+            return;
+        }
+        const unsigned char *src = pixels;
+        for (int r = 0; r < h; r++)
+            memcpy(flipped + row * (size_t)(h - 1 - r),
+                   src + row * (size_t)r, row);
+        data = flipped;
+    }
     WGPUTexelCopyBufferLayout l = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
-    l.bytesPerRow = (uint32_t)(w * 4);
+    l.bytesPerRow = (uint32_t)row;
     WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
     dst.texture = texs[tex].tex;
     dst.origin = (WGPUOrigin3D){ (uint32_t)x, (uint32_t)y, 0 };
     WGPUExtent3D size = { (uint32_t)w, (uint32_t)h, 1 };
     submit_before_write();
-    wgpuQueueWriteTexture(g_queue, &dst, pixels, (size_t)w * (size_t)h * 4,
-                          &l, &size);
+    wgpuQueueWriteTexture(g_queue, &dst, data, row * (size_t)h, &l, &size);
+    free(flipped);
 }
 
 void rhi_texture_params(int tex, bool linear, bool clamp) {
@@ -2349,8 +2371,13 @@ static void draw(size_t count, size_t first, bool indexed) {
         return;
     }
     if (open_pass()) {
-        /* The viewport passes through verbatim; y-origin parity is W3c. */
-        wgpuRenderPassEncoderSetViewport(g_pass, (float)st.vp[0], (float)st.vp[1],
+        /* Viewport y origin: glViewport counts from the framebuffer BOTTOM,
+         * SetViewport from the TOP. Convert at this outermost boundary
+         * against the CURRENT pass target's height; st.vp stays
+         * GL-convention because rhi.h's state queries are GL-shaped. */
+        int th = pass.target ? tgts[pass.target].h : surf.h;
+        wgpuRenderPassEncoderSetViewport(g_pass, (float)st.vp[0],
+                                         (float)(th - st.vp[1] - st.vp[3]),
                                          (float)st.vp[2], (float)st.vp[3], 0, 1);
         wgpuRenderPassEncoderSetPipeline(g_pass, pipeline);
         write_uniform_ring(p, offsets);
@@ -2575,9 +2602,12 @@ void rhi_blit(int src, int dst, int sx, int sy, int sw, int sh,
                       "rhi_wgpu: blit needs an offscreen colour source and colour destination");
         return;
     }
-    /* Both axes pass through like GL's rects; the y-origin question is
-     * the W3c parity one (named at the viewport), and this map stays
-     * orientation-preserving between two engine textures either way. */
+    /* glBlitFramebuffer's rects are GL convention (y from the bottom).
+     * Flip 1 mirrors the destination viewport, flip 2 leaves the source
+     * texture stored top-down, so the outermost conversion is
+     *   vp_y' = dst_h - vp_y - vp_h,   uv_y' = 1 - uv_y
+     * (base' = 1 - base - scale, scale' = scale). The composed map then
+     * matches GL exactly: y-up rect in, y-up rect out, same src->dst. */
     float vp[4], uv[4];
     if (!dst && !configure_surface()) return;
     int dst_w = dst ? tgts[dst].w : surf.w;
@@ -2593,6 +2623,8 @@ void rhi_blit(int src, int dst, int sx, int sy, int sw, int sh,
                       "rhi_wgpu: blit rect is degenerate or fully clipped");
         return;
     }
+    vp[1] = (float)dst_h - vp[1] - vp[3];
+    uv[1] = 1.0f - uv[1] - uv[3];
 
     WGPUTextureView view = tgts[src].color;
     WGPUTextureView scratch = NULL;

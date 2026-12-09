@@ -26,6 +26,9 @@
  *   - compute: a storage buffer and image2d in the //ame-reflect map,
  *     linked as a compute-only program, bound by GL slot number, and
  *     dispatched through a compute pass; raster dispatch is refused;
+ *   - orientation deltas: a GL-convention viewport and a sub-rect
+ *     upload with distinguishable rows are driven here; the runner
+ *     asserts the mock's mapped SetViewport values and REVERSED rows;
  *   - honest refusals: readback and a blit FROM the surface report
  *     AME_ERR_UNSUPPORTED (an absent feature must be ABSENT, not a
  *     stub that lies). */
@@ -82,6 +85,17 @@ static void run_checks(void) {
     memset(px, 128, sizeof px);
     rhi_texture_upload(rgba, 0, 0, 8, 8, px, 4);
     rhi_texture_upload(srgb, 0, 0, 8, 8, px, 4);
+    /* ROW ORDER: GL row 0 is the v=0 edge, WebGPU row 0 is the image top,
+     * so the backend flips rows at the upload. The rows here are
+     * distinguishable; the runner asserts the mock saw them REVERSED and
+     * that the sub-rectangle's origin survived. */
+    ame_clear_error();
+    unsigned char rows[4 * 4];
+    for (int r = 0; r < 4; r++)
+        memset(rows + r * 4, (r + 1) * 0x11, 4);
+    rhi_texture_upload(rgba, 1, 2, 1, 4, rows, 4);
+    ok("a sub-rect upload with distinguishable rows records without error",
+       ame_last_error_code() == AME_ERR_OK);
     rhi_texture_params(rgba, true, true);
     rhi_texture_params(depth, false, true);
 
@@ -344,6 +358,21 @@ static void run_checks(void) {
     rhi_blit(0, tc, 0, 0, 8, 8, 0, 0, 8, 8);
     ok("a blit from the surface refuses with AME_ERR_UNSUPPORTED",
        ame_last_error_code() == AME_ERR_UNSUPPORTED);
+
+    /* VIEWPORT Y ORIGIN: rhi_viewport keeps GL convention (y from the
+     * bottom); the backend converts at SetViewport against this 8x8
+     * target. The runner asserts the mock recorded (1, 8-2-3, 4, 3). */
+    ame_clear_error();
+    rhi_frame_begin();
+    rhi_begin(td);
+    rhi_viewport(1, 2, 4, 3);
+    rhi_bind_layout(layout);
+    rhi_use(prog);
+    rhi_draw_indexed(3, 0);
+    rhi_end();
+    rhi_frame_end();
+    ok("a GL-convention viewport on the 8x8 target records without error",
+       ame_last_error_code() == AME_ERR_OK);
 
     rhi_program_destroy(cp);
     rhi_shader_destroy(cs);

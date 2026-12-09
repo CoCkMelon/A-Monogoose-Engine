@@ -17,6 +17,9 @@
 #      the stored reflect lines, and EVERY variant of the engine corpus
 #      satisfies (1) too. Without the toolchain, part 2 is reported as
 #      not run - never as passed.
+#   3. the same fresh bake proves the CLIP-Z remap: every .vert module
+#      carries ame_ndc_z_remap (GL NDC z in [-1, 1] -> WebGPU [0, 1]) and
+#      no other stage does.
 #
 # Usage: sh tools/wgsl_reflect_check.sh [repo-root]
 set -eu
@@ -129,6 +132,19 @@ if bake:
     for path in sorted((work / "corpus").glob("*.wgsl")):
         errors += check(path.name, path.read_text())
         checked += 1
+    verts = 0
+    for path in sorted((work / "corpus").glob("*.wgsl")):
+        text = path.read_text()
+        if ".vert" in path.name:
+            if "ame_ndc_z_remap" not in text or "p.z * 0.5 + 0.5" not in text:
+                errors.append(f"{path.name}: no vertex z remap "
+                              f"(GL NDC [-1, 1] -> WebGPU [0, 1])")
+            else:
+                verts += 1
+        elif "ame_ndc_z_remap" in text:
+            errors.append(f"{path.name}: z remap leaked outside the vertex stage")
+    if verts == 0:
+        errors.append("no .vert module was baked - the z remap check saw nothing")
 for e in errors:
     print("FAIL " + e)
 if errors:

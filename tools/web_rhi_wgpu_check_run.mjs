@@ -17,6 +17,10 @@ let draws = 0, passes = 0, pipelines = 0, bindGroups = 0;
 let computePipelines = 0, computePasses = 0, dispatches = 0, computeBindGroups = 0;
 let surfaceConfigures = 0, surfaceAcquires = 0, surfaceSubmits = 0;
 let surfacePasses = 0, surfaceDraws = 0, maskedClearDraws = 0, foldedClears = 0;
+/* the mapped values the backend hands the browser: SetViewport arguments
+ * (with the attachment height they were mapped against) and the row
+ * payloads of every writeTexture. Asserted at the end of main(). */
+const viewports = [], textureWrites = [];
 
 class MockBuffer {
     constructor(desc) {
@@ -72,7 +76,10 @@ function drawSurface(color) {
         setBindGroup() {},
         setVertexBuffer() {},
         setIndexBuffer() {},
-        setViewport() {},
+        setViewport(x, y, w, h) {
+            viewports.push({ x, y, w, h,
+                             height: color?.view?.texture?.height ?? 0 });
+        },
         setScissorRect() {},
         draw(count) {
             draws += 1;
@@ -124,7 +131,21 @@ const queue = {
         }
     },
     writeBuffer() { writes += 1; },
-    writeTexture() { writes += 1; },
+    writeTexture(destination, data, dataLayout, size) {
+        writes += 1;
+        /* copy the row bytes NOW: `data` is a view into wasm memory that
+         * later uploads reuse. */
+        const bpr = dataLayout?.bytesPerRow ?? size.width * 4;
+        const off = dataLayout?.offset ?? 0;
+        const rows = [];
+        for (let r = 0; r < size.height; r++)
+            rows.push(data[off + r * bpr]);
+        textureWrites.push({
+            x: destination?.origin?.x ?? 0,
+            y: destination?.origin?.y ?? 0,
+            w: size.width, h: size.height, bytesPerRow: bpr, rows,
+        });
+    },
     onSubmittedWorkDone() { return Promise.resolve(); },
     set label(v) { this._label = v; },
 };
@@ -283,6 +304,26 @@ async function main() {
         }
     }
     if (short) {
+        return 1;
+    }
+    /* FLIP 1: rhi_viewport(1, 2, 4, 3) on the 8x8 target is GL convention
+     * (y from the bottom); SetViewport is top-origin, so y = 8 - 2 - 3. */
+    const vp = viewports.find((v) => v.x === 1 && v.y === 3 &&
+                                    v.w === 4 && v.h === 3 && v.height === 8);
+    if (!vp) {
+        console.error("FAIL viewport: no SetViewport(1, 3, 4, 3) on an 8x8 " +
+                      `target; 8x8 records: ${JSON.stringify(
+                          viewports.filter((v) => v.height === 8))}`);
+        return 1;
+    }
+    /* FLIP 2: the sub-rect upload's source rows 0x11,0x22,0x33,0x44 must
+     * reach the texture last-row-first (row 0 of the data is GL's v=0
+     * edge, WebGPU row 0 is the image top), at the same (1, 2) origin. */
+    const up = textureWrites.find((t) => t.x === 1 && t.y === 2 &&
+                                         t.w === 1 && t.h === 4);
+    if (!up || up.rows.join(",") !== "68,51,34,17") {
+        console.error("FAIL upload rows: expected 0x44,0x33,0x22,0x11 " +
+                      `(reversed) at (1, 2), got ${JSON.stringify(up)}`);
         return 1;
     }
     if (code !== 0) {
