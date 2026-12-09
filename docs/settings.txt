@@ -106,6 +106,23 @@ A SETTING DEFINITION (fields)
   live         true = read every frame by a system; false = applied
                on commit via an applier (see below)
 
+DATA-LAYER ACCEPTED SCHEMA (settings.h parsing rules)
+  types: bool, int, float, string, enum, color, device, action, header,
+  spacer. A color value is a "#RRGGBB" or "#RRGGBBAA" string. A device
+  value is a non-empty device-name string and its row must carry
+    kind = "input_device" | "audio_output" | "audio_input"
+  with an optional sub = [ ... ] list of setting ids; every sub id must
+  name a valued, non-device row of the same catalog (forward references
+  allowed, duplicates rejected). kind/sub are rejected on other types.
+  group = "accessibility" | "audio" | "video" | "ui" | "perf" is an
+  optional filter keyword on any row. action/header/spacer rows hold no
+  value: they must not declare default, live or unit, get/set/export
+  skip or reject them, and [settings] value files never carry them.
+  action rows bind an applier like apply-on-commit rows and fire it once
+  per ame_settings_trigger() (the callback sees type ACTION). header and
+  spacer rows take no applier and stand with their declared support.
+  Malformed rows of any kind fail the whole definitions parse loudly.
+
 CATEGORY SCHEMA
   The taxonomy's top sections (Display/Resolution, Framerate & Sync,
   Anti-aliasing & Upscaling, Geometry/LOD, Textures/Materials,

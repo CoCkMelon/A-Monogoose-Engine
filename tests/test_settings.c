@@ -47,12 +47,173 @@ static ame_setting_value vf(double x) {
 static ame_setting_value vs(ame_setting_type t, const char *s) {
     return (ame_setting_value){.type = t, .as.s = s};
 }
+
 static void reject(const char *doc) {
     ame_clear_error();
     ame_settings *s = ame_settings_create(doc, strlen(doc));
     CHECK(!s);
     CHECK(ame_last_error_code() != AME_ERR_OK);
     ame_settings_destroy(s);
+}
+
+static int calls_action;
+static int action_fn(const char *id, const ame_setting_value *v, void *u) {
+    (void)id;
+    (void)u;
+    ++calls_action;
+    CHECK(v && v->type == AME_SETTING_ACTION);
+    return 0;
+}
+static void test_schema(void) {
+    static const char defs[] =
+        "[[category]]\n"
+        "name = 'input'\n"
+        "label = 'Input'\n"
+        "  [[category.setting]]\n"
+        "  id = 'input.mouse.sens'\n"
+        "  label = 'Sensitivity'\n"
+        "  type = 'float'\n"
+        "  default = 1.0\n"
+        "  support = 'supported'\n"
+        "  live = true\n"
+        "  [[category.setting]]\n"
+        "  id = 'input.device.mouse'\n"
+        "  label = 'Mouse Device'\n"
+        "  type = 'device'\n"
+        "  kind = 'input_device'\n"
+        "  sub = ['input.mouse.sens']\n"
+        "  group = 'input'\n"
+        "  default = 'System Mouse'\n"
+        "  support = 'supported'\n"
+        "[[category]]\n"
+        "name = 'ui'\n"
+        "label = 'UI'\n"
+        "  [[category.setting]]\n"
+        "  id = 'ui.tint'\n"
+        "  label = 'Tint'\n"
+        "  type = 'color'\n"
+        "  default = '#112233'\n"
+        "  support = 'supported'\n"
+        "  live = true\n"
+        "  [[category.setting]]\n"
+        "  id = 'sys.bench'\n"
+        "  label = 'Benchmark'\n"
+        "  type = 'action'\n"
+        "  support = 'supported'\n"
+        "  [[category.setting]]\n"
+        "  id = 'ui.head'\n"
+        "  label = 'Heading'\n"
+        "  type = 'header'\n"
+        "  support = 'supported'\n"
+        "  [[category.setting]]\n"
+        "  id = 'ui.gap'\n"
+        "  label = 'Gap'\n"
+        "  type = 'spacer'\n"
+        "  support = 'supported'\n";
+    ame_settings *s = ame_settings_create(defs, strlen(defs));
+    CHECK(s != NULL);
+    if (!s)
+        return;
+    ame_setting_info info;
+    CHECK(ame_settings_count(s) == 6);
+    CHECK(ame_settings_info_at(s, 1, &info));
+    CHECK(!strcmp(info.id, "input.device.mouse") && info.type == AME_SETTING_DEVICE);
+    CHECK(info.kind && !strcmp(info.kind, "input_device"));
+    CHECK(info.group && !strcmp(info.group, "input"));
+    CHECK(info.sub_count == 1);
+    CHECK(!strcmp(ame_settings_sub_at(s, "input.device.mouse", 0), "input.mouse.sens"));
+    CHECK(!ame_settings_sub_at(s, "input.device.mouse", 1));
+    CHECK(!ame_settings_sub_at(s, "ui.tint", 0));
+    CHECK(ame_settings_info_at(s, 2, &info) && info.type == AME_SETTING_COLOR &&
+          !info.kind && !info.group && info.sub_count == 0);
+    CHECK(ame_settings_info_at(s, 3, &info) && info.type == AME_SETTING_ACTION);
+    CHECK(ame_settings_info_at(s, 4, &info) && info.type == AME_SETTING_HEADER);
+    CHECK(ame_settings_info_at(s, 5, &info) && info.type == AME_SETTING_SPACER);
+    /* dividers stand as declared without any binding */
+    CHECK(info.support == AME_SETTING_IMPLEMENTED);
+    /* bind the live and device rows so they export */
+    CHECK(ame_settings_bind(s, "input.mouse.sens", NULL, NULL));
+    CHECK(ame_settings_bind(s, "ui.tint", NULL, NULL));
+    CHECK(ame_settings_bind(s, "input.device.mouse", good, NULL));
+    /* value-less rows reject reads and edits */
+    ame_setting_value val = vs(AME_SETTING_STRING, "x");
+    CHECK(!ame_settings_set(s, "ui.head", &val));
+    CHECK(!ame_settings_default(s, "ui.gap", &val));
+    CHECK(!ame_settings_pending(s, "sys.bench", &val));
+    CHECK(!ame_settings_bind(s, "ui.head", action_fn, NULL));
+    CHECK(!ame_settings_bind(s, "ui.gap", NULL, NULL));
+    /* color validation */
+    val = vs(AME_SETTING_COLOR, "#ffee00aa");
+    CHECK(ame_settings_set(s, "ui.tint", &val));
+    val = vs(AME_SETTING_COLOR, "red");
+    CHECK(!ame_settings_set(s, "ui.tint", &val));
+    val = vs(AME_SETTING_COLOR, "#12345");
+    CHECK(!ame_settings_set(s, "ui.tint", &val));
+    val = vs(AME_SETTING_COLOR, "#1234567");
+    CHECK(!ame_settings_set(s, "ui.tint", &val));
+    /* device validation */
+    val = vs(AME_SETTING_DEVICE, "Gaming Mouse");
+    CHECK(ame_settings_set(s, "input.device.mouse", &val));
+    val = vs(AME_SETTING_DEVICE, "");
+    CHECK(!ame_settings_set(s, "input.device.mouse", &val));
+    /* actions trigger their applier once */
+    CHECK(ame_settings_trigger(s, "ui.head") == -1);
+    CHECK(ame_settings_trigger(s, "sys.bench") == -1);
+    CHECK(ame_settings_trigger(s, "ghost") == -1);
+    CHECK(ame_settings_bind(s, "sys.bench", action_fn, NULL));
+    CHECK(ame_settings_trigger(s, "sys.bench") == 0 && calls_action == 1);
+    val = vs(AME_SETTING_STRING, "no");
+    CHECK(!ame_settings_set(s, "sys.bench", &val));
+    CHECK(ame_settings_apply(s) == 0);
+    /* export: values round-trip, value-less rows never appear */
+    size_t len = 0;
+    char buf[1024];
+    CHECK(ame_settings_export_toml(s, NULL, 0, &len) && len > 0 && len < sizeof buf);
+    CHECK(ame_settings_export_toml(s, buf, sizeof buf, &len));
+    CHECK(strstr(buf, "\"input.device.mouse\" = \"Gaming Mouse\""));
+    CHECK(strstr(buf, "\"ui.tint\" = \"#ffee00aa\""));
+    CHECK(!strstr(buf, "sys.bench") && !strstr(buf, "ui.head") && !strstr(buf, "ui.gap"));
+    CHECK(ame_settings_stage_toml(s, buf, strlen(buf), true, NULL, NULL) == 0);
+    CHECK(ame_settings_pending(s, "ui.tint", &val) && !strcmp(val.as.s, "#ffee00aa"));
+    CHECK(ame_settings_pending(s, "input.device.mouse", &val) &&
+          !strcmp(val.as.s, "Gaming Mouse"));
+    /* a values file naming a value-less row skips it loudly */
+    static const char badvals[] = "[settings]\n\"sys.bench\" = 1\n";
+    CHECK(ame_settings_stage_toml(s, badvals, strlen(badvals), false, NULL, NULL) == 1);
+    ame_settings_destroy(s);
+    /* rejected definitions */
+    reject("[[category]]\nname='x'\n[[category.setting]]\nid='a'\nlabel='A'\ntype='device'"
+           "\ndefault='D'\n"); /* device without kind */
+    reject("[[category]]\nname='x'\n[[category.setting]]\nid='a'\nlabel='A'\ntype='device'"
+           "\nkind='quantum'\ndefault='D'\n"); /* unknown kind */
+    reject("[[category]]\nname='x'\n[[category.setting]]\nid='a'\nlabel='A'\ntype='bool'"
+           "\nkind='input_device'\ndefault=true\n"); /* kind on non-device */
+    reject("[[category]]\nname='x'\n[[category.setting]]\nid='a'\nlabel='A'\ntype='bool'"
+           "\nsub=['b']\ndefault=true\n"); /* sub on non-device */
+    reject("[[category]]\nname='x'\n[[category.setting]]\nid='a'\nlabel='A'\ntype='device'"
+           "\nkind='input_device'\nsub=['ghost']\ndefault='D'\n"); /* sub id unknown */
+    reject("[[category]]\nname='x'\n[[category.setting]]\nid='a'\nlabel='A'\ntype='device'"
+           "\nkind='input_device'\nsub=['a']\ndefault='D'\n"); /* sub is the row itself */
+    reject("[[category]]\nname='x'\n[[category.setting]]\nid='a'\nlabel='A'\ntype='device'"
+           "\nkind='input_device'\nsub=[3]\ndefault='D'\n"); /* sub element not a string */
+    reject("[[category]]\nname='x'\n[[category.setting]]\nid='a'\nlabel='A'\ntype='device'"
+           "\nkind='audio_output'\nsub=['b','b']\ndefault='D'\n[[category.setting]]"
+           "\nid='b'\nlabel='B'\ntype='bool'\ndefault=true\n"); /* duplicate sub */
+    reject("[[category]]\nname='x'\n[[category.setting]]\nid='a'\nlabel='A'\ntype='device'"
+           "\nkind='input_device'\nsub=['b']\ndefault='D'\n[[category.setting]]"
+           "\nid='b'\nlabel='B'\ntype='device'\nkind='input_device'\ndefault='E'\n"); /* sub is a device */
+    reject("[[category]]\nname='x'\n[[category.setting]]\nid='a'\nlabel='A'\ntype='action'"
+           "\ndefault=1\n"); /* default on action */
+    reject("[[category]]\nname='x'\n[[category.setting]]\nid='a'\nlabel='A'\ntype='header'"
+           "\nlive=true\n"); /* live on header */
+    reject("[[category]]\nname='x'\n[[category.setting]]\nid='a'\nlabel='A'\ntype='spacer'"
+           "\nunit='%'\n"); /* unit on spacer */
+    reject("[[category]]\nname='x'\n[[category.setting]]\nid='a'\nlabel='A'\ntype='color'"
+           "\ndefault='red'\n"); /* bad color */
+    reject("[[category]]\nname='x'\n[[category.setting]]\nid='a'\nlabel='A'\ntype='color'"
+           "\ndefault='#12345'\n"); /* bad color length */
+    reject("[[category]]\nname='x'\n[[category.setting]]\nid='a'\nlabel='A'\ntype='device'"
+           "\nkind='input_device'\ndefault=''\n"); /* empty device name */
 }
 static void test_ui_metadata(void) {
     const char *doc = "[[category]]\nname='display'\nlabel='Display settings'\n"
@@ -433,6 +594,7 @@ int main(void) {
     CHECK(ame_settings_apply(NULL) == -1);
     test_reset();
     test_combined_import_reset_save();
+    test_schema();
     printf("settings data: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }
