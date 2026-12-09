@@ -20,12 +20,12 @@
 #endif
 
 typedef struct entry {
-    const char *id, *category, *label, *help, *unit;
+    const char *id, *category, *label, *help, *unit, *group, *kind;
     ame_setting_type type;
     ame_setting_support requested;
     bool live, bound, has_min, has_max, has_step;
     ame_setting_value min, max, step, def, applied, pending;
-    toml_datum_t options, keywords;
+    toml_datum_t options, keywords, sub;
     ame_setting_applier fn;
     void *user;
     int last_apply_result;
@@ -47,7 +47,27 @@ static bool oom(void) {
     return false;
 }
 static bool is_string_type(ame_setting_type t) {
-    return t == AME_SETTING_STRING || t == AME_SETTING_ENUM;
+    return t == AME_SETTING_STRING || t == AME_SETTING_ENUM || t == AME_SETTING_COLOR ||
+           t == AME_SETTING_DEVICE;
+}
+/* action/header/spacer rows exist to be rendered and (actions) triggered; they
+ * hold no value, so get/set/export/reset-value paths skip or reject them. */
+static bool type_has_value(ame_setting_type t) {
+    return t != AME_SETTING_ACTION && t != AME_SETTING_HEADER && t != AME_SETTING_SPACER;
+}
+static bool color_ok(const char *s) {
+    size_t n;
+    if (!s || s[0] != '#')
+        return false;
+    n = strlen(s + 1);
+    if (n != 6 && n != 8)
+        return false;
+    for (size_t i = 1; i <= n; ++i) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+            return false;
+    }
+    return true;
 }
 static bool string_ok(toml_datum_t d) {
     return d.type == TOML_STRING && d.u.str.len >= 0 && strlen(d.u.s) == (size_t)d.u.str.len;
@@ -88,7 +108,13 @@ static bool equal_value(const ame_setting_value *a, const ame_setting_value *b) 
         return a->as.f == b->as.f && (a->as.f != 0.0 || !!signbit(a->as.f) == !!signbit(b->as.f));
     case AME_SETTING_STRING:
     case AME_SETTING_ENUM:
+    case AME_SETTING_COLOR:
+    case AME_SETTING_DEVICE:
         return strcmp(a->as.s, b->as.s) == 0;
+    case AME_SETTING_ACTION:
+    case AME_SETTING_HEADER:
+    case AME_SETTING_SPACER:
+        return true; /* value-less rows are never dirty */
     }
     return false;
 }
@@ -96,6 +122,8 @@ static bool dirty(const entry *e) {
     return !equal_value(&e->pending, &e->applied);
 }
 static ame_setting_support support(const entry *e) {
+    if (!type_has_value(e->type) && e->type != AME_SETTING_ACTION)
+        return e->requested; /* dividers need no applier to stand as declared */
     return e->requested == AME_SETTING_IMPLEMENTED && !e->bound ? AME_SETTING_NOT_IMPLEMENTED
                                                                 : e->requested;
 }
@@ -141,10 +169,16 @@ static bool datum_value(toml_datum_t d, ame_setting_type type, ame_setting_value
         return true;
     case AME_SETTING_STRING:
     case AME_SETTING_ENUM:
+    case AME_SETTING_COLOR:
+    case AME_SETTING_DEVICE:
         if (!string_ok(d))
             return false;
         out->as.s = d.u.s;
         return true;
+    case AME_SETTING_ACTION:
+    case AME_SETTING_HEADER:
+    case AME_SETTING_SPACER:
+        return false;
     }
     return false;
 }
@@ -167,6 +201,12 @@ static bool valid_value(const entry *e, const ame_setting_value *v) {
                     return true;
             return fail(e->id, "value is not an enum option");
         }
+        if (e->type == AME_SETTING_COLOR && !color_ok(v->as.s))
+            return fail(e->id, "color must be #RRGGBB or #RRGGBBAA");
+        if (e->type == AME_SETTING_DEVICE && !v->as.s[0])
+            return fail(e->id, "device name must not be empty");
+    } else if (!type_has_value(e->type)) {
+        return fail(e->id, "setting has no value");
     }
     return true;
 }
@@ -188,7 +228,8 @@ static bool init_entry(entry *e, toml_datum_t tab, const char *category) {
         return fail(NULL, "setting must be a table");
     if (!get_string(tab, "id", &e->id, true) || !get_string(tab, "label", &e->label, true) ||
         !get_string(tab, "type", &type, true) || !get_string(tab, "support", &state, false) ||
-        !get_string(tab, "help", &e->help, false) || !get_string(tab, "unit", &e->unit, false))
+        !get_string(tab, "help", &e->help, false) || !get_string(tab, "unit", &e->unit, false) ||
+        !get_string(tab, "group", &e->group, false))
         return false;
     if (!strcmp(type, "bool"))
         e->type = AME_SETTING_BOOL;
@@ -200,8 +241,49 @@ static bool init_entry(entry *e, toml_datum_t tab, const char *category) {
         e->type = AME_SETTING_STRING;
     else if (!strcmp(type, "enum"))
         e->type = AME_SETTING_ENUM;
+    else if (!strcmp(type, "color"))
+        e->type = AME_SETTING_COLOR;
+    else if (!strcmp(type, "device"))
+        e->type = AME_SETTING_DEVICE;
+    else if (!strcmp(type, "action"))
+        e->type = AME_SETTING_ACTION;
+    else if (!strcmp(type, "header"))
+        e->type = AME_SETTING_HEADER;
+    else if (!strcmp(type, "spacer"))
+        e->type = AME_SETTING_SPACER;
     else
         return fail(e->id, "unsupported definition type");
+    if (!get_string(tab, "kind", &e->kind, e->type == AME_SETTING_DEVICE))
+        return false;
+    if (e->type != AME_SETTING_DEVICE && e->kind)
+        return fail(e->id, "kind only allowed for device");
+    if (e->type == AME_SETTING_DEVICE && e->kind && strcmp(e->kind, "input_device") &&
+        strcmp(e->kind, "audio_output") && strcmp(e->kind, "audio_input"))
+        return fail(e->id, "kind must be input_device, audio_output or audio_input");
+    e->sub = toml_get(tab, "sub");
+    if (e->sub.type != TOML_UNKNOWN) {
+        if (e->type != AME_SETTING_DEVICE)
+            return fail(e->id, "sub only allowed for device");
+        if (e->sub.type != TOML_ARRAY)
+            return fail(e->id, "sub must be an array of ids");
+        for (int i = 0; i < e->sub.u.arr.size; ++i) {
+            toml_datum_t x = e->sub.u.arr.elem[i];
+            if (!string_ok(x) || !x.u.str.len)
+                return fail(e->id, "sub ids must be non-empty strings");
+            for (int j = 0; j < i; ++j)
+                if (!strcmp(x.u.s, e->sub.u.arr.elem[j].u.s))
+                    return fail(e->id, "duplicate sub id");
+        }
+    }
+    if (!type_has_value(e->type)) {
+        toml_datum_t dv = toml_get(tab, "default"), lv = toml_get(tab, "live");
+        if (dv.type != TOML_UNKNOWN)
+            return fail(e->id, "value-less row must not declare default");
+        if (lv.type != TOML_UNKNOWN)
+            return fail(e->id, "value-less row must not declare live");
+        if (e->unit)
+            return fail(e->id, "value-less row must not declare unit");
+    }
     if (!state || !strcmp(state, "not_implemented"))
         e->requested = AME_SETTING_NOT_IMPLEMENTED;
     else if (!strcmp(state, "supported") || !strcmp(state, "implemented"))
@@ -251,11 +333,13 @@ static bool init_entry(entry *e, toml_datum_t tab, const char *category) {
             if (!string_ok(e->keywords.u.arr.elem[i]))
                 return fail(e->id, "keywords must be strings without NUL");
     }
-    ame_setting_value v = {0};
-    if (!datum_value(toml_get(tab, "default"), e->type, &v))
-        return fail(e->id, "default has wrong type");
-    if (!valid_value(e, &v))
-        return false;
+    ame_setting_value v = {.type = e->type};
+    if (type_has_value(e->type)) {
+        if (!datum_value(toml_get(tab, "default"), e->type, &v))
+            return fail(e->id, "default has wrong type");
+        if (!valid_value(e, &v))
+            return false;
+    }
     if (!copy_value(&e->def, &v) || !copy_value(&e->applied, &v) || !copy_value(&e->pending, &v))
         return false;
     return true;
@@ -351,6 +435,32 @@ ame_settings *ame_settings_create(const char *text, size_t len) {
                 }
         }
     }
+    /* sub ids may forward-reference rows, so they resolve only now: each must
+     * name a valued, non-device row of this catalog. */
+    for (size_t i = 0; i < s->count; ++i) {
+        entry *e = &s->entries[i];
+        if (e->sub.type != TOML_ARRAY)
+            continue;
+        for (int k = 0; k < e->sub.u.arr.size; ++k) {
+            const char *want = e->sub.u.arr.elem[k].u.s;
+            entry *target = NULL;
+            for (size_t j = 0; j < s->count; ++j)
+                if (!strcmp(s->entries[j].id, want)) {
+                    target = &s->entries[j];
+                    break;
+                }
+            if (!target) {
+                fail(e->id, "sub id not in catalog");
+                ame_settings_destroy(s);
+                return NULL;
+            }
+            if (!type_has_value(target->type) || target->type == AME_SETTING_DEVICE) {
+                fail(e->id, "sub id must be a valued non-device row");
+                ame_settings_destroy(s);
+                return NULL;
+            }
+        }
+    }
     return s;
 }
 size_t ame_settings_count(const ame_settings *s) {
@@ -390,6 +500,8 @@ bool ame_settings_info_at(const ame_settings *s, size_t index, ame_setting_info 
                               .label = e->label,
                               .help = e->help,
                               .unit = e->unit,
+                              .group = e->group,
+                              .kind = e->kind,
                               .type = e->type,
                               .support = support(e),
                               .live = e->live,
@@ -402,6 +514,7 @@ bool ame_settings_info_at(const ame_settings *s, size_t index, ame_setting_info 
                               .step = e->step,
                               .option_count =
                                   e->type == AME_SETTING_ENUM ? (size_t)e->options.u.arr.size : 0,
+                              .sub_count = e->sub.type == TOML_ARRAY ? (size_t)e->sub.u.arr.size : 0,
                               .last_apply_result = e->last_apply_result};
     return true;
 }
@@ -414,6 +527,16 @@ const char *ame_settings_option_at(const ame_settings *s, const char *id, size_t
         return NULL;
     }
     return e->options.u.arr.elem[i].u.s;
+}
+const char *ame_settings_sub_at(const ame_settings *s, const char *id, size_t i) {
+    entry *e = find(s, id);
+    if (!e)
+        return NULL;
+    if (e->type != AME_SETTING_DEVICE || e->sub.type != TOML_ARRAY || i >= (size_t)e->sub.u.arr.size) {
+        fail(id, "invalid sub index");
+        return NULL;
+    }
+    return e->sub.u.arr.elem[i].u.s;
 }
 size_t ame_settings_keyword_count(const ame_settings *s, const char *id) {
     entry *e = find(s, id);
@@ -431,12 +554,33 @@ const char *ame_settings_keyword_at(const ame_settings *s, const char *id, size_
     }
     return e->keywords.u.arr.elem[index].u.s;
 }
+int ame_settings_trigger(ame_settings *s, const char *id) {
+    entry *e = find(s, id);
+    if (!e)
+        return -1;
+    if (s->applying) {
+        fail(id, "mutation during apply");
+        return -1;
+    }
+    if (e->type != AME_SETTING_ACTION) {
+        fail(id, "not an action row");
+        return -1;
+    }
+    if (!e->fn) {
+        fail(id, "action is not bound");
+        return -1;
+    }
+    ame_setting_value v = {.type = AME_SETTING_ACTION};
+    return e->fn(e->id, &v, e->user);
+}
 bool ame_settings_bind(ame_settings *s, const char *id, ame_setting_applier fn, void *user) {
     entry *e = find(s, id);
     if (!e)
         return false;
     if (s->applying)
         return fail(id, "mutation during apply");
+    if (!type_has_value(e->type) && e->type != AME_SETTING_ACTION)
+        return fail(id, "row takes no applier");
     if (e->requested != AME_SETTING_IMPLEMENTED || (e->live ? fn != NULL : fn == NULL))
         return fail(id, "unsupported row or wrong applier for live mode");
     e->fn = fn;
@@ -450,6 +594,8 @@ static bool get_value(const ame_settings *s, const char *id, ame_setting_value *
     entry *e = find(s, id);
     if (!e)
         return false;
+    if (!type_has_value(e->type))
+        return fail(id, "setting has no value");
     if (which == 0)
         *out = e->def;
     else if (which == 1)
@@ -863,7 +1009,13 @@ static bool output_value(settings_output *out, const ame_setting_value *v) {
         return ame_persist_format_float(number, sizeof number, v->as.f) && output_text(out, number);
     case AME_SETTING_STRING:
     case AME_SETTING_ENUM:
+    case AME_SETTING_COLOR:
+    case AME_SETTING_DEVICE:
         return output_quoted(out, v->as.s);
+    case AME_SETTING_ACTION:
+    case AME_SETTING_HEADER:
+    case AME_SETTING_SPACER:
+        return false;
     }
     return false;
 }
@@ -872,7 +1024,7 @@ static bool output_settings(settings_output *out, const ame_settings *s) {
         return false;
     for (size_t i = 0; i < s->count; ++i) {
         const entry *e = &s->entries[i];
-        if (support(e) != AME_SETTING_IMPLEMENTED)
+        if (support(e) != AME_SETTING_IMPLEMENTED || !type_has_value(e->type))
             continue;
         if (!output_quoted(out, e->id) || !output_text(out, " = ") ||
             !output_value(out, &e->applied) || !output_text(out, "\n"))
