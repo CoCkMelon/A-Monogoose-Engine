@@ -233,7 +233,8 @@ STEP 7 - the WebGPU pivot: another renderer for another API
             reflect kinds + dispatch                          OPEN
             surface/present + the partial-mask clear-draw: in the
             tree, 24/24 in tools/web_rhi_wgpu_check.sh (awaiting the
-            operator's commit); the ring's depth kind + compute OPEN
+            operator's commit); the ring's depth kind OPEN
+    W3b.2b.3  compute reflect kinds + dispatch            [CLAIMED: THIS SESSION]
     W3c   app wiring (app_web.c on rhi_wgpu: rhi_start/rhi_ready)
           + capture parity                                       OPEN
   GATES: web_sdlop_check / web_gl_check / web_boot_check (S2-S4),

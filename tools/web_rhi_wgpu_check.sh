@@ -84,4 +84,8 @@ echo "built: $OUT"
 
 ( cd "$BUILD" && node "$ROOT/tools/web_rhi_wgpu_check_run.mjs" "$OUT" )
 
-printf '\nweb rhi wgpu check: OK (the backend resource layer works end to end)\n'
+# the //ame-reflect round trip: the bake's map and the backend's parser
+# must agree, or the bind-group layout is built on a lie
+sh "$ROOT/tools/wgsl_reflect_check.sh"
+
+printf '\nweb rhi wgpu check: OK (the backend: resources, raster, compute, surface)\n'

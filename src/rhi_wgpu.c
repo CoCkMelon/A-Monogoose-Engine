@@ -13,18 +13,21 @@
  * uniforms into a ring; queue writes to one shared block would give every
  * draw the last value. Target 0 is the window's surface, acquired lazily
  * per frame and presented by rhi_frame_end; reading it back (blit source,
- * read_pixels) is refused. Compute
- * still needs the storage/image reflect kinds and dispatch. texture2d
- * still means a filterable float sample, not a depth sample. The
- * viewport y-orientation question remains W3c capture parity.
+ * read_pixels) is refused. Slice 2b.3 adds COMPUTE: the bake's storage
+ * and image2d reflect kinds preserve the kernel's explicit bindings,
+ * so dispatch uses the same slots the core binds. texture2d still means
+ * a filterable float sample, not a depth sample. The viewport
+ * y-orientation question remains W3c capture parity.
  *  - shader status is ASYNC in WebGPU: bad WGSL still returns a module
  *    object (the bridge's createShaderModule cannot fail on it), so
  *    rhi_shader_ok means "created, no error observed yet" - NOT the
  *    compile verdict GL gives - and a Validation error-scope latch feeds
  *    rhi_shader_log when the real verdict lands;
- *  - compute kernels are REFUSED: the core passes GLSL kernel source
- *    (the W2 ruling wants API-specific source) and the //ame-reflect map
- *    does not cover the kernel's explicit std430/image bindings.
+ *  - compute kernels must be baked WGSL: render.c still passes its GLSL
+ *    kernels (with a #version header), and rhi_shader_create refuses
+ *    those with AME_ERR_UNSUPPORTED rather than create a module whose
+ *    failure would only land asynchronously. Serving the bake's WGSL
+ *    to the core is W3c wiring.
  *
  * ASYNC REALITIES, stated up front:
  *  - the device only exists after the host's event loop turns, so
@@ -75,8 +78,19 @@ static rw_layout *layouts;
 static int layouts_n, layouts_cap;
 static int g_layout, g_array_binding, g_index_type = RHI_TYPE_U32;
 
-enum { RW_FLOAT, RW_INT, RW_VEC2, RW_VEC3, RW_VEC4, RW_MAT4, RW_TEXTURE2D };
-typedef struct { char *name; int binding, type; } rw_reflect;
+/* the uniform kinds come first: is_uniform() is a range test */
+enum { RW_FLOAT, RW_INT, RW_VEC2, RW_VEC3, RW_VEC4, RW_MAT4, RW_TEXTURE2D,
+       RW_STORAGE, RW_IMAGE2D };
+typedef struct { char *name; int binding, type; WGPUTextureFormat format; } rw_reflect;
+
+/* image2d's FORMAT words (the bake's WGSL spellings) and the GL sized
+ * format the core passes rhi_bind_image for the same storage format */
+static const struct { const char *name; WGPUTextureFormat format; unsigned gl; }
+image_formats[] = {
+    { "rgba8unorm", WGPUTextureFormat_RGBA8Unorm, 0x8058 },
+    { "rgba32float", WGPUTextureFormat_RGBA32Float, 0x8814 },
+    { "r32float", WGPUTextureFormat_R32Float, 0x822e },
+};
 typedef struct {
     const rw_reflect *entry;
     unsigned char data[64];
@@ -95,6 +109,12 @@ typedef struct rw_pipeline {
     WGPURenderPipeline pipeline;
     bool owned, pending, failed;
 } rw_pipeline;
+/* A kernel pipeline is a different type and has no draw state to key on,
+ * so it gets its own one-slot entry with the same latch protocol. */
+typedef struct {
+    WGPUComputePipeline pipeline;
+    bool owned, pending, failed;
+} rw_compute;
 typedef struct rw_group {
     struct rw_group *next;
     WGPUBindGroup group;
@@ -115,6 +135,7 @@ typedef struct {
     WGPUPipelineLayout layout;
     char *diag;
     rw_pipeline *pipelines;
+    rw_compute *compute;
     rw_group *groups;
     WGPUBuffer ring;
     size_t ring_slots, cursor, uniforms;
@@ -127,6 +148,15 @@ static int g_program;
 /* Texture slots are draw-time inputs; changing a unit does not change
  * a program's sampler-to-unit assignment. */
 static struct { int active; int *tex; size_t cap; } units;
+
+/* The compute slot table: rhi_bind_storage/rhi_bind_image's slot IS the
+ * kernel's WGSL binding number (the GL contract), so it is indexed by
+ * binding. The device requests default limits, whose
+ * maxBindingsPerBindGroup is 1000: no valid layout holds a larger
+ * binding, so a slot past the table refuses at bind and at link instead
+ * of indexing out of bounds. */
+enum { RW_COMPUTE_SLOTS = 1000 };
+static struct { int buf, tex; unsigned format; } compute_slots[RW_COMPUTE_SLOTS];
 
 static void raster_shutdown(void);
 static bool configure_surface(void);
@@ -253,8 +283,8 @@ int rhi_init(void) {
     }
     memset(&g_caps, 0, sizeof g_caps);
     /* NO persistent maps on WebGPU: the VBO ladder is mode 0 and the
-     * core takes its subdata path. Compute and image load/store exist
-     * (the copies and dispatches are slice 2); readback does NOT
+     * core takes its subdata path. Compute dispatches can write buffers
+     * and storage textures; synchronous readback does NOT exist
      * (mapAsync needs the host's event loop - see the file header). */
     g_caps.vbo_storage_mode = 0;
     g_caps.compute = true;
@@ -271,6 +301,7 @@ int rhi_init(void) {
 
 void rhi_shutdown(void) {
     raster_shutdown();
+    memset(compute_slots, 0, sizeof compute_slots);
     release_surface_texture();
     if (surf.depth) wgpuTextureViewRelease(surf.depth);
     surf.depth = NULL;
@@ -365,6 +396,8 @@ void rhi_buffer_read(int buf, void *out, size_t bytes) {
 void rhi_buffer_destroy(int buf) {
     if (!buf) return;
     if (g_array_binding == buf) g_array_binding = 0;
+    for (size_t i = 0; i < RW_COMPUTE_SLOTS; i++)
+        if (compute_slots[i].buf == buf) compute_slots[i].buf = 0;
     /* A reused buffer slot must not retarget an old VAO capture. */
     for (int l = 1; l <= layouts_n; l++) {
         if (!layouts[l].used) continue;
@@ -458,6 +491,8 @@ void rhi_texture_params(int tex, bool linear, bool clamp) {
 void rhi_texture_destroy(int tex) {
     if (!tex) return;
     forget_texture_groups(tex);
+    for (size_t i = 0; i < RW_COMPUTE_SLOTS; i++)
+        if (compute_slots[i].tex == tex) compute_slots[i].tex = 0;
     for (size_t i = 0; i < units.cap; i++)
         if (units.tex[i] == tex) units.tex[i] = 0;
     if (texs[tex].view) wgpuTextureViewRelease(texs[tex].view);
@@ -543,6 +578,7 @@ static double g_clear_depth = 1.0;
 
 static WGPUCommandEncoder g_encoder;
 static WGPURenderPassEncoder g_pass;
+static WGPUComputePassEncoder g_compute_pass;
 static struct {
     bool active, pending;
     int target, colors, clear;
@@ -656,6 +692,16 @@ static bool ensure_encoder(void) {
     return false;
 }
 
+/* An encoder holds at most ONE open pass: beginning a render pass or
+ * finishing while a compute pass is open invalidates the whole encoder
+ * (every pass in the frame), so each of those sites closes it first. */
+static void close_compute(void) {
+    if (!g_compute_pass) return;
+    wgpuComputePassEncoderEnd(g_compute_pass);
+    wgpuComputePassEncoderRelease(g_compute_pass);
+    g_compute_pass = NULL;
+}
+
 static bool open_pass(void) {
     if (g_pass) return true;
     int t = pass.target;
@@ -690,6 +736,7 @@ static bool open_pass(void) {
         return false;
     }
     if (!ensure_encoder()) return false;
+    close_compute();
     g_pass = wgpuCommandEncoderBeginRenderPass(g_encoder, &d);
     if (!g_pass) {
         ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: render pass creation failed");
@@ -709,6 +756,7 @@ static void close_pass(void) {
 }
 
 static bool submit_encoder(void) {
+    close_compute();
     if (!g_encoder) return true;
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(g_encoder, NULL);
     if (cb) {
@@ -882,6 +930,7 @@ static bool masked_clear(WGPUTextureView view, WGPUTextureFormat format,
         WGPURenderPassDescriptor desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
         desc.colorAttachmentCount = 1;
         desc.colorAttachments = &attachment;
+        close_compute();
         WGPURenderPassEncoder clear_pass =
             wgpuCommandEncoderBeginRenderPass(g_encoder, &desc);
         if (clear_pass) {
@@ -1033,6 +1082,8 @@ static bool reflect_binding(rw_word word, int *binding) {
 
 static int reflect_type(rw_word kind, rw_word type) {
     if (word_is(kind, "texture2d") && !type.n) return RW_TEXTURE2D;
+    if (word_is(kind, "storage") && !type.n) return RW_STORAGE;
+    if (word_is(kind, "image2d") && type.n) return RW_IMAGE2D;
     if (!word_is(kind, "uniform")) return -1;
     if (word_is(type, "float")) return RW_FLOAT;
     if (word_is(type, "int")) return RW_INT;
@@ -1065,12 +1116,19 @@ static const char *parse_reflect(const char *src, const char *end,
         if (!name.n || !reflect_binding(number, &binding) || t < 0 ||
             reflect_word(&line, eol).n)
             return "malformed //ame-reflect entry";
+        WGPUTextureFormat format = WGPUTextureFormat_Undefined;
+        if (t == RW_IMAGE2D) {
+            for (size_t i = 0; i < sizeof image_formats / sizeof *image_formats; i++)
+                if (word_is(type, image_formats[i].name))
+                    format = image_formats[i].format;
+            if (!format) return "unsupported //ame-reflect image2d format";
+        }
         rw_reflect *q = grow_array(*map, &cap, *n + 1, sizeof **map);
         if (!q) return "could not allocate the //ame-reflect map";
         *map = q;
         char *s = copy_name(name.p, name.n);
         if (!s) return "could not allocate a //ame-reflect name";
-        q[(*n)++] = (rw_reflect){ s, binding, t };
+        q[(*n)++] = (rw_reflect){ s, binding, t, format };
     }
     return NULL;
 }
@@ -1113,24 +1171,24 @@ int rhi_shader_create(int stage, int nparts, const char *const *parts) {
     char *src = NULL;
     const char *why = "invalid stage";
     int s = 0;
-    if (stage == RHI_STAGE_COMPUTE) {
-        /* REFUSED, not stubbed (header limit 2): the core passes GLSL
-         * kernel source here (the W2 ruling wants API-specific source)
-         * and the //ame-reflect map does not cover the kernel's explicit
-         * std430/image bindings - a layout built from the map alone would
-         * silently omit them. W3b.2b adds the storage/image reflect
-         * kinds and the dispatch that consumes them. */
-        ame_set_error(AME_ERR_UNSUPPORTED,
-                      "rhi_wgpu: compute kernels are refused on this backend "
-                      "until kernel source and bindings have a WGSL story");
-        return 0;
-    }
     if (stage < RHI_STAGE_VERTEX || stage > RHI_STAGE_COMPUTE) goto fail;
     why = "the device is not ready";
     if (!g_device) goto fail;
     why = "could not join WGSL source parts";
     src = join_source(nparts, parts, &len);
     if (!src) goto fail;
+    /* render.c's kernel path still prepends a GLSL "#version" header
+     * (W3c serves the bake's WGSL); WGSL has no preprocessor, so the
+     * header identifies GLSL exactly. Refused NOW, by name: a module made
+     * from it would report ok until the async verdict lands, and the
+     * core's compute probe would advertise a kernel that cannot run. */
+    if (stage == RHI_STAGE_COMPUTE &&
+        strncmp(src + strspn(src, " \t\r\n"), "#version", sizeof "#version" - 1) == 0) {
+        free(src);
+        ame_set_error(AME_ERR_UNSUPPORTED,
+                      "rhi_wgpu: compute shader needs baked WGSL, not GLSL");
+        return 0;
+    }
     why = parse_reflect(src, src + len, &map, &n);
     if (why) goto fail;
     why = "could not allocate a shader handle";
@@ -1299,8 +1357,25 @@ static void forget_texture_groups(int tex) {
         if (programs[i].used) forget_groups(&programs[i], tex);
 }
 
+/* The kernel pipeline is keyed by the program ALONE (there is no draw
+ * state to key on), so it is one entry rather than a cache - and it is
+ * evicted by the same protocol as the raster entries: a relink or a
+ * destruction releases it, and an entry whose validation verdict has not
+ * landed is left for the callback to free (the callback writes into it).
+ * Awaiting the verdict inside the program would be the stale write. */
+static void forget_compute(rw_program *p) {
+    rw_compute *q = p->compute;
+    if (!q) return;
+    p->compute = NULL;
+    if (q->pipeline) wgpuComputePipelineRelease(q->pipeline);
+    q->pipeline = NULL;
+    q->owned = false;
+    if (!q->pending) free(q);
+}
+
 static void program_unlink(rw_program *p) {
     forget_pipelines(p, 0);
+    forget_compute(p);
     forget_groups(p, 0);
     if (p->ring) wgpuBufferRelease(p->ring);
     if (p->layout) wgpuPipelineLayoutRelease(p->layout);
@@ -1314,6 +1389,10 @@ static void program_unlink(rw_program *p) {
     p->map = NULL;
     p->map_n = 0;
     p->diag = NULL;
+}
+
+static bool is_uniform(int type) {
+    return type <= RW_MAT4;
 }
 
 static size_t uniform_block_size(int type) {
@@ -1338,9 +1417,17 @@ static size_t describe_binding(const rw_reflect *entry, bool compute,
         out[1] = s;
         return 2;
     }
-    e.buffer.type = WGPUBufferBindingType_Uniform;
-    e.buffer.hasDynamicOffset = true;
-    e.buffer.minBindingSize = uniform_block_size(entry->type);
+    if (entry->type == RW_STORAGE) {
+        e.buffer.type = WGPUBufferBindingType_Storage;
+    } else if (entry->type == RW_IMAGE2D) {
+        e.storageTexture.access = WGPUStorageTextureAccess_WriteOnly;
+        e.storageTexture.format = entry->format;
+        e.storageTexture.viewDimension = WGPUTextureViewDimension_2D;
+    } else {
+        e.buffer.type = WGPUBufferBindingType_Uniform;
+        e.buffer.hasDynamicOffset = true;
+        e.buffer.minBindingSize = uniform_block_size(entry->type);
+    }
     out[0] = e;
     return 1;
 }
@@ -1373,8 +1460,20 @@ bool rhi_program_link(int program) {
         for (size_t i = 0; i < n; i++) {
             const rw_reflect *entry = i < vn ? &shaders[vs].map[i] :
                                               &shaders[fs].map[i - vn];
+            /* Storage and image entries are fed by the global slot table,
+             * which only rhi_dispatch reads; a raster program holding one
+             * would draw with that binding never set. Sampled textures in
+             * a kernel have no dispatch-side unit lookup yet, so that
+             * shape is refused here rather than at every dispatch. */
+            why = "storage/image2d bindings need a compute program and a "
+                  "binding below the slot table's size";
+            if ((entry->type == RW_STORAGE || entry->type == RW_IMAGE2D) &&
+                (fs || entry->binding >= RW_COMPUTE_SLOTS))
+                goto fail;
+            why = "texture2d bindings in a compute program are unsupported";
+            if (!fs && entry->type == RW_TEXTURE2D) goto fail;
             p->map[i].entry = entry;
-            if (entry->type != RW_TEXTURE2D) p->uniforms++;
+            if (is_uniform(entry->type)) p->uniforms++;
             size_t added = describe_binding(entry, !fs, entries + en);
             for (size_t j = 0; j < en; j++)
                 for (size_t k = 0; k < added; k++)
@@ -1684,7 +1783,7 @@ static bool pipeline_key_is(const rw_pipeline_key *a, const rw_pipeline_key *b) 
 }
 
 /* The bake enters at main (glslang -e main, and naga keeps the name). */
-static const WGPUStringView raster_entry = { "main", sizeof "main" - 1 };
+static const WGPUStringView baked_entry = { "main", sizeof "main" - 1 };
 
 static void on_pipeline_scope(WGPUPopErrorScopeStatus status, WGPUErrorType type,
                               WGPUStringView msg, void *u1, void *u2) {
@@ -1818,13 +1917,13 @@ static WGPURenderPipeline draw_pipeline(rw_program *p, const rw_layout *l) {
 
     WGPUFragmentState f = WGPU_FRAGMENT_STATE_INIT;
     f.module = shaders[p->fs].module;
-    f.entryPoint = raster_entry;
+    f.entryPoint = baked_entry;
     f.targetCount = c.format ? 1 : 0;
     f.targets = c.format ? &c : NULL;
     WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
     d.layout = p->layout;
     d.vertex.module = shaders[p->vs].module;
-    d.vertex.entryPoint = raster_entry;
+    d.vertex.entryPoint = baked_entry;
     d.vertex.bufferCount = slot_n;
     d.vertex.buffers = slot_n ? verts : NULL;
     d.primitive.topology = WGPUPrimitiveTopology_TriangleList;
@@ -1994,17 +2093,17 @@ done:
     return group;
 }
 
-static void set_draw_group(rw_program *p, WGPUBindGroup group, uint32_t *offsets) {
+static void write_uniform_ring(rw_program *p, uint32_t *offsets) {
     size_t slot = p->cursor * p->uniforms;
     for (size_t i = 0; i < p->map_n; i++) {
         const rw_binding *u = &p->map[i];
-        if (u->entry->type == RW_TEXTURE2D) continue;
+        if (!is_uniform(u->entry->type)) continue;
         uint32_t offset = (uint32_t)(slot++ * RW_UNIFORM_SLOT);
         /* Slots follow the map; WebGPU consumes offsets in binding order
          * even if the reflect lines were not emitted in that order. */
         size_t rank = 0;
         for (size_t j = 0; j < p->map_n; j++)
-            if (p->map[j].entry->type != RW_TEXTURE2D &&
+            if (is_uniform(p->map[j].entry->type) &&
                 p->map[j].entry->binding < u->entry->binding)
                 rank++;
         offsets[rank] = offset;
@@ -2015,7 +2114,6 @@ static void set_draw_group(rw_program *p, WGPUBindGroup group, uint32_t *offsets
         wgpuQueueWriteBuffer(g_queue, p->ring, offset, block,
                              uniform_block_size(u->entry->type));
     }
-    wgpuRenderPassEncoderSetBindGroup(g_pass, 0, group, p->uniforms, offsets);
     if (p->uniforms) p->cursor++;
 }
 
@@ -2108,7 +2206,8 @@ static void draw(size_t count, size_t first, bool indexed) {
         wgpuRenderPassEncoderSetViewport(g_pass, (float)st.vp[0], (float)st.vp[1],
                                          (float)st.vp[2], (float)st.vp[3], 0, 1);
         wgpuRenderPassEncoderSetPipeline(g_pass, pipeline);
-        set_draw_group(p, group, offsets);
+        write_uniform_ring(p, offsets);
+        wgpuRenderPassEncoderSetBindGroup(g_pass, 0, group, p->uniforms, offsets);
         /* Slots follow the pipeline's first-use order over the captures:
          * the slot index of a buffer is the number of DISTINCT buffers
          * first captured before it; a buffer seen earlier is already bound. */
@@ -2263,6 +2362,7 @@ static bool record_blit(WGPUTextureView src, WGPUTextureView dst,
     WGPURenderPassDescriptor d = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
     d.colorAttachmentCount = 1;
     d.colorAttachments = &a;
+    close_compute();
     WGPURenderPassEncoder e = wgpuCommandEncoderBeginRenderPass(g_encoder, &d);
     if (!e) goto done;
     wgpuRenderPassEncoderSetViewport(e, vp[0], vp[1], vp[2], vp[3], 0, 1);
@@ -2372,6 +2472,7 @@ void rhi_blit(int src, int dst, int sx, int sy, int sw, int sh,
 
 static void raster_shutdown(void) {
     close_pass();
+    close_compute();
     if (g_encoder) wgpuCommandEncoderRelease(g_encoder);
     g_encoder = NULL;
     pass.active = pass.pending = false;
@@ -2383,16 +2484,247 @@ static void raster_shutdown(void) {
     g_index_type = RHI_TYPE_U32;
 }
 
-/* ---- compute, readback and state queries ----------------------------- */
-void rhi_bind_storage(int slot, int buf) { (void)slot; (void)buf; }
-void rhi_bind_image(int slot, int tex, bool write, unsigned format) {
-    (void)slot; (void)tex; (void)write; (void)format;
+/* ---- compute ------------------------------------------------------- */
+static const char *texture_format_name(WGPUTextureFormat format) {
+    for (size_t i = 0; i < sizeof image_formats / sizeof *image_formats; i++)
+        if (image_formats[i].format == format) return image_formats[i].name;
+    if (format == WGPUTextureFormat_RGBA8UnormSrgb) return "rgba8unorm-srgb";
+    if (format == WGPUTextureFormat_Depth32Float) return "depth32float";
+    return "an unmapped format";
 }
-void rhi_dispatch(unsigned gx, unsigned gy, unsigned gz) {
-    (void)gx; (void)gy; (void)gz;
-}
-void rhi_barrier(void) { }
 
+static bool compute_slot(int slot, const char *what) {
+    if (slot >= 0 && slot < RW_COMPUTE_SLOTS) return true;
+    ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                   "rhi_wgpu: %s slot %d is outside 0..%d", what, slot,
+                   RW_COMPUTE_SLOTS - 1);
+    return false;
+}
+
+/* glBindBufferBase(GL_SHADER_STORAGE_BUFFER, slot, ...): the slot is the
+ * kernel's binding number. The buffer is checked at dispatch, which is
+ * where GL would read it too. */
+void rhi_bind_storage(int slot, int buf) {
+    if (compute_slot(slot, "storage")) compute_slots[slot].buf = buf;
+}
+
+void rhi_bind_image(int slot, int tex, bool write, unsigned format) {
+    if (!compute_slot(slot, "image")) return;
+    /* The layout declares every image WriteOnly (the bake emits image2d
+     * only for writeonly image2D): a read binding is a kernel this
+     * backend cannot express. Unbinding (tex 0) is always allowed. */
+    if (tex && !write) {
+        /* the slot is CLEARED, not left on its previous texture: a later
+         * dispatch must refuse "no texture bound", never write the stale
+         * one the core believes it replaced */
+        compute_slots[slot].tex = 0;
+        ame_set_errorf(AME_ERR_UNSUPPORTED,
+                       "rhi_wgpu: image slot %d: storage textures are write-only "
+                       "on this backend", slot);
+        return;
+    }
+    compute_slots[slot].tex = tex;
+    compute_slots[slot].format = format;
+}
+
+static void on_compute_scope(WGPUPopErrorScopeStatus status, WGPUErrorType type,
+                             WGPUStringView msg, void *u1, void *u2) {
+    (void)u2;
+    rw_compute *q = u1;
+    q->pending = false;
+    if (!q->owned) {
+        free(q);
+        return;
+    }
+    if (status != WGPUPopErrorScopeStatus_Success || type != WGPUErrorType_NoError) {
+        q->failed = true;
+        ame_set_errorf(AME_ERR_PLATFORM, "rhi_wgpu: compute pipeline validation failed: %.*s",
+                       msg.data ? (int)(msg.length > 1024 ? 1024 : msg.length) : 0,
+                       msg.data ? msg.data : "");
+    }
+}
+
+/* Lazy, one per program, under the raster pipelines' latch: the first
+ * dispatch with a bad pipeline loses its frame (the verdict is at best
+ * one event-loop turn away), every later dispatch refuses with it. */
+static WGPUComputePipeline compute_pipeline(rw_program *p) {
+    rw_compute *q = p->compute;
+    if (q) {
+        if (!q->failed) return q->pipeline;
+        ame_set_errorf(AME_ERR_PLATFORM,
+                       "rhi_wgpu: compute pipeline failed for program %d", g_program);
+        return NULL;
+    }
+    q = calloc(1, sizeof *q);
+    if (!q) {
+        ame_set_error(AME_ERR_PLATFORM,
+                      "rhi_wgpu: could not allocate a compute pipeline entry");
+        return NULL;
+    }
+    q->owned = q->pending = true;
+    p->compute = q;
+    WGPUComputePipelineDescriptor d = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+    d.layout = p->layout;
+    d.compute.module = shaders[p->vs].module;
+    d.compute.entryPoint = baked_entry;
+    wgpuDevicePushErrorScope(g_device, WGPUErrorFilter_Validation);
+    q->pipeline = wgpuDeviceCreateComputePipeline(g_device, &d);
+    if (!q->pipeline) q->failed = true;
+    WGPUPopErrorScopeCallbackInfo cb = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
+    cb.mode = WGPUCallbackMode_AllowSpontaneous;
+    cb.callback = on_compute_scope;
+    cb.userdata1 = q;
+    (void)wgpuDevicePopErrorScope(g_device, cb);
+    if (!q->failed) return q->pipeline;
+    ame_set_errorf(AME_ERR_PLATFORM,
+                   "rhi_wgpu: wgpuDeviceCreateComputePipeline failed for program %d",
+                   g_program);
+    return NULL;
+}
+
+/* NOT CACHED, unlike the raster groups: the slot table is global and
+ * rebinds per dispatch, and a cached group would outlive a destroyed
+ * buffer whose handle is then reused - the hit would bind freed memory.
+ * One group per dispatch, released once recorded (the pass retains it). */
+static WGPUBindGroup compute_group(rw_program *p) {
+    size_t n = p->map_n;
+    WGPUBindGroupEntry *entries = n ? calloc(n, sizeof *entries) : NULL;
+    WGPUBindGroup group = NULL;
+    if (n && !entries) {
+        ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: could not allocate compute bindings");
+        return NULL;
+    }
+    for (size_t i = 0; i < n; i++) {
+        const rw_reflect *r = p->map[i].entry;
+        uint32_t binding = (uint32_t)r->binding;
+        if (r->type == RW_STORAGE) {
+            int b = compute_slots[binding].buf;
+            if (!live_buffer(b) || !(bufs[b].usage & RHI_USAGE_STORAGE)) {
+                ame_set_errorf(AME_ERR_NOT_FOUND,
+                               "rhi_wgpu: storage binding %s (slot %u) has no storage "
+                               "buffer bound", r->name, binding);
+                goto done;
+            }
+            entries[i] = (WGPUBindGroupEntry){ .binding = binding,
+                                               .buffer = bufs[b].buf,
+                                               .size = WGPU_WHOLE_SIZE };
+        } else if (r->type == RW_IMAGE2D) {
+            int t = compute_slots[binding].tex;
+            if (t <= 0 || t > texs_n || !texs[t].used || !texs[t].view) {
+                ame_set_errorf(AME_ERR_NOT_FOUND,
+                               "rhi_wgpu: image binding %s (slot %u) has no texture bound",
+                               r->name, binding);
+                goto done;
+            }
+            /* The core passes GL's sized format; GL rejects a bind whose
+             * format disagrees with the kernel's, so this backend does too. */
+            WGPUTextureFormat bound = WGPUTextureFormat_Undefined;
+            for (size_t k = 0; k < sizeof image_formats / sizeof *image_formats; k++)
+                if (image_formats[k].gl == compute_slots[binding].format)
+                    bound = image_formats[k].format;
+            if (bound != r->format) {
+                ame_set_errorf(AME_ERR_UNSUPPORTED,
+                               "rhi_wgpu: image binding %s declares %s but was bound "
+                               "with GL format 0x%04x", r->name,
+                               texture_format_name(r->format), compute_slots[binding].format);
+                goto done;
+            }
+            WGPUTextureFormat real = tex_format(texs[t].format);
+            if (!(wgpuTextureGetUsage(texs[t].tex) & WGPUTextureUsage_StorageBinding)) {
+                ame_set_errorf(AME_ERR_UNSUPPORTED,
+                               "rhi_wgpu: texture %d (%s) has no storage-binding "
+                               "usage for image binding %s declared %s", t,
+                               texture_format_name(real), r->name,
+                               texture_format_name(r->format));
+                goto done;
+            }
+            if (real != r->format) {
+                ame_set_errorf(AME_ERR_UNSUPPORTED,
+                               "rhi_wgpu: texture %d is %s and cannot back image binding "
+                               "%s declared %s", t, texture_format_name(real), r->name,
+                               texture_format_name(r->format));
+                goto done;
+            }
+            entries[i] = (WGPUBindGroupEntry){ .binding = binding,
+                                               .textureView = texs[t].view };
+        } else {
+            entries[i] = (WGPUBindGroupEntry){ .binding = binding,
+                                               .buffer = p->ring,
+                                               .size = uniform_block_size(r->type) };
+        }
+    }
+    WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    d.layout = p->group;
+    d.entryCount = n;
+    d.entries = entries;
+    group = wgpuDeviceCreateBindGroup(g_device, &d);
+    if (!group)
+        ame_set_errorf(AME_ERR_PLATFORM,
+                       "rhi_wgpu: compute bind group creation failed for program %d",
+                       g_program);
+done:
+    free(entries);
+    return group;
+}
+
+void rhi_dispatch(unsigned gx, unsigned gy, unsigned gz) {
+    rw_program *p = get_program(g_program);
+    if (!g_device || !p || !p->layout) {
+        ame_set_error(AME_ERR_NOT_INITIALIZED,
+                      "rhi_wgpu: dispatch needs a ready device and a linked "
+                      "current program");
+        return;
+    }
+    if (p->fs) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rhi_wgpu: dispatch refused: program %d is a raster program",
+                       g_program);
+        return;
+    }
+    if (shaders[p->vs].diag) {
+        ame_set_errorf(AME_ERR_PLATFORM,
+                       "rhi_wgpu: dispatch refused after shader validation for program %d",
+                       g_program);
+        return;
+    }
+    WGPUComputePipeline pipeline = compute_pipeline(p);
+    if (!pipeline || !ensure_ring(p)) return;
+    WGPUBindGroup group = compute_group(p);
+    if (!group) return;
+    uint32_t *offsets = p->uniforms ? calloc(p->uniforms, sizeof *offsets) : NULL;
+    if (p->uniforms && !offsets) {
+        ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: could not allocate uniform offsets");
+        wgpuBindGroupRelease(group);
+        return;
+    }
+    /* A pending clear must reach its attachment before the render pass
+     * closes; the next draw reopens it with Load. */
+    if (pass.clear) (void)open_pass();
+    close_pass();
+    if (!g_compute_pass && ensure_encoder()) {
+        g_compute_pass = wgpuCommandEncoderBeginComputePass(g_encoder, NULL);
+        if (!g_compute_pass)
+            ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: compute pass creation failed");
+    }
+    if (g_compute_pass) {
+        write_uniform_ring(p, offsets);
+        wgpuComputePassEncoderSetPipeline(g_compute_pass, pipeline);
+        wgpuComputePassEncoderSetBindGroup(g_compute_pass, 0, group, p->uniforms,
+                                           offsets);
+        wgpuComputePassEncoderDispatchWorkgroups(g_compute_pass, gx, gy, gz);
+    }
+    wgpuBindGroupRelease(group);
+    free(offsets);
+}
+
+/* WebGPU already orders dispatches and their storage writes within one
+ * compute pass, so no barrier is recorded. What the core's barrier-after-
+ * dispatch idiom needs is the PASS BOUNDARY: its next consumer (a draw, a
+ * blit, a buffer copy) is recorded outside the compute pass, and closing
+ * the pass here ends the kernel's usage scope at the call the core makes. */
+void rhi_barrier(void) { close_compute(); }
+
+/* ---- readback and state queries -------------------------------------- */
 bool rhi_read_pixels(int target, int x, int y, int w, int h, void *out) {
     (void)target; (void)x; (void)y; (void)w; (void)h; (void)out;
     ame_set_error(AME_ERR_UNSUPPORTED,

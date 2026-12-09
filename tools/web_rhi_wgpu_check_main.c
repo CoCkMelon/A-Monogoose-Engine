@@ -23,6 +23,9 @@
  *     hit paths, the offscreen blit;
  *   - the surface: a target-0 draw and a blit to target 0, each
  *     presented (the runner counts configure/acquire/pass/submit);
+ *   - compute: a storage buffer and image2d in the //ame-reflect map,
+ *     linked as a compute-only program, bound by GL slot number, and
+ *     dispatched through a compute pass; raster dispatch is refused;
  *   - honest refusals: readback and a blit FROM the surface report
  *     AME_ERR_UNSUPPORTED (an absent feature must be ABSENT, not a
  *     stub that lies). */
@@ -171,6 +174,64 @@ static void run_checks(void) {
     ok("uniform writes and the unit-1 texture bind record no error",
        ame_last_error_code() == AME_ERR_OK);
 
+    /* This is the baked kernel's map shape: binding numbers in the
+     * comments are also the slots the GL contract binds, not map order. */
+    /* Stored output of shader_wgsl_bake.py on a minimal kernel with one
+     * std430 buffer, one rgba8 writeonly image, and one integer uniform.
+     * Keeping this baked output here makes the reflect-number check
+     * runnable without glslang/naga: backend link, location, and dispatch
+     * below consume these exact lines. */
+    static const char compute_src[] =
+        "struct Params {\n"
+        "    p: array<i32>,\n"
+        "}\n"
+        "struct ame_u_SCALE {\n"
+        "    SCALE: i32,\n"
+        "}\n"
+        "@group(0) @binding(1)\n"
+        "var OUT: texture_storage_2d<rgba8unorm,write>;\n"
+        "@group(0) @binding(0)\n"
+        "var<storage, read_write> unnamed: Params;\n"
+        "@group(0) @binding(2)\n"
+        "var<uniform> unnamed_1: ame_u_SCALE;\n"
+        "fn main_1() {\n"
+        "    textureStore(OUT, vec2i(0), vec4f(f32(unnamed.p[0] * unnamed_1.SCALE)));\n"
+        "}\n"
+        "@compute @workgroup_size(8, 8, 1)\n"
+        "fn main() { main_1(); }\n"
+        "//ame-reflect: Params 0 storage\n"
+        "//ame-reflect: OUT 1 image2d rgba8unorm\n"
+        "//ame-reflect: SCALE 2 uniform int\n";
+    const char *const compute_parts[1] = { compute_src };
+    ame_clear_error();
+    int cs = rhi_shader_create(RHI_STAGE_COMPUTE, 1, compute_parts);
+    int cp = rhi_program_create(cs, 0);
+    bool compute_linked = cp && rhi_program_link(cp);
+    ok("compute WGSL module and storage/image reflect map link",
+       cs && cp && rhi_shader_ok(cs) && compute_linked && rhi_program_ok(cp) &&
+       ame_last_error_code() == AME_ERR_OK);
+    int loc_count = rhi_uniform_loc(cp, "SCALE");
+    ok("stored baked reflect lines round-trip through the backend map", loc_count == 2);
+    ame_clear_error();
+    rhi_use(cp);
+    rhi_uniform_1i(loc_count, 4);
+    rhi_bind_storage(0, ssbo);
+    rhi_bind_image(1, rgba, true, 0x8058u);
+    rhi_dispatch(2, 3, 1);
+    rhi_barrier();
+    ok("storage buffer + rgba8 image dispatch records without error",
+       ame_last_error_code() == AME_ERR_OK);
+    ame_clear_error();
+    rhi_use(prog);
+    rhi_dispatch(1, 1, 1);
+    ok("dispatch refuses a raster program with a named error",
+       ame_last_error_code() == AME_ERR_INVALID_ARGUMENT &&
+       strstr(ame_last_error_detail(), "raster program") != NULL);
+    rhi_bind_storage(0, 0);
+    rhi_bind_image(1, 0, true, 0x8814u);
+    /* the raster checks below draw with prog current, as they did before */
+    rhi_use(prog);
+
     ame_clear_error();
     rhi_frame_begin();
     rhi_begin(tc);
@@ -263,6 +324,8 @@ static void run_checks(void) {
     ok("a blit from the surface refuses with AME_ERR_UNSUPPORTED",
        ame_last_error_code() == AME_ERR_UNSUPPORTED);
 
+    rhi_program_destroy(cp);
+    rhi_shader_destroy(cs);
     rhi_program_destroy(prog);
     rhi_shader_destroy(vs);
     rhi_shader_destroy(fs);

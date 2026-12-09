@@ -169,15 +169,44 @@ def wrap_uniforms(src: str, module_stage: str) -> str:
     # GLSL comments):
     #   //ame-reflect: NAME BINDING uniform TYPE
     #   //ame-reflect: NAME BINDING texture2d     (sampler at BINDING+1)
-    # Binding NUMBERS are the bake's assignment, not declaration order
-    # (they interleave; rhi_wgpu.c reads this map, never the file
-    # order). And a TYPE's block is ONE value at offset 0: a vec3 is a
+    #   //ame-reflect: NAME BINDING storage      (explicit std430 SSBO)
+    #   //ame-reflect: NAME BINDING image2d FORMAT (write-only image2D)
+    # Uniform and texture binding NUMBERS are the bake's assignment, not
+    # declaration order (they interleave; rhi_wgpu.c reads this map,
+    # never the file order). Storage and image numbers are the KERNEL'S
+    # OWN layout(binding = N): the core binds them by that number
+    # (rp_compute_run's rhi_bind_storage(0/2) and rhi_bind_image(1)), so
+    # the map repeats it, and FORMAT is already the WGSL spelling of the
+    # GL qualifier. And a TYPE's block is ONE value at offset 0: a vec3 is a
     # 12-byte block (16-aligned in WGSL's uniform layout), which covers
     # glUniform3fv(loc, 1, ...) exactly and does NOT express std140
     # arrays - if the core ever passes count > 1 the map needs the
     # array form first.
     block = ""
     reflect = []
+    # An explicit kernel binding the patterns below miss would be absent
+    # from the map, and the backend's bind-group layout - built from the
+    # map alone - would silently omit it; every buffer/image2D
+    # declaration must be one of the two shapes, or the bake fails.
+    kernel_decls = len(re.findall(r'\bbuffer\s+\w+\s*\{', src)) + \
+        len(re.findall(r'\bimage2D\s+\w+\s*;', src))
+    for binding, name in re.findall(
+            r'layout\s*\(\s*std430\s*,\s*binding\s*=\s*(\d+)\s*\)'
+            r'\s*buffer\s+(\w+)\s*\{', src):
+        reflect.append(f"{name} {binding} storage")
+    image_formats = {"rgba8": "rgba8unorm", "rgba32f": "rgba32float",
+                     "r32f": "r32float"}
+    for binding, qualifier, name in re.findall(
+            r'layout\s*\(\s*binding\s*=\s*(\d+)\s*,\s*(\w+)\s*\)'
+            r'\s*uniform\s+writeonly\s+image2D\s+(\w+)\s*;', src):
+        if qualifier not in image_formats:
+            fail(f"unhandled image2D format {qualifier} ({name})")
+        reflect.append(f"{name} {binding} image2d {image_formats[qualifier]}")
+    if len(reflect) != kernel_decls:
+        fail(f"{kernel_decls} buffer/image2D "
+             f"declaration(s), {len(reflect)} in the explicit shapes "
+             f"(layout(std430, binding = N) buffer NAME {{ or "
+             f"layout(binding = N, FMT) uniform writeonly image2D NAME;)")
     # STAGE-DISJOINT BINDINGS. next_binding() restarts per module, so a
     # vert and its frag both claimed binding 0 - and WebGPU cannot bind
     # two resources at @group(0) @binding(0) in one pipeline. The

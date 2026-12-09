@@ -14,6 +14,7 @@ import { resolve } from "node:path";
 
 let submits = 0, writes = 0, textures = 0;
 let draws = 0, passes = 0, pipelines = 0, bindGroups = 0;
+let computePipelines = 0, computePasses = 0, dispatches = 0, computeBindGroups = 0;
 let surfaceConfigures = 0, surfaceAcquires = 0, surfaceSubmits = 0;
 let surfacePasses = 0, surfaceDraws = 0, maskedClearDraws = 0, foldedClears = 0;
 
@@ -137,13 +138,47 @@ const device = {
     createShaderModule() { return new MockObject(); },
     createBindGroupLayout() { return new MockObject(); },
     createPipelineLayout() { return new MockObject(); },
-    createBindGroup() { bindGroups += 1; return new MockObject(); },
+    createBindGroup(desc) {
+        bindGroups += 1;
+        /* the probe's kernel group: a STORAGE buffer bound whole (the
+         * bridge hands buffers over as { buffer, offset[, size] }) next to
+         * a view of a storage-capable texture */
+        const entries = desc.entries ?? [];
+        if (entries.some((e) => e.resource?.buffer instanceof MockBuffer &&
+                                (e.resource.buffer.usage & 0x80) &&
+                                e.resource.size === undefined) &&
+            entries.some((e) => e.resource instanceof MockTextureView &&
+                                (e.resource.texture.usage & 0x08)))
+            computeBindGroups += 1;
+        return new MockObject();
+    },
     createRenderPipeline(desc) {
         pipelines += 1;
         return Object.assign(new MockObject(), { target: desc.fragment?.targets?.[0],
                                                  entryPoint: desc.fragment?.entryPoint });
     },
-    createCommandEncoder() { return drawEncoder(); },
+    createComputePipeline() {
+        computePipelines += 1;
+        return new MockObject();
+    },
+    createCommandEncoder() {
+        const enc = drawEncoder();
+        enc.beginComputePass = () => {
+            computePasses += 1;
+            return {
+                setPipeline() {},
+                setBindGroup() {},
+                dispatchWorkgroups(x, y, z) {
+                    dispatches += 1;
+                    if (x !== 2 || y !== 3 || z !== 1)
+                        throw new Error(`wrong compute dispatch ${x},${y},${z}`);
+                },
+                end() {},
+                set label(v) { this._label = v; },
+            };
+        };
+        return enc;
+    },
     /* the mock validates nothing, so every scope pops clean - the
      * bridge awaits the result, hence the promise */
     pushErrorScope() {},
@@ -217,7 +252,9 @@ async function main() {
                 `textures=${textures} surfaceConfigures=${surfaceConfigures} ` +
                 `surfaceAcquires=${surfaceAcquires} surfacePasses=${surfacePasses} ` +
                 `surfaceDraws=${surfaceDraws} surfaceSubmits=${surfaceSubmits} ` +
-                `maskedClearDraws=${maskedClearDraws} foldedClears=${foldedClears}`);
+                `maskedClearDraws=${maskedClearDraws} foldedClears=${foldedClears} ` +
+                `computePipelines=${computePipelines} computePasses=${computePasses} ` +
+                `dispatches=${dispatches} computeBindGroups=${computeBindGroups}`);
     let short = false;
     for (const [name, got, want] of [["draws", draws, 4], ["passes", passes, 3],
                                      ["pipelines", pipelines, 2],
@@ -229,7 +266,11 @@ async function main() {
             short = true;
         }
     }
-    for (const [name, got, want] of [["surfaceConfigures", surfaceConfigures, 1],
+    for (const [name, got, want] of [["computePipelines", computePipelines, 1],
+                                     ["computePasses", computePasses, 1],
+                                     ["dispatches", dispatches, 1],
+                                     ["computeBindGroups", computeBindGroups, 1],
+                                     ["surfaceConfigures", surfaceConfigures, 1],
                                      ["surfaceAcquires", surfaceAcquires, 2],
                                      ["surfacePasses", surfacePasses, 2],
                                      ["surfaceDraws", surfaceDraws, 2],
@@ -248,7 +289,7 @@ async function main() {
         console.error(`FAIL the probe reported failures (exit ${code})`);
         return 1;
     }
-    console.log("PASS web_rhi_wgpu_check: raster and target-0 surface work end to end");
+    console.log("PASS web_rhi_wgpu_check: raster, compute and target-0 surface work end to end");
     return 0;
 }
 
