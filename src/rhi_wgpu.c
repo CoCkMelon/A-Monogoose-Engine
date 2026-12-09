@@ -160,6 +160,7 @@ enum { RW_COMPUTE_SLOTS = 1000 };
 static struct { int buf, tex; unsigned format; } compute_slots[RW_COMPUTE_SLOTS];
 
 static void raster_shutdown(void);
+static void set_error_code(unsigned code);
 static bool configure_surface(void);
 static void release_surface_texture(void);
 static void submit_before_write(void);
@@ -197,6 +198,7 @@ static WGPUQueue g_queue;
 static WGPUSurface g_surface;
 static WGPUTextureFormat g_surface_format;
 static rhi_caps g_caps;
+static WGPULimits g_limits; /* the device's own numbers; queries read it */
 static bool g_failed;
 /* Target 0. GL's default framebuffer carries a depth buffer (the
  * bootstraps ask for 24 bits), so the backbuffer gets the backend's own
@@ -294,10 +296,12 @@ int rhi_init(void) {
     g_caps.buffer_copy = true;
     g_caps.npot = true;
     WGPULimits lim = WGPU_LIMITS_INIT;
-    if (wgpuDeviceGetLimits(g_device, &lim) == WGPUStatus_Success)
+    if (wgpuDeviceGetLimits(g_device, &lim) == WGPUStatus_Success) {
         g_caps.max_texture = (int)lim.maxTextureDimension2D;
-    else
+        g_limits = lim; /* rhi_query_int answers the compute caps from it */
+    } else {
         g_caps.max_texture = 2048;
+    }
     return configure_surface() ? 1 : 0;
 }
 
@@ -385,14 +389,45 @@ bool rhi_buffer_copy(int dst, size_t dst_off, int src, size_t src_off,
     return true;
 }
 
-void rhi_buffer_read(int buf, void *out, size_t bytes) {
+bool rhi_buffer_read(int buf, void *out, size_t bytes) {
     /* see the header: mapAsync needs the host's event loop, so a
-     * synchronous read cannot exist here today */
+     * synchronous read cannot exist here today - and the bool says so
+     * at the call site instead of the core returning success for it */
     (void)buf; (void)out; (void)bytes;
     ame_set_error(AME_ERR_UNSUPPORTED,
                   "rhi_wgpu: buffer readback is asynchronous on this backend; "
                   "the core's synchronous readback stays GL-side until it is "
                   "made async");
+    return false;
+}
+
+/* THE VBO BACKING LADDER (rhi.h; docs/compute_geometry.txt (a)). GL
+ * climbs from persistent maps to subdata writes; WebGPU has ONE rung -
+ * no buffer mapping survives without the host's event loop, so every
+ * write is a queue write and the core takes its subdata path. The trio
+ * exists so the core's one code path (vbo_write) needs no backend
+ * knowledge: init reports the mode, the mapped pointer is NULL, and a
+ * flush of nothing is a no-op. These live HERE - a stub in the app
+ * bootstrap made the missing entry points invisible to every check
+ * (review of e81b62d); web/build.sh --gpu now fails the build if they
+ * ever move back out. */
+int rhi_vbo_init(int buf, size_t bytes) {
+    /* rhi_buffer_create already gave the buffer its store (WebGPU has
+     * no separate storage-ladder step); this reports the rung. */
+    (void)buf;
+    (void)bytes;
+    return 0; /* mode 0: subdata writes */
+}
+
+void *rhi_vbo_mapped_ptr(int buf) {
+    (void)buf;
+    return NULL; /* mode 0: nothing is mapped */
+}
+
+void rhi_vbo_flush(int buf, size_t offset, size_t bytes) {
+    (void)buf;
+    (void)offset;
+    (void)bytes; /* mode 0: nothing to flush */
 }
 
 void rhi_buffer_destroy(int buf) {
@@ -1979,6 +2014,7 @@ static void on_pipeline_scope(WGPUPopErrorScopeStatus status, WGPUErrorType type
     }
     if (status != WGPUPopErrorScopeStatus_Success || type != WGPUErrorType_NoError) {
         q->failed = true;
+        set_error_code(0x0502 /* GL_INVALID_OPERATION */);
         ame_set_errorf(AME_ERR_PLATFORM, "rhi_wgpu: render pipeline validation failed: %.*s",
                        msg.data ? (int)(msg.length > 1024 ? 1024 : msg.length) : 0,
                        msg.data ? msg.data : "");
@@ -2185,6 +2221,7 @@ static bool ensure_ring(rw_program *p) {
     d.size = (uint64_t)slots * RW_UNIFORM_SLOT;
     WGPUBuffer ring = wgpuDeviceCreateBuffer(g_device, &d);
     if (!ring) {
+        set_error_code(0x0505 /* GL_OUT_OF_MEMORY */);
         ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: uniform ring allocation failed");
         return false;
     }
@@ -2754,6 +2791,7 @@ static void on_compute_scope(WGPUPopErrorScopeStatus status, WGPUErrorType type,
     }
     if (status != WGPUPopErrorScopeStatus_Success || type != WGPUErrorType_NoError) {
         q->failed = true;
+        set_error_code(0x0502 /* GL_INVALID_OPERATION */);
         ame_set_errorf(AME_ERR_PLATFORM, "rhi_wgpu: compute pipeline validation failed: %.*s",
                        msg.data ? (int)(msg.length > 1024 ? 1024 : msg.length) : 0,
                        msg.data ? msg.data : "");
@@ -2957,6 +2995,18 @@ int rhi_query_int(int what) {
     case RHI_Q_DEPTH_WRITEMASK: return st.mask;
     case RHI_Q_DEPTH_FUNC: return st.func;
     case RHI_Q_MAX_TEXTURE: return g_caps.max_texture;
+    /* the compute caps the core's probe reads (load_compute_gl): the
+     * GL name of the query is just its vocabulary - WebGPU exposes the
+     * same numbers as device limits, and answering 0 here made the
+     * core conclude "no SSBOs, no compute" on a backend that has both
+     * (review of e81b62d) */
+    case RHI_Q_SSBO_MAX: return (int)g_limits.maxStorageBuffersPerShaderStage;
+    case RHI_Q_WORKGROUP_MAX:
+        return (int)g_limits.maxComputeInvocationsPerWorkgroup;
+    case RHI_Q_WORKGROUP_COUNT_X:
+    case RHI_Q_WORKGROUP_COUNT_Y:
+    case RHI_Q_WORKGROUP_COUNT_Z:
+        return (int)g_limits.maxComputeWorkgroupsPerDimension;
     default: return 0;
     }
 }
@@ -2964,7 +3014,25 @@ bool rhi_query_bool(int what) { return what == RHI_Q_DEPTH_WRITEMASK && st.mask;
 float rhi_query_float(int what) {
     return what == RHI_Q_DEPTH_CLEAR ? (float)g_clear_depth : 0.0f;
 }
-unsigned rhi_error(void) { return 0; }
+/* GL ERROR SEMANTICS (rhi.h: 0 = GL_NO_ERROR). WebGPU has no error
+ * flag to poll - validation verdicts arrive asynchronously - so the
+ * backend keeps the one sticky code the core's drain/verify idioms
+ * read: set where GPU work is refused or a validation verdict lands,
+ * returned ONCE, then cleared (the core's `while (rhi_error() != 0) {}`
+ * drain keeps working). The numeric space is GL's: 0x0502
+ * INVALID_OPERATION for refusals/verdicts, 0x0505 OUT_OF_MEMORY for
+ * allocation failures. */
+static unsigned g_sticky_error;
+
+static void set_error_code(unsigned code) {
+    if (!g_sticky_error) g_sticky_error = code;
+}
+
+unsigned rhi_error(void) {
+    unsigned e = g_sticky_error;
+    g_sticky_error = 0;
+    return e;
+}
 void rhi_finish(void) {
     if (g_queue)
         (void)wgpuQueueOnSubmittedWorkDone(

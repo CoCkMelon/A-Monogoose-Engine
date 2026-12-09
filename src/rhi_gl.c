@@ -266,8 +266,11 @@ int rhi_init(void) {
         glGetBufferSubData_) {
         GLint wg = 0;
         while (glGetError() != GL_NO_ERROR) { }
-        glGetIntegeri_v_(0x90EB /* GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS */,
-                         0, &wg);
+        /* 0x90EB (MAX_COMPUTE_WORK_GROUP_INVOCATIONS) is a PLAIN integer
+         * query - asking an indexed getter returns 0 on hardware that has
+         * plenty of compute, and calling it through an unchecked proc
+         * pointer is a NULL call on a context without it */
+        glGetIntegerv(0x90EB, &wg);
         if (glGetError() == GL_NO_ERROR && wg > 0)
             caps.compute = true;
     }
@@ -380,9 +383,9 @@ bool rhi_buffer_copy(int dst, size_t dst_off, int src, size_t src_off,
 #endif
 }
 
-void rhi_buffer_read(int buf, void *out, size_t bytes) {
+bool rhi_buffer_read(int buf, void *out, size_t bytes) {
 #ifndef AME_GL_DIRECT
-    if (!buf || !glGetBufferSubData_) return;
+    if (!buf || !glGetBufferSubData_) return false;
     unsigned target = (bufs[buf].usage & RHI_USAGE_STORAGE)
                           ? GL_SHADER_STORAGE_BUFFER
                           : (bufs[buf].usage & RHI_USAGE_INDEX)
@@ -392,6 +395,7 @@ void rhi_buffer_read(int buf, void *out, size_t bytes) {
 #else
     (void)buf; (void)out; (void)bytes;
 #endif
+    return glGetError() == GL_NO_ERROR;
 }
 
 void rhi_buffer_destroy(int buf) {
@@ -965,7 +969,10 @@ bool rhi_read_pixels(int target, int x, int y, int w, int h, void *out) {
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, out);
     rhi_begin(prev_fb);
-    return true;
+    /* the verdict is part of the contract: a failed read must not read
+     * as success (the core captured uninitialized pixels and returned
+     * true - found by the e81b62d re-audit) */
+    return glGetError() == GL_NO_ERROR;
 }
 
 int rhi_fence(void) {

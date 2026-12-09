@@ -74,8 +74,10 @@ void rhi_buffer_update(int buf, size_t offset, const void *data, size_t bytes);
  * into the batch VBO); false when the backend has no copy */
 bool rhi_buffer_copy(int dst, size_t dst_off, int src, size_t src_off,
                      size_t bytes);
-/* CPU readback of a storage buffer (the compute readback path) */
-void rhi_buffer_read(int buf, void *out, size_t bytes);
+/* CPU readback of a storage buffer (the compute readback path). bool:
+ * the core REPORTS the outcome - a refusal must not read as success
+ * (the GL error channel is rhi_error()'s; this is the direct answer) */
+bool rhi_buffer_read(int buf, void *out, size_t bytes);
 void rhi_buffer_destroy(int buf);
 
 /* The VBO backing ladder (rp_vbo_storage_mode's contract). The GL

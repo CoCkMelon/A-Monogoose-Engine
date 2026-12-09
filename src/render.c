@@ -1695,13 +1695,17 @@ static void load_compute_gl(void) {
 
     /* GL 4.3 is the first version where compute exists at all; the engine's
      * request is 3.3, and a driver may hand back anything >= that. Read the
-     * real numbers rather than the request. */
+     * real numbers rather than the request. A backend that reports NO GL
+     * version (0/0) is not a GL backend - its caps.compute is the legality
+     * vouch (rhi_gl's probe already encodes the same version rule), and
+     * gating a non-GL backend on GL versions silently disabled WebGPU
+     * compute (review of e81b62d). */
     GLint major = 0, minor = 0;
     major = rhi_query_int(RHI_Q_GL_MAJOR);
     minor = rhi_query_int(RHI_Q_GL_MINOR);
     g_compute_major = major;
     g_compute_minor = minor;
-    if (major < 4 || (major == 4 && minor < 3)) {
+    if (major != 0 && (major < 4 || (major == 4 && minor < 3))) {
         /* Entry points present but version too low: do not trust the
          * pointers alone. This is the GLES/compat-profile case where the
          * symbols exist but dispatch is not legal. */
@@ -3986,8 +3990,13 @@ bool rp_read_pixels(uint8_t *rgba_out, int w, int h) {
                       "readback requires an output buffer and positive dimensions");
         return false;
     }
-    rhi_read_pixels(rhi_query_int(RHI_Q_FRAMEBUFFER), 0, 0, w, h,
-                    rgba_out);
+    if (!rhi_read_pixels(rhi_query_int(RHI_Q_FRAMEBUFFER), 0, 0, w, h,
+                         rgba_out)) {
+        /* the verdict is part of the contract: flipping and returning
+         * true over a failed read handed the caller uninitialized
+         * pixels (review of e81b62d) */
+        return false;
+    }
     /* flip rows to top-down */
     for (int y = 0; y < h / 2; y++) {
         uint8_t *a = rgba_out + (size_t)y * (size_t)w * 4;
@@ -4771,8 +4780,9 @@ bool rp_compute_read_back(int handle, void *out, size_t bytes) {
     }
     /* glGetBufferSubData is a full pipeline sync. Documented, not hidden:
      * this is the debugging/golden path, and the caller pays for it. */
-    rhi_buffer_read(C.buf[i].id, out, bytes);
-    return true;
+    /* the bool is the verdict: a backend that cannot read must not
+     * read as success (review of e81b62d) */
+    return rhi_buffer_read(C.buf[i].id, out, bytes);
 }
 
 /* Compile (or fetch) the kernel for `src`. Cached by source content in an

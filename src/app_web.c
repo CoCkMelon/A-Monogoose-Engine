@@ -163,28 +163,11 @@ static double g_last_time;
 static int g_argc;
 static char **g_argv;
 
-#if defined(AME_RHI_WGPU)
-/* The WebGPU backend's VBO rung (rhi.h's ladder contract). It has NO
- * persistent maps - rhi_wgpu reports vbo_storage_mode 0 - so the core takes
- * its subdata path and these are the honest mode-0 answers: the buffer store
- * already exists (rhi_buffer_create made it), there is nothing to map, and
- * there is nothing to flush. They live HERE only because this wiring slice's
- * file boundary does not include src/rhi_wgpu.c, where the rest of the
- * backend's rhi_* entry points are; W3c.2 moves them there. Without them the
- * full engine does not LINK on the WebGPU variant (render.c's vbo path is
- * unconditional), which is exactly what the GPU boot gate caught. */
-int rhi_vbo_init(int buf, size_t bytes) {
-    (void)buf; (void)bytes;
-    return 0; /* mode 0: plain buffer subdata writes */
-}
-void *rhi_vbo_mapped_ptr(int buf) {
-    (void)buf;
-    return NULL; /* no persistent map exists on this backend */
-}
-void rhi_vbo_flush(int buf, size_t offset, size_t bytes) {
-    (void)buf; (void)offset; (void)bytes; /* mode 2 only; never reached */
-}
-#endif
+/* The VBO trio (rhi_vbo_init/mapped_ptr/flush) is a BACKEND entry point
+ * and lives in src/rhi_wgpu.c. web/build.sh --gpu refuses the build if a
+ * shim for it reappears here: a backend entry point in the bootstrap
+ * hides the real one's absence from every link trace and gate (the
+ * e81b62d review caught exactly that). */
 
 static void web_shutdown(void);
 

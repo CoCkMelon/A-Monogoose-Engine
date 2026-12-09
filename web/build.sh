@@ -37,6 +37,13 @@ done
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 if [ "$GPU" -eq 1 ]; then
+    # the VBO trio is a BACKEND entry point (src/rhi_wgpu.c): a shim in
+    # the bootstrap hides the real one's absence from every link trace
+    # and gate (review of e81b62d) - its presence here is a build error
+    if grep -q 'rhi_vbo_init' "$ROOT/src/app_web.c"; then
+        printf 'web/build.sh: rhi_vbo_init must live in the rhi backend, not app_web.c\n' >&2
+        exit 1
+    fi
     exec sh "$ROOT/tools/web_boot_check.sh" --gpu "$ROOT"
 fi
 OUT="$ROOT/docs/games"
