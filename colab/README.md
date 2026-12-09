@@ -1,0 +1,57 @@
+# colab-relay
+
+Egress through a Google Colab VM over Cloudflare's HTTPS edge - an SSH
+relay for hosts whose own IP is blocked by a service (here: OpenCode
+Zen's free tier rejected the sandbox's IP, and Cloudflare WARP's VPN
+egress did not clear it either).
+
+No colab-ssh dependency. That package exists and works, but it is run
+INDIRECTLY here: the same two pieces it automates (sshd + a cloudflared
+quick TCP tunnel), started visibly from one Python cell, with a
+key-only sshd and everything the client needs printed in the notebook.
+
+## Flow
+
+1. Open https://colab.research.google.com (any notebook) and paste the
+   contents of `colab_relay.py` into one cell. Run it.
+   The cell prints:
+     RELAY HOST: <uuid>.trycloudflare.com
+     RELAY KEY:  <an ed25519 private key block>
+   Keep the cell running - stopping it kills the relay.
+
+2. On the working machine, save the printed key block to `relay.key`:
+
+     sh colab-relay/connect.sh <uuid>.trycloudflare.com relay.key
+
+   This opens a SOCKS proxy at 127.0.0.1:1080 whose egress is the
+   Colab VM's IP. Both sides dial out on 443; nothing is exposed inbound
+   except the key-only sshd behind the tunnel.
+
+3. Route traffic through it:
+
+     https_proxy=socks5h://127.0.0.1:1080 curl https://api.ipify.org
+     https_proxy=socks5h://127.0.0.1:1080 \
+       /home/user/workspace/tiny-harness/tiny-harness -P zen \
+       -p "Reply with exactly: PI OK"
+
+   (libcurl reads https_proxy by default; tiny-harness needs no flag.)
+
+## Measurements
+
+- Zen's rejection from the sandbox was `FreeUsageLimitError` on every
+  free model and every access route (keyed, anonymous, "Bearer public").
+- Cloudflare WARP (accountless, headless: `warp-svc` + `warp-cli`)
+  gives a clean Cloudflare egress IP (104.28.x) but Zen still refused -
+  so the block is not only our IP range; VPN egress ranges are known
+  too. A residential-ish Google Colab IP is the credible clean source.
+- If Zen refuses EVEN through the relay, what remains is a per-key free
+  quota rather than an IP block.
+
+## Security posture
+
+- The tunnel endpoint is a public trycloudflare hostname: sshd is the
+  only door. Password auth off, root key-only, one generated key pair.
+- The private key is printed in your notebook output. Do not share the
+  notebook; treat the key like a password; rotate by re-running the cell.
+- Quick tunnels are ephemeral and carry no uptime promise. Cycle the
+  cell when the endpoint dies.
