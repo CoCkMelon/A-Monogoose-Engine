@@ -136,7 +136,7 @@ if bake:
     for path in sorted((work / "corpus").glob("*.wgsl")):
         text = path.read_text()
         if ".vert" in path.name:
-            if "ame_ndc_z_remap" not in text or "p.z * 0.5 + 0.5" not in text:
+            if "ame_ndc_z_remap" not in text or "p.z * 0.5 + 0.5 * p.w" not in text:
                 errors.append(f"{path.name}: no vertex z remap "
                               f"(GL NDC [-1, 1] -> WebGPU [0, 1])")
             else:

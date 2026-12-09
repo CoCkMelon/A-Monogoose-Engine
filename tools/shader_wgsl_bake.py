@@ -33,7 +33,7 @@ straight path failed on it):
 After naga, two text passes with a mandatory re-parse (a failed re-parse
 fails the bake): depth_wgsl_rewrite collapses depth sampler pairs, and
 vertex_z_remap maps every .vert entry point's clip z from GL's [-1, 1]
-to WebGPU's [0, 1] (z' = z * 0.5 + 0.5).
+to WebGPU's [0, 1] (z' = z * 0.5 + 0.5 * w).
 
 Usage: tools/shader_wgsl_bake.py shaders_dir out_dir
 Writes out_dir/<name>.wgsl next to the intermediate .glsl/.spv (kept:
@@ -343,8 +343,30 @@ def _matching(src: str, start: int, open_ch: str, close_ch: str) -> int:
     return -1
 
 
+# The engine's shared vertex layout (rhi.h / render.h CUSTOM contract).
+# The bake pins these locations EXPLICITLY: auto-map by declaration
+# order silently miswires any shader whose `in` order differs (a_uv
+# reading a_nrm, a_lit reading a_nrm.x - found by review, invisible to
+# the gate mock which compiles no WGSL).
+ATTRIB_LOCATION = {"a_pos": 0, "a_nrm": 1, "a_uv": 2, "a_col": 3, "a_lit": 4}
+
+
+def pin_attrib_locations(src: str) -> str:
+    """Give every vertex input its contracted layout(location = N)."""
+    for m in re.finditer(r"(?m)^\s*in\s+\w+\s+(\w+)\s*;", src):
+        if m.group(1) not in ATTRIB_LOCATION:
+            fail(f"vertex input {m.group(1)} has no contracted location "
+                 f"({', '.join(ATTRIB_LOCATION)}) - the engine's shared "
+                 f"layout cannot bind it")
+    return re.sub(r"(?m)^(\s*)(in\s+\w+\s+)(\w+)\s*;",
+                  lambda m: f"{m.group(1)}layout(location = "
+                            f"{ATTRIB_LOCATION[m.group(3)]}) "
+                            f"{m.group(2)}{m.group(3)};",
+                  src)
+
+
 Z_REMAP_HELPER = """fn ame_ndc_z_remap(p: vec4<f32>) -> vec4<f32> {
-    return vec4<f32>(p.x, p.y, p.z * 0.5 + 0.5, p.w);
+    return vec4<f32>(p.x, p.y, p.z * 0.5 + 0.5 * p.w, p.w);
 }
 """
 
@@ -353,7 +375,7 @@ def vertex_z_remap(wgsl: str) -> str:
     """GL's NDC z is [-1, 1] and the rasterizer maps (z + 1) / 2 to depth;
     WebGPU's clip space is z in [0, 1] directly and clips outside it. The
     engine's vertex shaders do GLSL z math, so every @vertex entry point's
-    builtin(position) output is remapped z' = z * 0.5 + 0.5, after naga.
+    builtin(position) output is remapped z' = z * 0.5 + 0.5 * w, after naga.
     The caller re-parses the result: a shape naga no longer recognises
     fails the bake instead of shipping broken WGSL."""
     # naga names the position field per output struct; remember which
@@ -455,6 +477,11 @@ def main() -> None:
         for srgb in (False, True):
             glsl = flavour(fix_mul_extended(
                 wrap_uniforms(compose(mod, common), stage)))
+            if stage == "vert":
+                # pin the vertex inputs to the engine's shared layout
+                # (see ATTRIB_LOCATION) - BEFORE glslang, whose
+                # auto-map would otherwise assign declaration order
+                glsl = pin_attrib_locations(glsl)
             suffix = ".srgb.wgsl" if srgb else ".wgsl"
             gpath = out / f"{mod.name}{'.srgb' if srgb else ''}.glsl"
             spath = out / f"{mod.name}{'.srgb' if srgb else ''}.spv"
