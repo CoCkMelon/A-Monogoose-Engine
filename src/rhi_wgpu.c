@@ -163,6 +163,7 @@ static bool configure_surface(void);
 static void release_surface_texture(void);
 static void submit_before_write(void);
 static void forget_texture_groups(int tex);
+static void helper_rewind(void);
 
 static int alloc_slot(void **p, int *cap, int *n, size_t esz) {
     char *tbl = *p;
@@ -762,6 +763,10 @@ static bool submit_encoder(void) {
     if (cb) {
         wgpuQueueSubmit(g_queue, 1, &cb);
         wgpuCommandBufferRelease(cb);
+        /* everything recorded into the helper passes is submitted now, so
+         * their uniform slots may be written again: the queue orders the
+         * new write after the commands that still read the old contents */
+        helper_rewind();
     } else {
         ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: command encoder finish failed");
     }
@@ -852,21 +857,122 @@ void rhi_clear_color(float r, float g, float b, float a) {
 void rhi_clear_depth(double d) {
     g_clear_depth = d < 0.0 ? 0.0 : d > 1.0 ? 1.0 : d;
 }
-static const char masked_clear_wgsl[] =
-    "@group(0) @binding(0) var<uniform> clear_color: vec4f;\n"
-    "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n"
-    "  let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));\n"
-    "  return vec4f(p * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 0.0, 1.0);\n"
+/* Both backend-internal fullscreen passes rasterize the SAME triangle:
+ * one vertex stage means a later change to it cannot fix only one of
+ * them. The blit's fragment consumes uv; the clear's ignores it (an
+ * unused vertex output is legal, a missing fragment input is not). */
+#define TRI_VS_WGSL \
+    "struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f }\n" \
+    "@vertex fn vs(@builtin(vertex_index) i: u32) -> V {\n" \
+    "  let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));\n" \
+    "  return V(vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 0.0, 1.0), uv);\n" \
     "}\n"
+
+static const char clear_wgsl[] = TRI_VS_WGSL
+    "@group(0) @binding(0) var<uniform> clear_color: vec4f;\n"
     "@fragment fn fs() -> @location(0) vec4f { return clear_color; }\n";
 
-static bool masked_clear(WGPUTextureView view, WGPUTextureFormat format,
-                         unsigned mask, WGPUColor color, int w, int h) {
+/* The helper passes' GPU objects live until raster_shutdown, not one call.
+ * A pipeline is keyed by every descriptor field that changes it: the
+ * attachment format, and for the clear the captured write mask (WebGPU has
+ * no dynamic write mask). One unkeyed pipeline would either mismatch a
+ * later attachment format (a validation error) or silently write the
+ * first mask's channels. The uniform slots are a ring, because writes to
+ * one shared block would give every recorded draw the LAST value (the
+ * draw ring's header note); a slot is reused only after its commands were
+ * submitted. */
+typedef struct {
+    WGPUTextureFormat format;
+    unsigned mask;
+    WGPURenderPipeline pipeline;
+} rw_helper_pipeline;
+
+typedef struct {
+    WGPUBuffer uniform;
+    WGPUBindGroup group;
+    WGPUTextureView view; /* the source view `group` samples (blit) */
+} rw_helper_slot;
+
+typedef struct {
+    WGPUShaderModule module;
+    WGPUBindGroupLayout group_layout;
+    WGPUPipelineLayout layout;
+    WGPUSampler sampler; /* the blit's immutable nearest/clamp sampler */
+    rw_helper_pipeline *pipelines;
+    size_t pipelines_n, pipelines_cap;
+    rw_helper_slot *slots;
+    size_t slots_n, slots_cap, cursor;
+} rw_helper_cache;
+
+static rw_helper_cache clear_cache, blit_cache;
+
+static void helper_rewind(void) {
+    clear_cache.cursor = blit_cache.cursor = 0;
+}
+
+static rw_helper_pipeline *helper_variant(rw_helper_cache *c,
+                                          WGPUTextureFormat format,
+                                          unsigned mask) {
+    for (size_t i = 0; i < c->pipelines_n; i++)
+        if (c->pipelines[i].format == format && c->pipelines[i].mask == mask)
+            return &c->pipelines[i];
+    if (c->pipelines_n == c->pipelines_cap) {
+        size_t nc = c->pipelines_cap ? c->pipelines_cap * 2 : 4;
+        if (nc < c->pipelines_cap || nc > SIZE_MAX / sizeof *c->pipelines)
+            return NULL;
+        void *q = realloc(c->pipelines, nc * sizeof *c->pipelines);
+        if (!q) return NULL;
+        c->pipelines = q;
+        c->pipelines_cap = nc;
+    }
+    rw_helper_pipeline *v = &c->pipelines[c->pipelines_n++];
+    *v = (rw_helper_pipeline){ .format = format, .mask = mask };
+    return v;
+}
+
+static rw_helper_slot *helper_slot(rw_helper_cache *c) {
+    if (c->cursor == c->slots_n) {
+        if (c->slots_n == c->slots_cap) {
+            size_t nc = c->slots_cap ? c->slots_cap * 2 : 4;
+            if (nc < c->slots_cap || nc > SIZE_MAX / sizeof *c->slots)
+                return NULL;
+            void *q = realloc(c->slots, nc * sizeof *c->slots);
+            if (!q) return NULL;
+            memset((char *)q + c->slots_cap * sizeof *c->slots, 0,
+                   (nc - c->slots_cap) * sizeof *c->slots);
+            c->slots = q;
+            c->slots_cap = nc;
+        }
+        c->slots_n++;
+    }
+    return &c->slots[c->cursor++];
+}
+
+static void helper_cache_release(rw_helper_cache *c) {
+    for (size_t i = 0; i < c->pipelines_n; i++)
+        if (c->pipelines[i].pipeline)
+            wgpuRenderPipelineRelease(c->pipelines[i].pipeline);
+    free(c->pipelines);
+    for (size_t i = 0; i < c->slots_n; i++) {
+        if (c->slots[i].group) wgpuBindGroupRelease(c->slots[i].group);
+        if (c->slots[i].uniform) wgpuBufferRelease(c->slots[i].uniform);
+    }
+    free(c->slots);
+    if (c->sampler) wgpuSamplerRelease(c->sampler);
+    if (c->layout) wgpuPipelineLayoutRelease(c->layout);
+    if (c->group_layout) wgpuBindGroupLayoutRelease(c->group_layout);
+    if (c->module) wgpuShaderModuleRelease(c->module);
+    memset(c, 0, sizeof *c);
+}
+
+static bool clear_ready(void) {
+    if (clear_cache.module) return true;
     WGPUShaderSourceWGSL code = WGPU_SHADER_SOURCE_WGSL_INIT;
-    code.code = (WGPUStringView){ masked_clear_wgsl, sizeof masked_clear_wgsl - 1 };
+    code.code = (WGPUStringView){ clear_wgsl, sizeof clear_wgsl - 1 };
     WGPUShaderModuleDescriptor sd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
     sd.nextInChain = &code.chain;
     WGPUShaderModule module = wgpuDeviceCreateShaderModule(g_device, &sd);
+    if (!module) return false;
     WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
     entry.binding = 0;
     entry.visibility = WGPUShaderStage_Fragment;
@@ -875,13 +981,27 @@ static bool masked_clear(WGPUTextureView view, WGPUTextureFormat format,
     WGPUBindGroupLayoutDescriptor gd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     gd.entryCount = 1;
     gd.entries = &entry;
-    WGPUBindGroupLayout group_layout = module
-        ? wgpuDeviceCreateBindGroupLayout(g_device, &gd) : NULL;
+    WGPUBindGroupLayout group_layout = wgpuDeviceCreateBindGroupLayout(g_device, &gd);
     WGPUPipelineLayoutDescriptor ld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
     ld.bindGroupLayoutCount = 1;
     ld.bindGroupLayouts = &group_layout;
     WGPUPipelineLayout layout = group_layout
         ? wgpuDeviceCreatePipelineLayout(g_device, &ld) : NULL;
+    if (!layout) {
+        if (group_layout) wgpuBindGroupLayoutRelease(group_layout);
+        wgpuShaderModuleRelease(module);
+        return false;
+    }
+    clear_cache.module = module;
+    clear_cache.group_layout = group_layout;
+    clear_cache.layout = layout;
+    return true;
+}
+
+static WGPURenderPipeline clear_pipeline(WGPUTextureFormat format, unsigned mask) {
+    rw_helper_pipeline *v = helper_variant(&clear_cache, format, mask);
+    if (!v) return NULL;
+    if (v->pipeline) return v->pipeline;
     WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
     target.format = format;
     target.writeMask = (mask & 1 ? WGPUColorWriteMask_Red : 0) |
@@ -889,13 +1009,13 @@ static bool masked_clear(WGPUTextureView view, WGPUTextureFormat format,
                        (mask & 4 ? WGPUColorWriteMask_Blue : 0) |
                        (mask & 8 ? WGPUColorWriteMask_Alpha : 0);
     WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
-    fragment.module = module;
+    fragment.module = clear_cache.module;
     fragment.entryPoint = (WGPUStringView){ "fs", 2 };
     fragment.targetCount = 1;
     fragment.targets = &target;
     WGPURenderPipelineDescriptor pd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    pd.layout = layout;
-    pd.vertex.module = module;
+    pd.layout = clear_cache.layout;
+    pd.vertex.module = clear_cache.module;
     pd.vertex.entryPoint = (WGPUStringView){ "vs", 2 };
     pd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
     pd.primitive.frontFace = WGPUFrontFace_CCW;
@@ -903,53 +1023,62 @@ static bool masked_clear(WGPUTextureView view, WGPUTextureFormat format,
     pd.multisample.count = 1;
     pd.multisample.mask = ~0u;
     pd.fragment = &fragment;
-    WGPURenderPipeline pipeline = layout
-        ? wgpuDeviceCreateRenderPipeline(g_device, &pd) : NULL;
-    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
-    bd.size = 16;
-    bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
-    WGPUBuffer uniform = pipeline ? wgpuDeviceCreateBuffer(g_device, &bd) : NULL;
-    WGPUBindGroupEntry be = WGPU_BIND_GROUP_ENTRY_INIT;
-    be.binding = 0;
-    be.buffer = uniform;
-    be.size = 16;
-    WGPUBindGroupDescriptor bdesc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bdesc.layout = group_layout;
-    bdesc.entryCount = 1;
-    bdesc.entries = &be;
-    WGPUBindGroup bind = uniform ? wgpuDeviceCreateBindGroup(g_device, &bdesc) : NULL;
+    v->pipeline = wgpuDeviceCreateRenderPipeline(g_device, &pd);
+    return v->pipeline;
+}
+
+static bool masked_clear(WGPUTextureView view, WGPUTextureFormat format,
+                         unsigned mask, WGPUColor color, int w, int h) {
     bool ok = false;
-    if (bind && ensure_encoder()) {
-        float rgba[4] = { (float)color.r, (float)color.g,
-                          (float)color.b, (float)color.a };
-        wgpuQueueWriteBuffer(g_queue, uniform, 0, rgba, sizeof rgba);
-        WGPURenderPassColorAttachment attachment = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-        attachment.view = view;
-        attachment.loadOp = WGPULoadOp_Load;
-        attachment.storeOp = WGPUStoreOp_Store;
-        WGPURenderPassDescriptor desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-        desc.colorAttachmentCount = 1;
-        desc.colorAttachments = &attachment;
-        close_compute();
-        WGPURenderPassEncoder clear_pass =
-            wgpuCommandEncoderBeginRenderPass(g_encoder, &desc);
-        if (clear_pass) {
-            wgpuRenderPassEncoderSetViewport(clear_pass, 0, 0, (float)w,
-                                             (float)h, 0, 1);
-            wgpuRenderPassEncoderSetPipeline(clear_pass, pipeline);
-            wgpuRenderPassEncoderSetBindGroup(clear_pass, 0, bind, 0, NULL);
-            wgpuRenderPassEncoderDraw(clear_pass, 3, 1, 0, 0);
-            wgpuRenderPassEncoderEnd(clear_pass);
-            wgpuRenderPassEncoderRelease(clear_pass);
-            ok = true;
-        }
+    if (!clear_ready()) goto done;
+    WGPURenderPipeline pipeline = clear_pipeline(format, mask);
+    if (!pipeline) goto done;
+    rw_helper_slot *slot = helper_slot(&clear_cache);
+    if (!slot) goto done;
+    if (!slot->uniform) {
+        WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+        bd.size = 16;
+        bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+        slot->uniform = wgpuDeviceCreateBuffer(g_device, &bd);
+        if (!slot->uniform) goto done;
     }
-    if (bind) wgpuBindGroupRelease(bind);
-    if (uniform) wgpuBufferRelease(uniform);
-    if (pipeline) wgpuRenderPipelineRelease(pipeline);
-    if (layout) wgpuPipelineLayoutRelease(layout);
-    if (group_layout) wgpuBindGroupLayoutRelease(group_layout);
-    if (module) wgpuShaderModuleRelease(module);
+    if (!slot->group) {
+        WGPUBindGroupEntry be = WGPU_BIND_GROUP_ENTRY_INIT;
+        be.binding = 0;
+        be.buffer = slot->uniform;
+        be.size = 16;
+        WGPUBindGroupDescriptor bdesc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        bdesc.layout = clear_cache.group_layout;
+        bdesc.entryCount = 1;
+        bdesc.entries = &be;
+        slot->group = wgpuDeviceCreateBindGroup(g_device, &bdesc);
+        if (!slot->group) goto done;
+    }
+    if (!ensure_encoder()) goto done;
+    float rgba[4] = { (float)color.r, (float)color.g,
+                      (float)color.b, (float)color.a };
+    wgpuQueueWriteBuffer(g_queue, slot->uniform, 0, rgba, sizeof rgba);
+    WGPURenderPassColorAttachment attachment = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    attachment.view = view;
+    attachment.loadOp = WGPULoadOp_Load;
+    attachment.storeOp = WGPUStoreOp_Store;
+    WGPURenderPassDescriptor desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    desc.colorAttachmentCount = 1;
+    desc.colorAttachments = &attachment;
+    close_compute();
+    WGPURenderPassEncoder clear_pass =
+        wgpuCommandEncoderBeginRenderPass(g_encoder, &desc);
+    if (clear_pass) {
+        wgpuRenderPassEncoderSetViewport(clear_pass, 0, 0, (float)w,
+                                         (float)h, 0, 1);
+        wgpuRenderPassEncoderSetPipeline(clear_pass, pipeline);
+        wgpuRenderPassEncoderSetBindGroup(clear_pass, 0, slot->group, 0, NULL);
+        wgpuRenderPassEncoderDraw(clear_pass, 3, 1, 0, 0);
+        wgpuRenderPassEncoderEnd(clear_pass);
+        wgpuRenderPassEncoderRelease(clear_pass);
+        ok = true;
+    }
+done:
     if (!ok) ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: masked clear draw failed");
     return ok;
 }
@@ -2268,12 +2397,7 @@ void rhi_draw(size_t count, size_t first) { draw(count, first, false); }
 void rhi_draw_fullscreen(void) { rhi_draw(3, 0); }
 
 /* ---- offscreen colour blit ------------------------------------------ */
-static const char blit_wgsl[] =
-    "struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f }\n"
-    "@vertex fn vs(@builtin(vertex_index) i: u32) -> V {\n"
-    "  let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));\n"
-    "  return V(vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 0.0, 1.0), uv);\n"
-    "}\n"
+static const char blit_wgsl[] = TRI_VS_WGSL
     "@group(0) @binding(0) var src: texture_2d<f32>;\n"
     "@group(0) @binding(1) var nearest: sampler;\n"
     "@group(0) @binding(2) var<uniform> rect: vec4f;\n"
@@ -2283,25 +2407,14 @@ static const char blit_wgsl[] =
     "  return textureSampleLevel(src, nearest, uv, 0.0);\n"
     "}\n";
 
-static bool record_blit(WGPUTextureView src, WGPUTextureView dst,
-                        WGPUTextureFormat format, const float vp[4],
-                        const float uv[4], bool preserve) {
-    WGPUShaderModule module = NULL;
-    WGPUBindGroupLayout group_layout = NULL;
-    WGPUPipelineLayout layout = NULL;
-    WGPURenderPipeline pipeline = NULL;
-    WGPUBuffer block = NULL;
-    WGPUSampler sampler = NULL;
-    WGPUBindGroup group = NULL;
-    bool ok = false;
-
+static bool blit_ready(void) {
+    if (blit_cache.module) return true;
     WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
     wgsl.code = (WGPUStringView){ blit_wgsl, sizeof blit_wgsl - 1 };
     WGPUShaderModuleDescriptor sd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
     sd.nextInChain = &wgsl.chain;
-    module = wgpuDeviceCreateShaderModule(g_device, &sd);
-    if (!module) goto done;
-
+    WGPUShaderModule module = wgpuDeviceCreateShaderModule(g_device, &sd);
+    if (!module) return false;
     WGPUBindGroupLayoutEntry bindings[3] = {
         WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
         WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
@@ -2318,25 +2431,47 @@ static bool record_blit(WGPUTextureView src, WGPUTextureView dst,
     WGPUBindGroupLayoutDescriptor gd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     gd.entryCount = 3;
     gd.entries = bindings;
-    group_layout = wgpuDeviceCreateBindGroupLayout(g_device, &gd);
-    if (!group_layout) goto done;
+    WGPUBindGroupLayout group_layout = wgpuDeviceCreateBindGroupLayout(g_device, &gd);
     WGPUPipelineLayoutDescriptor ld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
     ld.bindGroupLayoutCount = 1;
     ld.bindGroupLayouts = &group_layout;
-    layout = wgpuDeviceCreatePipelineLayout(g_device, &ld);
-    if (!layout) goto done;
+    WGPUPipelineLayout layout = group_layout
+        ? wgpuDeviceCreatePipelineLayout(g_device, &ld) : NULL;
+    WGPUSamplerDescriptor ss = WGPU_SAMPLER_DESCRIPTOR_INIT;
+    ss.magFilter = ss.minFilter = WGPUFilterMode_Nearest;
+    ss.mipmapFilter = WGPUMipmapFilterMode_Nearest;
+    ss.addressModeU = ss.addressModeV = ss.addressModeW =
+        WGPUAddressMode_ClampToEdge;
+    ss.maxAnisotropy = 1;
+    WGPUSampler sampler = layout ? wgpuDeviceCreateSampler(g_device, &ss) : NULL;
+    if (!sampler) {
+        if (layout) wgpuPipelineLayoutRelease(layout);
+        if (group_layout) wgpuBindGroupLayoutRelease(group_layout);
+        wgpuShaderModuleRelease(module);
+        return false;
+    }
+    blit_cache.module = module;
+    blit_cache.group_layout = group_layout;
+    blit_cache.layout = layout;
+    blit_cache.sampler = sampler;
+    return true;
+}
 
+static WGPURenderPipeline blit_pipeline(WGPUTextureFormat format) {
+    rw_helper_pipeline *v = helper_variant(&blit_cache, format, 0);
+    if (!v) return NULL;
+    if (v->pipeline) return v->pipeline;
     WGPUColorTargetState c = WGPU_COLOR_TARGET_STATE_INIT;
     c.format = format;
     c.writeMask = WGPUColorWriteMask_All;
     WGPUFragmentState f = WGPU_FRAGMENT_STATE_INIT;
-    f.module = module;
+    f.module = blit_cache.module;
     f.entryPoint = (WGPUStringView){ "fs", 2 };
     f.targetCount = 1;
     f.targets = &c;
     WGPURenderPipelineDescriptor pd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    pd.layout = layout;
-    pd.vertex.module = module;
+    pd.layout = blit_cache.layout;
+    pd.vertex.module = blit_cache.module;
     pd.vertex.entryPoint = (WGPUStringView){ "vs", 2 };
     pd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
     pd.primitive.frontFace = WGPUFrontFace_CCW;
@@ -2344,34 +2479,46 @@ static bool record_blit(WGPUTextureView src, WGPUTextureView dst,
     pd.multisample.count = 1;
     pd.multisample.mask = ~0u;
     pd.fragment = &f;
-    pipeline = wgpuDeviceCreateRenderPipeline(g_device, &pd);
-    if (!pipeline) goto done;
+    v->pipeline = wgpuDeviceCreateRenderPipeline(g_device, &pd);
+    return v->pipeline;
+}
 
-    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
-    bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
-    bd.size = 16;
-    block = wgpuDeviceCreateBuffer(g_device, &bd);
-    if (!block) goto done;
-    WGPUSamplerDescriptor ss = WGPU_SAMPLER_DESCRIPTOR_INIT;
-    ss.magFilter = ss.minFilter = WGPUFilterMode_Nearest;
-    ss.mipmapFilter = WGPUMipmapFilterMode_Nearest;
-    ss.addressModeU = ss.addressModeV = ss.addressModeW =
-        WGPUAddressMode_ClampToEdge;
-    ss.maxAnisotropy = 1;
-    sampler = wgpuDeviceCreateSampler(g_device, &ss);
-    if (!sampler) goto done;
-    WGPUBindGroupEntry entries[] = {
-        { .binding = 0, .textureView = src },
-        { .binding = 1, .sampler = sampler },
-        { .binding = 2, .buffer = block, .size = 16 },
-    };
-    WGPUBindGroupDescriptor g = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    g.layout = group_layout;
-    g.entryCount = 3;
-    g.entries = entries;
-    group = wgpuDeviceCreateBindGroup(g_device, &g);
-    if (!group || !ensure_encoder()) goto done;
-    wgpuQueueWriteBuffer(g_queue, block, 0, uv, 16);
+static bool record_blit(WGPUTextureView src, WGPUTextureView dst,
+                        WGPUTextureFormat format, const float vp[4],
+                        const float uv[4], bool preserve) {
+    bool ok = false;
+    if (!blit_ready()) goto done;
+    WGPURenderPipeline pipeline = blit_pipeline(format);
+    if (!pipeline) goto done;
+    rw_helper_slot *slot = helper_slot(&blit_cache);
+    if (!slot) goto done;
+    if (!slot->uniform) {
+        WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+        bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+        bd.size = 16;
+        slot->uniform = wgpuDeviceCreateBuffer(g_device, &bd);
+        if (!slot->uniform) goto done;
+    }
+    /* A slot's bind group samples one source view; a different source (or
+     * a slot's first use) must replace it, never keep the old texture. */
+    if (!slot->group || slot->view != src) {
+        if (slot->group) wgpuBindGroupRelease(slot->group);
+        slot->group = NULL;
+        slot->view = src;
+        WGPUBindGroupEntry entries[] = {
+            { .binding = 0, .textureView = src },
+            { .binding = 1, .sampler = blit_cache.sampler },
+            { .binding = 2, .buffer = slot->uniform, .size = 16 },
+        };
+        WGPUBindGroupDescriptor g = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        g.layout = blit_cache.group_layout;
+        g.entryCount = 3;
+        g.entries = entries;
+        slot->group = wgpuDeviceCreateBindGroup(g_device, &g);
+        if (!slot->group) goto done;
+    }
+    if (!ensure_encoder()) goto done;
+    wgpuQueueWriteBuffer(g_queue, slot->uniform, 0, uv, 16);
 
     WGPURenderPassColorAttachment a = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
     a.view = dst;
@@ -2385,20 +2532,13 @@ static bool record_blit(WGPUTextureView src, WGPUTextureView dst,
     if (!e) goto done;
     wgpuRenderPassEncoderSetViewport(e, vp[0], vp[1], vp[2], vp[3], 0, 1);
     wgpuRenderPassEncoderSetPipeline(e, pipeline);
-    wgpuRenderPassEncoderSetBindGroup(e, 0, group, 0, NULL);
+    wgpuRenderPassEncoderSetBindGroup(e, 0, slot->group, 0, NULL);
     wgpuRenderPassEncoderDraw(e, 3, 1, 0, 0);
     wgpuRenderPassEncoderEnd(e);
     wgpuRenderPassEncoderRelease(e);
     ok = true;
 
 done:
-    if (group) wgpuBindGroupRelease(group);
-    if (sampler) wgpuSamplerRelease(sampler);
-    if (block) wgpuBufferRelease(block);
-    if (pipeline) wgpuRenderPipelineRelease(pipeline);
-    if (layout) wgpuPipelineLayoutRelease(layout);
-    if (group_layout) wgpuBindGroupLayoutRelease(group_layout);
-    if (module) wgpuShaderModuleRelease(module);
     if (!ok)
         ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: blit setup failed");
     return ok;
@@ -2495,6 +2635,8 @@ static void raster_shutdown(void) {
     g_encoder = NULL;
     pass.active = pass.pending = false;
     pass.target = pass.clear = 0;
+    helper_cache_release(&clear_cache);
+    helper_cache_release(&blit_cache);
     for (int i = 1; i <= layouts_n; i++)
         if (layouts[i].used) free(layouts[i].attribs);
     free(layouts); layouts = NULL; layouts_n = layouts_cap = 0;
