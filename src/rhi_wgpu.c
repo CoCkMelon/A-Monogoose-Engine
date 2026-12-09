@@ -439,7 +439,11 @@ int rhi_texture_create(int w, int h, int format) {
         format == RHI_TEX_RGB8)
         d.usage |= WGPUTextureUsage_StorageBinding;
     texs[t].tex = wgpuDeviceCreateTexture(g_device, &d);
-    if (!texs[t].tex) return 0;
+    if (!texs[t].tex) {
+        /* a failed create must not leave the slot looking occupied */
+        texs[t].used = false;
+        return 0;
+    }
     texs[t].view = wgpuTextureCreateView(texs[t].tex, NULL);
     /* EVERY sampler enum must be a real member: SDLop's bridge treats a
      * zero enum in a sampler descriptor as a defect (it cannot tell an
@@ -460,40 +464,60 @@ int rhi_texture_create(int w, int h, int format) {
 
 void rhi_texture_upload(int tex, int x, int y, int w, int h,
                         const void *pixels, int comps) {
-    if (!tex || !pixels) return;
-    (void)comps; /* the core expands coverage to RGBA and colour uploads
-                  * are RGBA; the widening of 3-channel data is slice 2's
-                  * staging detail, noted in rhi.h */
-    /* ROW ORDER. GL samples data row 0 at v = 0 (the engine's shaders take
-     * that as the lower edge); WebGPU's texture row 0 is the image TOP.
-     * Flip HERE, at the upload boundary: source row r lands on texture row
-     * y + h - 1 - r, within the uploaded sub-rectangle. Shaders and the
-     * blit keep GL's UV convention - this is the one flip point for rows. */
+    if (!tex || !pixels || w <= 0 || h <= 0) return;
+    /* COMPS IS A DATA LAYOUT (rhi.h: 1 = RED, 3 = RGB, 4 = RGBA), and the
+     * wgpu texture is RGBA8Unorm even where GL stored RGB8 (see
+     * tex_format's widening). The staging pass below widens 1 and 3
+     * channel rows to RGBA - reading w*4 bytes of a comps=3 row would
+     * overrun the caller's buffer (the core uploads 3-channel data and
+     * a 1-byte dummy pixel), and compressing 4-byte rows over 3-byte
+     * data corrupted every 3-channel texture. */
+    if (comps != 1 && comps != 3 && comps != 4) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rhi_wgpu: texture upload comps %d is not 1, 3 or 4",
+                       comps);
+        return;
+    }
+    /* ROW ORDER + ORIGIN. GL samples data row 0 at v = 0 (the engine's
+     * lower edge) and measures y from the bottom; WebGPU's row 0 is the
+     * image top and its origin y is from the top. Two DIFFERENT flips,
+     * one point each: rows reverse inside the region, and the region's
+     * origin converts - source row r lands on top-row (H - y - h) + (h-1-r),
+     * exactly GL's texSubImage2D(x, y, ...) placement. Shaders and the
+     * blit keep GL's UV convention. */
     size_t row = (size_t)w * 4;
-    unsigned char *flipped = NULL;
-    const void *data = pixels;
-    if (h > 1) {
-        flipped = malloc(row * (size_t)h);
-        if (!flipped) {
-            ame_set_error(AME_ERR_OUT_OF_MEMORY,
-                          "rhi_wgpu: texture upload staging allocation failed");
-            return;
+    unsigned char *staged = malloc(row * (size_t)h);
+    if (!staged) {
+        ame_set_error(AME_ERR_OUT_OF_MEMORY,
+                      "rhi_wgpu: texture upload staging allocation failed");
+        return;
+    }
+    const unsigned char *src = pixels;
+    for (int r = 0; r < h; r++) {
+        unsigned char *d = staged + row * (size_t)(h - 1 - r);
+        const unsigned char *sl = src + (size_t)w * (size_t)comps * (size_t)r;
+        for (int i = 0; i < w; i++) {
+            unsigned char *px = d + 4u * (unsigned)i;
+            const unsigned char *in = sl + (size_t)comps * (size_t)i;
+            if (comps == 4) {
+                px[0] = in[0]; px[1] = in[1]; px[2] = in[2]; px[3] = in[3];
+            } else if (comps == 3) {
+                px[0] = in[0]; px[1] = in[1]; px[2] = in[2]; px[3] = 255;
+            } else { /* GL's RED read: .r = v, .g/.b = 0, .a = 1 */
+                px[0] = in[0]; px[1] = 0; px[2] = 0; px[3] = 255;
+            }
         }
-        const unsigned char *src = pixels;
-        for (int r = 0; r < h; r++)
-            memcpy(flipped + row * (size_t)(h - 1 - r),
-                   src + row * (size_t)r, row);
-        data = flipped;
     }
     WGPUTexelCopyBufferLayout l = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
     l.bytesPerRow = (uint32_t)row;
     WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
     dst.texture = texs[tex].tex;
-    dst.origin = (WGPUOrigin3D){ (uint32_t)x, (uint32_t)y, 0 };
+    dst.origin = (WGPUOrigin3D){ (uint32_t)x,
+                                 (uint32_t)(texs[tex].h - y - h), 0 };
     WGPUExtent3D size = { (uint32_t)w, (uint32_t)h, 1 };
     submit_before_write();
-    wgpuQueueWriteTexture(g_queue, &dst, data, row * (size_t)h, &l, &size);
-    free(flipped);
+    wgpuQueueWriteTexture(g_queue, &dst, staged, row * (size_t)h, &l, &size);
+    free(staged);
 }
 
 void rhi_texture_params(int tex, bool linear, bool clamp) {
