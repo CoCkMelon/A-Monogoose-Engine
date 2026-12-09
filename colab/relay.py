@@ -65,8 +65,11 @@ def sh(cmd, check=True):
 # ---- the relay half ---------------------------------------------------
 def setup_ssh() -> None:
     os.makedirs("/run/sshd", exist_ok=True)
-    sh("apt-get update -qq >/dev/null 2>&1 || true")
-    sh("apt-get install -y -qq openssh-server >/dev/null 2>&1")
+    if not shutil.which("sshd"):
+        sh("DEBIAN_FRONTEND=noninteractive apt-get update -qq "
+           "</dev/null >/dev/null 2>&1 || true")
+        sh("DEBIAN_FRONTEND=noninteractive timeout 180 apt-get install -y -qq "
+           "openssh-server </dev/null >/dev/null 2>&1")
     sh("ssh-keygen -A >/dev/null 2>&1")
     os.makedirs("/root/.ssh", exist_ok=True)
     if not os.path.exists("/root/.ssh/id_ed25519"):
@@ -86,9 +89,13 @@ def setup_ssh() -> None:
 
 def setup_cloudflared() -> None:
     if not shutil.which("cloudflared"):
-        sh("wget -q -O /usr/local/bin/cloudflared "
+        sh("timeout 120 wget -q -O /usr/local/bin/cloudflared "
            "https://github.com/cloudflare/cloudflared/releases/latest/"
-           "download/cloudflared-linux-amd64 && chmod +x /usr/local/bin/cloudflared")
+           "download/cloudflared-linux-amd64 "
+           "|| timeout 120 curl -sSL -o /usr/local/bin/cloudflared "
+           "https://github.com/cloudflare/cloudflared/releases/latest/"
+           "download/cloudflared-linux-amd64")
+        sh("chmod +x /usr/local/bin/cloudflared")
 
 def current_host() -> str:
     try:
@@ -198,24 +205,43 @@ def run_command(cmd: str) -> str:
     except subprocess.TimeoutExpired:
         return "(timed out after 180s)"
 
+def say(msg: str) -> None:
+    """Progress line: unbuffered locally AND on the channel - the cell
+    output stays silent while setup blocks, so the channel is the only
+    remote observability we have."""
+    print(msg, flush=True)
+
+
 def main() -> None:
     require_colab()
     if MAYFLY_URL.startswith("@"):
         sys.exit("relay.py: no channel URL embedded - run the published "
                  "notebook or set RELAY_CHANNEL_URL")
+    say("setup: installing cryptography")
     sh("pip install -q cryptography >/dev/null 2>&1 || true")
     if not os.path.exists(CLIENT):
-        sh(f'wget -q -O {CLIENT} https://mayfly.chat/static/client.py')
-    setup_ssh()
-    setup_cloudflared()
+        say("setup: fetching the mayfly client")
+        sh(f'wget -q -T 30 -O {CLIENT} https://mayfly.chat/static/client.py '
+           f'|| curl -sS -m 30 -o {CLIENT} https://mayfly.chat/static/client.py')
 
     bus = Bus()
     bus.poll()  # catch up before the first post
-    key = open("/root/.ssh/id_ed25519").read()
     bus.send("/title Colab SSH relay")
+    bus.send("setup: relay starting (Colab)")
+
+    say("setup: sshd")
+    bus.send("setup: sshd")
+    setup_ssh()
+    key = open("/root/.ssh/id_ed25519").read()
+
+    say("setup: cloudflared")
+    bus.send("setup: cloudflared")
+    setup_cloudflared()
+
+    say("setup: tunnel")
     host = ensure_tunnel()
     bus.send(f"RELAY HOST: {host}\nRELAY KEY:\n{key}")
-    print(f"relay live on {host}; commands on the mayfly channel", flush=True)
+    say(f"relay live on {host}; commands on the mayfly channel")
 
     while True:
         for m in bus.poll():
