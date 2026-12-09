@@ -85,7 +85,20 @@ def setup_ssh() -> None:
        "/etc/ssh/sshd_config")
     sh("sed -i 's/^#*\\s*PasswordAuthentication.*/PasswordAuthentication no/' "
        "/etc/ssh/sshd_config")
-    sh("/usr/sbin/sshd")
+    # Colab's sshd config listens on 127.0.0.1:2222 - the tunnel targets
+    # :22, where nothing listens ("Connection refused" at kex). Start our
+    # own instance explicitly on 0.0.0.0:22 and leave theirs on 2222.
+    sh("/usr/sbin/sshd -p 22 -o ListenAddress=0.0.0.0 -o ListenAddress=:: "
+       ">/dev/null 2>&1 || /usr/sbin/sshd -p 22 >/dev/null 2>&1")
+    # and PROVE the banner before claiming sshd is up: a running daemon
+    # that is not serving the tunnel's port is exactly the failure this
+    # guard exists for
+    r = subprocess.run("timeout 3 bash -c 'exec 3</dev/tcp/127.0.0.1/22; "
+                       "head -c 4 <&3'", shell=True, capture_output=True,
+                       text=True)
+    if "SSH" not in r.stdout:
+        sys.exit("relay.py: sshd is not serving port 22 (banner check "
+                 "failed) - the tunnel would deliver nothing")
 
 def setup_cloudflared() -> None:
     if not shutil.which("cloudflared"):

@@ -44,8 +44,16 @@ key-only sshd and everything the client needs printed in the notebook.
   gives a clean Cloudflare egress IP (104.28.x) but Zen still refused -
   so the block is not only our IP range; VPN egress ranges are known
   too. A residential-ish Google Colab IP is the credible clean source.
-- If Zen refuses EVEN through the relay, what remains is a per-key free
-  quota rather than an IP block.
+- MEASURED 2026-12-09 through the working relay (egress 34.57.46.198,
+  a Google Cloud IP): Zen still returns FreeUsageLimitError on every
+  route (keyed, anonymous, Bearer public). The verdict is final: the
+  limit is the ACCOUNT/KEY free quota, not an IP block. The relay is
+  still the right tool for anything that IS IP-bound; for Zen it buys
+  nothing until the quota resets or the key is refreshed.
+- Colab's sshd listens on 127.0.0.1:2222 (its own config) - the relay
+  starts a second instance on 0.0.0.0:22 and BANNER-CHECKS it before
+  claiming sshd is up. This was the last silent failure: sshd "running"
+  but refusing on the tunnel's port.
 
 ## Security posture
 
