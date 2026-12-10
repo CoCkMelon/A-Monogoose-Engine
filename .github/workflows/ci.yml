@@ -540,37 +540,51 @@ jobs:
     # records the archive's own sha256 and the version its headers claim,
     # so a run says exactly which library it proved something about.
     #
-    # THE LIBRARY COMES FROM SDLop'S OWN CI (tools/sdlop_dist.sh). That
-    # commit is already built and published by upstream's workflow on every
-    # push to main, so compiling it again here only re-derives the same
-    # archive. What this job claims to prove is about the ENGINE - it
-    # builds, links and runs against libsdlop.a, and a downstream project
-    # can consume the installed package - and none of that needs us to be
-    # the ones who compiled the library. The download is verified, not
-    # trusted: sdlop_dist.sh refuses unless BUILD_INFO.txt names the pinned
-    # commit, and the gate below refuses again if its own pin disagrees
-    # (so the SHA here cannot drift from the one in the script).
-    # A missing/expired artifact (they live 30 days) is not a red build: the
-    # step unsets AME_SDLOP_DIST and the gate compiles SDLop from source at
-    # the same pin, which is exactly what this job used to always do.
+    # THE LIBRARY COMES FROM SDLop'S OWN RELEASE (tools/sdlop_dist.sh). Since
+    # v0.2.0 upstream publishes 17 configurations per release, all built from
+    # one green CI run, so compiling it again here only re-derives the same
+    # archive. What this job claims to prove is about the ENGINE - it builds,
+    # links and runs against libsdlop.a, and a downstream project can consume
+    # the installed package - and none of that needs us to be the ones who
+    # compiled the library.
+    #
+    # The download is verified, not trusted, twice: the release's tag must
+    # still resolve to the pinned commit (a moved tag is how a "pinned" build
+    # changes under you), and BUILD_INFO.txt inside the archive must name that
+    # same commit. Exit 5 from sdlop_dist.sh is therefore NOT a fallback - the
+    # step fails. Only a missing asset (3/4) falls back to compiling from
+    # source at the same pin, which is what this job always used to do.
+    #
+    # No credential is involved on the primary path: release assets of a public
+    # repository are anonymous downloads, unlike Actions artifacts, which need
+    # a token with actions:read on SodoMita/SDLop AND expire after 30 days.
+    # That artifact transport is still in sdlop_dist.sh, behind this one, for a
+    # pin younger than the last release.
     env:
-      SDLOP_SHA: 2e3e6f35eb85e6b1653f8f8a1bdcc3c5bc5d2f43
       AME_SDLOP_DIST: ""
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: SDLop prebuilt for the pin (falls back to source)
+      - name: SDLop prebuilt for the pin (release asset; falls back to source)
         env:
           SDLOP_ARTIFACT_TOKEN: ${{ secrets.SDLOP_ARTIFACT_TOKEN }}
         run: |
-          if sh tools/sdlop_dist.sh "$SDLOP_SHA" linux-x86_64-Release \
-                 "$RUNNER_TEMP/sdlop-dist-linux"; then
-            echo "AME_SDLOP_DIST=$RUNNER_TEMP/sdlop-dist-linux" >> "$GITHUB_ENV"
-          else
-            echo "::notice::no SDLop artifact for $SDLOP_SHA (token absent, expired, or the run is gone): the gate compiles SDLop from source at the same pin"
-          fi
+          # The pin is not written here: tools/sdlop_pin.sh owns it (SHA, the
+          # release that carries it, the SDL version its headers must claim).
+          set +e
+          sh tools/sdlop_dist.sh linux-x86_64-Release "$RUNNER_TEMP/sdlop-dist-linux"
+          rc=$?
+          set -e
+          case $rc in
+            0) echo "AME_SDLOP_DIST=$RUNNER_TEMP/sdlop-dist-linux" >> "$GITHUB_ENV" ;;
+            3|4) echo "::notice::no SDLop build for the pin (release asset absent and no usable artifact): the gate compiles SDLop from source at the same pin" ;;
+            *) # 5 = the tag moved or the archive was built from another commit.
+               # That is NOT a reason to quietly build from source: the pin is
+               # no longer what it claims, and someone has to look.
+               echo "::error::sdlop_dist exited $rc - provenance mismatch, refusing to fall back"; exit 1 ;;
+          esac
 
       # Same apt line as the other clang-19 jobs, same cached pool.
       - name: toolchain (clang-19, same pin as the linux job; deb pool cached)
@@ -623,7 +637,6 @@ jobs:
     # job-level env, and GitHub rejects the whole workflow at startup for it
     # (that is a 0-job failure, not a red build). The step below exports it.
     env:
-      SDLOP_SHA: 2e3e6f35eb85e6b1653f8f8a1bdcc3c5bc5d2f43
       AME_SDLOP_DIST: ""
     steps:
       - uses: actions/checkout@v4
@@ -642,19 +655,22 @@ jobs:
         run: |
           pip3 install --user --break-system-packages ziglang
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: SDLop prebuilt for the pin (falls back to source)
+      - name: SDLop prebuilt for the pin (release asset; falls back to source)
         env:
           SDLOP_ARTIFACT_TOKEN: ${{ secrets.SDLOP_ARTIFACT_TOKEN }}
         run: |
           # The work dir the S2/S3/S4 gates share, set here rather than in the
           # job env (see above).
           echo "AME_SDLOP_WORK=$RUNNER_TEMP/ame-sdlop-web-check" >> "$GITHUB_ENV"
-          if sh tools/sdlop_dist.sh "$SDLOP_SHA" web-wasm32-Release \
-                 "$RUNNER_TEMP/sdlop-dist-web"; then
-            echo "AME_SDLOP_DIST=$RUNNER_TEMP/sdlop-dist-web" >> "$GITHUB_ENV"
-          else
-            echo "::notice::no SDLop artifact for $SDLOP_SHA: the S2 gate compiles SDLop from source at the same pin"
-          fi
+          set +e
+          sh tools/sdlop_dist.sh web-wasm32-Release "$RUNNER_TEMP/sdlop-dist-web"
+          rc=$?
+          set -e
+          case $rc in
+            0) echo "AME_SDLOP_DIST=$RUNNER_TEMP/sdlop-dist-web" >> "$GITHUB_ENV" ;;
+            3|4) echo "::notice::no SDLop build for the pin (release asset absent and no usable artifact): the S2 gate compiles SDLop from source at the same pin" ;;
+            *) echo "::error::sdlop_dist exited $rc - provenance mismatch, refusing to fall back"; exit 1 ;;
+          esac
       - name: the S2 gate
         run: sh tools/web_sdlop_check.sh
       - name: the S4 boot gate (engine + game + app_web link and boot)
@@ -685,8 +701,10 @@ jobs:
     #
     # No AME_SDLOP_DIST here, on purpose and permanently: that is the whole
     # difference from web-sdlop. If this job is ever "optimised" the same
-    # way, the pin stops being compiled anywhere and the artifact (30-day
-    # retention, one green run) becomes the only evidence the SHA is real.
+    # way, the pin stops being compiled anywhere and the release asset (one
+    # green run upstream, 30-day Actions fallback) becomes the only evidence
+    # the SHA is real. The gate step below asserts both halves of that: no
+    # dist, and upstream's own suites actually ran.
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -701,8 +719,30 @@ jobs:
         run: |
           pip3 install --user --break-system-packages ziglang
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: the S2 gate, from source
-        run: sh tools/web_sdlop_check.sh
+      - name: the S2 gate, from source (and the claim it exists for, asserted)
+        run: |
+          set -o pipefail
+          # Two guards, because this job is the only place the claim lives and
+          # a claim nobody checks is a comment.
+          #
+          # 1. No dist. If AME_SDLOP_DIST ever arrives here (a copy-paste from
+          #    the sibling job, a bad job-level env), S2 takes its prebuilt
+          #    branch and this job would prove the artifact instead - while
+          #    still being named "builds from source".
+          test -z "${AME_SDLOP_DIST:-}" \
+            || { echo "::error::AME_SDLOP_DIST is set in the job whose whole purpose is to have it unset"; exit 1; }
+          sh tools/web_sdlop_check.sh 2>&1 | tee "$RUNNER_TEMP/s2-from-source.log"
+          # 2. Upstream's OWN suites actually ran. They are the half the
+          #    artifact cannot carry (the dev package ships no tests), so their
+          #    absence has to be an error, not a shorter log.
+          for phase in "ctest under node" "ctest under headless Chromium"; do
+            grep -q "$phase" "$RUNNER_TEMP/s2-from-source.log" \
+              || { echo "::error::$phase did not run - the pinned SHA's own tests were not exercised"; exit 1; }
+          done
+          n=$(grep -c 'tests passed out of' "$RUNNER_TEMP/s2-from-source.log" || true)
+          [ "${n:-0}" -ge 2 ] \
+            || { echo "::error::only ${n:-0} suite summary line(s): expected one under node and one under Chromium"; exit 1; }
+          echo "the pinned SHA built from source and its own suites ran: ${n} summaries"
 
   web-shaders:
     name: "web (build-time GLSL -> WGSL bake, whole corpus)"

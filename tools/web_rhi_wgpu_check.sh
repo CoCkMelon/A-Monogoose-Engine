@@ -22,7 +22,10 @@ BUILD="$WORK/build-web"
 OUT="$WORK/ame_rhi_wgpu_check.wasm"
 
 SDLOP_REPO="https://github.com/SodoMita/SDLop.git"
-SDLOP_SHA="2e3e6f35eb85e6b1653f8f8a1bdcc3c5bc5d2f43"
+# The pin is NOT typed here: tools/sdlop_pin.sh is the only copy (see its
+# header for why five copies drifted). SDLOP_SHA=... still overrides, for
+# pointing a gate at a candidate pin by hand.
+SDLOP_SHA="${SDLOP_SHA:-$(sh "$ROOT/tools/sdlop_pin.sh")}"
 
 say() { printf '\n=== %s ===\n' "$1"; }
 fail() { printf '\n::error::%s\n' "$1" >&2; exit 1; }

@@ -42,7 +42,10 @@ SDLOP_REPO="https://github.com/SodoMita/SDLop.git"
 # test_web_gl_browser under HeadlessChrome 156 (name-identity checks at
 # tests/test_web_gl.c:2047,2049), and its child 38de63a with it -
 # reported upstream. Move the pin past that when upstream fixes it.
-SDLOP_SHA="2e3e6f35eb85e6b1653f8f8a1bdcc3c5bc5d2f43"
+# The pin is NOT typed here: tools/sdlop_pin.sh is the only copy (see its
+# header for why five copies drifted). SDLOP_SHA=... still overrides, for
+# pointing a gate at a candidate pin by hand.
+SDLOP_SHA="${SDLOP_SHA:-$(sh "$ROOT/tools/sdlop_pin.sh")}"
 
 # Deterministic default (NOT TMPDIR-based): tools/web_gl_check.sh reuses
 # this work dir, and the two must agree across invocations - some sandboxes

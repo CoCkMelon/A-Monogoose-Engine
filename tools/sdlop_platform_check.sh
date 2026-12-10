@@ -64,7 +64,10 @@ ROOT="${1:-$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)}"
 cd "$ROOT"
 
 SDLOP_REPO="https://github.com/SodoMita/SDLop.git"
-SDLOP_SHA="2e3e6f35eb85e6b1653f8f8a1bdcc3c5bc5d2f43"
+# The pin is NOT typed here: tools/sdlop_pin.sh is the only copy (see its
+# header for why five copies drifted). SDLOP_SHA=... still overrides, for
+# pointing a gate at a candidate pin by hand.
+SDLOP_SHA="${SDLOP_SHA:-$(sh "$ROOT/tools/sdlop_pin.sh")}"
 
 WORK="${AME_SDLOP_WORK:-${TMPDIR:-/tmp}/ame-sdlop-check}"
 SDLOP_SRC="$WORK/sdlop"
@@ -138,6 +141,23 @@ fi
 say "SDLop prefix"
 ls -l "$PREFIX/lib/libsdlop.a"
 sha256sum "$PREFIX/lib/libsdlop.a" | cut -c1-24
+
+# ---------------------------------------------------------------------------
+say "the prefix's headers are the SDL version this repo expects"
+# ---------------------------------------------------------------------------
+# SDLop VENDORS its own copy of the SDL3 public headers, and the engine compiles
+# against whatever that copy says, so a pin move can change the engine's compile
+# environment without changing a line of the engine. Nothing else in this tree
+# notices: the gates check that it builds, which it does. So the number is
+# asserted here against the pin file, where a bump has to be written down.
+VER_H="$PREFIX/include/SDL3/SDL_version.h"
+[ -f "$VER_H" ] || fail "the prefix has no include/SDL3/SDL_version.h"
+hdr_ver="$(awk '/^#define SDL_(MAJOR|MINOR|MICRO)_VERSION[ \t]/ {print $3}' "$VER_H" \
+           | paste -sd. -)"
+want_ver="$(sh "$ROOT/tools/sdlop_pin.sh" --sdlver)"
+[ "$hdr_ver" = "$want_ver" ] \
+    || fail "SDLop's headers claim SDL $hdr_ver, tools/sdlop_pin.sh expects $want_ver - if the pin really moved past a header bump, say so there"
+echo "headers claim SDL $hdr_ver (asserted, not just printed)"
 
 # ---------------------------------------------------------------------------
 say "engine configured against the sdlop platform backend"
