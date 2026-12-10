@@ -150,30 +150,30 @@ ame_error_code ame_level_bake(const ame_mesh *m, int proxy_cells,
                 b.h[i] = h[i] + 1e-4f;
             }
             id = ame_geo_add_aabb(b, AME_GEO_FLAG_SOLID);
-          } else if (str_pref(kind, "sph")) {
-              /* the RADIUS of the point set, NOT the AABB's half-diagonal.
-               * For a sphere of radius R the AABB half-extents are (R,R,R),
-               * so the half-diagonal is sqrt(3)*R - a collider inflated by
-               * ~73%, and every K_col_sph in every level is that fat. The
-               * max distance from the centre is R for ANY tessellation (a
-               * low-poly sphere has no vertex on the axis extremes, so the
-               * AABB under-measures it) and never over-measures it. */
-              ame_sphere s;
-              for (int i = 0; i < 3; i++)
-                  s.c[i] = c[i];
-              float r2 = 0.0f;
-              for (int v = 0; v < n; v++) {
-                  const float *p = cloud + (size_t)v * 3;
-                  float d2 = 0.0f;
-                  for (int i = 0; i < 3; i++) {
-                      float dd = p[i] - c[i];
-                      d2 += dd * dd;
-                  }
-                  if (d2 > r2)
-                      r2 = d2;
-              }
-              s.r = sqrtf(r2) + 1e-4f;
-              id = ame_geo_add_sphere(s, AME_GEO_FLAG_SOLID);
+        } else if (str_pref(kind, "sph")) {
+            /* the RADIUS of the point set, NOT the AABB's half-diagonal.
+             * For a sphere of radius R the AABB half-extents are (R,R,R),
+             * so the half-diagonal is sqrt(3)*R - a collider inflated by
+             * ~73%, and every K_col_sph in every level is that fat. The
+             * max distance from the centre is R for ANY tessellation (a
+             * low-poly sphere has no vertex on the axis extremes, so the
+             * AABB under-measures it) and never over-measures it. */
+            ame_sphere s;
+            for (int i = 0; i < 3; i++)
+                s.c[i] = c[i];
+            float r2 = 0.0f;
+            for (int v = 0; v < n; v++) {
+                const float *p = cloud + (size_t)v * 3;
+                float d2 = 0.0f;
+                for (int i = 0; i < 3; i++) {
+                    float dd = p[i] - c[i];
+                    d2 += dd * dd;
+                }
+                if (d2 > r2)
+                    r2 = d2;
+            }
+            s.r = sqrtf(r2) + 1e-4f;
+            id = ame_geo_add_sphere(s, AME_GEO_FLAG_SOLID);
         } else {
             int added = ame_geo_add_mesh_proxies(cloud, n,
                                                  3 * sizeof(float),
