@@ -45,6 +45,8 @@
 
 static SDL_Window *window;
 static int checks, failed, done;
+static int rb_target, rb_phase;          /* the two-phase readback */
+static unsigned char rb_shot[8 * 8 * 4];
 static char report[4096];
 
 static void ok(const char *name, int cond) {
@@ -383,6 +385,18 @@ static void run_checks(void) {
     rhi_buffer_destroy(tvbo);
     rhi_buffer_destroy(tibo);
 
+    /* THE TWO-PHASE READBACK (rhi.h's contract): the first call encodes
+     * the copy and answers AME_ERR_ASYNC_PENDING; the completion lands
+     * on a LATER iterate (the map resolves when the host's loop turns).
+     * The mock paints source rows with byte r+1, so a correct BOTTOM-UP
+     * answer puts the source's last row first. */
+    rb_target = tc;
+    ame_clear_error();
+    ok("the readback request answers AME_ERR_ASYNC_PENDING",
+       !rhi_read_pixels(tc, 0, 0, 8, 8, rb_shot) &&
+       ame_last_error_code() == AME_ERR_ASYNC_PENDING);
+    rb_phase = 1;
+
     rhi_target_destroy(tc);
     rhi_target_destroy(td);
     rhi_target_destroy(tz);
@@ -416,8 +430,24 @@ SDL_AppResult SDL_AppIterate(void *appstate) {
         done = 1;
         return SDL_APP_FAILURE;
     }
-    ok("rhi_init after ready", 1);
-    run_checks();
+    if (rb_phase == 0) {
+        if (!rhi_init()) {
+            ok("rhi_init after ready", 0);
+            done = 1;
+            return SDL_APP_FAILURE;
+        }
+        ok("rhi_init after ready", 1);
+        run_checks(); /* ends with the readback REQUEST and rb_phase = 1 */
+        return SDL_APP_CONTINUE;
+    }
+    /* rb_phase == 1: the readback COMPLETION poll. The map lands between
+     * iterates - that is the whole two-phase contract - so this must be
+     * a later iterate than the request, not the same one. */
+    ame_clear_error();
+    ok("the readback lands later with bottom-up rows",
+       rhi_read_pixels(rb_target, 0, 0, 8, 8, rb_shot) &&
+       ame_last_error_code() == AME_ERR_OK &&
+       rb_shot[0] == 8 && rb_shot[7 * 8 * 4] == 1);
     done = 1;
     printf("%s", report);
     printf("checks: %d  failed: %d\n", checks, failed);

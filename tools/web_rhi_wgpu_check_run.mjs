@@ -24,6 +24,7 @@ import { resolve } from "node:path";
 let submits = 0, writes = 0, textures = 0;
 let draws = 0, passes = 0, pipelines = 0, bindGroups = 0;
 let shaderSourceErrors = 0;
+let readbackCopies = 0;
 const shaders = [];
 let computePipelines = 0, computePasses = 0, dispatches = 0, computeBindGroups = 0;
 let surfaceConfigures = 0, surfaceAcquires = 0, surfaceSubmits = 0;
@@ -40,10 +41,11 @@ class MockBuffer {
         this.size = Number(desc.size);
         this.usage = desc.usage >>> 0;
         this.label = desc.label ?? "";
+        this.data = new Uint8Array(this.size);
     }
     destroy() {}
     mapAsync() { return Promise.resolve(); }
-    getMappedRange() { return new ArrayBuffer(this.size); }
+    getMappedRange() { return this.data.buffer; }
     unmap() {}
 }
 
@@ -114,6 +116,20 @@ function drawEncoder() {
     const enc = drawSurface();
     let surfaceWork = false;
     enc.copyBufferToBuffer = () => {};
+    enc.copyTextureToBuffer = (src, dst, size) => {
+        // standard WebGPU shape: (source, destination {offset,bytesPerRow,
+        // rowsPerImage,buffer}, copySize). Paint the staging buffer with a
+        // row pattern (row r = byte r+1) so the probe can assert the
+        // BOTTOM-UP contract: the first output row must carry the source's
+        // LAST row's pattern
+        readbackCopies += 1;
+        const pitch = Number(dst.bytesPerRow) || 256;
+        const h = Number(size.height), w = Number(size.width);
+        const data = dst.buffer && dst.buffer.data;
+        if (!data) return;
+        for (let r = 0; r < h; r++)
+            data.fill(r + 1, pitch * r, pitch * r + w * 4);
+    };
     enc.beginRenderPass = (desc) => {
         passes += 1;
         const color = desc.colorAttachments?.find((attachment) => attachment?.view);
@@ -396,6 +412,10 @@ async function main() {
             console.error(`FAIL ${name}: expected ${want}, got ${got}`);
             short = true;
         }
+    }
+    if (readbackCopies < 1) {
+        console.error('FAIL readback: no copyTextureToBuffer reached the mock');
+        short = true;
     }
     if (shaderSourceErrors > 0) {
         console.error(`FAIL shader sources: ${shaderSourceErrors} non-WGSL ` +

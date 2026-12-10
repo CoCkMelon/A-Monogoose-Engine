@@ -243,8 +243,14 @@ void rhi_dispatch(unsigned gx, unsigned gy, unsigned gz);
 void rhi_barrier(void);
 
 /* --- readback + sync -------------------------------------------------- */
-/* the capture path (AME_SHOT_PPM): RGBA8 rows, bottom-up like
- * glReadPixels; false when the backend cannot read that target */
+/* the capture path (AME_SHOT_PPM): RGBA8 rows, BOTTOM-UP like
+ * glReadPixels. TWO-PHASE where the backend's readback is asynchronous
+ * (WebGPU maps with mapAsync, which needs the host's event loop): the
+ * first call encodes the copy and returns false with
+ * AME_ERR_ASYNC_PENDING; the caller polls THE SAME CALL with the SAME
+ * buffer on later frames until it returns true (rows land flipped to
+ * the contract). false with any other error is a failure. GL reads
+ * synchronously and returns true on the first call. */
 bool rhi_read_pixels(int target, int x, int y, int w, int h, void *out);
 /* the vbo fence: rhi_wait loops until the signal lands and returns
  * false ONLY on the failure case (the core then drains synchronously -

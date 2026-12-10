@@ -161,6 +161,7 @@ static struct { int buf, tex; unsigned format; } compute_slots[RW_COMPUTE_SLOTS]
 
 static void raster_shutdown(void);
 static void set_error_code(unsigned code);
+static void capture_reset(void);
 static bool configure_surface(void);
 static void release_surface_texture(void);
 static void submit_before_write(void);
@@ -345,6 +346,7 @@ void rhi_shutdown(void) {
     g_failed = false;
     g_program = 0;
     surf.drew = false;
+    capture_reset();
     if (g_surface) { wgpuSurfaceRelease(g_surface); g_surface = NULL; }
     if (g_device) { wgpuDeviceRelease(g_device); g_device = NULL; }
     if (g_adapter) { wgpuAdapterRelease(g_adapter); g_adapter = NULL; }
@@ -2989,10 +2991,127 @@ void rhi_dispatch(unsigned gx, unsigned gy, unsigned gz) {
 void rhi_barrier(void) { close_compute(); }
 
 /* ---- readback and state queries -------------------------------------- */
+/* THE ASYNC READBACK (rhi.h's two-phase contract). WebGPU maps with
+ * mapAsync, which needs the host's event loop - a synchronous read
+ * cannot exist in wasm, and a spin inside the call can never resolve it
+ * (the earlier refusal existed for exactly that reason). The contract:
+ * the FIRST call encodes the copy and answers false with
+ * AME_ERR_ASYNC_PENDING; the caller polls THE SAME CALL with the SAME
+ * buffer until it answers true. Rows land BOTTOM-UP like glReadPixels
+ * (WebGPU copies top-down rows - the flip pairs with the upload's: one
+ * flip per boundary, never two). The staging buffer carries a 256-byte
+ * aligned pitch because copyTextureToBuffer requires it; the copy-out
+ * walks rows at the REAL width. */
+typedef struct {
+    WGPUBuffer buf;
+    size_t pitch;   /* 256-aligned bytes per row */
+    int w, h;
+    bool inflight;  /* mapAsync in flight */
+    bool ready;     /* the map landed */
+    bool failed;    /* the map was refused */
+} rw_capture;
+static rw_capture g_capture;
+
+static void on_capture_map(WGPUMapAsyncStatus status,
+                         WGPUStringView msg, void *u1, void *u2) {
+    (void)u1; (void)u2;
+    if (status != WGPUMapAsyncStatus_Success) {
+        g_capture.failed = true;
+        ame_set_errorf(AME_ERR_PLATFORM,
+                       "rhi_wgpu: readback map refused: %.*s",
+                       (int)msg.length, msg.data ? msg.data : "");
+        return;
+    }
+    g_capture.ready = true;
+}
+
+static void capture_reset(void) {
+    if (g_capture.buf) wgpuBufferUnmap(g_capture.buf);
+    if (g_capture.buf) wgpuBufferRelease(g_capture.buf);
+    g_capture = (rw_capture){0};
+}
+
 bool rhi_read_pixels(int target, int x, int y, int w, int h, void *out) {
-    (void)target; (void)x; (void)y; (void)w; (void)h; (void)out;
-    ame_set_error(AME_ERR_UNSUPPORTED,
-                  "rhi_wgpu: readback is asynchronous on this backend");
+    if (!out || w <= 0 || h <= 0) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rhi_wgpu: readback needs a buffer and positive size");
+        return false;
+    }
+    if (g_capture.inflight) {
+        if (g_capture.failed) {
+            capture_reset();
+            return false; /* the refused-map error is already set */
+        }
+        if (!g_capture.ready) {
+            /* not landed yet: the honest answer is the STATUS, not a
+             * failure and not a lucky guess (rhi.h's contract) */
+            ame_set_error(AME_ERR_ASYNC_PENDING,
+                          "rhi_wgpu: readback map has not landed yet");
+            return false;
+        }
+        /* landed: copy out, BOTTOM-UP rows, real width per row. The map
+         * is WGPUMapMode_Read, so this MUST be the const range: the
+         * writable variant refuses a read-only mapping. */
+        const unsigned char *src = (const unsigned char *)
+            wgpuBufferGetConstMappedRange(g_capture.buf, 0,
+                                          (size_t)g_capture.pitch * (size_t)g_capture.h);
+        if (!src) {
+            ame_set_error(AME_ERR_PLATFORM,
+                          "rhi_wgpu: mapped range unavailable");
+            capture_reset();
+            return false;
+        }
+        unsigned char *dst = out;
+        for (int r = 0; r < g_capture.h; r++) {
+            const unsigned char *row = src + g_capture.pitch * (size_t)(g_capture.h - 1 - r);
+            memcpy(dst + (size_t)r * (size_t)g_capture.w * 4, row,
+                   (size_t)g_capture.w * 4);
+        }
+        capture_reset();
+        return true;
+    }
+    if (!tgts[target].used || !tgts[target].color_tex) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rhi_wgpu: readback target has no colour attachment");
+        return false;
+    }
+    /* the copy runs in the frame's encoder - ordered after the draws
+     * that produced the pixels - and the map resolves once it executes */
+    size_t pitch = ((size_t)w * 4 + 255u) & ~(size_t)255;
+    WGPUBufferDescriptor d = WGPU_BUFFER_DESCRIPTOR_INIT;
+    d.size = pitch * (size_t)h;
+    d.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+    g_capture.buf = wgpuDeviceCreateBuffer(g_device, &d);
+    if (!g_capture.buf) {
+        ame_set_error(AME_ERR_OUT_OF_MEMORY,
+                      "rhi_wgpu: readback staging buffer allocation failed");
+        return false;
+    }
+    g_capture.pitch = pitch;
+    g_capture.w = w;
+    g_capture.h = h;
+    WGPUTexelCopyBufferLayout l = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+    l.bytesPerRow = (uint32_t)pitch;
+    WGPUTexelCopyTextureInfo src_tex = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    src_tex.texture = texs[tgts[target].color_tex].tex;
+    src_tex.origin = (WGPUOrigin3D){ (uint32_t)x, (uint32_t)y, 0 };
+    WGPUExtent3D size = { (uint32_t)w, (uint32_t)h, 1 };
+    if (!ensure_encoder()) {
+        capture_reset();
+        return false;
+    }
+    WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+    dst.layout = l;
+    dst.buffer = g_capture.buf;
+    wgpuCommandEncoderCopyTextureToBuffer(g_encoder, &src_tex, &dst, &size);
+    WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+    cb.mode = WGPUCallbackMode_AllowSpontaneous;
+    cb.callback = on_capture_map;
+    (void)wgpuBufferMapAsync(g_capture.buf, WGPUMapMode_Read, 0, d.size, cb);
+    g_capture.inflight = true;
+    ame_set_error(AME_ERR_ASYNC_PENDING,
+                  "rhi_wgpu: readback copy is in flight - poll again on a "
+                  "later frame");
     return false;
 }
 
