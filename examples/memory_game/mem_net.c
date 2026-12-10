@@ -271,9 +271,21 @@ static float get_f32_le(const uint8_t *p) {
 }
 
 void mem_net_encode_state(const mem_game *g, uint8_t *out, uint16_t *len) {
+    /* ONE clamped count feeds the tag, the card loop and the length.
+     * The unclamped g->count used to drive out[2] and *len while the loop
+     * wrote at most MEM_MAX_CARDS cards: a larger count claimed a payload
+     * longer than what was written (uninitialised bytes on the wire) and
+     * longer than a 512-byte caller buffer, so mem_net_send would READ
+     * past its end. Clamp low too: a negative count must not wrap the
+     * u16 length. */
+    int n = g->count;
+    if (n < 0)
+        n = 0;
+    if (n > MEM_MAX_CARDS)
+        n = MEM_MAX_CARDS;
     out[0] = (uint8_t)g->cols;
     out[1] = (uint8_t)g->rows;
-    out[2] = (uint8_t)g->count;
+    out[2] = (uint8_t)n;
     out[3] = (uint8_t)g->phase;
     out[4] = (uint8_t)g->turn;
     out[5] = (uint8_t)g->score[0];
@@ -281,7 +293,7 @@ void mem_net_encode_state(const mem_game *g, uint8_t *out, uint16_t *len) {
     out[7] = (uint8_t)(mem_over(g) ? mem_winner(g) : -2);
     out[8] = (uint8_t)(int8_t)g->first;
     out[9] = (uint8_t)(int8_t)g->second;
-    for (int i = 0; i < g->count && i < MEM_MAX_CARDS; i++) {
+    for (int i = 0; i < n; i++) {
         uint8_t *p = out + 10 + i * 7;
         /* anti-peep: face-down cards keep their pair secret; open /
          * matched / closing cards are public (a flip showed them) */
@@ -292,7 +304,7 @@ void mem_net_encode_state(const mem_game *g, uint8_t *out, uint16_t *len) {
         p[2] = g->card[i].matched;
         put_f32_le(p + 3, g->card[i].angle);
     }
-    *len = (uint16_t)(10 + g->count * 7);
+    *len = (uint16_t)(10 + n * 7);
 }
 
 static void decode_state(mem_game *g, const uint8_t *in, uint16_t len) {
