@@ -69,11 +69,19 @@ fi
 # ---------------------------------------------------------------------------
 say "SDLop's wasm target (its own toolchain file)"
 # ---------------------------------------------------------------------------
-rm -rf "$BUILD"
-cmake -S "$SDLOP_SRC" -B "$BUILD" -G Ninja \
-    -DCMAKE_TOOLCHAIN_FILE=cmake/wasm32-wasi.cmake \
-    -DCMAKE_BUILD_TYPE=Release
-cmake --build "$BUILD" -j
+# Keyed by the pin, because W3b.1 (tools/web_rhi_wgpu_check.sh) runs later in
+# the same CI job against this same directory: a matching stamp means the
+# second gate reuses this build instead of compiling SDLop again.
+if [ "$(cat "$BUILD/.sdlop_sha" 2>/dev/null)" = "$SDLOP_SHA" ] && [ -f "$BUILD/libsdlop.a" ]; then
+    say "reusing the wasm build of $SDLOP_SHA in this work dir"
+else
+    rm -rf "$BUILD"
+    cmake -S "$SDLOP_SRC" -B "$BUILD" -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE=cmake/wasm32-wasi.cmake \
+        -DCMAKE_BUILD_TYPE=Release
+    cmake --build "$BUILD" -j
+    printf '%s\n' "$SDLOP_SHA" > "$BUILD/.sdlop_sha"
+fi
 [ -f "$BUILD/libsdlop.a" ] || fail "no libsdlop.a"
 [ -f "$BUILD/web/sdlop.mjs" ] || fail "no web/sdlop.mjs in the build dir"
 

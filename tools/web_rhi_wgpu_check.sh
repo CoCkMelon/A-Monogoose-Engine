@@ -22,7 +22,7 @@ BUILD="$WORK/build-web"
 OUT="$WORK/ame_rhi_wgpu_check.wasm"
 
 SDLOP_REPO="https://github.com/SodoMita/SDLop.git"
-SDLOP_SHA="0091ec73a05eeda145cda2d1e9eb7f099a22840c"
+SDLOP_SHA="2e3e6f35eb85e6b1653f8f8a1bdcc3c5bc5d2f43"
 
 say() { printf '\n=== %s ===\n' "$1"; }
 fail() { printf '\n::error::%s\n' "$1" >&2; exit 1; }
@@ -41,7 +41,7 @@ if ! command -v zig >/dev/null 2>&1; then
     fi
 fi
 
-say "SDLop main at the WebGPU merge ($SDLOP_SHA)"
+say "SDLop at the WebGPU merge, same pin as W1 ($SDLOP_SHA)"
 if [ ! -d "$SDLOP_SRC/.git" ]; then
     rm -rf "$SDLOP_SRC"
     mkdir -p "$SDLOP_SRC"
@@ -61,11 +61,21 @@ fi
 [ "$got" = "$SDLOP_SHA" ] || fail "SDLop checkout is $got, expected $SDLOP_SHA"
 
 say "SDLop's wasm target (its own toolchain file)"
-rm -rf "$BUILD"
-cmake -S "$SDLOP_SRC" -B "$BUILD" -G Ninja \
-    -DCMAKE_TOOLCHAIN_FILE=cmake/wasm32-wasi.cmake \
-    -DCMAKE_BUILD_TYPE=Release
-cmake --build "$BUILD" -j
+# This build dir is SHARED with W1 (tools/web_gpu_check.sh) inside one CI job,
+# so it is keyed by the pin: same SHA and a library present means reuse, any
+# other state means rebuild. Wiping it unconditionally - what this script used
+# to do - compiled SDLop a second time in the same job for nothing. The stamp
+# is the condition, the library's presence is the sanity check.
+if [ "$(cat "$BUILD/.sdlop_sha" 2>/dev/null)" = "$SDLOP_SHA" ] && [ -f "$BUILD/libsdlop.a" ]; then
+    say "reusing the wasm build of $SDLOP_SHA in this work dir (W1 built it)"
+else
+    rm -rf "$BUILD"
+    cmake -S "$SDLOP_SRC" -B "$BUILD" -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE=cmake/wasm32-wasi.cmake \
+        -DCMAKE_BUILD_TYPE=Release
+    cmake --build "$BUILD" -j
+    printf '%s\n' "$SDLOP_SHA" > "$BUILD/.sdlop_sha"
+fi
 [ -f "$BUILD/libsdlop.a" ] || fail "no libsdlop.a"
 [ -f "$BUILD/web/sdlop.mjs" ] || fail "no web/sdlop.mjs in the build dir"
 
