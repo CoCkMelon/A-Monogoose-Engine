@@ -48,6 +48,11 @@ else
     fails=$((fails + 1))
 fi
 
+# row: the WGSL module table (tools/shader_wgsl_gen_check.sh: the baked
+# WGSL corpus tabulated for the wgpu build - SKIP-not-pass without
+# glslang+naga, like every toolchain-dependent row here)
+sh tools/shader_wgsl_gen_check.sh . || exit 1
+
 # row: shaders (tools/shader_bake_check.sh: self-contained, compiles the
 # baker with ${CC:-cc} and compares bytes)
 if tools/shader_bake_check.sh .; then

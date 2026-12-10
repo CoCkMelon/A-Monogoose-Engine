@@ -23,6 +23,8 @@ import { resolve } from "node:path";
 
 let submits = 0, writes = 0, textures = 0;
 let draws = 0, passes = 0, pipelines = 0, bindGroups = 0;
+let shaderSourceErrors = 0;
+const shaders = [];
 let computePipelines = 0, computePasses = 0, dispatches = 0, computeBindGroups = 0;
 let surfaceConfigures = 0, surfaceAcquires = 0, surfaceSubmits = 0;
 let surfacePasses = 0, surfaceDraws = 0, maskedClearDraws = 0, foldedClears = 0;
@@ -167,7 +169,24 @@ const device = {
     createBuffer(desc) { return new MockBuffer(desc); },
     createTexture(desc) { return new MockTexture(desc); },
     createSampler() { return new MockSampler(); },
-    createShaderModule() { return new MockObject(); },
+    createShaderModule(desc) {
+        // The gate's teeth for the WGSL wiring: a module whose code is
+        // not WGSL means the GLSL column reached the WebGPU backend
+        // (the e81b62d review's finding 4 - the mock used to accept
+        // anything, so nothing caught it). Stage markers must match the
+        // request and a GLSL preamble must never appear.
+        const code = (desc && desc.code) || '';
+        shaders.push(code);
+        if (code.includes('#version') || code.includes('gl_Position')) {
+            shaderSourceErrors += 1;
+            console.error('mock: GLSL reached createShaderModule!');
+        }
+        if (!/@(vertex|fragment|compute)\b/.test(code)) {
+            shaderSourceErrors += 1;
+            console.error('mock: shader module code has no WGSL stage entry');
+        }
+        return new MockObject();
+    },
     createBindGroupLayout() { return new MockObject(); },
     createPipelineLayout() { return new MockObject(); },
     createBindGroup(desc) {
@@ -377,6 +396,11 @@ async function main() {
             console.error(`FAIL ${name}: expected ${want}, got ${got}`);
             short = true;
         }
+    }
+    if (shaderSourceErrors > 0) {
+        console.error(`FAIL shader sources: ${shaderSourceErrors} non-WGSL ` +
+                      'module(s) reached createShaderModule');
+        short = true;
     }
     if (short) {
         return 1;

@@ -97,7 +97,17 @@
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
-#include "shaders_gen.h" /* baked GLSL modules (generated/, committed) */
+/* baked shader modules (generated/, committed): ONE table shape, two
+ * flavors - the GLSL column (GL builds; tools/bake_shaders.c) or the
+ * baked WGSL column (the wgpu build; tools/shader_wgsl_bake.py --gen).
+ * The build links exactly one. On the WGSL side the sRGB pair is a
+ * table KEY (WGSL has no runtime #define); on the GLSL side it is a
+ * #define (compile()). */
+#if defined(AME_RHI_WGPU)
+#include "shaders_wgsl_gen.h"
+#else
+#include "shaders_gen.h"
+#endif
 
 /* ------------------------------------------------------------------ */
 /* GL function table (loaded via injected getter)                      */
@@ -181,7 +191,31 @@ static const float *srgb_to_lin3(float dst[3], const float src[3]) {
 
 /* shader modules (baked into shaders_gen from shaders/)               */
 /* ------------------------------------------------------------------ */
+#if defined(AME_RHI_WGPU)
+/* the live sRGB pipeline state, behind a forward declaration: the
+ * module table flavor (below) needs it and the table lookup lives
+ * before the state struct in this file. Only the wgpu flavor needs it
+ * (its sRGB choice is a table key); the GL flavor has none - and an
+ * unused static function is -Werror on the GL build. */
+static int live_srgb(void);
+#endif
+
 static const char *shader_find(const char *name) {
+#if defined(AME_RHI_WGPU)
+    /* WGSL has no runtime defines: the bake pre-baked both AME_SRGB
+     * flavours as separate keys and the LIVE PIPELINE picks here. The
+     * GLSL path compiles one source with #define AME_SRGB instead
+     * (compile()); the bake emits both flavours for every module, and
+     * the plain key remains the fallback. */
+    if (live_srgb()) {
+        char flavored[128];
+        int n = snprintf(flavored, sizeof flavored, "%s.srgb", name);
+        if (n > 0 && (size_t)n < sizeof flavored)
+            for (int i = 0; i < ame_shader_count; i++)
+                if (strcmp(ame_shaders[i].name, flavored) == 0)
+                    return ame_shaders[i].src;
+    }
+#endif
     for (int i = 0; i < ame_shader_count; i++)
         if (strcmp(ame_shaders[i].name, name) == 0)
             return ame_shaders[i].src;
@@ -609,17 +643,30 @@ static bool gl_is_es(void) {
 }
 
 static const char *vs_head(void) {
+#if defined(AME_RHI_WGPU)
+    /* WGSL carries no version/precision preamble: the module IS the
+     * whole source, and the sRGB flavor is a table key (shader_find),
+     * not a define */
+    return "";
+#else
     return S.live.gles ? "#version 300 es\nprecision highp float;\n"
                        : "#version 330 core\n";
+#endif
 }
 
 static const char *fs_head(bool mediump) {
+#if defined(AME_RHI_WGPU)
+    /* as vs_head: no preamble; mediump is a GLSL precision question */
+    (void)mediump;
+    return "";
+#else
     if (!S.live.gles)
         return "#version 330 core\n";
     /* highp: shadow depth compare needs the mantissa (desktop GL
      * ignores precision qualifiers - goldens unaffected) */
     return mediump ? "#version 300 es\nprecision mediump float;\n"
                    : "#version 300 es\nprecision highp float;\n";
+#endif
 }
 
 static GLuint compile(int stage, const char *head, const char *src) {
@@ -627,7 +674,13 @@ static GLuint compile(int stage, const char *head, const char *src) {
      * program - engine module or app custom - is compiled with AME_SRGB
      * defined when the pipeline is on, and without it when off, so the
      * off path is byte-identical to the pre-sRGB engine. */
+#if defined(AME_RHI_WGPU)
+    /* AME_SRGB is table-side on the WGSL build (shader_find picks the
+     * .srgb key); a #define line would be invalid WGSL */
+    const char *defs = "";
+#else
     const char *defs = S.live.srgb ? "#define AME_SRGB 1\n" : "";
+#endif
     const char *parts[3] = { head, defs, src };
     GLuint sh = rhi_shader_create(stage, 3, parts);
     if (!sh || !rhi_shader_ok(sh)) {
@@ -643,6 +696,10 @@ static GLuint compile(int stage, const char *head, const char *src) {
 
 /* build a program from baked module NAMES (custom=false) or app sources
  * (custom=true; #include still resolves engine modules). 0 on failure. */
+#if defined(AME_RHI_WGPU)
+static int live_srgb(void) { return S.live.srgb ? 1 : 0; }
+#endif
+
 static GLuint make_program(const char *vs, const char *fs, bool custom,
                            bool fs_mediump) {
     const char *vs_raw = custom ? vs : shader_find(vs);

@@ -113,6 +113,7 @@ fi
 # SDLop has no audio by design. line_draw is the smallest real game.
 #
 # EXACTLY ONE rhi backend is linked (W3c.1): the GL build compiles
+SHADER_TABLE="generated/shaders_gen.c"
 # rhi_gl.c and excludes rhi_wgpu.c (the default, unchanged); --gpu turns
 # that around. tests/web/build_*.sh are GL-only Emscripten suites and keep
 # the GL set.
@@ -120,6 +121,11 @@ cd "$ROOT"
 if [ "$GPU" -eq 1 ]; then
     RHI_EXCLUDE=rhi_gl.c
     RHI_DEFS="-DSDLOP_WEB=1 -DAME_RHI_WGPU=1"
+    # the wgpu build links the WGSL column of the module table (same
+    # symbols, baked by tools/shader_wgsl_bake.py --gen); the GL build
+    # links the GLSL column. One table flavor per binary - the sRGB
+    # pair is a table KEY on this side (WGSL has no runtime #define).
+    SHADER_TABLE="generated/shaders_wgsl_gen.c"
 else
     RHI_EXCLUDE=rhi_wgpu.c
     RHI_DEFS=""
@@ -136,7 +142,7 @@ for _f in src/*.c; do
 done
 ENGINE="$ENGINE src/internal/toml_private.c"
 ENGINE="$ENGINE generated/font_atlas.c generated/font_atlas_dsdf.c \
-    generated/font_atlas_hires.c generated/shaders_gen.c"
+    generated/font_atlas_hires.c $SHADER_TABLE"
 
 # shellcheck disable=SC2086
 zig cc -target wasm32-wasi -mexec-model=reactor -std=gnu2x -O2 \
