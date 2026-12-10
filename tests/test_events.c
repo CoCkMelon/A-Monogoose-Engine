@@ -370,5 +370,70 @@ int main(void) {
         events_init();
     }
 
+    /* --- 12. every requested size is honoured, and resizing KEEPS the
+     * queue (the header contract: "AME_EV_QUEUE_CAP is the DEFAULT and
+     * nothing else"; "resizing KEEPS the events already queued") ----- */
+    UT_CASE("init_cap honours small sizes exactly, and resizing keeps the queue");
+    {
+        const float p[AME_DIM] = { 0.0f };
+        const float n[AME_DIM] = { 0.0f };
+
+        /* a custom size BELOW the inline default is the size in force */
+        events_init();
+        UT_ASSERTF(events_init_cap(4), "events_init_cap(4) failed: %s",
+                   ame_last_error());
+        UT_ASSERTF(events_capacity() == 4u,
+                   "capacity reads %u after asking for 4", events_capacity());
+
+        /* one past the small ring: drop-oldest at the NEW size, newest kept */
+        for (int i = 0; i < 6; i++)
+            events_push(EV_OVERLAP_ENTER, AME_REF_INVALID, AME_REF_INVALID,
+                        p, n, (float)i, 0);
+        UT_ASSERTF(events_overflow_count() == 2u,
+                   "6 pushes into a 4-ring must overflow exactly 2 (got %u)",
+                   events_overflow_count());
+        rec_reset();
+        events_subscribe(EV_OVERLAP_ENTER, record, NULL);
+        events_drain();
+        UT_ASSERTF(seen_n == 4, "a 4-ring must dispatch 4, got %d", seen_n);
+        UT_ASSERTF(seen_n == 4 && seen_rel[0] == 2.0f && seen_rel[1] == 3.0f
+                   && seen_rel[2] == 4.0f && seen_rel[3] == 5.0f,
+                   "drop-oldest must leave the NEWEST 4 in push order");
+
+        /* a GROW with a backlog carries every queued event */
+        events_init();
+        UT_ASSERT(events_init_cap(8));
+        for (int i = 0; i < 5; i++)
+            events_push(EV_OVERLAP_ENTER, AME_REF_INVALID, AME_REF_INVALID,
+                        p, n, (float)i, 0);
+        UT_ASSERTF(events_init_cap(300), "grow failed: %s", ame_last_error());
+        rec_reset();
+        events_subscribe(EV_OVERLAP_ENTER, record, NULL);
+        events_drain();
+        UT_ASSERTF(seen_n == 5,
+                   "a grow must carry all 5 queued events, got %d", seen_n);
+
+        /* a SHRINK that cannot hold the backlog drops the OLDEST (the same
+         * drop-oldest rule as overflow) and counts them */
+        events_init();
+        UT_ASSERT(events_init_cap(8));
+        for (int i = 0; i < 6; i++)
+            events_push(EV_OVERLAP_ENTER, AME_REF_INVALID, AME_REF_INVALID,
+                        p, n, (float)i, 0);
+        UT_ASSERTF(events_init_cap(2), "shrink failed: %s", ame_last_error());
+        UT_ASSERTF(events_capacity() == 2u,
+                   "capacity reads %u after asking for 2", events_capacity());
+        rec_reset();
+        events_subscribe(EV_OVERLAP_ENTER, record, NULL);
+        events_drain();
+        UT_ASSERTF(seen_n == 2 && seen_rel[0] == 4.0f && seen_rel[1] == 5.0f,
+                   "a shrink must keep the NEWEST 2 of 6 in push order (got "
+                   "%d)", seen_n);
+        UT_ASSERTF(events_overflow_count() == 4u,
+                   "the 4 dropped by the shrink must be counted (got %u)",
+                   events_overflow_count());
+        events_init();
+    }
+
     return ut_done("events");
 }

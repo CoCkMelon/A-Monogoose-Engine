@@ -133,6 +133,13 @@ THE RING LENGTH IS THE APP'S (caps ruling)
       the previous queue exactly as it was. A half-applied cap would
       silently keep dropping events at the old size.
 
+  And one rule for RESIZING (pinned by test_events): events_init_cap KEEPS
+  the events already queued - a grow carries them all; if a shrink cannot
+  hold them, the oldest are dropped by the same drop-oldest rule as
+  overflow and counted in events_overflow_count(), leaving the newest in
+  push order. Every requested size is honoured exactly, including custom
+  sizes below the inline default.
+
   Same policy at every size: drop-oldest, counted, bounded.
 
 DETERMINISM
