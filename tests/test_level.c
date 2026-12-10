@@ -154,8 +154,112 @@ static int l_bake(void) {
     return 0;
 }
 
+
+/* --- the baked sphere keeps its RADIUS (not the AABB's half-diagonal) ---- */
+static int l_sphere_radius(void) {
+    UT_CASE("bake: a K_col_sph keeps its radius");
+    UT_ASSERT(ame_geo_init(32));
+    /* an octahedron of radius 2 centred at (10,1,10): every vertex is 2
+     * from the centre, and the AABB half-extents are (2,2,2) - so the OLD
+     * radius (the AABB's half-DIAGONAL) was sqrt(3)*2 = 3.46, a collider
+     * 73% too fat in every direction. */
+    static const char SPH_OBJ[] =
+        "o K_col_sph\n"
+        "v 8 1 10\n"    /* -x */
+        "v 12 1 10\n"   /* +x */
+        "v 10 3 10\n"   /* +y */
+        "v 10 -1 10\n"  /* -y */
+        "v 10 1 8\n"    /* -z */
+        "v 10 1 12\n"   /* +z */
+        "f 1 3 5\nf 1 4 5\nf 1 4 6\nf 1 3 6\n"
+        "f 2 3 5\nf 2 4 5\nf 2 4 6\nf 2 3 6\n";
+    ame_mesh m;
+    UT_ASSERT(ame_obj_parse(SPH_OBJ, &m) == 0);
+    UT_ASSERT(m.group_count == 1);
+    ame_level_stats st;
+    UT_ASSERT(ame_level_bake(&m, 0, &st) == AME_ERR_OK);
+    UT_ASSERT(st.proxies == 1);
+    UT_ASSERT(ame_geo_static_count() == 1);
+    /* a sphere's bounds ARE its radius: the AABB is centre +- r */
+    ame_aabb b = ame_geo_static_aabb(0);
+    UT_ASSERT_NEAR(b.c[0], 10.0f, 1e-4f);
+    UT_ASSERT_NEAR(b.c[1], 1.0f, 1e-4f);
+    UT_ASSERT_NEAR(b.c[2], 10.0f, 1e-4f);
+    UT_ASSERT_NEAR(b.h[0], 2.0f, 1e-3f);
+    UT_ASSERT_NEAR(b.h[1], 2.0f, 1e-3f);
+    UT_ASSERT_NEAR(b.h[2], 2.0f, 1e-3f);
+    /* the inflation the diagonal caused: sqrt(3)*2 = 3.464 */
+    UT_ASSERT(b.h[0] < 2.5f);
+    /* the collider really is the radius: a point at 1.2r is OUTSIDE it */
+    float outside[3] = {10.0f + 2.4f, 1.0f, 10.0f};
+    ame_sphere s;
+    for (int i = 0; i < 3; i++)
+        s.c[i] = b.c[i];
+    s.r = b.h[0];
+    UT_ASSERT(!ame_geo_point_in_sphere(outside, s));
+    ame_geo_shutdown();
+    ame_mesh_free(&m);
+    UT_OK();
+    return 0;
+}
+
+/* --- a bake that FAILS midway still leaves a consistent world ------------ */
+static int l_partial_bake_consistent(void) {
+    UT_CASE("a bake that fails midway leaves the broadphase consistent");
+    /* one shape of room: the FIRST collider fits, the second does not */
+    UT_ASSERT(ame_geo_init(1));
+    static const char TWO_BOXES[] =
+        "o K_col_box_a\n"
+        "v -1 0 -1\nv 1 0 -1\nv 1 0 1\nv -1 0 1\n"
+        "f 1 2 3\nf 1 3 4\n"
+        "o K_col_box_b\n"
+        "v 5 0 -1\nv 7 0 -1\nv 6 0 1\n"
+        "f 5 6 7\n";
+    ame_mesh m;
+    UT_ASSERT(ame_obj_parse(TWO_BOXES, &m) == 0);
+    ame_level_stats st;
+    ame_clear_error();
+    UT_ASSERT(ame_level_bake(&m, 0, &st) == AME_ERR_INVALID_ARGUMENT);
+    UT_ASSERT(strstr(ame_last_error_detail(), "collider add failed") != NULL);
+    /* the world DOES hold the first collider - a shape that is IN cannot be
+     * taken out again - so the broadphase has to know about it, or every
+     * query against this world answers from a stale grid, silently */
+    UT_ASSERT(ame_geo_static_count() == 1);
+    ame_aabb probe;
+    probe.c[0] = 0; probe.c[1] = 0; probe.c[2] = 0;
+    probe.h[0] = probe.h[1] = probe.h[2] = 0.4f;
+    int hits[8];
+    UT_ASSERT(ame_geo_overlap_world(probe, hits, 8) == 1);
+    ame_geo_shutdown();
+    ame_mesh_free(&m);
+
+    /* the same, with the failure on the TRIGGER's add */
+    UT_ASSERT(ame_geo_init(1));
+    static const char BOX_AND_TRIGGER[] =
+        "o K_col_box_a\n"
+        "v -1 0 -1\nv 1 0 -1\nv 1 0 1\nv -1 0 1\n"
+        "f 1 2 3\nf 1 3 4\n"
+        "o T_zone\n"
+        "v 4 0 -1\nv 6 0 -1\nv 6 0 1\nv 4 0 1\n"
+        "f 5 6 7\nf 5 7 8\n";
+    ame_mesh m2;
+    UT_ASSERT(ame_obj_parse(BOX_AND_TRIGGER, &m2) == 0);
+    ame_clear_error();
+    UT_ASSERT(ame_level_bake(&m2, 0, &st) == AME_ERR_INVALID_ARGUMENT);
+    UT_ASSERT(strstr(ame_last_error_detail(), "trigger volume add failed") != NULL);
+    UT_ASSERT(ame_geo_static_count() == 1);
+    int hits2[8];
+    UT_ASSERT(ame_geo_overlap_world(probe, hits2, 8) == 1);
+    ame_geo_shutdown();
+    ame_mesh_free(&m2);
+    UT_OK();
+    return 0;
+}
+
 int main(void) {
     if (l_bake()) return 1;
+    if (l_sphere_radius()) return 1;
+    if (l_partial_bake_consistent()) return 1;
     return ut_done("test_level");
 }
 
