@@ -122,6 +122,28 @@ runs:
         timeout 300 sudo apt-get update \
           || echo "::warning::apt-get update failed or timed out; trying the install anyway"
 
+        # A SILENT SUCCESS is the other way this block goes wrong, and it
+        # happened: run 48540160921, the miniaudio job, `apt-get update` exited
+        # 0 after fetching FOUR index files - all of them packages.microsoft.com,
+        # no Ubuntu archive - and the install then died on twenty
+        # "E: Unable to locate package" lines. The dummy job on the same image,
+        # same cache key, same instant fetched 68 index lines including
+        # us-west-2.ec2.archive.ubuntu.com and passed. The `||` above cannot
+        # catch that: the update did not fail, it just knew almost nothing.
+        # So check that the first package has a candidate before asking for it,
+        # retry the update once (transient sources happen), and only then name
+        # the real cause instead of printing a wall of "Unable to locate".
+        first_pkg="$(printf '%s\n' $PKGS | head -1)"
+        if ! apt-cache policy "$first_pkg" 2>/dev/null | grep -q 'Candidate: [^(]'; then
+          echo "::warning::apt-get update produced no candidate for '$first_pkg' - retrying it once"
+          timeout 120 sudo apt-get update || true
+        fi
+        if ! apt-cache policy "$first_pkg" 2>/dev/null | grep -q 'Candidate: [^(]'; then
+          echo "::error::apt has no candidate for '$first_pkg' after two updates: this runner's apt sources are degraded, not this package list. Indexes it did fetch:"
+          apt-get indextargets --format '$(URI)' 2>/dev/null | sed 's/^/apt index: /' || true
+          exit 1
+        fi
+
         # shellcheck disable=SC2086 # $PKGS and $APT_OPTS are lists
         timeout 900 sudo apt-get install -y --no-install-recommends $APT_OPTS --download-only $PKGS
         # shellcheck disable=SC2086
