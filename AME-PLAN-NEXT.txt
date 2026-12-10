@@ -244,7 +244,22 @@ STEP 7 - the WebGPU pivot: another renderer for another API
             inline: ready is immediate there), the GPU build variant
             (web_boot_check.sh --gpu boots line_draw on the WebGPU
             mock; web/build.sh --gpu threads to it)            DONE
-    W3c.2  capture parity + the async readback                    OPEN
+    W3c.2a  the WGSL column: generated/shaders_wgsl_gen.* as the
+            wgpu build's module table (same symbols as the GLSL
+            bake), render.c's AME_RHI_WGPU flavor, the sRGB twin as
+            a table key (WGSL has no runtime #define), drift-checked
+            in generated_check                        DONE (8d711f4)
+    W3c.2b  the async readback + the deferred capture: two-phase
+            rhi_read_pixels (first call encodes the copy and answers
+            AME_ERR_ASYNC_PENDING; the same call on a later frame
+            lands BOTTOM-UP rows), AME_ERR_ASYNC_PENDING in
+            error.h/docs, capture_shot_if_due's bounded 240-frame
+            wait - 33/33 in tools/web_rhi_wgpu_check.sh (the two
+            new checks cross iterates) + 82/82 desktop   DONE
+            (093c7d6)
+    W3c.2c  capture parity: a real-browser --gpu boot capturing
+            frames on both backends and comparing them. NO parity
+            claim before real pixels (the review's demand)   OPEN
             DESIGN (2026-12-09): deferred capture. WebGPU cannot
             satisfy rp_read_pixels' synchronous contract (mapAsync
             needs the host's event loop - spinning inside wasm can
@@ -253,9 +268,10 @@ STEP 7 - the WebGPU pivot: another renderer for another API
             rhi_read_pixels on wgpu ENCODES copyTextureToBuffer +
             starts mapAsync and reports AME_ERR_ASYNC_PENDING; the
             shot flow requests at its due frame, keeps the loop alive
-            one more frame, polls rp_read_pixels_poll(out) until the
-            map lands, then writes the PPM and exits - byte-exact
-            frame-K pixels, and GL keeps its synchronous one-shot.
+            while the map is in flight (bounded, 240 frames), polls
+            the SAME rhi_read_pixels call/buffer until it lands, then
+            writes the PPM - byte-exact frame-K pixels, and GL keeps
+            its synchronous one-shot (the same path sees true at once).
             Row order: the wgpu readback FLIPS rows at the copy (the
             one-flip-point rule pairs with 2b.6's upload flip) so
             rp_read_pixels' bottom-up contract holds on both backends
