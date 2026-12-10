@@ -41,7 +41,11 @@ static ame_event *ev_ring(void) {
     return S.tag == EV_RING_TAG && S.heap ? S.heap : S.ring;
 }
 static uint32_t ev_cap(void) {
-    return S.tag == EV_RING_TAG && S.heap && S.cap ? S.cap : AME_EV_QUEUE_CAP;
+    /* S.cap is the EFFECTIVE ring length once events_init_cap has run -
+     * including custom sizes at or below the inline array, which the app
+     * asked for and must get ("AME_EV_QUEUE_CAP is the DEFAULT and nothing
+     * else"). 0 means "never sized" and the inline default applies. */
+    return S.cap ? S.cap : AME_EV_QUEUE_CAP;
 }
 
 uint32_t events_capacity(void) { return ev_cap(); }
@@ -51,7 +55,7 @@ void events_init(void) {
      * - an app calls events_init_cap once at startup and events_init on every
      * restart, and losing the size on the second call was a real trap here. */
     ame_event *heap = S.tag == EV_RING_TAG ? S.heap : NULL;
-    uint32_t cap = S.tag == EV_RING_TAG ? S.cap : 0;
+    uint32_t cap = S.cap;
     memset(&S, 0, sizeof S);
     S.heap = heap;
     S.cap = cap;
@@ -84,14 +88,43 @@ bool events_init_cap(int n) {
             return false;
         }
     }
-    /* shrink back to the inline ring: the events in flight were in the old
-     * ring, so init them away rather than pretend the queue is still full */
+    /* RESIZING KEEPS THE QUEUE (header contract). The events already queued
+     * are carried to the new ring; if the new size cannot hold them all, the
+     * OLDEST are dropped - the same drop-oldest rule as overflow ("same
+     * policy at every size"), counted in events_overflow_count(). The carry
+     * goes through one temporary snapshot because the old ring may BE the
+     * inline array the new ring reuses (shrink-to-inline). */
+    uint32_t old_count = S.count;
+    uint32_t keep = old_count < want ? old_count : want;
+    uint32_t dropped = old_count - keep;
+    ame_event *snap = NULL;
+    if (keep > 0) {
+        snap = malloc((size_t)keep * sizeof *snap);
+        if (!snap) {
+            free(fresh);
+            ame_set_errorf(AME_ERR_OUT_OF_MEMORY,
+                           "events_init_cap: no memory to carry %u queued "
+                           "events across the resize", keep);
+            return false;
+        }
+        uint32_t old_cap = ev_cap();
+        uint32_t skip = old_count - keep; /* the oldest `skip` are dropped */
+        for (uint32_t i = 0; i < keep; i++)
+            snap[i] = ev_ring()[(S.head + skip + i) % old_cap];
+    }
     if (S.tag == EV_RING_TAG)
         free(S.heap);
     S.heap = fresh;
-    S.cap = want > AME_EV_QUEUE_CAP ? want : 0;
+    S.cap = want; /* the effective length: every requested size, including
+                   * custom sizes below the inline default */
     S.tag = fresh ? EV_RING_TAG : 0;
-    S.head = S.tail = S.count = 0;
+    for (uint32_t i = 0; i < keep; i++)
+        ev_ring()[i] = snap[i];
+    free(snap);
+    S.head = 0;
+    S.tail = keep % ev_cap();
+    S.count = keep;
+    S.overflow += dropped;
     return true;
 }
 

@@ -52,8 +52,10 @@ typedef struct {
  *
  * Overflow policy does not change with the size: bounded ring, DROP-OLDEST,
  * counted in events_overflow_count() so a CI test can assert determinism.
- * Shrinking the queue does not drop events that are already queued; the ring
- * keeps what it holds and simply has less room for new pushes. */
+ * Resizing KEEPS the events already queued - a grow carries them all; if a
+ * shrink cannot hold them, the oldest are dropped by that same drop-oldest
+ * rule and counted in events_overflow_count(), leaving the newest in push
+ * order. */
 #define AME_EV_QUEUE_CAP   256  /* the DEFAULT ring length */
 #define AME_EV_MAX_SUBS    8    /* handlers per kind */
 
