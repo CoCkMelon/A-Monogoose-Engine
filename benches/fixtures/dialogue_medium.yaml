@@ -49,7 +49,7 @@ lines:
   - "Line 44. With enough skill anything is fun."
   - "Line 45. With enough skill anything is fun."
   - "Line 46. With enough skill anything is fun."
-  - choices: [{Keep going: deep}, {Stop here: }]
+  - choices: [{Keep going: }, {Stop here: }]
   - "Line 48. With enough skill anything is fun."
   - "Line 49. With enough skill anything is fun."
   - "Line 50. With enough skill anything is fun."
