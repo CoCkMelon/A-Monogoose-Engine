@@ -1,0 +1,56 @@
+bench_data: authored-data load (runtime parse vs bake) - #8 S21
+B1 budget: 1000 ms cold authored-data load per target (fixed 2026-11-19, pre-measurement)
+target: wasm32 (emscripten, node host)
+dialogue loader: ABSENT (dialogue_yaml.c not built - bake-only)
+heap meter: n/a on this target
+sizeof ame_dialogue_scene = 191272 B, ame_mesh = 28 B, ame_setting_info = 112 B
+(medians of 5 batches; cold rows carry the B1 verdict)
+
+DIALOGUE - libfyaml runtime parse vs dlg2c bake
+  cold parse, runtime libfyaml (dialogue_small.yaml)        n/a   loader absent (dialogue_yaml.c not built on this target)
+  hot walk, baked scene (dialogue_small.yaml)           0.119 us     (not a cold load)  (identical walker, data pre-linked)
+  cold parse, runtime libfyaml (dialogue_medium.yaml)        n/a   loader absent (dialogue_yaml.c not built on this target)
+  hot walk, baked scene (dialogue_medium.yaml)          0.191 us     (not a cold load)  (identical walker, data pre-linked)
+  cold parse, runtime libfyaml (dialogue_large.yaml)        n/a   loader absent (dialogue_yaml.c not built on this target)
+  hot walk, baked scene (dialogue_large.yaml)           0.552 us     (not a cold load)  (identical walker, data pre-linked)
+  cold load, dlg2c baked scene (all sizes)              0.000 ms   pass (9999x under B1)  (no load step: const data in the image)
+  resident size, ame_dialogue_scene (per scene)         186.8 KiB    (fixed cap: AME_DLG_LINES=256)
+
+LEVELS - ame_obj_parse/load_file runtime vs level_to_c.py bake
+  cold parse, runtime ame_obj_parse (obj_small.obj)      0.091 ms   pass (10990x under B1)
+  heap for parsed mesh (obj_small.obj)                   10.6 KiB    (verts+idx+groups counted directly)
+  hot mesh walk (obj_small.obj)                         0.186 us     (not a cold load)  (group + index consume, gameplay.c shape)
+  cold parse, runtime ame_obj_parse (obj_medium.obj)      0.313 ms   pass (3192x under B1)
+  heap for parsed mesh (obj_medium.obj)                  42.4 KiB    (verts+idx+groups counted directly)
+  hot mesh walk (obj_medium.obj)                        0.711 us     (not a cold load)  (group + index consume, gameplay.c shape)
+  cold parse, runtime ame_obj_parse (biscuit.obj [large/shipped])      1.287 ms   pass (777x under B1)
+  heap for parsed mesh (biscuit.obj [large/shipped])      254.9 KiB    (verts+idx+groups counted directly)
+  hot mesh walk (biscuit.obj [large/shipped])           4.270 us     (not a cold load)  (group + index consume, gameplay.c shape)
+  cold load, ame_obj_load_file end-to-end (biscuit.obj)      1.286 ms   pass (778x under B1)
+  artifact, biscuit.obj source (runtime path)           500.5 KiB    
+  artifact, level_gen.c emitted (bake path)             443.9 KiB    (compiled in; segs/boxes/markers/tris arrays)
+
+SETTINGS - ame_settings_create()+validation+lookup+bind vs static table
+  cold parse, create+validate (settings_small.toml)      0.027 ms   pass (36800x under B1)
+  hot lookup, info_at full walk (settings_small.toml)      0.176 us     (not a cold load)
+  hot bind+apply, all rows (settings_small.toml)        1.256 us     (not a cold load)
+  heap for created catalog (settings_small.toml)          n/a        (no heap meter on this target)
+  cold parse, create+validate (settings_medium.toml)      0.046 ms   pass (21601x under B1)
+  hot lookup, info_at full walk (settings_medium.toml)      0.259 us     (not a cold load)
+  hot bind+apply, all rows (settings_medium.toml)       4.492 us     (not a cold load)
+  heap for created catalog (settings_medium.toml)         n/a        (no heap meter on this target)
+  cold parse, create+validate (settings_large.toml)      0.244 ms   pass (4093x under B1)
+  hot lookup, info_at full walk (settings_large.toml)      1.385 us     (not a cold load)
+  hot bind+apply, all rows (settings_large.toml)       37.796 us     (not a cold load)
+  heap for created catalog (settings_large.toml)          n/a        (no heap meter on this target)
+  cold parse, create+validate (settings_catalog.toml [shipped])      0.014 ms   pass (71862x under B1)
+  hot lookup, info_at full walk (settings_catalog.toml [shipped])      0.056 us     (not a cold load)
+  hot bind+apply, all rows (settings_catalog.toml [shipped])      1.574 us     (not a cold load)
+  heap for created catalog (settings_catalog.toml [shipped])        n/a        (no heap meter on this target)
+  cold load, static generated table (all sizes)         0.000 ms   pass (9999x under B1)  (no load step: const data in the image)
+  hot lookup, static table full walk (settings_large_table.h)      0.088 us     (not a cold load)  (same info_at shape, no runtime create)
+  resident size, static table (100 rows)                 10.9 KiB    
+  artifact, settings_large.toml source                   21.2 KiB    
+  artifact, settings_large_table.h emitted               31.8 KiB    (compiled into .rodata)
+
+sink=2.65012e+12
