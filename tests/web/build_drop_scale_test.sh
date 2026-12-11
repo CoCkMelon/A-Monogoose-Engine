@@ -10,9 +10,11 @@
 #
 # The engine file list is derived from src/*.c the way web/build.sh derives
 # it, with the same exclusions: the desktop bootstrap (this test includes
-# the web one), the asyncinput and dialogue backends (neither builds for
-# wasm) and the miniaudio audio backend (desktop-only). KEEP IN STEP with
-# web/build.sh - a stale list fails loudly at the link, not quietly.
+# the web one), the asyncinput backend, the dialogue YAML LOADER
+# (dialogue_yaml.c - libfyaml has no wasm build here; the zero-dep
+# dialogue WALKER dialogue.c stays), and the miniaudio audio backend
+# (desktop-only). KEEP IN STEP with web/build.sh - a stale list fails
+# loudly at the link, not quietly.
 #
 # Usage: tests/web/build_drop_scale_test.sh [OUTDIR]
 # Prints the path of the built .js.
@@ -32,7 +34,7 @@ command -v emcc >/dev/null 2>&1 || {
 # carries its own loop and runtime surface (ame_sim_time etc.), so
 # app_runtime.c / app_sdlpull.c here would duplicate every one of those
 # symbols at link time - the same split web/build.sh's WEB_EXCLUDE makes.
-EXCLUDE="app_sdl.c app_web.c app_sdlpull.c app_runtime.c input_asyncinput.c dialogue.c audio_backend_miniaudio.c"
+EXCLUDE="app_sdl.c app_web.c app_sdlpull.c app_runtime.c input_asyncinput.c dialogue_yaml.c audio_backend_miniaudio.c"
 ENGINE=""
 for _f in src/*.c; do
     _b=${_f#src/}
