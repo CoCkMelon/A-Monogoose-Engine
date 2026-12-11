@@ -246,6 +246,40 @@ int main(void) {
     UT_ASSERTF(tail_is_zero(&frame, G.count),
                 "the tail past count (%d) is not determined", G.count);
 
+    /* --- case 5: the wire encode publishes exactly the cards it writes
+     * (the mem_net sibling of the snapshot defect: an unclamped count
+     * drove the tag and the length while the card loop wrote at most
+     * MEM_MAX_CARDS entries - a corrupt game claimed a payload longer
+     * than what was written, sending indeterminate bytes and a length
+     * past the caller's buffer). ------------------------------- */
+    UT_CASE("encode_state publishes exactly the cards it writes");
+    {
+        mem_game g;
+        memset(&g, 0, sizeof g);
+        g.count = MEM_MAX_CARDS + 8;
+        g.first = g.second = -1;
+        for (int i = 0; i < MEM_MAX_CARDS; i++)
+            g.card[i].pair = (uint8_t)(i % 4);
+        uint8_t out[MEM_NET_MAX_PAYLOAD];
+        memset(out, 0xAA, sizeof out);
+        uint16_t len = 0xFFFF;
+        mem_net_encode_state(&g, out, &len);
+        UT_ASSERTF(len == 10 + MEM_MAX_CARDS * 7, "len is %u, expected %d",
+                    (unsigned)len, 10 + MEM_MAX_CARDS * 7);
+        UT_ASSERTF(out[2] == MEM_MAX_CARDS, "count tag is %u, expected %d",
+                   (unsigned)out[2], MEM_MAX_CARDS);
+        int clean = 1;
+        for (int i = len; i < (int)sizeof out; i++)
+            if (out[i] != 0xAA)
+                clean = 0;
+        UT_ASSERTF(clean, "bytes past the claimed length were written");
+        /* a negative count must not wrap the u16 length */
+        g.count = -3;
+        mem_net_encode_state(&g, out, &len);
+        UT_ASSERTF(len == 10 && out[2] == 0, "negative count: len=%u tag=%u",
+                   (unsigned)len, (unsigned)out[2]);
+    }
+
     UT_OK();
     return ut_done("test_mem_snapshot");
 }

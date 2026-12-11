@@ -390,19 +390,24 @@ if(AME_AUDIO_BACKEND_MINIAUDIO)
     endif()
 endif()
 
-# dialogue needs libfyaml (dialogue.txt; system package OK). Without it
-# the engine still builds - dialogue.c drops out and the test skips.
+# dialogue needs libfyaml (dialogue.txt; system package OK) for the YAML
+# LOADER only. Without it the engine still builds - the loader
+# (dialogue_yaml.c) drops out and the loader test skips; the zero-dep
+# walker (dialogue.c) stays in every configuration.
 
 if(FYAML_FOUND)
-    message(STATUS "ame: libfyaml ${FYAML_VERSION} - dialogue enabled")
+    message(STATUS "ame: libfyaml ${FYAML_VERSION} - dialogue loader enabled")
 else()
-    message(STATUS "ame: libfyaml NOT found - dialogue module disabled "
-                   "(install libfyaml-dev)")
-    list(FILTER AME_ENGINE_SRC EXCLUDE REGEX ".*/dialogue\.c$")
+    message(STATUS "ame: libfyaml NOT found - dialogue YAML LOADER disabled "
+                   "(install libfyaml-dev); walker + dlg2c-baked scenes still build")
+    # walker/loader split: only the libfyaml LOADER drops out. The
+    # zero-dep walker (dialogue.c) stays, so dlg2c-baked scenes still
+    # link and run where libfyaml does not (armeabi-v7a, wasm).
+    list(FILTER AME_ENGINE_SRC EXCLUDE REGEX ".*/dialogue_yaml\\.c$")
 endif()
 ame_require_dep("${FYAML_FOUND}" "libfyaml"
-    "apt install libfyaml-dev: enables the dialogue module (dialogue.c is "
-    "filtered OUT of the engine sources without it) and test_dialogue")
+    "apt install libfyaml-dev: enables the dialogue YAML LOADER "
+    "(dialogue_yaml.c; the walker dialogue.c always builds) and test_dialogue")
 
 # ---------------------------------------------------------------------------
 # COMPONENTS (Allegro model): a game links only what it uses.

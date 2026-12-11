@@ -402,6 +402,72 @@ static int k_make_validation(void) {
     return 0;
 }
 
+
+/* --- wall: a wall in an EARLIER slice survives a LATER slice's step-up ---
+ * The controller moves in SLICES (the delta split into pieces of at most
+ * radius/2), and each slice slides on its own. A slice that hits a wall
+ * slides along it; a slice that finds a climbable step raises, moves and
+ * drops onto it. The wall bit used to be cleared by the step-up, which
+ * silently erased a wall an EARLIER slice of the SAME step had reported -
+ * the caller was told "the actor climbed" and never learned that it had
+ * also been stopped. The scenario needs a lateral axis to slide along
+ * (2D has none: a wall there can only be met head-on), so it is 3D-only.
+ */
+#if AME_DIM == 3
+
+/* a box at (cx,cy,cz) with half-extents (hx,hy,hz) */
+static int add_box3(float cx, float cy, float cz,
+                    float hx, float hy, float hz) {
+    ame_aabb b;
+    b.c[0] = cx; b.c[1] = cy; b.c[2] = cz;
+    b.h[0] = hx; b.h[1] = hy; b.h[2] = hz;
+    UT_ASSERT(ame_geo_add_aabb(b, AME_GEO_FLAG_SOLID) >= 0);
+    return 0;
+}
+
+static int k_wall_flag_across_slices(void) {
+    UT_CASE("a wall in an earlier slice survives a later slice's step-up");
+    UT_ASSERT(ame_geo_init(16));
+    if (add_floor(0.0f, 50.0f, 50.0f)) return 1;
+    /* a tall wall the actor slides along: x[1.5,2.5] y[0,2] z[3,4] */
+    if (add_box3(2.0f, 1.0f, 3.5f, 0.5f, 1.0f, 0.5f)) return 1;
+    /* a climbable step just beyond the wall's end: x[0,1.5] y[0,0.4] z[4.3,6.3] */
+    if (add_box3(0.75f, 0.2f, 5.3f, 0.75f, 0.2f, 1.0f)) return 1;
+    ame_geo_rebuild_broadphase();
+
+    ame_kin_desc d = kdesc();
+    float spawn[AME_DIM];
+    memset(spawn, 0, sizeof spawn);
+    spawn[0] = 1.0f;   /* exactly touching the wall's face */
+    spawn[2] = 3.5f;
+    ame_kin k;
+    UT_ASSERT(ame_kin_make(&k, &d, spawn) == AME_ERR_OK);
+
+    /* settle on the floor first: the step-up retry needs a grounded actor */
+    float w[AME_DIM];
+    set_wish(w, 0.0f, 0.0f);
+    for (int i = 0; i < 40; i++)
+        (void)ame_kin_step(&k, &d, w, 0.0f, 0.1f);
+    UT_ASSERT(k.grounded && k.walkable);
+
+    /* one fast step, mostly along the wall (10 m/s at 0.1 s = 1 m of
+     * travel = four slices): the early slices meet the wall, a later one
+     * climbs the step */
+    set_wish(w, 1.0f, 9.949874f);
+    unsigned f = ame_kin_step(&k, &d, w, 0.0f, 0.1f);
+    UT_ASSERT(f & AME_KIN_STEPPED);
+    /* the wall the early slices hit is still a wall */
+    UT_ASSERT(f & AME_KIN_WALL);
+    /* and the step really happened: the actor stands on the step */
+    UT_ASSERT_NEAR(k.pos[1], 0.4f, 0.05f);
+    UT_ASSERT(k.pos[2] > 4.3f);
+    ame_geo_shutdown();
+    UT_OK();
+    return 0;
+}
+
+#endif /* AME_DIM == 3 */
+
 int main(void) {
     if (k_fall_land())  return 1;
     if (k_wall_slide()) return 1;
@@ -412,5 +478,8 @@ int main(void) {
     if (k_ceiling())    return 1;
     if (k_determinism())return 1;
     if (k_make_validation()) return 1;
+#if AME_DIM == 3
+    if (k_wall_flag_across_slices()) return 1;
+#endif
     return ut_done("test_kinematic");
 }

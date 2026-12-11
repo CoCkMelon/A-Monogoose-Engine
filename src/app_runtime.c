@@ -547,6 +547,16 @@ static bool capture_shot_if_due(int w, int h) {
                            g_shot_path);
             ame_log_last_error();
         }
+    } else {
+        /* the readback failing must report exactly like the open failure
+         * above: a capture that silently fails is the audit's worst case -
+         * the run looked done and the artifact was never there. Keep the
+         * diagnosis rp_read_pixels already set in the message. */
+        if (!rgba || !row)
+            ame_set_error(AME_ERR_PLATFORM,
+                          "engine shot: buffer allocation failed");
+        ame_log(AME_LOG_ERROR, "engine shot: capture of '%s' failed: %s",
+                g_shot_path, ame_last_error_detail());
     }
     capture_shot_release();
     return true;

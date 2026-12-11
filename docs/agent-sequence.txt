@@ -278,8 +278,8 @@ S15B B #4  WP4 GPU skinning: bone-palette UBO + LIT shader
 S16 V  #4  verify S15 + S15B (oracle vs GPU agreement)         STATUS todo
 S17 B  #4  WP5 kinematic character controller                  STATUS done
 S18 [done] B  #4  WP7 third-person camera + WP6 colliders/triggers    STATUS done
-S19 V  #4  verify S17 + S18                                    STATUS todo
-S20 B  #9  settings module, TOML (structure from B's 91e222b)  STATUS todo
+S19 V  #4  verify S17 + S18                                    STATUS done
+S20 B  #9  settings module, TOML (structure from B's 91e222b)  STATUS done
 S21 B  #8  bench harness bench_data + BENCH_REPORT numbers,
                      measured against budget B1 (1 s per target).
                      UNBLOCKED 2026-11-19                      STATUS todo

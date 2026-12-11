@@ -180,6 +180,16 @@ foreach(dim 2 3)
     target_link_libraries(test_geometry_${dim}d PRIVATE ame::${dim}d)
     target_compile_definitions(test_geometry_${dim}d PRIVATE AME_${dim}D=1)
 endforeach()
+# Compile a private copy with only the memoised query-scratch realloc
+# fault-injected (#264): both OOM branches stay reachable and return their
+# documented failure (0 / false + AME_ERR_OUT_OF_MEMORY), and a warm query
+# must not allocate at all.
+add_executable(test_geometry_oom test_geometry_oom.c)
+target_link_libraries(test_geometry_oom PRIVATE ame::core_3d)
+target_compile_definitions(test_geometry_oom PRIVATE AME_3D=1)
+target_compile_options(test_geometry_oom PRIVATE -Wall -Wextra -Werror)
+add_test(NAME geometry_oom COMMAND test_geometry_oom)
+
 foreach(dim 2 3)
     add_executable(test_kinematic_${dim}d test_kinematic.c)
     target_link_libraries(test_kinematic_${dim}d PRIVATE ame::${dim}d)
@@ -897,6 +907,16 @@ if(FYAML_FOUND)
         SDL_MAIN_HANDLED=1 CMAKE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
     add_test(NAME dialogue COMMAND test_dialogue)
 endif()
+
+# dialogue RUNTIME walker on a dlg2c-baked scene, NO libfyaml, NO parser -
+# the walker/loader split's regression pin (#8 S21). Builds everywhere,
+# including builds where dialogue_yaml.c is filtered out (armeabi-v7a,
+# wasm), which is exactly the configuration it exists to prove.
+add_executable(test_dialogue_rt test_dialogue_rt.c)
+target_link_libraries(test_dialogue_rt PRIVATE ame::3d)
+target_compile_definitions(test_dialogue_rt PRIVATE SDL_MAIN_HANDLED=1)
+target_compile_options(test_dialogue_rt PRIVATE -Wall -Wextra -Werror)
+add_test(NAME dialogue_rt COMMAND test_dialogue_rt)
 
 # editor caret contract - compiled from the REAL app source (not a
 # replica): two-ways law (drawn caret == pen where a new symbol

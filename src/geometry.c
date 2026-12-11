@@ -1073,7 +1073,7 @@ int ame_geo_overlap_world(ame_aabb box, int *out_indices, int max) {
     if (!cand) {
         ame_set_error(AME_ERR_OUT_OF_MEMORY,
                       "ame_geo: no memory for the candidate bitset");
-        return false;
+        return 0; /* the count is 0 when nothing could be counted (#264) */
     }
     for (int z = lo[2]; z <= hi[2]; z++)
     for (int y = lo[1]; y <= hi[1]; y++)

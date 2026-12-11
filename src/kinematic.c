@@ -218,6 +218,11 @@ static void k_move(ame_kin *k, const ame_kin_desc *d,
             done[i] = 0.0f;
         }
         bool blocked = false;
+        /* THIS slice's wall contact. It is OR-ed into *flags at the END
+         * of the slice, not during the slide: the step-up retry below may
+         * consume this slice's wall (the actor climbed it), and it must
+         * not be able to consume an EARLIER slice's wall. */
+        bool slice_wall = false;
 
         for (int iter = 0; iter < K_SLIDE_ITERS; iter++) {
             if (k_dot(want, want) < 1e-12f)
@@ -243,7 +248,7 @@ static void k_move(ame_kin *k, const ame_kin_desc *d,
                 break;
             }
             if (fabsf(n[K_UP]) < 0.5f)          /* mostly horizontal = wall */
-                *flags |= AME_KIN_WALL;
+                slice_wall = true;
             else if (n[K_UP] < -0.5f)           /* pushing down = ceiling   */
                 *flags |= AME_KIN_CEILING;
         }
@@ -276,6 +281,11 @@ static void k_move(ame_kin *k, const ame_kin_desc *d,
                     if (shape >= 0 && depth > 0.0f)
                         k_mad(k->pos, k->pos, n, depth);
                 }
+                /* the retry's OWN horizontal move: a contact here is a
+                 * wall in THIS slice. (The up-sweep's contact is a ceiling
+                 * and the down-sweep's is the floor - neither is a wall.) */
+                if (shape >= 0 && th < 1.0f && fabsf(n[K_UP]) < 0.5f)
+                    slice_wall = true;
                 float down[AME_DIM] = {0};
                 down[K_UP] = -(d->step_height * tu) - d->skin;
                 float td = k_sweep(d, k->pos, down, &shape, n, &depth);
@@ -294,13 +304,18 @@ static void k_move(ame_kin *k, const ame_kin_desc *d,
                 if (err2 < want2 * 0.999f
                     && k->pos[K_UP] >= save[K_UP] + 1e-3f) {
                     *flags |= AME_KIN_STEPPED;
-                    *flags &= ~(unsigned)AME_KIN_WALL;
+                    /* the step consumed THIS slice's wall - but only this
+                     * slice's: an earlier slice's wall is still a wall. */
+                    slice_wall = false;
                 } else {
                     for (int i = 0; i < AME_DIM; i++)
                         k->pos[i] = save[i];
                 }
             }
         }
+        /* the wall bit belongs to the slice that hit it */
+        if (slice_wall)
+            *flags |= AME_KIN_WALL;
     }
 }
 

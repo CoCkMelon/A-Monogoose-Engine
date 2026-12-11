@@ -113,7 +113,7 @@ ame_error_code ame_level_bake(const ame_mesh *m, int proxy_cells,
         if (!cloud) {
             ame_set_error(AME_ERR_INVALID_ARGUMENT,
                           "ame_level_bake: group has no usable geometry");
-            return AME_ERR_INVALID_ARGUMENT;
+            goto fail;
         }
         float c[3], h[3];
         cloud_bounds(cloud, n, c, h);
@@ -129,7 +129,7 @@ ame_error_code ame_level_bake(const ame_mesh *m, int proxy_cells,
                 free(cloud);
                 ame_set_error(AME_ERR_INVALID_ARGUMENT,
                               "ame_level_bake: trigger volume add failed");
-                return AME_ERR_INVALID_ARGUMENT;
+                goto fail;
             }
             st.triggers++;
             free(cloud);
@@ -151,10 +151,28 @@ ame_error_code ame_level_bake(const ame_mesh *m, int proxy_cells,
             }
             id = ame_geo_add_aabb(b, AME_GEO_FLAG_SOLID);
         } else if (str_pref(kind, "sph")) {
+            /* the RADIUS of the point set, NOT the AABB's half-diagonal.
+             * For a sphere of radius R the AABB half-extents are (R,R,R),
+             * so the half-diagonal is sqrt(3)*R - a collider inflated by
+             * ~73%, and every K_col_sph in every level is that fat. The
+             * max distance from the centre is R for ANY tessellation (a
+             * low-poly sphere has no vertex on the axis extremes, so the
+             * AABB under-measures it) and never over-measures it. */
             ame_sphere s;
             for (int i = 0; i < 3; i++)
                 s.c[i] = c[i];
-            s.r = sqrtf(h[0] * h[0] + h[1] * h[1] + h[2] * h[2]) + 1e-4f;
+            float r2 = 0.0f;
+            for (int v = 0; v < n; v++) {
+                const float *p = cloud + (size_t)v * 3;
+                float d2 = 0.0f;
+                for (int i = 0; i < 3; i++) {
+                    float dd = p[i] - c[i];
+                    d2 += dd * dd;
+                }
+                if (d2 > r2)
+                    r2 = d2;
+            }
+            s.r = sqrtf(r2) + 1e-4f;
             id = ame_geo_add_sphere(s, AME_GEO_FLAG_SOLID);
         } else {
             int added = ame_geo_add_mesh_proxies(cloud, n,
@@ -164,7 +182,7 @@ ame_error_code ame_level_bake(const ame_mesh *m, int proxy_cells,
             if (added <= 0) {
                 ame_set_error(AME_ERR_INVALID_ARGUMENT,
                               "ame_level_bake: mesh proxy bake failed");
-                return AME_ERR_INVALID_ARGUMENT;
+                goto fail;
             }
             st.proxies += added;
             continue;
@@ -173,7 +191,7 @@ ame_error_code ame_level_bake(const ame_mesh *m, int proxy_cells,
         if (id < 0) {
             ame_set_error(AME_ERR_INVALID_ARGUMENT,
                           "ame_level_bake: collider add failed");
-            return AME_ERR_INVALID_ARGUMENT;
+            goto fail;
         }
         st.proxies++;
     }
@@ -183,6 +201,16 @@ ame_error_code ame_level_bake(const ame_mesh *m, int proxy_cells,
     if (out)
         *out = st;
     return AME_ERR_OK;
+
+fail:
+    /* The world may ALREADY hold this bake's earlier groups: their
+     * colliders, triggers and spawns are IN (there is no removal API for
+     * a shape), so the broadphase must be rebuilt before the caller sees
+     * the failure. Without this the world keeps a shape list the
+     * broadphase does not match, and every query against it answers from
+     * a stale grid - silently, with no error anywhere. */
+    ame_geo_rebuild_broadphase();
+    return AME_ERR_INVALID_ARGUMENT;
 }
 
 #endif /* AME_DIM */

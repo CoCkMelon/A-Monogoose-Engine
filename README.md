@@ -30,7 +30,8 @@ ctest --test-dir build                             # 19 tests incl. online loopb
 
 Needs: CMake ≥3.16, Ninja, SDL3 dev, EGL/GLES dev (`libsdl3-dev libegl1
 libgl1-mesa-dri libgles-dev` on Debian/Ubuntu). Optional: `libfyaml-dev`
-(dialogue module; engine builds without it), `libassimp-dev` (the
+(dialogue YAML **loader** only - the dialogue walker and dlg2c-baked
+scenes build and run without it), `libassimp-dev` (the
 `assimp2c` bake tool; baked assets are committed).
 
 ## The text coordinate contract (audited)

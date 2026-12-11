@@ -79,7 +79,8 @@ fi
 #   input_asyncinput.c native-only backend (/dev/input + a thread); the web
 #                      bootstrap is single-threaded - static hosts send no
 #                      COOP/COEP, so there are no pthreads
-#   dialogue.c         needs libfyaml, unavailable under emcc - the same rule
+#   dialogue_yaml.c    needs libfyaml, unavailable under emcc - the same rule
+#                      (dialogue.c is the zero-dep walker and STAYS in)
 #                      as a desktop build without the dev package
 # Generated font atlases are committed, so no host bake step is needed.
 # The audio TU: src/audio_backend_sdl3.c stays compiled (from the glob)
@@ -91,7 +92,7 @@ fi
 # app_runtime.c / app_sdlpull.c: the shared runtime and the pull glue
 # belong to the desktop bootstraps - app_web.c carries its own loop
 # accessors and main, so sweeping them in duplicates symbols
-WEB_EXCLUDE="app_sdl.c app_web.c app_sdlpull.c app_runtime.c input_asyncinput.c dialogue.c audio_backend_miniaudio.c rhi_wgpu.c"
+WEB_EXCLUDE="app_sdl.c app_web.c app_sdlpull.c app_runtime.c input_asyncinput.c dialogue.c dialogue_yaml.c audio_backend_miniaudio.c rhi_wgpu.c"
 ENGINE=""
 for _f in src/*.c; do
     _b=${_f#src/}
