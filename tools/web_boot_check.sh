@@ -77,10 +77,11 @@ fail() { printf '\n::error::%s\n' "$1" >&2; exit 1; }
 if [ "$GPU" -eq 1 ]; then
     [ -f "$BUILD/libsdlop.a" ] && [ -d "$SDLOP_SRC/.git" ] || \
         fail "no SDLop WebGPU build in $WORK - run tools/web_rhi_wgpu_check.sh first"
-    # The sibling gate owns the pin: read it from there instead of copying
-    # the SHA here, where it could drift. A checkout at another commit is
-    # exactly the "two pins disagreeing silently" failure, so it is loud.
-    WANT_SHA=$(sed -n 's/^SDLOP_SHA="\([0-9a-f]*\)"$/\1/p' "$ROOT/tools/web_rhi_wgpu_check.sh")
+    # ONE PIN, one file (tools/sdlop_pin.sh - the v0.2.0 transport): read
+    # it from there instead of copying the SHA here, where it could drift.
+    # A checkout at another commit is exactly the "two pins disagreeing
+    # silently" failure, so it is loud.
+    WANT_SHA=$(sh "$ROOT/tools/sdlop_pin.sh")
     GOT_SHA=$(git -C "$SDLOP_SRC" rev-parse HEAD 2>/dev/null || true)
     [ -n "$WANT_SHA" ] && [ "$GOT_SHA" = "$WANT_SHA" ] || \
         fail "the SDLop checkout in $WORK is $GOT_SHA, not the WebGPU pin $WANT_SHA - re-run tools/web_rhi_wgpu_check.sh"
@@ -108,57 +109,14 @@ else
     say "the engine + line_draw + app_web.c link as a wasm32-wasi reactor"
 fi
 # ---------------------------------------------------------------------------
-# The TU assembly mirrors web/build.sh's glob (its exclusions and its
-# generated files); the audio TUs are the wasm pair (web + dummy) since
-# SDLop has no audio by design. line_draw is the smallest real game.
-#
-# EXACTLY ONE rhi backend is linked (W3c.1): the GL build compiles
-SHADER_TABLE="generated/shaders_gen.c"
-# rhi_gl.c and excludes rhi_wgpu.c (the default, unchanged); --gpu turns
-# that around. tests/web/build_*.sh are GL-only Emscripten suites and keep
-# the GL set.
-cd "$ROOT"
-if [ "$GPU" -eq 1 ]; then
-    RHI_EXCLUDE=rhi_gl.c
-    RHI_DEFS="-DSDLOP_WEB=1 -DAME_RHI_WGPU=1"
-    # the wgpu build links the WGSL column of the module table (same
-    # symbols, baked by tools/shader_wgsl_bake.py --gen); the GL build
-    # links the GLSL column. One table flavor per binary - the sRGB
-    # pair is a table KEY on this side (WGSL has no runtime #define).
-    SHADER_TABLE="generated/shaders_wgsl_gen.c"
-else
-    RHI_EXCLUDE=rhi_wgpu.c
-    RHI_DEFS=""
-fi
-ENGINE=""
-for _f in src/*.c; do
-    _b=${_f#src/}
-    case "$_b" in
-        app_sdl.c|app_web.c|app_sdlpull.c|app_runtime.c|input_asyncinput.c|\
-        dialogue.c|dialogue_yaml.c|audio_backend_sdl3.c|\
-        audio_backend_miniaudio.c|\
-        "$RHI_EXCLUDE") continue;;
-    esac
-    ENGINE="$ENGINE $_f"
-done
-ENGINE="$ENGINE src/internal/toml_private.c"
-ENGINE="$ENGINE generated/font_atlas.c generated/font_atlas_dsdf.c \
-    generated/font_atlas_hires.c $SHADER_TABLE"
-
-# shellcheck disable=SC2086
-zig cc -target wasm32-wasi -mexec-model=reactor -std=gnu2x -O2 \
-    -ffp-contract=off -Wall -Wextra -Werror \
-    -DAME_2D=1 -DAME_INPUT_SDL=1 $RHI_DEFS \
-    '-DAME_WEB_TITLE="Line Draw - ame-next"' -DAME_WEB_W=800 -DAME_WEB_H=600 \
-    -Iinclude -Igenerated -Iexternal/stb -Iexternal/khronos \
-    -I"$SDLOP_SRC/include" \
-    -Wl,--export=ame_set_running -Wl,--export=ame_audio_resume \
-    -Wl,--export=ame_web_audio_drain -Wl,--export=ame_web_audio_channels \
-    -Wl,--export=malloc -Wl,--export=free \
-    -Wl,-z,stack-size=1048576 -Wl,--strip-debug \
-    $ENGINE src/app_web.c examples/line_draw/line_app.c \
-    "$BUILD/libsdlop.a" -lm -o "$OUT"
-echo "built: $OUT"
+# The reactor build lives in tools/web_reactor_build.sh - shared with
+# tools/web_capture_parity_check.sh so ONE TU assembly serves both gates
+# and they cannot drift apart silently. line_draw is the smallest real
+# game; the assertions below are this gate's, unchanged.
+FLAVOR=gl
+[ "$GPU" -eq 1 ] && FLAVOR=gpu
+sh "$ROOT/tools/web_reactor_build.sh" "$ROOT" "$WORK" "$FLAVOR" \
+    examples/line_draw/line_app.c "$OUT" "Line Draw - ame-next"
 
 set +e
 if [ "$GPU" -eq 1 ]; then

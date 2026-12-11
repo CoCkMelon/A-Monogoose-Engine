@@ -40,6 +40,7 @@
 /* rhi_start/rhi_ready: the backend bring-up contract (src/internal/rhi.h).
  * Internal on purpose - the bootstrap is engine code, and the PUBLIC headers
  * do not grow a GPU-backend concept for one target's wiring. */
+#include "internal/capture_shot.h"
 #include "internal/rhi.h"
 
 #define SDL_MAIN_USE_CALLBACKS
@@ -517,6 +518,7 @@ static SDL_AppResult web_engine_init(void) {
     g_quit_called = 0;
     g_last_time = 0.0;
     resolve_loop();
+    capture_shot_init(); /* the shared Stage-0 shot flow (capture_shot.h) */
 
     /* SDL3 contract: CONTINUE enters the loop; SUCCESS here would mean
      * "done, quit cleanly" and the app would exit after one frame (the
@@ -723,6 +725,24 @@ SDL_AppResult SDL_AppIterate(void *appstate) {
         rhi_frame_end();
 #endif
         return SDL_APP_FAILURE;
+    }
+    /* THE SHOT (Stage 0 exit for every app): after the frame's draws are
+     * encoded and before the present. On WebGPU the capture's copy is
+     * encoded into THIS frame's encoder (rhi_read_pixels), so it must run
+     * before rhi_frame_end submits; the completion lands on a later frame
+     * and the flow keeps the loop alive until it does (capture_shot.h).
+     * Without this call the web build had no capture at all - the gap
+     * W3c.2c's parity gate found. */
+    {
+        int pw = 0, ph = 0;
+        SDL_GetWindowSizeInPixels(g_window, &pw, &ph);
+        if (capture_shot_if_due(pw, ph)) {
+#if defined(AME_RHI_WGPU)
+            rhi_frame_end(); /* submit the closing frame before exiting */
+#endif
+            ame_request_quit();
+            return SDL_APP_SUCCESS;
+        }
     }
 #if defined(AME_RHI_WGPU)
     rhi_frame_end();

@@ -3346,9 +3346,20 @@ ame_rp_desc d_restore = {
         UT_ASSERTF(rp_presented_frames() == 0,
                    "MANUAL must not blit (count %d)", rp_presented_frames());
         static uint8_t manual[W * H * 4];
-        rp_read_pixels(manual, W, H);
-        /* rp_read_pixels is TOP-DOWN, so the quad's world y 20..120 reads at
-         * rows H-120..H-20; sample its centre. */
+        /* THE WINDOW's own framebuffer, read at the GL level on purpose:
+         * rp_read_pixels returns the FRAME's own pixels - the target the
+         * frame lives in when rp_present_target named one (render.h's
+         * MANUAL case: "a screenshot later in the frame") - so the "the
+         * window was left alone" proof needs a window read it cannot
+         * provide. rp_end_frame left the window bound (this test's
+         * embedded FBO is the window), and it is solid blue, so any
+         * pixel answers; the index below matches rp_read_pixels'
+         * top-down layout. */
+        {
+            PFNGLREADPIXELSPROC glReadPixels_ =
+                (void *)eglGetProcAddress("glReadPixels");
+            glReadPixels_(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, manual);
+        }
         int qi = ((H - 70) * W + 70) * 4;
         fprintf(stderr, "  present MANUAL: window px = %d,%d,%d (want the "
                 "blue window)\n", manual[qi], manual[qi + 1], manual[qi + 2]);

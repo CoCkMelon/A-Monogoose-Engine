@@ -3832,8 +3832,21 @@ skip_batch:
          * encode must stand down there or the frame comes out
          * srgb(srgb(linear)). The window (and any GL_RGBA8 destination)
          * keeps the shader as the one encode point. (-1 uniform location
-         * = a non-sRGB build, where the whole branch is compiled out.) */
-        rhi_uniform_1i(u_dst, S.present_active && S.live.srgb && !S.live.gles ? 1 : 0);
+         * = a non-sRGB build, where the whole branch is compiled out.)
+         *
+         * THE GLES CARVE-OUT IS PAIRED WITH THE BLIT BELOW: a blited
+         * present on GLES runs a second, cancelling decode there, so
+         * the compose's deliberate double encode ends up single at the
+         * window. A MANUAL present keeps the target's own bytes - the
+         * double encode would never be cancelled, which is exactly what
+         * W3c.2c's parity gate measured on web: tint^(1/2.2) of an
+         * opaque write (a shader encode feeding a second, hardware
+         * encode). So manual keeps the shader standing down even on
+         * GLES; only the blited modes keep the pairing. */
+        rhi_uniform_1i(u_dst,
+                       S.present_active && S.live.srgb &&
+                       (!S.live.gles || S.present_mode == AME_RP_PRESENT_MANUAL)
+                           ? 1 : 0);
         rhi_bind_texture(0, S.scene_tex);
         rhi_uniform_1i(u_ptex, 0);
         /* the app's POST pass owns S.post_tint/S.post_vig; the engine's
@@ -4047,8 +4060,18 @@ bool rp_read_pixels(uint8_t *rgba_out, int w, int h) {
                       "readback requires an output buffer and positive dimensions");
         return false;
     }
-    if (!rhi_read_pixels(rhi_query_int(RHI_Q_FRAMEBUFFER), 0, 0, w, h,
-                         rgba_out)) {
+    /* THE FRAME'S OWN TARGET (render.h's "WHERE THE FRAME GOES"): where
+     * rp_end_frame composed the frame - the app's target when one was
+     * named (rp_present_target), else wherever the host had the frame
+     * bound at rp_begin_frame (S.present_fbo: the window with SDL, an
+     * embedding host's FBO in a test). NOT the live binding - a leftover
+     * detail that on WebGPU resets to the surface (W3c.2c's probe app
+     * captured the window instead of its frame) - and not the scene
+     * target, which is the frame's intermediate. */
+    int shot_target = S.present_active
+                          ? (int)S.target_fbo[S.present_target]
+                          : (int)S.present_fbo;
+    if (!rhi_read_pixels(shot_target, 0, 0, w, h, rgba_out)) {
         /* the verdict is part of the contract: flipping and returning
          * true over a failed read handed the caller uninitialized
          * pixels (review of e81b62d) */

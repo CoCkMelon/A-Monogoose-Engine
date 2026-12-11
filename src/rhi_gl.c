@@ -965,6 +965,13 @@ bool rhi_read_pixels(int target, int x, int y, int w, int h, void *out) {
      * window (caught by the pixel tests: frames after a capture drew
      * into the wrong surface) */
     int prev_fb = rhi_query_int(RHI_Q_FRAMEBUFFER);
+    /* DRAIN stale errors first: glGetError is the whole context's flag,
+     * and a failed upload from minutes ago would otherwise poison THIS
+     * read's verdict - the read would return false over pixels it read
+     * fine, with no engine error set (caught by W3c.2c's browser parity
+     * gate: a WebGL texImage2D that disliked an internalformat made the
+     * capture fail as "AME_ERR_OK: success") */
+    while (glGetError() != GL_NO_ERROR) {}
     glBindFramebuffer(GL_FRAMEBUFFER, target ? tgts[target].fbo : 0);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, out);

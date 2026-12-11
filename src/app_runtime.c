@@ -15,6 +15,7 @@
 
 #include "internal/app_platform_impl.h"
 #include "internal/app_runtime.h"
+#include "internal/capture_shot.h"
 #include "internal/input_sdl.h"
 
 #include <SDL3/SDL.h>
@@ -191,20 +192,11 @@ static int logic_thread(void *ud) {
     return 0;
 }
 
-/* --- capture-mode shots (Stage 0 exit for EVERY app) --------------------- */
-static int g_shot_left = -1;
-static char g_shot_path[256];
-#ifdef _WIN32
-static FILE *ame_shot_fopen(const char *path, const char *mode) {
-    FILE *f = NULL;
-    return fopen_s(&f, path, mode) == 0 ? f : NULL;
-}
-#define AME_SHOT_FOPEN(p, m) ame_shot_fopen((p), (m))
-#else
-#define AME_SHOT_FOPEN(p, m) fopen((p), (m))
-#endif
-
-static bool capture_shot_if_due(int w, int h);
+/* --- capture-mode shots (Stage 0 exit for EVERY app) ---------------------
+ * The flow itself lives in src/capture_shot.c: the web bootstrap has its
+ * own frame body and must run the SAME capture (W3c.2c's parity gate
+ * compares real browser pixels from both backends), so the flow is
+ * shared and this runtime just calls it (src/internal/capture_shot.h). */
 
 void app_runtime_present(void) {
     audio_pump_backend(); /* keep the device fed across WM resize/expose */
@@ -394,18 +386,7 @@ int app_runtime_boot(int argc, char **argv,
         ame_log_last_error();
         return -1;
     }
-    {
-        const char *p = SDL_getenv("AME_SHOT_PPM");
-        if (p && p[0]) {
-            snprintf(g_shot_path, sizeof g_shot_path, "%s", p);
-            const char *fr = SDL_getenv("AME_SHOT_FRAMES");
-            g_shot_left = fr ? (int)SDL_strtol(fr, NULL, 0) : 5;
-            if (g_shot_left < 1)
-                g_shot_left = 1;
-        } else {
-            g_shot_left = 1000 * 1000; /* never */
-        }
-    }
+    capture_shot_init();
     return 0;
 }
 
@@ -452,104 +433,6 @@ int app_runtime_frame(void) {
     }
     ame_app_backend_swap(g_app_be);
     return 1;
-}
-
-/* THE CAPTURE IS TWO-PHASE where the backend's readback is (the WebGPU
- * map lands on a later frame): the due frame REQUESTS, later frames
- * POLL THE SAME BUFFERS until rp_read_pixels answers true, and only
- * then does the PPM write happen and the app's job end. A one-frame-
- * late read is wrong for goldens (scenes animate; frame K-1 is not
- * frame K), so the request is pinned to its frame and the loop simply
- * lives one frame longer (the e81b62d review's demand: no capture
- * parity claim without real pixels - these are the real pixels). */
-static uint8_t *g_shot_rgba, *g_shot_row;
-static int g_shot_wait;
-
-static void capture_shot_release(void) {
-    free(g_shot_rgba);
-    free(g_shot_row);
-    g_shot_rgba = NULL;
-    g_shot_row = NULL;
-    g_shot_wait = 0;
-}
-
-static bool capture_shot_if_due(int w, int h) {
-    if (g_shot_left <= 0 || !g_shot_path[0])
-        return false;
-    if (g_shot_left > 1) {
-        g_shot_left--;
-        return false;
-    }
-    if (w <= 0 || h <= 0) {
-        g_shot_left = 0;
-        return false;
-    }
-    /* RGBA8 read + flip to top-down RGB rows = P6 PPM */
-    if (!g_shot_rgba) {
-        g_shot_rgba = (uint8_t *)malloc((size_t)w * h * 4);
-        g_shot_row = (uint8_t *)malloc((size_t)w * 3);
-        if (!g_shot_rgba || !g_shot_row) {
-            ame_set_error(AME_ERR_OUT_OF_MEMORY, "engine shot: out of memory");
-            ame_log_last_error();
-            capture_shot_release();
-            g_shot_left = 0;
-            return true;
-        }
-    }
-    if (!rp_read_pixels(g_shot_rgba, w, h)) {
-        if (ame_last_error_code() == AME_ERR_ASYNC_PENDING) {
-            /* the map lands between frames: wait, bounded and named */
-            if (++g_shot_wait > 240) {
-                ame_set_error(AME_ERR_PLATFORM,
-                              "engine shot: the readback never completed "
-                              "(240 frames)");
-                ame_log_last_error();
-                capture_shot_release();
-                g_shot_left = 0;
-                return true;
-            }
-            return false; /* NOT done: the app stays alive to poll */
-        }
-        ame_log_last_error();
-        capture_shot_release();
-        g_shot_left = 0;
-        return true;
-    }
-    uint8_t *rgba = g_shot_rgba;
-    uint8_t *row = g_shot_row;
-    g_shot_left = 0;
-    {
-        FILE *f = AME_SHOT_FOPEN(g_shot_path, "wb");
-        if (f) {
-            fprintf(f, "P6\n%d %d\n255\n", w, h);
-            /* default: flip GL bottom-origin rows to top-down.
-             * AME_SHOT_NOFLIP=1 cancels it for TOP-LEFT-origin offscreen
-             * pbuffers, whose reads already come back top-down. */
-            int noflip = SDL_getenv("AME_SHOT_NOFLIP") != NULL;
-            for (int y = noflip ? 0 : h - 1;
-                 noflip ? y < h : y >= 0;
-                 noflip ? y++ : y--) {
-                for (int x = 0; x < w; x++) {
-                    const uint8_t *px = rgba + ((size_t)y * w + x) * 4;
-                    row[x * 3 + 0] = px[0];
-                    row[x * 3 + 1] = px[1];
-                    row[x * 3 + 2] = px[2];
-                }
-                fwrite(row, 3, (size_t)w, f);
-            }
-            fclose(f);
-            ame_log(AME_LOG_INFO, "engine shot -> %s", g_shot_path);
-        } else {
-            /* a capture that silently fails is the audit's worst case:
-             * the run looked done and the artifact was never there */
-            ame_set_errorf(AME_ERR_FILE_OPEN,
-                           "engine shot: cannot open '%s' for writing",
-                           g_shot_path);
-            ame_log_last_error();
-        }
-    }
-    capture_shot_release();
-    return true;
 }
 
 /* --- teardown ------------------------------------------------------------ */
