@@ -257,9 +257,36 @@ STEP 7 - the WebGPU pivot: another renderer for another API
             wait - 33/33 in tools/web_rhi_wgpu_check.sh (the two
             new checks cross iterates) + 82/82 desktop   DONE
             (093c7d6)
-    W3c.2c  capture parity: a real-browser --gpu boot capturing
-            frames on both backends and comparing them. NO parity
-            claim before real pixels (the review's demand)   OPEN
+    W3c.2c  capture parity: a real-browser boot capturing frames on
+            both backends and comparing them - tools/web_capture_
+            parity_check.sh, BYTE-IDENTICAL on real pixels (real
+            WebGL 2 and real WebGPU, the same probe scene, frame 0,
+            through the engine's own shot flow). The gate's probe
+            (tools/web_capture_parity/parity_app.c) renders into an
+            offscreen target on purpose: headless Chromium's software
+            WebGPU drops the device at the first CANVAS texture
+            (beni #2267 / geordi #184; measured on 149/156/160) and
+            offscreen work on the same device is unaffected. The
+            canvas-present path stays covered by the boot gates.
+            The gate caught six engine bugs, all fixed here:
+            the web bootstrap had NO capture flow at all (extracted
+            to src/capture_shot.c, both bootstraps call it), the
+            wgpu readback reversed rows the viewport flip already
+            put GL-convention (double-flip), mapAsync raced the
+            submit it was supposed to wait for (all-zero captures),
+            target/surface textures lacked CopySrc (the readback
+            copy was a validation error), GLES MANUAL presents
+            double-encoded srgb(srgb(x)) (u_dst_srgb's carve-out is
+            paired with the blit's cancelling decode - MANUAL keeps
+            the bytes), and rp_read_pixels read the live binding
+            instead of the frame's own target (render.h's MANUAL
+            case: "a screenshot later in the frame"). Plus the
+            rhi_gl readback's verdict was poisoned by any earlier
+            GL error (glGetError is the whole context's flag).
+            Verified: 82/82 desktop (the MANUAL test case reads the
+            window at the GL level now - rp_read_pixels is the
+            frame's pixels), W3b 34/34, both boot checks, parity
+            byte-identical.                DONE (this commit)
             DESIGN (2026-12-09): deferred capture. WebGPU cannot
             satisfy rp_read_pixels' synchronous contract (mapAsync
             needs the host's event loop - spinning inside wasm can

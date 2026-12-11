@@ -134,6 +134,9 @@ function drawEncoder() {
         passes += 1;
         const color = desc.colorAttachments?.find((attachment) => attachment?.view);
         const depth = desc.depthStencilAttachment;
+        /* the descriptor carries the clear value AS THE BACKEND RECEIVES
+         * IT (render.c decodes authored sRGB to linear before the call;
+         * the attachment's own conversion is the device's job) */
         if (color?.loadOp === "clear" && color.clearValue.r === 0.5 &&
             depth?.depthLoadOp === "clear" && depth.depthClearValue === 0.75)
             foldedClears += 1;
@@ -271,7 +274,10 @@ const context = {
     configure(desc) {
         /* The bridge catches configure errors; count only valid calls so a
          * swallowed exception cannot satisfy the runner's assertion. */
-        if (desc.device !== device || desc.format !== "bgra8unorm" || desc.usage !== 16)
+        /* usage pin: RENDER_ATTACHMENT (0x10) plus CopySrc (0x01) - the
+         * readback contract (rhi.h reads target 0 = the surface) */
+        if (desc.device !== device || desc.format !== "bgra8unorm" ||
+            desc.usage !== (0x10 | 0x01))
             throw new Error("surface configuration has the wrong device, format or usage");
         surfaceConfigures += 1;
     },

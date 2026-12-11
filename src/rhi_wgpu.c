@@ -44,6 +44,7 @@
 #include "internal/rhi.h"
 
 #include <limits.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -482,6 +483,11 @@ int rhi_texture_create(int w, int h, int format) {
     /* A depth-only target attaches the core's texture, not a renderbuffer. */
     d.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst |
               WGPUTextureUsage_RenderAttachment;
+    /* CopySrc is the READBACK contract (rhi.h: rhi_read_pixels reads any
+     * target's colour texture) - without it, copyTextureToBuffer is a
+     * validation error and the capture reads zeros (the W3c.2c parity
+     * gate's real-device run named it exactly). */
+    d.usage |= WGPUTextureUsage_CopySrc;
     if (format == RHI_TEX_RGBA8 || format == RHI_TEX_COVERAGE ||
         format == RHI_TEX_RGB8)
         d.usage |= WGPUTextureUsage_StorageBinding;
@@ -719,7 +725,9 @@ static bool configure_surface(void) {
     WGPUSurfaceConfiguration c = WGPU_SURFACE_CONFIGURATION_INIT;
     c.device = g_device;
     c.format = g_surface_format;
-    c.usage = WGPUTextureUsage_RenderAttachment;
+    /* CopySrc: target 0 IS the surface and the readback contract covers
+     * it (rhi.h) - the same reason the target textures carry it */
+    c.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc;
     c.width = (uint32_t)w;
     c.height = (uint32_t)h;
     c.presentMode = WGPUPresentMode_Fifo;
@@ -796,6 +804,13 @@ static void close_compute(void) {
     g_compute_pass = NULL;
 }
 
+/* NO clear-value transform here (W3c.2c's parity gate, measured twice):
+ * WebGPU converts a pass's clearValue for an sRGB attachment exactly
+ * like GL's ARB_framebuffer_sRGB clear, and render.c's clear_color_srgb
+ * already hands the backend the DECODED linear value - the round trip
+ * stores the authored display byte. An extra encode here turned every
+ * clear into srgb(srgb(x)) (20 -> 80 against GL's 20, and the blend
+ * chain over that wrong clear diverged by 60+ units). */
 static bool open_pass(void) {
     if (g_pass) return true;
     int t = pass.target;
@@ -2030,6 +2045,12 @@ static void on_pipeline_scope(WGPUPopErrorScopeStatus status, WGPUErrorType type
         ame_set_errorf(AME_ERR_PLATFORM, "rhi_wgpu: render pipeline validation failed: %.*s",
                        msg.data ? (int)(msg.length > 1024 ? 1024 : msg.length) : 0,
                        msg.data ? msg.data : "");
+        /* LOG IT NOW: the next draw's cache miss overwrites the sticky
+         * error with a name-only message, and the driver's actual
+         * complaint (the one that says WHAT was invalid) would never
+         * reach the log - a diagnostic black hole (W3c.2c's real-browser
+         * run found a pipeline the mock accepted silently) */
+        ame_log_last_error();
     }
 }
 
@@ -3006,7 +3027,12 @@ typedef struct {
     WGPUBuffer buf;
     size_t pitch;   /* 256-aligned bytes per row */
     int w, h;
-    bool inflight;  /* mapAsync in flight */
+    bool bgra;      /* source is BGRA: swap R/B at the copy-out */
+    bool inflight;  /* the copy is encoded in the frame's encoder */
+    bool map_issued;/* mapAsync started - only AFTER that encoder was
+                     * submitted (see the poll path: a map requested
+                     * before the submit is not bound to it and may
+                     * resolve first - the copy-out then reads zeros) */
     bool ready;     /* the map landed */
     bool failed;    /* the map was refused */
 } rw_capture;
@@ -3042,6 +3068,22 @@ bool rhi_read_pixels(int target, int x, int y, int w, int h, void *out) {
             capture_reset();
             return false; /* the refused-map error is already set */
         }
+        if (!g_capture.map_issued) {
+            /* THIS CALL IS ON A LATER FRAME: the encoder carrying the
+             * copy was submitted at the previous frame's end. Only now
+             * does mapAsync bind to the copy - a map requested before
+             * the submit only waits for what was ALREADY enqueued and
+             * may resolve first, leaving the copy-out reading zeros
+             * (measured on a real device; the W3b mock painted the
+             * staging buffer at ENCODE time and hid the race). */
+            WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+            cb.mode = WGPUCallbackMode_AllowSpontaneous;
+            cb.callback = on_capture_map;
+            (void)wgpuBufferMapAsync(g_capture.buf, WGPUMapMode_Read, 0,
+                                     (size_t)g_capture.pitch * (size_t)g_capture.h,
+                                     cb);
+            g_capture.map_issued = true;
+        }
         if (!g_capture.ready) {
             /* not landed yet: the honest answer is the STATUS, not a
              * failure and not a lucky guess (rhi.h's contract) */
@@ -3049,9 +3091,18 @@ bool rhi_read_pixels(int target, int x, int y, int w, int h, void *out) {
                           "rhi_wgpu: readback map has not landed yet");
             return false;
         }
-        /* landed: copy out, BOTTOM-UP rows, real width per row. The map
+        /* landed: copy out rows AS STORED, real width per row. The map
          * is WGPUMapMode_Read, so this MUST be the const range: the
-         * writable variant refuses a read-only mapping. */
+         * writable variant refuses a read-only mapping.
+         *
+         * ROWS GO THROUGH STRAIGHT (rhi.h: rows BOTTOM-UP like
+         * glReadPixels). The texture rows are GL-convention already -
+         * the viewport flip (W3b.2b.6's one flip point) puts the image
+         * bottom at row 0, exactly like a GL render target - so texture
+         * row 0 IS the readback's row 0. Reversing here double-flipped
+         * every capture (measured: W3c.2c's parity gate found the wgpu
+         * frame vertically mirrored against GL's; flip+encode matched
+         * 480000/480000 pixels). */
         const unsigned char *src = (const unsigned char *)
             wgpuBufferGetConstMappedRange(g_capture.buf, 0,
                                           (size_t)g_capture.pitch * (size_t)g_capture.h);
@@ -3063,16 +3114,57 @@ bool rhi_read_pixels(int target, int x, int y, int w, int h, void *out) {
         }
         unsigned char *dst = out;
         for (int r = 0; r < g_capture.h; r++) {
-            const unsigned char *row = src + g_capture.pitch * (size_t)(g_capture.h - 1 - r);
+            const unsigned char *row = src + g_capture.pitch * (size_t)r;
             memcpy(dst + (size_t)r * (size_t)g_capture.w * 4, row,
                    (size_t)g_capture.w * 4);
+        }
+        /* rhi.h's contract is RGBA rows (glReadPixels); a BGRA surface
+         * stores the channels the other way round. The swap happens HERE
+         * - the copy-out is the readback's one channel flip point, paired
+         * with the row order above (W3c.2c's parity gate reads the surface
+         * on both backends and compares). */
+        if (g_capture.bgra) {
+            unsigned char *p = (unsigned char *)out;
+            size_t n = (size_t)g_capture.w * (size_t)g_capture.h;
+            for (size_t i = 0; i < n; i++) {
+                unsigned char t = p[i * 4];
+                p[i * 4] = p[i * 4 + 2];
+                p[i * 4 + 2] = t;
+            }
         }
         capture_reset();
         return true;
     }
-    if (!tgts[target].used || !tgts[target].color_tex) {
-        ame_set_error(AME_ERR_INVALID_ARGUMENT,
-                      "rhi_wgpu: readback target has no colour attachment");
+    /* TARGET 0 IS THE SURFACE (rhi.h): the frame's acquired canvas
+     * texture, read inside its own frame before the present consumes it
+     * - exactly the shot flow's request shape (W3c.2c found this path
+     * refusing: the offscreen probe never asked for target 0). */
+    WGPUTexture src_handle;
+    WGPUTextureFormat src_fmt;
+    if (target == 0) {
+        if (!surf.tex) {
+            ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                          "rhi_wgpu: no surface texture in flight to read");
+            return false;
+        }
+        src_handle = surf.tex;
+        src_fmt = g_surface_format;
+    } else {
+        if (!tgts[target].used || !tgts[target].color_tex) {
+            ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                          "rhi_wgpu: readback target has no colour attachment");
+            return false;
+        }
+        src_handle = texs[tgts[target].color_tex].tex;
+        src_fmt = tgts[target].format;
+    }
+    if (src_fmt != WGPUTextureFormat_RGBA8Unorm &&
+        src_fmt != WGPUTextureFormat_RGBA8UnormSrgb &&
+        src_fmt != WGPUTextureFormat_BGRA8Unorm &&
+        src_fmt != WGPUTextureFormat_BGRA8UnormSrgb) {
+        ame_set_error(AME_ERR_UNSUPPORTED,
+                      "rhi_wgpu: readback needs an 8-bit RGBA/BGRA colour "
+                      "attachment");
         return false;
     }
     /* the copy runs in the frame's encoder - ordered after the draws
@@ -3090,10 +3182,12 @@ bool rhi_read_pixels(int target, int x, int y, int w, int h, void *out) {
     g_capture.pitch = pitch;
     g_capture.w = w;
     g_capture.h = h;
+    g_capture.bgra = (src_fmt == WGPUTextureFormat_BGRA8Unorm ||
+                      src_fmt == WGPUTextureFormat_BGRA8UnormSrgb);
     WGPUTexelCopyBufferLayout l = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
     l.bytesPerRow = (uint32_t)pitch;
     WGPUTexelCopyTextureInfo src_tex = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-    src_tex.texture = texs[tgts[target].color_tex].tex;
+    src_tex.texture = src_handle;
     src_tex.origin = (WGPUOrigin3D){ (uint32_t)x, (uint32_t)y, 0 };
     WGPUExtent3D size = { (uint32_t)w, (uint32_t)h, 1 };
     if (!ensure_encoder()) {
@@ -3104,10 +3198,9 @@ bool rhi_read_pixels(int target, int x, int y, int w, int h, void *out) {
     dst.layout = l;
     dst.buffer = g_capture.buf;
     wgpuCommandEncoderCopyTextureToBuffer(g_encoder, &src_tex, &dst, &size);
-    WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
-    cb.mode = WGPUCallbackMode_AllowSpontaneous;
-    cb.callback = on_capture_map;
-    (void)wgpuBufferMapAsync(g_capture.buf, WGPUMapMode_Read, 0, d.size, cb);
+    /* NO mapAsync yet: this encoder is submitted at the frame's end, and
+     * a map started now is not bound to that submit (the poll path
+     * starts it on the next call - see map_issued) */
     g_capture.inflight = true;
     ame_set_error(AME_ERR_ASYNC_PENDING,
                   "rhi_wgpu: readback copy is in flight - poll again on a "

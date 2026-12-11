@@ -388,14 +388,19 @@ static void run_checks(void) {
     /* THE TWO-PHASE READBACK (rhi.h's contract): the first call encodes
      * the copy and answers AME_ERR_ASYNC_PENDING; the completion lands
      * on a LATER iterate (the map resolves when the host's loop turns).
-     * The mock paints source rows with byte r+1, so a correct BOTTOM-UP
-     * answer puts the source's last row first. */
+     * Rows are handed through AS STORED (the texture's row 0 is the
+     * image bottom - the viewport flip's GL convention), so the mock's
+     * row pattern (source row r = byte r+1) reads back in order. */
     rb_target = tc;
     ame_clear_error();
     ok("the readback request answers AME_ERR_ASYNC_PENDING",
        !rhi_read_pixels(tc, 0, 0, 8, 8, rb_shot) &&
        ame_last_error_code() == AME_ERR_ASYNC_PENDING);
     rb_phase = 1;
+    /* the frame carrying the copy must CLOSE (submit) here - exactly
+     * what app_web.c's frame does; a map can only bind to submitted
+     * work */
+    rhi_frame_end();
 
     rhi_target_destroy(tc);
     rhi_target_destroy(td);
@@ -440,14 +445,29 @@ SDL_AppResult SDL_AppIterate(void *appstate) {
         run_checks(); /* ends with the readback REQUEST and rb_phase = 1 */
         return SDL_APP_CONTINUE;
     }
-    /* rb_phase == 1: the readback COMPLETION poll. The map lands between
+    if (rb_phase == 1) {
+        /* the map-issuing poll: the request's copy was submitted at the
+         * previous frame's end and the map starts NOW, bound to it - a
+         * map started at request time raced the submit (read zeros on a
+         * real device) and this check is what keeps that bug out */
+        ame_clear_error();
+        ok("the poll that starts the map answers AME_ERR_ASYNC_PENDING",
+           !rhi_read_pixels(rb_target, 0, 0, 8, 8, rb_shot) &&
+           ame_last_error_code() == AME_ERR_ASYNC_PENDING);
+        rb_phase = 2;
+        return SDL_APP_CONTINUE;
+    }
+    /* rb_phase == 2: the readback COMPLETION poll. The map lands between
      * iterates - that is the whole two-phase contract - so this must be
-     * a later iterate than the request, not the same one. */
+     * a later iterate than the request, not the same one. Rows come
+     * through AS STORED (texture row 0 = the image bottom, the viewport
+     * flip's convention): the mock paints source row r with byte r+1,
+     * so row 0 of the answer carries byte 1. */
     ame_clear_error();
     ok("the readback lands later with bottom-up rows",
        rhi_read_pixels(rb_target, 0, 0, 8, 8, rb_shot) &&
        ame_last_error_code() == AME_ERR_OK &&
-       rb_shot[0] == 8 && rb_shot[7 * 8 * 4] == 1);
+       rb_shot[0] == 1 && rb_shot[7 * 8 * 4] == 8);
     done = 1;
     printf("%s", report);
     printf("checks: %d  failed: %d\n", checks, failed);

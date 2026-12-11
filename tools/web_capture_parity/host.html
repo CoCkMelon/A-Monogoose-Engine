@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<!--
+  ame capture-parity host (W3c.2c).
+
+  Boots one wasm32-wasi reactor (engine + game + app_web.c) through
+  web/sdlop.mjs on a real canvas, in a real browser, with the REAL
+  navigator.gpu (the --gpu flavor) or REAL WebGL (the GL flavor).
+
+  Two facts about the SDLop web runtime shape this harness around:
+
+    1. its WASI environ is hard-coded EMPTY (sdlop.mjs: environ_sizes_get
+       answers count 0), so SDL_getenv() sees nothing - the shot recipe
+       (AME_SHOT_PPM/AME_SHOT_FRAMES) could not reach the app;
+    2. "the web build has no filesystem" (path_open answers ENOSYS), so
+       the engine's PPM write has nowhere to go.
+
+  Both are filled in HERE, at the WebAssembly.instantiate seam, feeding
+  the app a real WASI environ and a one-shot in-memory file. The ENGINE
+  is untouched: it reads SDL_getenv and fopen exactly as on every other
+  platform. The wrappers live in the page, not in sdlop.mjs, so an
+  upstream runtime change surfaces as a gate failure, never as a silent
+  drift in a vendored copy.
+
+  window.sdlopTest = { done, exitCode, log[], error } is the verdict
+  channel, same shape as SDLop's own tests/web/shell.html.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ame capture parity</title>
+<style>
+  body { margin: 0; background: #101014; color: #ddd; font: 12px/1.5 monospace; }
+  #canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="canvas" width="800" height="600"></canvas>
+<pre id="ame-test-out"></pre>
+<script type="module">
+  const params = new URLSearchParams(location.search);
+  const wasm = params.get("wasm");
+  const out = document.getElementById("ame-test-out");
+  const test = { done: false, exitCode: null, log: [], error: null };
+  window.sdlopTest = test;
+
+  /* ---- the two harness fills (see the file header) -------------------- */
+
+  /* (1) environ: the page supplies the recipe; the app reads it through
+   * SDL_getenv like on every platform. */
+  const ENV = globalThis.SDLOP_TEST_ENV || {};
+  const envPairs = Object.entries(ENV)
+      .map(([k, v]) => new TextEncoder().encode(`${k}=${v}\0`));
+  const envBytes = envPairs.reduce((n, a) => n + a.length, 0);
+
+  /* (2) one-shot in-memory fs: exactly what the engine's shot write
+   * needs (fopen "wb", fwrite, fclose) and nothing more. Files land in
+   * globalThis.SDLOP_TEST_FS[path] as Uint8Array once closed. */
+  const FS = globalThis.SDLOP_TEST_FS = globalThis.SDLOP_TEST_FS || {};
+  const files = new Map();   /* fd -> { path, chunks: Uint8Array[], size, pos } */
+  const PREOPEN_FD = 3;      /* wasi-libc resolves paths against preopens:
+                              * fake ONE root at fd 3 so fopen("/shot.ppm")
+                              * becomes path_open(3, "shot.ppm", ...) */
+  let nextFd = 10;
+
+  let mem = null;  /* captured from instantiate's promise before _initialize */
+  const bytes = (ptr, len) => new Uint8Array(mem.buffer, ptr, len);
+  const u32 = (ptr) => new Uint32Array(mem.buffer, ptr, 1);
+
+  const WASI_ESUCCESS = 0, WASI_EBADF = 8, WASI_ENOSYS = 52, WASI_EINVAL = 28;
+
+  const originalInstantiate = WebAssembly.instantiate.bind(WebAssembly);
+  WebAssembly.instantiate = function (module, imports) {
+    const wasi = imports && imports.wasi_snapshot_preview1;
+    if (wasi) {
+      /* EVERY patched call delegates anything that is not one of our
+       * files to the runtime's own implementation - stdin/stdout/stderr
+       * are the app's only log channel and swallowing them silences the
+       * run (learned the hard way: a too-eager fd_write turned every
+       * printf into EBADF and the failure became invisible). */
+      const origWrite = wasi.fd_write, origSeek = wasi.fd_seek,
+            origClose = wasi.fd_close, origFdstat = wasi.fd_fdstat_get;
+      /* the fake root preopen (see PREOPEN_FD): libc's init walks fds
+       * from 3 until fd_prestat_get fails, then resolves every path
+       * against what it found */
+      wasi.fd_prestat_get = (fd, prestatPtr) => {
+        if (fd !== PREOPEN_FD) return WASI_EBADF;
+        const view = new Uint32Array(mem.buffer, prestatPtr, 2);
+        view[0] = 0;  /* __WASI_PREOPENTYPE_DIR */
+        view[1] = 2;  /* name length: "/\0" */
+        return WASI_ESUCCESS;
+      };
+      wasi.fd_prestat_dir_name = (fd, pathPtr, pathLen) => {
+        if (fd !== PREOPEN_FD) return WASI_EBADF;
+        bytes(pathPtr, 2).set([0x2f, 0x00]); /* "/\0" */
+        return WASI_ESUCCESS;
+      };
+      wasi.environ_sizes_get = (countPtr, sizePtr) => {
+        u32(countPtr)[0] = envPairs.length;
+        u32(sizePtr)[0] = envBytes;
+        return WASI_ESUCCESS;
+      };
+      wasi.environ_get = (entryPtrs, bufPtr) => {
+        const entries = new Uint32Array(mem.buffer, entryPtrs, envPairs.length);
+        let p = bufPtr;
+        envPairs.forEach((pair, i) => {
+          entries[i] = p;
+          bytes(p, pair.length).set(pair);
+          p += pair.length;
+        });
+        return WASI_ESUCCESS;
+      };
+      wasi.path_open = (fd, dirflags, pathPtr, pathLen, oflags,
+                        rightsBase, rightsInh, fdflags, outPtr) => {
+        const path = new TextDecoder().decode(bytes(pathPtr, pathLen));
+        const f = { path, chunks: [], size: 0, pos: 0 };
+        files.set(nextFd, f);
+        u32(outPtr)[0] = nextFd;
+        nextFd += 1;
+        return WASI_ESUCCESS;
+      };
+      wasi.fd_write = (fd, iovsPtr, iovsLen, nwrittenPtr) => {
+        const f = files.get(fd);
+        if (!f) return origWrite ? origWrite(fd, iovsPtr, iovsLen, nwrittenPtr)
+                                 : WASI_EBADF;
+        const view = new Uint32Array(mem.buffer, iovsPtr, iovsLen * 2);
+        let written = 0;
+        for (let i = 0; i < iovsLen; i++) {
+          const chunk = bytes(view[i * 2], view[i * 2 + 1]).slice();
+          f.chunks.push(chunk);
+          f.size += chunk.length;
+          f.pos += chunk.length;
+          written += chunk.length;
+        }
+        u32(nwrittenPtr)[0] = written;
+        return WASI_ESUCCESS;
+      };
+      wasi.fd_seek = (fd, offset, whence, outPtr) => {
+        const f = files.get(fd);
+        if (!f) return origSeek ? origSeek(fd, offset, whence, outPtr)
+                                : WASI_EBADF;
+        /* the shot is append-only; report the position honestly */
+        new BigUint64Array(mem.buffer, outPtr, 1)[0] = BigInt(f.pos);
+        return WASI_ESUCCESS;
+      };
+      wasi.fd_close = (fd) => {
+        const f = files.get(fd);
+        if (!f) return origClose ? origClose(fd) : WASI_EBADF;
+        const merged = new Uint8Array(f.size);
+        let p = 0;
+        for (const c of f.chunks) { merged.set(c, p); p += c.length; }
+        FS[f.path] = merged;
+        files.delete(fd);
+        return WASI_ESUCCESS;
+      };
+      wasi.fd_fdstat_get = (fd, outPtr) => {
+        const f = files.get(fd);
+        if (!f && fd !== PREOPEN_FD)
+            return origFdstat ? origFdstat(fd, outPtr) : WASI_EBADF;
+        /* openat() stats the DIRECTORY fd first and derives the rights
+         * it will grant from fs_rights_inheriting - a preopen that does
+         * not answer here stops every fopen before path_open */
+        const dv = new DataView(mem.buffer, outPtr, 24);
+        dv.setUint8(0, f ? 4 : 3);  /* regular file | directory */
+        dv.setUint16(2, 0, true);   /* fdflags */
+        dv.setBigUint64(8, 0xFFFFFFFFFFFFFFFFn, true);  /* rights_base */
+        dv.setBigUint64(16, 0xFFFFFFFFFFFFFFFFn, true); /* rights_inheriting */
+        return WASI_ESUCCESS;
+      };
+    }
+    const result = originalInstantiate(module, imports);
+    /* sdlop awaits this promise before running _initialize, and this
+     * continuation is queued first, so every patched call sees memory. */
+    Promise.resolve(result).then((instance) => {
+      if (instance && instance.exports && instance.exports.memory)
+        mem = instance.exports.memory;
+    });
+    return result;
+  };
+
+  /* ---- boot (SDLop's tests/web/shell.html shape) ---------------------- */
+
+  import("./web/sdlop.mjs").then(async ({ loadSDLop }) => {
+    const app = await loadSDLop({
+      wasm,
+      onLog(line) {
+        test.log.push(line);
+        out.textContent += line + "\n";
+        console.log(line);
+      },
+    });
+    app.installWindowListeners();
+    test.exitCode = await app.start();
+    test.done = true;
+  }).catch((error) => {
+    test.error = String((error && error.stack) || error);
+    test.done = true;
+    console.error(test.error);
+  });
+</script>
+</body>
+</html>
