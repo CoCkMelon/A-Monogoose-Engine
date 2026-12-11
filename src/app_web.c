@@ -184,8 +184,12 @@ static void web_shutdown(void);
  * the init runs exactly once, whichever callback got there first. */
 static int g_engine_inited;
 static int g_ready_polls;
+#if defined(AME_RHI_WGPU)
 static int g_rhi_started;   /* rhi_start ran: the backend owns resources
-                             * even if the device never arrived */
+                             * even if the device never arrived - the
+                             * wgpu teardown's guard (GL's backend dies
+                             * with its context below) */
+#endif
 static int g_engine_live;   /* set only after app_init succeeds: the app-
                              * dependent teardown must not run against a
                              * half-built engine (e81b62d review) */
@@ -617,7 +621,9 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
      * window it draws into here. On GL this is just the record (ready at
      * once); on WebGPU it starts the adapter/device chain. */
     rhi_start(g_window);
+#if defined(AME_RHI_WGPU)
     g_rhi_started = 1;
+#endif
 
 #if !defined(AME_RHI_WGPU)
     g_gl = SDL_GL_CreateContext(g_window);
