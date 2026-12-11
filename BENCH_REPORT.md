@@ -262,8 +262,12 @@ shipped settings fixture is `examples/biscuit/settings_catalog.toml`):
 - Harness honesty rules from §1 kept: `CLOCK_MONOTONIC`, warmup + timed
   batches, `volatile` sink, per-iteration-varying work, **median of 5
   adaptive batches** (~200 ms/batch), cold rows measure the full load
-  call including internal allocation. Run-to-run spread on x86-64 ±20%
-  worst case on sub-0.1 ms rows (two runs in `benches/results/`).
+  call including internal allocation. **Run-to-run variance (S22
+  re-runs, `*-s22.txt`)**: rows ≥5 ms reproduce within ±5% (biscuit.obj
+  ±3% on both x86-64 and TCG), 0.1-1 ms rows within ±30%, sub-0.05 ms
+  rows swing up to ±95% relative (absolute deltas ≤0.013 ms — Node/JIT
+  and TCG noise). No pass/miss verdict changes between runs; the
+  smallest margin in the campaign is still 35×.
 - Raw runs: `benches/results/bench_data-<target>-run{1,2}.txt`
   (armv7 is one-shot per the no-emulator-loops rule).
 - **Targets, measured separately:**
