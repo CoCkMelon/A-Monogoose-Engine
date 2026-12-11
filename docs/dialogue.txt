@@ -28,6 +28,20 @@ YAML PARSING (libfyaml)
     (settings.txt) because libfyaml gives a real parser cheaply. The
     ban on runtime YAML SCENE GRAPHS (levels.txt) is unchanged.
 
+FILE LAYOUT (walker/loader split, 2026-12, #8 S21)
+  The module is TWO translation units:
+  - dialogue.c - the runtime WALKER (ame_dlg_start / advance / select /
+    take_events). ZERO dependencies: a game consuming dlg2c-BAKED scenes
+    links this file and nothing else. Builds in every configuration,
+    including where libfyaml is absent (armeabi-v7a, wasm).
+  - dialogue_yaml.c - the YAML LOADER (ame_dlg_load_yaml*), the only
+    libfyaml consumer. Filtered out of builds without libfyaml; calling
+    it then fails at LINK time (the ABSENT-component rule), never with a
+    compiled stub returning a lie.
+  Consequence: the baked path is not merely "optional" but SHIPPABLE on
+  targets that have no parser, which is what makes runtime-vs-baked
+  measurable per target (bench_data, BENCH_REPORT.md).
+
 WHAT STAYS FROM BEFORE
   - YAML is the authoring language. No script DSL, no CSV.
   - Branching is "like the current engine": mostly a linear run,

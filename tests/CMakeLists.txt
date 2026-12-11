@@ -908,6 +908,16 @@ if(FYAML_FOUND)
     add_test(NAME dialogue COMMAND test_dialogue)
 endif()
 
+# dialogue RUNTIME walker on a dlg2c-baked scene, NO libfyaml, NO parser -
+# the walker/loader split's regression pin (#8 S21). Builds everywhere,
+# including builds where dialogue_yaml.c is filtered out (armeabi-v7a,
+# wasm), which is exactly the configuration it exists to prove.
+add_executable(test_dialogue_rt test_dialogue_rt.c)
+target_link_libraries(test_dialogue_rt PRIVATE ame::3d)
+target_compile_definitions(test_dialogue_rt PRIVATE SDL_MAIN_HANDLED=1)
+target_compile_options(test_dialogue_rt PRIVATE -Wall -Wextra -Werror)
+add_test(NAME dialogue_rt COMMAND test_dialogue_rt)
+
 # editor caret contract - compiled from the REAL app source (not a
 # replica): two-ways law (drawn caret == pen where a new symbol
 # lands; caret left of new ink), determinism, midpoint hit-tests.
