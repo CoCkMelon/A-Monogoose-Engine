@@ -2,6 +2,7 @@
  * Branchless shadow: amt = 0 subtracts exactly 0.0, so output stays
  * BIT-IDENTICAL to the unshadowed path when shadows are off. */
 uniform sampler2D u_tex;
+//ame-sampler-kind u_stex depth
 uniform sampler2D u_stex;
 uniform float u_shadow_amt;
 uniform float u_stexel;

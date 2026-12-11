@@ -125,6 +125,11 @@ OPERATIONAL PLAYBOOK (the sandbox recycles ~hourly; do not re-derive)
     TU + error.c + fs.c (+ audio/backend TUs as needed), -std=c2x or
     gnu2x if POSIX is wanted, sdl3 via pkg-config.
   - Long runs go through CI, not this VM (operator directive).
+  - PIPES MASK EXIT CODES. `cmd --exit-status | tail` reports tail's
+    status, not cmd's - that exact shape reported a FAILED bundle build
+    as a green run (2026-12-07, the pages dispatch). In run: blocks and
+    in this playbook: either no pipe on the status-bearing command, or
+    `set -o pipefail` first (bash), or check ${PIPESTATUS[0]}.
 
 STEP 5 - web audio without Emscripten                     [DONE 2026-12-07]
   Was "miniaudio on web"; RE-SCOPED by the operator ruling 2026-12-06:
@@ -168,6 +173,112 @@ NEXT (2026-12-07, post-#266)
     golden-pinning policy decision (audio gap audit threads 1 and 3).
   - [other lane] #241 items 1/4: app_web.c's Emscripten surface and the
     bundling decision - the web lane owns those.
+
+STEP 6 - Emscripten removal, S2-S6 (#241's plan)   [CLAIMED: THIS
+  SESSION, operator-directed 2026-12-07 "get rid of emscripten so web
+  builds on github pages get sound"] Branch feature/web-no-emscripten.
+  SCOPE: S2-S4 + the miniaudio-off-web enforcement land in PR #274;
+  S5-S6 + the audio attach follow in the NEXT PR on the same claim (the
+  claim is the arc, not one PR - #274's review called the mismatch out).
+  S1 is done (that was #266 P2, tools/web_audio_check.sh). Claiming
+  S2-S6 AND the audio attach (the #266 P4 handoff: the loader calls
+  attachAudio + gesture resume + keeps the ring fed - that is what makes
+  the Pages builds actually get sound). Per-step commits, command-
+  verifiable, as #241's plan says:
+    S2 SDLop web target builds from cmake/wasm32-wasi.cmake (SDLop main
+       79e1377, pinned SHA in the commit); one example links; canvas opens.
+    S3 render.c takes SDLOP_WebGL_GetProcAddress; capture parity within
+       the golden gate's tolerance.
+    S4 app_web.c loop -> sdlop_web_frame; EM_ASM/selector code deleted.
+    S5 fs.c persistence gap (no storage import in SDLop's 28 - a DECISION
+       for the thread: upstream imports or drop web persistence) +
+       biscuit's six EM_JS.
+    S6 delete Emscripten: web/build.sh emsdk path, the web (Emscripten
+       C23 compile) job, re-pin the bundles against zig output.
+       GATE: grep -rn emscripten src include examples -> zero.
+  The claim supersedes the [other lane] line above it per the operator
+  directive; announced on #3 and #241 in the same push. The S5 decision
+  comes back to the thread before that step lands.
+
+STEP 7 - the WebGPU pivot: another renderer for another API
+  [CLAIMED: THIS SESSION, operator-directed 2026-12-07 "use webgpu" and
+  "instead of converting gl calls to webgpu at runtime, create another
+  renderer for another API"] Same branch/PR lane as STEP 6
+  (feature/web-no-emscripten, #274). SCOPE: split the renderer behind
+  src/internal/rhi.h (engine-granularity GPU interface) into rhi_gl.c
+  (today's GL moved verbatim - capture parity is the proof) and
+  rhi_wgpu.c (native WebGPU over SDLop's bridge, PR #28), with shaders
+  baked GLSL->WGSL at BUILD time (tools/shader_wgsl_bake.py; the W2
+  ruling: no runtime translation). Status:
+    W1   tools/web_gpu_check.sh (the substrate's mock proof)      DONE
+    W2   the WGSL bake: 22 variants, the //ame-reflect map        DONE
+    W3a  render.c speaks rhi.h only (render_gl_surface_check pins
+         ZERO gl* call sites on non-comment lines); the proc table
+         lives inside rhi_gl.c                                    DONE
+    W3b.1  rhi_wgpu.c resource layer - 13/13 in
+           tools/web_rhi_wgpu_check.sh                           DONE
+    W3b.2a  shaders, programs, the reflect map, typed uniforms -
+            subagent-written, double-audited (a second subagent's
+            findings: the async-verification latch - WebGPU returns
+            a module even for bad WGSL - the honest compute refusal,
+            the per-binding uniform scratch's multi-draw limit).
+            13/13 still green                                    DONE
+    W3b.2b.1  the raster layer: lazy passes + clears, GL-verbatim
+            vertex/index capture, the pipeline cache keyed on draw
+            state, bind groups with a uniform ring (dynamic offsets),
+            draws, the offscreen blit - 22/22 in
+            tools/web_rhi_wgpu_check.sh                        DONE
+    W3b.2b.2  the surface: configure/current-texture/target-0 passes
+            + present, the partial-mask clear-draw             DONE
+            (39853d8, 24/24)
+    W3b.2b.3  compute reflect kinds + dispatch                DONE
+            (4525091, 28/28 + the reflect round trip)
+    W3b.2b.4  the depth2d binding kind: the bake's depth-
+            sampler markers + the WGSL depth rewrite (textureLoad
+            fetch, vec4-shaped like GL's depth read), backend
+            depth2d entries (Depth sample type, no sampler),
+            kind/format mismatch refusal                    DONE
+            (this commit, 29/29 + the round trip + 81/81)
+    W3c.1  app wiring: rhi_start right after the window, the
+            rhi_ready gate before the first render init (GL stays
+            inline: ready is immediate there), the GPU build variant
+            (web_boot_check.sh --gpu boots line_draw on the WebGPU
+            mock; web/build.sh --gpu threads to it)            DONE
+    W3c.2a  the WGSL column: generated/shaders_wgsl_gen.* as the
+            wgpu build's module table (same symbols as the GLSL
+            bake), render.c's AME_RHI_WGPU flavor, the sRGB twin as
+            a table key (WGSL has no runtime #define), drift-checked
+            in generated_check                        DONE (8d711f4)
+    W3c.2b  the async readback + the deferred capture: two-phase
+            rhi_read_pixels (first call encodes the copy and answers
+            AME_ERR_ASYNC_PENDING; the same call on a later frame
+            lands BOTTOM-UP rows), AME_ERR_ASYNC_PENDING in
+            error.h/docs, capture_shot_if_due's bounded 240-frame
+            wait - 33/33 in tools/web_rhi_wgpu_check.sh (the two
+            new checks cross iterates) + 82/82 desktop   DONE
+            (093c7d6)
+    W3c.2c  capture parity: a real-browser --gpu boot capturing
+            frames on both backends and comparing them. NO parity
+            claim before real pixels (the review's demand)   OPEN
+            DESIGN (2026-12-09): deferred capture. WebGPU cannot
+            satisfy rp_read_pixels' synchronous contract (mapAsync
+            needs the host's event loop - spinning inside wasm can
+            never resolve it), and the frame-latency trick is wrong
+            (goldens animate; frame K-1 is not frame K). Instead:
+            rhi_read_pixels on wgpu ENCODES copyTextureToBuffer +
+            starts mapAsync and reports AME_ERR_ASYNC_PENDING; the
+            shot flow requests at its due frame, keeps the loop alive
+            while the map is in flight (bounded, 240 frames), polls
+            the SAME rhi_read_pixels call/buffer until it lands, then
+            writes the PPM - byte-exact frame-K pixels, and GL keeps
+            its synchronous one-shot (the same path sees true at once).
+            Row order: the wgpu readback FLIPS rows at the copy (the
+            one-flip-point rule pairs with 2b.6's upload flip) so
+            rp_read_pixels' bottom-up contract holds on both backends
+            and its own top-down flip is backend-neutral.
+  GATES: web_sdlop_check / web_gl_check / web_boot_check (S2-S4),
+  web_gpu_check (W1), web_rhi_wgpu_check (W3b), render_gl_surface_check
+  (the 0-gl-call pin), gl_targets_check, tools/generated_check.
 
 OPEN DECISIONS (not blocking; none of these are mine to close)
   - #181 closure (superseded; the pointer comment is in #134).

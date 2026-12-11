@@ -212,12 +212,26 @@ DEVICE BACKENDS (#134 PHASE 1): THE DEVICE IS A SINK
 
   MINIAUDIO IS NOT A WEB BACKEND, AND THAT IS ENFORCED, NOT A
   CONVENTION. Two independent rules keep it off the web:
-    1. The wasm chain (src/audio.c) names only the web sink and the
-       dummy - no miniaudio kind. miniaudio's webaudio backend is the
-       Emscripten API and miniaudio has no wasm32-wasi backend at all,
-       so on the zig/wasi target it could only ever be the null
-       device: a SILENT one, which is worse than the explicit dummy
-       fallback. The Emscripten chain likewise carries no miniaudio.
+    1. The chains (src/audio.c) are pinned to their documented shapes -
+       and the web sink is kept off every chain whose host never drains
+       it (the #271 silent-swallow rule: a host that never calls
+       ame_web_audio_drain() must not attach the web sink, because it
+       reports live=1 and swallows the mixer's samples where the dummy
+       discards them and reports live=0):
+         wasm32-wasi  web sink -> dummy        (the host DOES drain)
+         Emscripten   sdl3     -> dummy        (nothing drains the web
+                                                sink on this target)
+         desktop      sdl3 -> miniaudio -> dummy
+       Each row is measured against the TU set it names - the chain
+       falls through on AME_ERR_UNSUPPORTED, so the compiled TUs decide:
+       the wasm row with the web+dummy TUs (no sdl3, no miniaudio), the
+       Emscripten row with the bundle's TU set (the sdl3 TU is always
+       present now that the variant that dropped it is deleted), and the
+       desktop row with each of sdl3-only / miniaudio-only / neither.
+       miniaudio's webaudio backend is the Emscripten API and miniaudio
+       has no wasm32-wasi backend at all, so on any web target it could
+       only ever be the null device: a SILENT one, worse than the
+       explicit dummy fallback.
     2. src/audio_backend_miniaudio.c REFUSES TO COMPILE for a web
        target (#error under __wasm__). __wasm__ is the macro clang
        defines for EVERY wasm32 target - emscripten, wasm32-wasi and a
@@ -239,8 +253,9 @@ DEVICE BACKENDS (#134 PHASE 1): THE DEVICE IS A SINK
        tools/web_audio_guard_check.sh proves the guard still fires
        (Emscripten, wasm32-wasi and bare wasm32 must each be refused,
        each with the guard's own diagnostic; native must still
-       compile) and that the web chains name no miniaudio kind while
-       the native chain still does.
+       compile) and that each chain is EXACTLY its documented shape
+       above - membership AND order, so a dropped web sink or a web
+       sink re-added before the dummy fails the check too.
   miniaudio stays the NATIVE device path only (dev-0.12, PipeWire).
 
   ORDERING: create the backend after audio_init[_cap] and destroy it before

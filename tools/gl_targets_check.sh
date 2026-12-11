@@ -71,8 +71,8 @@ check() {
              -Wall -Wextra -Werror \
              -Wunused-function -Wunused-variable -Wunused-but-set-variable \
              -Wunused-parameter -Wunused-const-variable \
-             "$@" src/render.c 2>"$TMP/err"; then
-        echo "  ok   src/render.c  [$label]"
+             "$@" src/render.c src/rhi_gl.c 2>"$TMP/err"; then
+        echo "  ok   src/render.c + src/rhi_gl.c  [$label]"
     else
         echo "  FAIL src/render.c  [$label]"
         sed -n '1,12p' "$TMP/err" | sed 's/^/       /'

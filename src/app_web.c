@@ -1,27 +1,65 @@
-/* ame-next — Emscripten web bootstrap (build.txt rule 1: thin per-target
- * entry; the SAME app hooks as desktop, no forked game logic).
+/* ame-next — web bootstrap for the SDLop web backend (build.txt rule 1:
+ * thin per-target entry; the SAME app hooks as desktop, no forked game
+ * logic). wasm32-wasi, NO Emscripten: the host runtime is web/sdlop.mjs
+ * (SDLop's), the C<->JS contract is sdlop_web_host.h's, and the frame
+ * loop is the host's requestAnimationFrame calling sdlop_web_frame().
+ *
+ * The entry shape is SDL_MAIN_USE_CALLBACKS, exactly like src/app_sdl.c
+ * (the golden contract this file's semantics mirror): SDLop's
+ * SDLOP_MainEntry runs main() once - which here means SDL's callback
+ * bridge takes over and RETURNS, because main() must not block - and
+ * SDLOP_MainFrame pumps events (SDL_AppEvent per event) and calls
+ * SDL_AppIterate once per rAF. SDL_APP_CONTINUE keeps the loop;
+ * SDL_APP_SUCCESS/FAILURE end it and SDL_AppQuit runs the teardown.
  *
  * SINGLE-THREADED by necessity: static hosts (GitHub Pages) send no
  * COOP/COEP headers, so there is no SharedArrayBuffer and no pthreads.
- * The browser's rAF loop drives everything: each frame polls SDL events,
- * runs fixed 1 ms logic substeps through an accumulator (in_begin_step
- * per substep, exactly like the desktop logic thread, so pressed-edge
- * semantics match), renders, and swaps. A 100-substep cap turns extreme
- * hitches into slow-motion instead of a spiral of death.
+ * Each iteration runs fixed 1 ms logic substeps through an accumulator
+ * (in_begin_step per substep, exactly like the desktop logic thread, so
+ * pressed-edge semantics match), renders, and swaps. A 100-substep cap
+ * turns extreme hitches into slow-motion instead of a spiral of death.
  *
- * Window/input/audio all go through SDL3 (the Emscripten SDL port):
- * canvas = Module['canvas'], WebGL2 = GLES3, audio = WebAudio.
+ * Window/input go through SDL3-on-SDLop (canvas = the page's #canvas,
+ * DOM events = SDL events). AUDIO DOES NOT GO THROUGH SDL: SDLop
+ * implements no audio by design - the engine's audio is the wasm web
+ * sink (src/audio_backend_web.c), and the PAGE keeps it fed by draining
+ * ame_web_audio_drain() through web/ame_audio.mjs (attachAudio). That is
+ * why this file does not ask SDL for SDL_INIT_AUDIO.
+ *
  * Built by web/build.sh, NOT by the desktop CMake (see that script).
+ * Required linker exports for the page shell and the audio glue:
+ *   --export=ame_set_running --export=ame_audio_resume
+ *   --export=ame_web_audio_drain --export=ame_web_audio_channels
+ *   --export=malloc --export=free
  */
 #include <ame/app.h>
 #include <ame/audio.h>
 #include <ame/input.h>
 #include <ame/render.h>
 
+/* rhi_start/rhi_ready: the backend bring-up contract (src/internal/rhi.h).
+ * Internal on purpose - the bootstrap is engine code, and the PUBLIC headers
+ * do not grow a GPU-backend concept for one target's wiring. */
+#include "internal/rhi.h"
+
+#define SDL_MAIN_USE_CALLBACKS
+/* SDL_main.h is NOT pulled in by SDL.h (its own docs say so): it is the
+ * single-header glue that GENERATES main() for this TU and runs the
+ * SDL_App* callbacks - exactly as src/app_sdl.c includes it explicitly.
+ * Without it, SDLOP_MainEntry's __main_void() call finds an undefined
+ * weak main and traps at start-up (caught by the boot check). */
+#include <SDL3/SDL_main.h>
 #include <SDL3/SDL.h>
 
+#if defined(__EMSCRIPTEN__)
+/* The LEGACY Emscripten bundle (until S6 deletes it) still compiles this
+ * file for emcc, where the SDL3 port's audio IS the device and the
+ * canvas is named by hint. Both live behind this one guard so the wasm
+ * target never sees them - the two targets diverge here on purpose
+ * (the review that caught the regression: dropping them outright broke
+ * the emcc bundle's WebGL context and its audio). */
 #include <emscripten/emscripten.h>
-#include <emscripten/html5.h>
+#endif
 
 #ifndef AME_WEB_TITLE
 #define AME_WEB_TITLE "ame-next"
@@ -71,7 +109,11 @@ AME_WEAK int app_event(const ame_ev *event) {
 AME_WEAK void app_quit(void) {
 }
 
-#if defined(__ELF__) || defined(__EMSCRIPTEN__)
+/* The weak-alias hook-default trick (one shape now: this file builds only
+ * for wasm32-wasi, and wasm-ld resolves weak aliases exactly like ELF -
+ * the old split keyed on __ELF__/__EMSCRIPTEN__ and the flag-probe variant
+ * existed for toolchains that cannot weak-alias at all). An app that
+ * implements app_resize() overrides this default at link time. */
 static void ame_weak_app_resize(int w, int h) {
     (void)w;
     (void)h;
@@ -85,19 +127,6 @@ static bool app_resize_is_stub(void) {
     void (*stub)(int, int) = ame_weak_app_resize;
     return hook == stub;
 }
-#else
-static bool g_resize_stub_ran = false;
-
-AME_WEAK void app_resize(int w, int h) {
-    (void)w;
-    (void)h;
-    g_resize_stub_ran = true;
-}
-
-static bool app_resize_is_stub(void) {
-    return g_resize_stub_ran;
-}
-#endif
 
 double ame_loop_fixed_dt(void) { return g_time.variable ? 0.0 : g_time.step; }
 uint64_t ame_loop_dropped_steps(void) { return g_time.dropped; }
@@ -123,19 +152,44 @@ static SDL_Window *g_window;
 static SDL_GLContext g_gl;
 static float g_mouse_scale = 1.0f;
 static int g_running = 1;
+static int g_paused; /* page-shell PARKED state (ame_set_running): the loop
+                      * stays alive and does nothing - the loader pauses
+                      * off-screen games "so one rAF loop runs at a time"
+                      * and must be able to resume them, and the profile
+                      * test parks the app while it queues imports. This is
+                      * NOT a quit: g_running is the quit channel. */
 static int g_quit_called;
-static bool g_in_frame;
 static double g_last_time;
 static int g_argc;
 static char **g_argv;
 
+/* The VBO trio (rhi_vbo_init/mapped_ptr/flush) is a BACKEND entry point
+ * and lives in src/rhi_wgpu.c. web/build.sh --gpu refuses the build if a
+ * shim for it reappears here: a backend entry point in the bootstrap
+ * hides the real one's absence from every link trace and gate (the
+ * e81b62d review caught exactly that). */
+
 static void web_shutdown(void);
 
+/* TWO-PHASE BACKEND BRING-UP (rhi.h: rhi_start/rhi_ready).
+ *
+ * rhi_start(window) kicks the backend right after the window exists. GL comes
+ * up synchronously, so on that backend the engine init below still runs inside
+ * SDL_AppInit exactly as it always did. A WebGPU device only exists after the
+ * host's event loop has turned (requestAdapter/requestDevice callbacks), so on
+ * that backend SDL_AppInit returns and SDL_AppIterate polls rhi_ready() before
+ * the FIRST render init (rp_init -> rhi_init) - the shape the W3b probe
+ * (tools/web_rhi_wgpu_check_main.c) proved. g_engine_inited is the once gate:
+ * the init runs exactly once, whichever callback got there first. */
+static int g_engine_inited;
+static int g_ready_polls;
+
 void ame_request_quit(void) {
+    /* the host's loop ends at the NEXT iteration (SDLOP_MainFrame sees a
+     * non-CONTINUE result and hands the exit code on); there is no
+     * emscripten_cancel_main_loop to call and nothing to tear down here -
+     * teardown is SDL_AppQuit's, exactly once. */
     g_running = 0;
-    emscripten_cancel_main_loop();
-    if (!g_in_frame)
-        web_shutdown();
 }
 
 int ame_argc(void) {
@@ -170,11 +224,17 @@ static void sync_mouse_scale(void) {
         g_mouse_scale = (float)pw / (float)iw;
 }
 
-/* page shell controls (kept minimal; same names as the first web ship) */
-EMSCRIPTEN_KEEPALIVE void ame_set_running(int r) { g_running = r ? 1 : 0; }
-EMSCRIPTEN_KEEPALIVE void ame_audio_resume(void) {
-    /* idempotent: covers attach-before-gesture; SDL resumes the
-     * WebAudio context on user input internally. */
+/* page shell controls (kept minimal; the names are the contract the
+ * loader page has called since the first web ship). Exported by the
+ * LINKER (--export=ame_set_running --export=ame_audio_resume in
+ * web/build.sh), not by a toolchain attribute: the source stays free of
+ * any one toolchain's export spelling. */
+void ame_set_running(int r) { g_paused = r ? 0 : 1; }
+void ame_audio_resume(void) {
+    /* idempotent: covers attach-before-gesture. On this target the audio
+     * device is the wasm web sink; the UNLOCK gesture is the page's
+     * AudioContext.resume() in web/ame_audio.mjs (handle.resume()), which
+     * the loader calls from the same user event that calls this. */
     audio_attach_sdl();
 }
 
@@ -243,13 +303,13 @@ static int web_gp_axis(SDL_GamepadAxis a) {
     }
 }
 
-static void on_event(SDL_Event *e) {
+static SDL_AppResult on_event(SDL_Event *e) {
     switch (e->type) {
     case SDL_EVENT_QUIT: {
         const ame_ev ev = { .kind = AME_EV_QUIT };
         (void)app_event(&ev);
         ame_request_quit();
-        return;
+        return SDL_APP_SUCCESS;
     }
     case SDL_EVENT_DROP_FILE: {
         /* SDL reports the drop position in WINDOW POINTS (in the browser:
@@ -262,18 +322,25 @@ static void on_event(SDL_Event *e) {
                             .y = e->drop.y * g_mouse_scale,
                             .path = e->drop.data };
         (void)app_event(&ev);
-        return;
+        return SDL_APP_CONTINUE;
     }
     case SDL_EVENT_WINDOW_RESIZED:
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: {
         /* event data can be POINTS; the drawable is PIXELS: re-query */
         int pw = 0, ph = 0;
         if (SDL_GetWindowSizeInPixels(g_window, &pw, &ph) && pw > 0 && ph > 0) {
-            rp_viewport(pw, ph);
-            app_resize(pw, ph);
+            /* app_resize is GAME code: it must not run before app_init. A
+             * resize that lands during the WebGPU bring-up wait is not lost -
+             * web_engine_init re-queries the pixel size when it runs. On GL
+             * the init already happened in SDL_AppInit, so this stays the
+             * same unconditional path it always was. */
+            if (g_engine_inited) {
+                rp_viewport(pw, ph);
+                app_resize(pw, ph);
+            }
         }
         sync_mouse_scale();
-        return;
+        return SDL_APP_CONTINUE;
     }
     case SDL_EVENT_WINDOW_FOCUS_LOST:
     case SDL_EVENT_WINDOW_MINIMIZED:
@@ -284,7 +351,7 @@ static void on_event(SDL_Event *e) {
         /* Focus loss also ends the IME composition (#3): the OS drops the
          * composing text, so the preedit must go with it. */
         in_on_ime_focus_lost();
-        return;
+        return SDL_APP_CONTINUE;
     default:
         break;
     }
@@ -360,22 +427,21 @@ static void on_event(SDL_Event *e) {
          * without naming a producer at all.
          *
          * NB: SDL_EVENT_TEXT_EDITING is deliberately NOT dispatched here.
-         * SDL's Emscripten backend never produces it: the only text call in
-         * src/video/emscripten/SDL_emscriptenevents.c is
-         * SDL_SendKeyboardText at :471, and there is no SDL_SendEditingText
-         * call anywhere in that backend. The browser composes the IME
-         * internally and hands SDL the FINAL text, so on web there is no
+         * The SDLop web backend's DOM input produces committed text only:
+         * the browser composes the IME internally and hands the FINAL text
+         * to the page's keydown/keypress path, so on web there is no
          * preedit and therefore no cursor whose units would need
-         * converting. If SDL ever grows a web editing event, it will come
-         * from the browser's selectionStart/selectionEnd, which are UTF-16
-         * code units, and this branch must then name that producer
-         * explicitly - guessing it would be exactly the bug the adapter
-         * exists to prevent. */
+         * converting. If the backend ever grows a web editing event, it
+         * will come from the browser's selectionStart/selectionEnd, which
+         * are UTF-16 code units, and this branch must then name that
+         * producer explicitly - guessing it would be exactly the bug the
+         * adapter exists to prevent. */
         in_on_ime_commit(e->text.text ? e->text.text : "");
         break;
     default:
         break;
     }
+    return SDL_APP_CONTINUE;
 }
 
 static void web_shutdown(void) {
@@ -387,6 +453,13 @@ static void web_shutdown(void) {
     for (int g = 0; g < AME_GAMEPAD_MAX; g++)
         web_gp_close(g);
     rp_shutdown();
+#if defined(AME_RHI_WGPU)
+    /* The WebGPU backend owns its device, surface and handle tables and
+     * rp_shutdown does NOT release them (the GL backend is torn down with
+     * its context below). Without this the device leaks on quit - harmless
+     * in a tab teardown, a real leak in the probe/embedding case. */
+    rhi_shutdown();
+#endif
     if (g_gl) {
         SDL_GL_DestroyContext(g_gl);
         g_gl = NULL;
@@ -396,99 +469,20 @@ static void web_shutdown(void) {
         g_window = NULL;
     }
     SDL_Quit();
+    ame_log_close();
 }
 
-static void frame(void) {
-    if (!g_running)
-        return;
-    g_in_frame = true;
-    SDL_Event e;
-    while (SDL_PollEvent(&e))
-        on_event(&e);
-    if (!g_running) {
-        g_in_frame = false;
-        web_shutdown();
-        return;
-    }
+/* The engine half of bring-up, ONCE: everything that needs a live renderer
+ * (audio attach, app_init -> rp_init -> rhi_init, the camera/resize contract,
+ * the loop resolution). Called from SDL_AppInit when the backend is already
+ * ready (every GL build) and from SDL_AppIterate the first time rhi_ready()
+ * turns true (WebGPU, where the device lands asynchronously). */
+static int g_engine_live; /* set only after app_init succeeds: teardown
+                           * must not run against a half-built engine
+                           * (e81b62d review) */
 
-    double now = ame_time_seconds();
-    double dt = g_last_time > 0.0 ? now - g_last_time : 0.0;
-    g_last_time = now;
-    /* the same gate the desktop loop uses: a hidden tab clamps, an overloaded
-     * frame drops steps instead of bursting (time.h) */
-    int steps = ame_time_plan(&g_time, dt);
-    for (int i = 0; i < steps; i++) {
-        in_begin_step();
-        if (g_step_hook((float)g_time.delta) != 0) {
-            ame_request_quit();
-            g_in_frame = false;
-            web_shutdown();
-            return;
-        }
-        ame_time_commit(&g_time);
-    }
-
-    if (app_render() != 0 || !g_running) {
-        ame_request_quit();
-        g_in_frame = false;
-        web_shutdown();
-        return;
-    }
-    SDL_GL_SwapWindow(g_window);
-    g_in_frame = false;
-}
-
-int main(int argc, char **argv) {
-    g_argc = argc;
-    g_argv = argv;
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
-        ame_set_errorf(AME_ERR_PLATFORM, "SDL_Init failed: %s", SDL_GetError());
-        ame_log_last_error();
-        return 1;
-    }
-    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD))
-        ame_log(AME_LOG_WARN, "SDL_INIT_GAMEPAD failed: %s", SDL_GetError());
-    /* WebGL2 context = GLES3 */
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,
-                        SDL_GL_CONTEXT_PROFILE_ES);
-    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
-
-    /* SDL3 looks up its canvas by SELECTOR, not by Module['canvas']
-     * (default "#canvas"): derive it from the id of the canvas the page
-     * actually gave this module, so N games can share one page. */
-    {
-        char sel[96] = "#canvas";
-        EM_ASM(
-            {
-                var c = Module['canvas'];
-                var id = (c && c.id) ? c.id : 'canvas';
-                stringToUTF8('#' + id, $0, $1);
-            },
-            sel, sizeof(sel));
-        sel[sizeof(sel) - 1] = '\0';
-        SDL_SetHint(SDL_HINT_EMSCRIPTEN_CANVAS_SELECTOR, sel);
-    }
-
-    g_window = SDL_CreateWindow(AME_WEB_TITLE, AME_WEB_W, AME_WEB_H,
-                                SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
-    if (!g_window) {
-        ame_set_errorf(AME_ERR_PLATFORM, "window creation failed: %s", SDL_GetError());
-        ame_log_last_error();
-        return 1;
-    }
-    g_gl = SDL_GL_CreateContext(g_window);
-    if (!g_gl) {
-        ame_set_errorf(AME_ERR_PLATFORM, "GL context creation failed: %s", SDL_GetError());
-        ame_log_last_error();
-        return 1;
-    }
-    SDL_GL_SetSwapInterval(1);
-
-    rp_set_gl_loader((ame_gl_getproc_fn)SDL_GL_GetProcAddress);
-
+static SDL_AppResult web_engine_init(void) {
+    g_engine_inited = 1;
     ame_time_init(&g_time); /* arithmetic defaults; app_loop() decides */
     in_reset();
     audio_init(48000, 2);
@@ -498,24 +492,9 @@ int main(int argc, char **argv) {
         if (ame_last_error_code() == AME_ERR_OK)
             ame_set_error(AME_ERR_PLATFORM, "app_init returned failure");
         ame_log_last_error();
-        rp_shutdown();
-        audio_shutdown();
-        if (g_gl)
-            SDL_GL_DestroyContext(g_gl);
-        if (g_window)
-            SDL_DestroyWindow(g_window);
-        SDL_Quit();
-        return 1;
+        return SDL_APP_FAILURE;
     }
-#if !defined(__ELF__) && !defined(__EMSCRIPTEN__)
-    if (rp_has_camera()) {
-        int pw = 0, ph = 0;
-        SDL_GetWindowSizeInPixels(g_window, &pw, &ph);
-        g_resize_stub_ran = false;
-        if (pw > 0 && ph > 0)
-            app_resize(pw, ph);
-    }
-#endif
+    g_engine_live = 1;
     if (rp_has_camera() && app_resize_is_stub()) {
         ame_set_error(AME_ERR_PLATFORM,
                       "camera installed (rp_init desc or rp_set_camera) but "
@@ -523,14 +502,7 @@ int main(int argc, char **argv) {
                       "app_resize(int w, int h) to rebuild your camera on "
                       "window resize (app.h)");
         ame_log_last_error();
-        rp_shutdown();
-        audio_shutdown();
-        if (g_gl)
-            SDL_GL_DestroyContext(g_gl);
-        if (g_window)
-            SDL_DestroyWindow(g_window);
-        SDL_Quit();
-        return 1;
+        return SDL_APP_FAILURE;
     }
     /* sync the game to the canvas REAL pixel size from frame one */
     {
@@ -546,8 +518,228 @@ int main(int argc, char **argv) {
     g_last_time = 0.0;
     resolve_loop();
 
-    /* rAF-driven loop; the page pauses us via ame_set_running(0) when the
-     * game card is not visible. */
-    emscripten_set_main_loop(frame, 0, 1);
-    return 0; /* unreachable (simulate_infinite_loop), keeps main honest */
+    /* SDL3 contract: CONTINUE enters the loop; SUCCESS here would mean
+     * "done, quit cleanly" and the app would exit after one frame (the
+     * mistake the capture-parity check caught in app_sdl.c). */
+    return g_running ? SDL_APP_CONTINUE : SDL_APP_SUCCESS;
+}
+
+/* --- the SDL_MAIN_USE_CALLBACKS entry (the shape app_sdl.c sets) --------- */
+
+SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
+    *appstate = NULL;
+    g_argc = argc;
+    g_argv = argv;
+#if defined(__EMSCRIPTEN__)
+    /* LEGACY Emscripten bundle (S6 deletes this branch): the SDL3
+     * port's audio IS the device there - the engine's chain picks
+     * AME_AUDIO_BACKEND_SDL3 - so audio is part of SDL_Init here. */
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
+        ame_set_errorf(AME_ERR_PLATFORM, "SDL_Init failed: %s", SDL_GetError());
+        ame_log_last_error();
+        return SDL_APP_FAILURE;
+    }
+    /* SDL3 looks up its canvas by SELECTOR, not by Module['canvas']
+     * (default "#canvas"): derive it from the id of the canvas the page
+     * actually gave this module, so N games can share one page. */
+    {
+        char sel[96] = "#canvas";
+        EM_ASM(
+            {
+                var c = Module['canvas'];
+                var id = (c && c.id) ? c.id : 'canvas';
+                stringToUTF8('#' + id, $0, $1);
+            },
+            sel, sizeof(sel));
+        sel[sizeof(sel) - 1] = '\0';
+        SDL_SetHint(SDL_HINT_EMSCRIPTEN_CANVAS_SELECTOR, sel);
+    }
+#else
+    /* NO SDL_INIT_AUDIO: SDLop implements no audio by design. The
+     * engine's audio is the wasm web sink, wired by audio_init() +
+     * audio_attach_sdl() below (the compiled-aware chain leads with
+     * AME_AUDIO_BACKEND_WEB on __wasi__; see src/audio.c). */
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        ame_set_errorf(AME_ERR_PLATFORM, "SDL_Init failed: %s", SDL_GetError());
+        ame_log_last_error();
+        return SDL_APP_FAILURE;
+    }
+#endif
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD))
+        ame_log(AME_LOG_WARN, "SDL_INIT_GAMEPAD failed: %s", SDL_GetError());
+#if !defined(AME_RHI_WGPU)
+    /* WebGL 2 context = GLES3. The canvas is the page's #canvas - the
+     * host owns canvas choice (sdlop_host_win_create), so there is no
+     * selector hint and no Module['canvas'] lookup here. */
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,
+                        SDL_GL_CONTEXT_PROFILE_ES);
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+#endif
+
+#if defined(AME_RHI_WGPU)
+    /* WebGPU owns the canvas: SDLop_webgpu.h refuses SDL_WINDOW_OPENGL on a
+     * window used with WebGPU - a canvas holds ONE context kind, and asking
+     * for a GL one makes the WebGPU surface unobtainable. */
+    g_window = SDL_CreateWindow(AME_WEB_TITLE, AME_WEB_W, AME_WEB_H,
+                                SDL_WINDOW_RESIZABLE);
+#else
+    g_window = SDL_CreateWindow(AME_WEB_TITLE, AME_WEB_W, AME_WEB_H,
+                                SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
+#endif
+    if (!g_window) {
+        ame_set_errorf(AME_ERR_PLATFORM, "window creation failed: %s",
+                       SDL_GetError());
+        ame_log_last_error();
+        return SDL_APP_FAILURE;
+    }
+
+    /* THE BRING-UP KICK, right after the window exists and before ANY
+     * renderer init (rp_init -> load_gl -> rhi_init): the backend records the
+     * window it draws into here. On GL this is just the record (ready at
+     * once); on WebGPU it starts the adapter/device chain. */
+    rhi_start(g_window);
+
+#if !defined(AME_RHI_WGPU)
+    g_gl = SDL_GL_CreateContext(g_window);
+    if (!g_gl) {
+        ame_set_errorf(AME_ERR_PLATFORM, "GL context creation failed: %s",
+                       SDL_GetError());
+        ame_log_last_error();
+        return SDL_APP_FAILURE;
+    }
+    SDL_GL_SetSwapInterval(1);
+
+#if defined(__wasi__)
+    /* The proc table is the web backend's generated trampolines
+     * (webgl_api.def -> tools/gen_webgl.py). The plan's getter is
+     * SDLop's raw lookup - context-free, unlike SDL_GL_GetProcAddress -
+     * so a resolution can never depend on make-current bookkeeping. */
+    extern void *SDLOP_WebGLGetProcAddress(const char *name);
+    rp_set_gl_loader((ame_gl_getproc_fn)SDLOP_WebGLGetProcAddress);
+#else
+    /* the legacy Emscripten bundle (until S6 deletes it): SDL's own
+     * getter, exactly the call this file made before the SDLop port.
+     * SDLOP_WebGLGetProcAddress does not exist in that link - the
+     * symbol lives in SDLop's generated glue. */
+    rp_set_gl_loader((ame_gl_getproc_fn)SDL_GL_GetProcAddress);
+#endif
+#endif /* !AME_RHI_WGPU */
+
+    if (!rhi_ready()) {
+        /* WebGPU only (GL is ready the moment rhi_start returns): the device
+         * arrives through the host's event loop, so the engine init moves to
+         * SDL_AppIterate. This line is load-bearing for the boot gate: it is
+         * the observed "not ready yet" half of the transition the gate
+         * asserts (wait line BEFORE ready line BEFORE the app's rp_init line). */
+        ame_log(AME_LOG_INFO,
+                "web: rhi_start: device not ready at window creation - "
+                "engine init waits for the loop (rhi_ready)");
+        return SDL_APP_CONTINUE;
+    }
+    return web_engine_init();
+}
+
+SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *event) {
+    (void)appstate;
+    return on_event(event);
+}
+
+SDL_AppResult SDL_AppIterate(void *appstate) {
+    (void)appstate;
+    if (!g_running)
+        return SDL_APP_SUCCESS;
+    if (!g_engine_inited) {
+        /* The WebGPU bring-up gate: the device is delivered BETWEEN frames
+         * (rhi_start's callbacks run when the host's loop turns), so the
+         * FIRST render init must wait here - a C busy-wait could never see
+         * it. On GL this block never runs (web_engine_init ran in
+         * SDL_AppInit), so GL apps are untouched. */
+        if (!rhi_ready()) {
+            g_ready_polls++;
+            /* A DEFINITIVE bring-up failure must not spin to the
+             * timeout: the backend sets the error when the request is
+             * refused (no navigator.gpu, no adapter, no device, no
+             * surface) - fail now, with that error, instead of burning
+             * ~10 s of polls first (e81b62d review). */
+            if (ame_last_error_code() != AME_ERR_OK) {
+                ame_log_last_error();
+                return SDL_APP_FAILURE;
+            }
+            /* A device that never arrives must FAIL by name, not hang the
+             * page: 600 frames is ~10 s at 60 Hz. */
+            if (g_ready_polls > 600) {
+                ame_set_error(AME_ERR_PLATFORM,
+                              "rhi_ready() never became true - the WebGPU "
+                              "device request did not complete (no adapter?); "
+                              "engine init is refused rather than run against "
+                              "a dead backend");
+                ame_log_last_error();
+                return SDL_APP_FAILURE;
+            }
+            return SDL_APP_CONTINUE;
+        }
+        ame_log(AME_LOG_INFO, "web: rhi_ready after %d poll(s) - engine init",
+                g_ready_polls);
+        SDL_AppResult r = web_engine_init();
+        if (r != SDL_APP_CONTINUE)
+            return r;
+    }
+    if (g_paused)
+        return SDL_APP_CONTINUE; /* parked: alive but idle until resumed */
+
+    double now = ame_time_seconds();
+    double dt = g_last_time > 0.0 ? now - g_last_time : 0.0;
+    g_last_time = now;
+    /* the same gate the desktop loop uses: a hidden tab clamps, an overloaded
+     * frame drops steps instead of bursting (time.h) */
+    int steps = ame_time_plan(&g_time, dt);
+    for (int i = 0; i < steps; i++) {
+        in_begin_step();
+        if (g_step_hook((float)g_time.delta) != 0)
+            return SDL_APP_FAILURE;
+        ame_time_commit(&g_time);
+        /* ame_request_quit() from inside a hook stops HERE: the rest of
+         * the substeps and a whole extra render/swap are work the quit
+         * already asked not to do */
+        if (!g_running)
+            return SDL_APP_SUCCESS;
+    }
+
+#if defined(AME_RHI_WGPU)
+    /* The WebGPU backend submits and presents in rhi_frame_end, and the
+     * renderer core speaks only passes/blits (render.c never brackets a
+     * frame): without this bracket nothing reaches the queue - measured as
+     * 9 drawn surface passes, 0 submits, a canvas that never updates. */
+    rhi_frame_begin();
+#endif
+    if (app_render() != 0) {
+#if defined(AME_RHI_WGPU)
+        /* the frame must CLOSE even on failure: abandoning the encoder
+         * and the acquired surface texture leaks the frame's GPU state
+         * (e81b62d review) */
+        rhi_frame_end();
+#endif
+        return SDL_APP_FAILURE;
+    }
+#if defined(AME_RHI_WGPU)
+    rhi_frame_end();
+#else
+    /* GL presents by swapping. */
+    SDL_GL_SwapWindow(g_window);
+#endif
+    return SDL_APP_CONTINUE;
+}
+
+void SDL_AppQuit(void *appstate, SDL_AppResult result) {
+    (void)appstate;
+    (void)result;
+    /* teardown only against a LIVE engine: SDL_AppInit may have failed
+     * before web_engine_init, or app_init itself may have failed -
+     * app_quit over a half-built engine is a use-after-failure
+     * (e81b62d review) */
+    if (g_engine_live)
+        web_shutdown();
 }

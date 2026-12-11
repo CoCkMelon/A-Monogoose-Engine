@@ -55,6 +55,13 @@ AME_LOG_FILE in the SDL bootstrap to open a file at startup. SDL-specific
 strings are captured at the platform boundary while SDL_GetError() is still
 valid; game code does not include SDL headers.
 
+AME_ERR_ASYNC_PENDING is the code for "accepted, still running": a request
+that was taken and whose answer arrives on a LATER call (today: the WebGPU
+readback, whose map lands between frames). It is not a failure - it is a
+status riding the error channel because that is where callers already look -
+and the level is INFO. A caller distinguishes "pending" from "failed" by the
+code, and polls the SAME request until it completes.
+
 RULE
 A low-level failure sets the error and returns. It does not log immediately.
 The app/bootstrap or the operation owner logs once, with the module's code and

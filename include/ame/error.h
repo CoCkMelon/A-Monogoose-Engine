@@ -55,7 +55,13 @@ typedef enum {
      * from INVALID_ARGUMENT (the request itself was malformed) and from a
      * callee's own refusal codes. Appended, so the numeric values of the
      * existing codes stay stable. */ \
-    X(AME_ERR_NOT_FOUND,          AME_LOG_ERROR,    "not found")
+    X(AME_ERR_NOT_FOUND,          AME_LOG_ERROR,    "not found") \
+    /* The request was accepted and is STILL RUNNING: the caller will get
+     * its answer on a later call (the WebGPU readback maps asynchronously
+     * and the map lands between frames). Not a failure - a status that
+     * happens to travel in the error channel because that is where the
+     * caller already looks. AME_LOG_INFO: nothing went wrong. */ \
+    X(AME_ERR_ASYNC_PENDING,      AME_LOG_INFO,     "operation is in flight")
 
 typedef enum {
 #define AME_ERROR_ENUM(code, level, text) code,

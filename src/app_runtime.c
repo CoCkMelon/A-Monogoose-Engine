@@ -454,15 +454,71 @@ int app_runtime_frame(void) {
     return 1;
 }
 
+/* THE CAPTURE IS TWO-PHASE where the backend's readback is (the WebGPU
+ * map lands on a later frame): the due frame REQUESTS, later frames
+ * POLL THE SAME BUFFERS until rp_read_pixels answers true, and only
+ * then does the PPM write happen and the app's job end. A one-frame-
+ * late read is wrong for goldens (scenes animate; frame K-1 is not
+ * frame K), so the request is pinned to its frame and the loop simply
+ * lives one frame longer (the e81b62d review's demand: no capture
+ * parity claim without real pixels - these are the real pixels). */
+static uint8_t *g_shot_rgba, *g_shot_row;
+static int g_shot_wait;
+
+static void capture_shot_release(void) {
+    free(g_shot_rgba);
+    free(g_shot_row);
+    g_shot_rgba = NULL;
+    g_shot_row = NULL;
+    g_shot_wait = 0;
+}
+
 static bool capture_shot_if_due(int w, int h) {
-    if (g_shot_left <= 0 || --g_shot_left != 0 || !g_shot_path[0])
+    if (g_shot_left <= 0 || !g_shot_path[0])
         return false;
-    if (w <= 0 || h <= 0)
+    if (g_shot_left > 1) {
+        g_shot_left--;
         return false;
+    }
+    if (w <= 0 || h <= 0) {
+        g_shot_left = 0;
+        return false;
+    }
     /* RGBA8 read + flip to top-down RGB rows = P6 PPM */
-    uint8_t *rgba = (uint8_t *)malloc((size_t)w * h * 4);
-    uint8_t *row = (uint8_t *)malloc((size_t)w * 3);
-    if (rgba && row && rp_read_pixels(rgba, w, h)) {
+    if (!g_shot_rgba) {
+        g_shot_rgba = (uint8_t *)malloc((size_t)w * h * 4);
+        g_shot_row = (uint8_t *)malloc((size_t)w * 3);
+        if (!g_shot_rgba || !g_shot_row) {
+            ame_set_error(AME_ERR_OUT_OF_MEMORY, "engine shot: out of memory");
+            ame_log_last_error();
+            capture_shot_release();
+            g_shot_left = 0;
+            return true;
+        }
+    }
+    if (!rp_read_pixels(g_shot_rgba, w, h)) {
+        if (ame_last_error_code() == AME_ERR_ASYNC_PENDING) {
+            /* the map lands between frames: wait, bounded and named */
+            if (++g_shot_wait > 240) {
+                ame_set_error(AME_ERR_PLATFORM,
+                              "engine shot: the readback never completed "
+                              "(240 frames)");
+                ame_log_last_error();
+                capture_shot_release();
+                g_shot_left = 0;
+                return true;
+            }
+            return false; /* NOT done: the app stays alive to poll */
+        }
+        ame_log_last_error();
+        capture_shot_release();
+        g_shot_left = 0;
+        return true;
+    }
+    uint8_t *rgba = g_shot_rgba;
+    uint8_t *row = g_shot_row;
+    g_shot_left = 0;
+    {
         FILE *f = AME_SHOT_FOPEN(g_shot_path, "wb");
         if (f) {
             fprintf(f, "P6\n%d %d\n255\n", w, h);
@@ -491,19 +547,8 @@ static bool capture_shot_if_due(int w, int h) {
                            g_shot_path);
             ame_log_last_error();
         }
-    } else {
-        /* the readback failing must report exactly like the open failure
-         * above: a capture that silently fails is the audit's worst case -
-         * the run looked done and the artifact was never there. Keep the
-         * diagnosis rp_read_pixels already set in the message. */
-        if (!rgba || !row)
-            ame_set_error(AME_ERR_PLATFORM,
-                          "engine shot: buffer allocation failed");
-        ame_log(AME_LOG_ERROR, "engine shot: capture of '%s' failed: %s",
-                g_shot_path, ame_last_error_detail());
     }
-    free(rgba);
-    free(row);
+    capture_shot_release();
     return true;
 }
 

@@ -27,11 +27,13 @@ def start():
 def count():return status()['syncs']
 def wait_log(message,timeout=35):
  deadline=time.monotonic()+timeout
+ seen=[]
  while time.monotonic()<deadline:
   entries=req(base+'/se/log',{'type':'browser'})
+  seen+=entries
   if message in json.dumps(entries):return
   time.sleep(.2)
- raise RuntimeError('missing browser log: '+message)
+ raise RuntimeError('missing browser log: '+message+'; log held '+json.dumps(seen))
 def click(which):js('document.querySelector("[data-action="+arguments[0]+"]").click()',['_biscuit_request_'+which])
 def mode(x):js('document.querySelector("[data-factory=AmeBiscuit]")._mod.ameTestMode(arguments[0])',[x])
 def read(p):return js('return document.querySelector("[data-factory=AmeBiscuit]")._mod.ameTestRead(arguments[0])',[p])

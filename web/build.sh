@@ -11,9 +11,41 @@
 # has a small pre-run script for its browser storage lifecycle.
 #
 # Requires: emcc on PATH (CI: emsdk setup step in pages.yml).
+#
+# RHI BACKEND VARIANT (W3c.1): the engine links exactly ONE rhi backend.
+#   (default)  src/rhi_gl.c   - the GL build, the bundle-bearing one
+#   --gpu      src/rhi_wgpu.c - the WebGPU pivot's backend
+# --gpu cannot be an Emscripten bundle: the WebGPU substrate is SDLop's
+# wasm32-wasi library and its <SDL3/SDLop_webgpu.h> headers, which the
+# Emscripten SDL3 port does not carry. The GPU web target's real home is
+# the SDLop build, so --gpu runs THAT (tools/web_boot_check.sh --gpu):
+# same engine, same game, same bootstrap, WebGPU instead of GL.
 set -eu
 
+GPU=0
+for _arg in "$@"; do
+    case "$_arg" in
+        --gpu) GPU=1 ;;
+        -h|--help)
+            printf 'usage: web/build.sh [--gpu]\n'
+            exit 0 ;;
+        *)
+            printf 'web/build.sh: unknown argument: %s\n' "$_arg" >&2
+            exit 2 ;;
+    esac
+done
+
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+if [ "$GPU" -eq 1 ]; then
+    # the VBO trio is a BACKEND entry point (src/rhi_wgpu.c): a shim in
+    # the bootstrap hides the real one's absence from every link trace
+    # and gate (review of e81b62d) - its presence here is a build error
+    if grep -q 'rhi_vbo_init' "$ROOT/src/app_web.c"; then
+        printf 'web/build.sh: rhi_vbo_init must live in the rhi backend, not app_web.c\n' >&2
+        exit 1
+    fi
+    exec sh "$ROOT/tools/web_boot_check.sh" --gpu "$ROOT"
+fi
 OUT="$ROOT/docs/games"
 
 # Audio device path: the web bundle's device is the SDL3 audio port - the
@@ -60,7 +92,7 @@ fi
 # app_runtime.c / app_sdlpull.c: the shared runtime and the pull glue
 # belong to the desktop bootstraps - app_web.c carries its own loop
 # accessors and main, so sweeping them in duplicates symbols
-WEB_EXCLUDE="app_sdl.c app_web.c app_sdlpull.c app_runtime.c input_asyncinput.c dialogue_yaml.c audio_backend_miniaudio.c"
+WEB_EXCLUDE="app_sdl.c app_web.c app_sdlpull.c app_runtime.c input_asyncinput.c dialogue.c dialogue_yaml.c audio_backend_miniaudio.c rhi_wgpu.c"
 ENGINE=""
 for _f in src/*.c; do
     _b=${_f#src/}
@@ -95,8 +127,8 @@ esac
 
 # Engine's OWN code stays warnings-as-errors; FP contraction stays off
 # (per-binary determinism, same as desktop).
-# gnu23, not c23: EM_ASM (canvas selector lookup in app_web.c) needs it;
-# the SOURCES stay strictly-conforming C23, same files as desktop.
+# gnu23, not c23: GNU spellings are used across the sources; the SOURCES
+# stay strictly-conforming C23, same files as desktop.
 CFLAGS="-std=gnu23 -O3 -ffp-contract=off -Wall -Wextra -Werror $AUDIO_DEFS"
 INCLUDES="-Iinclude -Igenerated -Iexternal/stb"
 # -sUSE_SDL=3: the Emscripten SDL3 port (window/events/audio/WebGL2).

@@ -13,7 +13,8 @@ on:
     # named it, so the trunk tip was unverified between pull requests and the
     # first PR on this lineage (2026-11-20, the first run since 2026-09-09)
     # inherited two months of untested drift as seven red jobs.
-    branches: [main, master, ame-next-trunk, agent/ame-next-20260905-4ad0fd06]
+    branches: [main, master, ame-next-trunk, agent/ame-next-20260905-4ad0fd06,
+               feature/web-no-emscripten]
   pull_request:
   # On demand: run the matrix against a chosen ref - a baseline for a branch
   # that has none, or a re-run after a runner-image change.
@@ -40,12 +41,18 @@ jobs:
         with:
           submodules: recursive
 
-      - name: toolchain (clang-19 pinned for C23/#embed, build.txt)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang-19 lld-19 cmake ninja-build libegl1 \
-            libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev libxxf86vm-dev libxss-dev libxtst-dev libfreetype-dev libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
+      # 168 s of this job's 253 s was `sudo apt-get install` (run 47908885595):
+      # the network half of that is now a cached .deb pool. The package list is
+      # unchanged, so what gets installed is byte-identical - see the action.
+      - name: toolchain (clang-19 pinned for C23/#embed, build.txt; deb pool cached)
+        uses: ./.github/actions/apt-cache
+        with:
+          packages: >-
+            clang-19 lld-19 cmake ninja-build libegl1
+            libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev
+            libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev
+            libxxf86vm-dev libxss-dev libxtst-dev libfreetype-dev
+            libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
 
       # SDL3: pinned, built once per runner image, restored from cache.
       # See .github/actions/sdl3-unix/action.yml - the pin, the flags and the
@@ -423,15 +430,16 @@ jobs:
         with:
           submodules: recursive
 
-      - name: toolchain (same pin as the linux job)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang-19 lld-19 cmake ninja-build libegl1 \
-            libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev \
-            libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev \
-            libxxf86vm-dev libxss-dev libxtst-dev libfreetype-dev \
-            libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
+      # Same apt line as the other clang-19 jobs, same cached pool.
+      - name: toolchain (clang-19, same pin as the linux job; deb pool cached)
+        uses: ./.github/actions/apt-cache
+        with:
+          packages: >-
+            clang-19 lld-19 cmake ninja-build libegl1 libgl1-mesa-dri
+            libgles-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev
+            libxfixes-dev libxi-dev libxinerama-dev libxxf86vm-dev libxss-dev
+            libxtst-dev libfreetype-dev libfyaml-dev libopusfile-dev
+            libopus-dev libcglm-dev
 
       # SDL3: pinned, built once per runner image, restored from cache.
       # See .github/actions/sdl3-unix/action.yml - the pin, the flags and the
@@ -531,33 +539,234 @@ jobs:
     # different library on every run. The configure output additionally
     # records the archive's own sha256 and the version its headers claim,
     # so a run says exactly which library it proved something about.
+    #
+    # THE LIBRARY COMES FROM SDLop'S OWN RELEASE (tools/sdlop_dist.sh). Since
+    # v0.2.0 upstream publishes 17 configurations per release, all built from
+    # one green CI run, so compiling it again here only re-derives the same
+    # archive. What this job claims to prove is about the ENGINE - it builds,
+    # links and runs against libsdlop.a, and a downstream project can consume
+    # the installed package - and none of that needs us to be the ones who
+    # compiled the library.
+    #
+    # The download is verified, not trusted, twice: the release's tag must
+    # still resolve to the pinned commit (a moved tag is how a "pinned" build
+    # changes under you), and BUILD_INFO.txt inside the archive must name that
+    # same commit. Exit 5 from sdlop_dist.sh is therefore NOT a fallback - the
+    # step fails. Only a missing asset (3/4) falls back to compiling from
+    # source at the same pin, which is what this job always used to do.
+    #
+    # No credential is involved on the primary path: release assets of a public
+    # repository are anonymous downloads, unlike Actions artifacts, which need
+    # a token with actions:read on SodoMita/SDLop AND expire after 30 days.
+    # That artifact transport is still in sdlop_dist.sh, behind this one, for a
+    # pin younger than the last release.
+    env:
+      AME_SDLOP_DIST: ""
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: toolchain (same pin as the linux job)
+      - name: SDLop prebuilt for the pin (release asset; falls back to source)
+        env:
+          SDLOP_ARTIFACT_TOKEN: ${{ secrets.SDLOP_ARTIFACT_TOKEN }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang-19 lld-19 cmake ninja-build git pkg-config \
-            libegl1 libgl1-mesa-dri libgles-dev libx11-dev libxext-dev \
-            libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev \
-            libxinerama-dev libxxf86vm-dev libxss-dev libxtst-dev \
-            libfreetype-dev libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
+          # The pin is not written here: tools/sdlop_pin.sh owns it (SHA, the
+          # release that carries it, the SDL version its headers must claim).
+          set +e
+          sh tools/sdlop_dist.sh linux-x86_64-Release "$RUNNER_TEMP/sdlop-dist-linux"
+          rc=$?
+          set -e
+          case $rc in
+            0) echo "AME_SDLOP_DIST=$RUNNER_TEMP/sdlop-dist-linux" >> "$GITHUB_ENV" ;;
+            3|4) echo "::notice::no SDLop build for the pin (release asset absent and no usable artifact): the gate compiles SDLop from source at the same pin" ;;
+            *) # 5 = the tag moved or the archive was built from another commit.
+               # That is NOT a reason to quietly build from source: the pin is
+               # no longer what it claims, and someone has to look.
+               echo "::error::sdlop_dist exited $rc - provenance mismatch, refusing to fall back"; exit 1 ;;
+          esac
+
+      # Same apt line as the other clang-19 jobs, same cached pool.
+      - name: toolchain (clang-19, same pin as the linux job; deb pool cached)
+        uses: ./.github/actions/apt-cache
+        with:
+          packages: >-
+            clang-19 lld-19 cmake ninja-build git pkg-config libegl1
+            libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev
+            libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev
+            libxxf86vm-dev libxss-dev libxtst-dev libfreetype-dev libfyaml-dev
+            libopusfile-dev libopus-dev libcglm-dev
 
       # SDLop's own build dependencies. It is a windowing/input library, so
       # it needs the Wayland/XKB/GBM headers it dlopen()s its drivers from -
       # and, unlike stock SDL3, it needs them at BUILD time, not just at
       # run time.
-      - name: SDLop build dependencies
-        run: |
-          sudo apt-get install -y --no-install-recommends \
-            libwayland-dev wayland-protocols libxkbcommon-dev \
-            libgbm-dev libdrm-dev libegl1-mesa-dev
+      # Pooled like everything else, and that is also what makes the toolchain
+      # step's no-network hit path safe: this step used to inherit the previous
+      # step's `apt-get update`, which a cache hit no longer runs.
+      - name: SDLop build dependencies (deb pool cached)
+        uses: ./.github/actions/apt-cache
+        with:
+          packages: >-
+            libwayland-dev wayland-protocols libxkbcommon-dev libgbm-dev
+            libdrm-dev libegl1-mesa-dev
 
       - name: build + test + consume the sdlop platform backend
         run: sh tools/sdlop_platform_check.sh
+
+  web-sdlop:
+    name: "web (SDLop wasm32-wasi: builds + boots, node + headless Chromium)"
+    runs-on: ubuntu-latest
+    # S2 of the Emscripten removal (#241): the migration's bet is that
+    # SDLop's web backend replaces the Emscripten SDL3 port. This gate
+    # proves the bet at the PINNED SDLop SHA: its web target builds from
+    # its own toolchain file (zig), and its wasm32-wasi modules boot in
+    # node and open a canvas in headless Chromium through web/sdlop.mjs -
+    # the runtime shape our bundles will ride.
+    #
+    # Same artifact story as sdlop-platform: upstream publishes
+    # SDLop-web-wasm32-Release for exactly this commit, verified against
+    # BUILD_INFO.txt before it is used. Note what the prebuilt path does
+    # NOT carry - build_config, sdlop.mjs, webgl_glue.mjs and upstream's
+    # own suites are not in the dev package - so the source checkout at the
+    # pin stays, the WebGL glue is regenerated with upstream's generator,
+    # and "the pinned SHA builds and ITS tests pass" moves to the
+    # web-sdlop-from-source job below, which is the same script without a
+    # dist. Do not delete that job: it is the half this one drops.
+    # AME_SDLOP_WORK is NOT set here: `runner` is not an available context in a
+    # job-level env, and GitHub rejects the whole workflow at startup for it
+    # (that is a 0-job failure, not a red build). The step below exports it.
+    env:
+      AME_SDLOP_DIST: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # Chromium from apt is ~500 MB of debs: the most network-dependent install
+      # in the workflow (390 s on one run, 79 s on the next). Pooled like the
+      # rest, and split from zig so the cache key tracks the apt list only.
+      - name: toolchain (cmake/ninja/chromium; deb pool cached)
+        uses: ./.github/actions/apt-cache
+        with:
+          packages: >-
+            cmake ninja-build chromium
+      - name: toolchain (zig, via pip)
+        run: |
+          pip3 install --user --break-system-packages ziglang
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: SDLop prebuilt for the pin (release asset; falls back to source)
+        env:
+          SDLOP_ARTIFACT_TOKEN: ${{ secrets.SDLOP_ARTIFACT_TOKEN }}
+        run: |
+          # The work dir the S2/S3/S4 gates share, set here rather than in the
+          # job env (see above).
+          echo "AME_SDLOP_WORK=$RUNNER_TEMP/ame-sdlop-web-check" >> "$GITHUB_ENV"
+          set +e
+          sh tools/sdlop_dist.sh web-wasm32-Release "$RUNNER_TEMP/sdlop-dist-web"
+          rc=$?
+          set -e
+          case $rc in
+            0) echo "AME_SDLOP_DIST=$RUNNER_TEMP/sdlop-dist-web" >> "$GITHUB_ENV" ;;
+            3|4) echo "::notice::no SDLop build for the pin (release asset absent and no usable artifact): the S2 gate compiles SDLop from source at the same pin" ;;
+            *) echo "::error::sdlop_dist exited $rc - provenance mismatch, refusing to fall back"; exit 1 ;;
+          esac
+      - name: the S2 gate
+        run: sh tools/web_sdlop_check.sh
+      - name: the S4 boot gate (engine + game + app_web link and boot)
+        run: sh tools/web_boot_check.sh
+      - name: the W1 WebGPU substrate gate (SDLop PR #28)
+        run: sh tools/web_gpu_check.sh
+      - name: the monotonic GL-surface gate (the W3a flip)
+        run: sh tools/render_gl_surface_check.sh
+      - name: the S3 GL coverage gate (the renderer's table, 71/71)
+        run: sh tools/web_gl_check.sh
+      - name: the W3b.1 WebGPU backend gate (the resource layer)
+        run: sh tools/web_rhi_wgpu_check.sh
+
+  web-sdlop-from-source:
+    name: "web (SDLop: the pinned SHA builds from source, its own suites pass)"
+    runs-on: ubuntu-latest
+    # THE OTHER HALF OF web-sdlop, and the reason that job is allowed to
+    # download a library instead of compiling one. Two claims live in S2 and
+    # only one of them survives a prebuilt archive:
+    #
+    #   "SDLop <sha> builds for wasm32-wasi and its own tests pass"
+    #        - upstream's CMake build, its ctest suites under node and its
+    #          browser suites under Chromium. Consuming their artifact
+    #          proves the artifact, not the source: the pinned commit could
+    #          have stopped compiling and this workflow would never say so.
+    #   "our runtime links against it and boots"
+    #        - node + headless canvas, kept in web-sdlop.
+    #
+    # No AME_SDLOP_DIST here, on purpose and permanently: that is the whole
+    # difference from web-sdlop. If this job is ever "optimised" the same
+    # way, the pin stops being compiled anywhere and the release asset (one
+    # green run upstream, 30-day Actions fallback) becomes the only evidence
+    # the SHA is real. The gate step below asserts both halves of that: no
+    # dist, and upstream's own suites actually ran.
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: toolchain (cmake/ninja/chromium; deb pool cached)
+        uses: ./.github/actions/apt-cache
+        with:
+          packages: >-
+            cmake ninja-build chromium
+      - name: toolchain (zig, via pip)
+        run: |
+          pip3 install --user --break-system-packages ziglang
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: the S2 gate, from source (and the claim it exists for, asserted)
+        run: |
+          set -o pipefail
+          # Two guards, because this job is the only place the claim lives and
+          # a claim nobody checks is a comment.
+          #
+          # 1. No dist. If AME_SDLOP_DIST ever arrives here (a copy-paste from
+          #    the sibling job, a bad job-level env), S2 takes its prebuilt
+          #    branch and this job would prove the artifact instead - while
+          #    still being named "builds from source".
+          test -z "${AME_SDLOP_DIST:-}" \
+            || { echo "::error::AME_SDLOP_DIST is set in the job whose whole purpose is to have it unset"; exit 1; }
+          sh tools/web_sdlop_check.sh 2>&1 | tee "$RUNNER_TEMP/s2-from-source.log"
+          # 2. Upstream's OWN suites actually ran. They are the half the
+          #    artifact cannot carry (the dev package ships no tests), so their
+          #    absence has to be an error, not a shorter log.
+          for phase in "ctest under node" "ctest under headless Chromium"; do
+            grep -q "$phase" "$RUNNER_TEMP/s2-from-source.log" \
+              || { echo "::error::$phase did not run - the pinned SHA's own tests were not exercised"; exit 1; }
+          done
+          n=$(grep -c 'tests passed out of' "$RUNNER_TEMP/s2-from-source.log" || true)
+          [ "${n:-0}" -ge 2 ] \
+            || { echo "::error::only ${n:-0} suite summary line(s): expected one under node and one under Chromium"; exit 1; }
+          echo "the pinned SHA built from source and its own suites ran: ${n} summaries"
+
+  web-shaders:
+    name: "web (build-time GLSL -> WGSL bake, whole corpus)"
+    runs-on: ubuntu-latest
+    # W2 of the WebGPU pivot (#241): shaders are API-SPECIFIC artifacts
+    # produced at BUILD TIME (the operator's ruling: no runtime
+    # translation). tools/shader_wgsl_bake.py translates the whole
+    # engine corpus and fails on ANY module - the gate is the corpus
+    # translating, not a sample of it.
+    steps:
+      - uses: actions/checkout@v4
+      - name: toolchain (glslang; deb pool cached)
+        uses: ./.github/actions/apt-cache
+        with:
+          packages: >-
+            glslang-tools
+      - name: toolchain (rust + pinned naga)
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          "$HOME/.cargo/bin/cargo" install naga-cli --version 31.0.1
+      - name: the W2 bake
+        run: |
+          PATH="$HOME/.cargo/bin:$PATH" \
+            python3 tools/shader_wgsl_bake.py shaders "$RUNNER_TEMP/wgsl-out"
 
   android-cross:
     name: android (NDK cross, build-only coverage)
@@ -620,10 +829,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - name: mingw toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+      # THE critical path: 283 s of this job's 332 s, in a 5.53 min run whose
+      # wall clock was this job. The compilers it installs are used for 42 s of
+      # cross configure + build. Cached pool; same packages, same toolchain.
+      - name: mingw toolchain (deb pool cached)
+        uses: ./.github/actions/apt-cache
+        with:
+          packages: >-
             gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 cmake ninja-build
       - name: SDL3 MinGW dev tarball (pinned; same release as linux job)
         run: |
@@ -658,12 +870,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - name: toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang-19 lld-19 cmake ninja-build libegl1 \
-            libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev libxxf86vm-dev libxss-dev libxtst-dev libfreetype-dev libclang-rt-19-dev libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
+      # Same apt line as the other clang-19 jobs, same cached pool.
+      - name: toolchain (clang-19; deb pool cached)
+        uses: ./.github/actions/apt-cache
+        with:
+          packages: >-
+            clang-19 lld-19 cmake ninja-build libegl1 libgl1-mesa-dri
+            libgles-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev
+            libxfixes-dev libxi-dev libxinerama-dev libxxf86vm-dev libxss-dev
+            libxtst-dev libfreetype-dev libclang-rt-19-dev libfyaml-dev
+            libopusfile-dev libopus-dev libcglm-dev
       # SDL3: pinned, built once per runner image, restored from cache.
       # See .github/actions/sdl3-unix/action.yml - the pin, the flags and the
       # cache key live there so six jobs cannot drift apart.
@@ -692,12 +908,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - name: toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang-19 lld-19 cmake ninja-build valgrind libegl1 \
-            libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev libxxf86vm-dev libxss-dev libxtst-dev libfreetype-dev libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
+      # Same apt line as the other clang-19 jobs, same cached pool.
+      - name: toolchain (clang-19; deb pool cached)
+        uses: ./.github/actions/apt-cache
+        with:
+          packages: >-
+            clang-19 lld-19 cmake ninja-build valgrind libegl1 libgl1-mesa-dri
+            libgles-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev
+            libxfixes-dev libxi-dev libxinerama-dev libxxf86vm-dev libxss-dev
+            libxtst-dev libfreetype-dev libfyaml-dev libopusfile-dev
+            libopus-dev libcglm-dev
       # SDL3: pinned, built once per runner image, restored from cache.
       # See .github/actions/sdl3-unix/action.yml - the pin, the flags and the
       # cache key live there so six jobs cannot drift apart.
@@ -1016,11 +1236,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - name: toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build libegl1 libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev libxxf86vm-dev libxss-dev libxtst-dev libfyaml-dev libfreetype-dev libassimp-dev
+      # 788 s in run 47918500365 - a small package list on a bad mirror. Same
+      # cached pool; on a hit this installs with dpkg and no network at all.
+      - name: toolchain (deb pool cached)
+        uses: ./.github/actions/apt-cache
+        with:
+          packages: >-
+            cmake ninja-build libegl1 libgl1-mesa-dri libgles-dev libx11-dev
+            libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev
+            libxinerama-dev libxxf86vm-dev libxss-dev libxtst-dev libfyaml-dev
+            libfreetype-dev libassimp-dev
       # SDL3 from cache. This job was the last one still building it from
       # source, on the argument that its prefix ends up inside the shipped
       # tarball - which is not true: pack.sh copies the SHARED LIBRARY FILE into
@@ -1042,12 +1267,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - name: toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang-19 lld-19 cmake ninja-build libegl1 \
-            libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev libxxf86vm-dev libxss-dev libxtst-dev libfreetype-dev libclang-rt-19-dev libfyaml-dev libopusfile-dev libopus-dev libcglm-dev
+      # 154 s of this job's 221 s was the same apt line the `linux` job ran for
+      # 168 s in the same run, on the same image - the spread is mirror
+      # contention, not package volume. Cached pool; same packages.
+      - name: toolchain (clang-19 + TSan runtime; deb pool cached)
+        uses: ./.github/actions/apt-cache
+        with:
+          packages: >-
+            clang-19 lld-19 cmake ninja-build libegl1
+            libgl1-mesa-dri libgles-dev libx11-dev libxext-dev libxrandr-dev
+            libxcursor-dev libxfixes-dev libxi-dev libxinerama-dev
+            libxxf86vm-dev libxss-dev libxtst-dev libfreetype-dev
+            libclang-rt-19-dev libfyaml-dev libopusfile-dev libopus-dev
+            libcglm-dev
       # SDL3: pinned, built once per runner image, restored from cache.
       # See .github/actions/sdl3-unix/action.yml - the pin, the flags and the
       # cache key live there so six jobs cannot drift apart.
@@ -1095,10 +1327,10 @@ jobs:
           path: dist
       # runtime packages ONLY - no -dev, no toolchain: this is the
       # "runs on a machine with no dev environment" check (deploy.txt)
-      - name: runtime deps only
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+      - name: runtime deps only (deb pool cached)
+        uses: ./.github/actions/apt-cache
+        with:
+          packages: >-
             libegl1 libgl1-mesa-dri libgles2
       - name: smoke (unpack, dep audit, headless PNG, seed replay)
         run: tools/smoke.sh dist/ame-next-stage0-linux-amd64.tar.gz
@@ -1422,21 +1654,30 @@ jobs:
       - uses: emscripten-core/setup-emsdk@v16
         with:
           version: 7.0.1
-      # ONE bundle build again. There used to be two - the sdl3 variant and a
-      # miniaudio WebAudio variant - and #270 ran them concurrently because
-      # each cost ~45 s of emcc and they shared no output. The miniaudio
-      # variant is gone: under Emscripten SDL3 already provides audio, so it
-      # swapped one working device for another, and miniaudio's webaudio
-      # backend is Emscripten API, so it could never have served the zig/wasi
-      # target (that target uses the host-import half - the web sink the page
-      # drains - which the P2/P3 step below exercises). With one variant there
-      # is nothing to parallelise, so the concurrency machinery goes with it.
-      #
-      # The sdl3 build writes straight into $OUT (web/build.sh's only mkdir is
-      # "mkdir -p $OUT"), so the #224 committed-bundles gate sees its output
-      # and is untouched by anything here.
+      # ONE bundle build now: the AME_WEB_AUDIO=miniaudio Emscripten variant
+      # is deleted (the "miniaudio must not reach the web" rule is ENFORCED -
+      # see the compile-guard step below), so there is nothing to
+      # parallelise. This step used to drive both variants concurrently; the
+      # old comment claimed they "share no output", which was true of a
+      # scratch-OUT branch and false here - with the variant gone,
+      # web/build.sh writes straight into docs/games for every build (its
+      # only mkdir is "mkdir -p $OUT"), so two concurrent invocations were a
+      # race on the output directory. The #224 committed-bundles gate sees
+      # that output and is untouched by anything here. (The comment's other
+      # claim held and still does: the emscripten port cache is file-locked
+      # around writes - tools/cache.py, cache.lock - so concurrent builds
+      # wait rather than duplicate it.)
       - name: compile bundles
         run: sh web/build.sh
+      # web/build.sh writes straight into docs/games, so the tree now holds the
+      # bundles this source builds. The wasm-freshness job used to install
+      # emsdk again (29 s) and rebuild them (52 s) to learn the same bytes.
+      - name: hand the built bundles to the freshness gate
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-bundles
+          path: docs/games
+          if-no-files-found: error
       - name: the wasm audio slice without Emscripten (#266 P2)
         run: |
           # zig -> wasm32-wasi, run under node's WASI: the audio path must
@@ -1503,18 +1744,26 @@ jobs:
   wasm-freshness:
     name: web bundles match the sources (committed docs/ is Pages)
     runs-on: ubuntu-latest
+    # The bytes come from the web job, which built them from this same checkout
+    # with the same pinned emsdk. Rebuilding them here proved nothing extra: the
+    # property is "committed bytes == bytes this tree builds", and the artifact
+    # IS the second half of that. Cost of the old version: 29 s emsdk install
+    # plus 52 s of emcc, per run, on top of the 25 s + 53 s the web job already
+    # spent doing it.
+    needs: web
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - uses: actions/setup-node@v4
+      # Remove first: if the new build dropped a bundle, downloading over the
+      # committed set would leave the stale file in place and the diff below
+      # would miss a real difference.
+      - name: replace the committed bundles with the ones this tree built
+        run: rm -rf docs/games
+      - uses: actions/download-artifact@v4
         with:
-          node-version: 22
-      # Same pinned toolchain as pages.yml and the web job: the bundles only
-      # byte-reproduce on the version that produced the committed ones.
-      - uses: emscripten-core/setup-emsdk@v16
-        with:
-          version: 7.0.1
+          name: web-bundles
+          path: docs/games
       # WHY THIS JOB EXISTS. pages.yml regenerates docs/games/*.js on every
       # push and only ever PUSHES. Nothing asked whether the committed bundles
       # match the sources, so if that job fails, is cancelled, or races a
@@ -1523,8 +1772,14 @@ jobs:
       # repository - and every other check stays green. Same class as #118's
       # stale generated/shaders_gen.c, but worse: the bundles are the only
       # thing the browser ever runs.
+      # Was tools/web_bundle_check.sh, which rebuilds into a temp tree and
+      # compares bytes. The comparison is the same one; the rebuild is the web
+      # job's, so the script keeps its local use (it is what a developer runs
+      # without CI) but is not run here twice.
       - name: committed bundles reproduce from this tree
-        run: tools/web_bundle_check.sh
+        run: |
+          git add -A docs/games
+          git diff --cached --exit-code -- docs/games
 
   drift:
     name: spec/code drift (public header -> docs/)

@@ -24,20 +24,27 @@ python3 - <<'PY'
 import re, sys
 
 try:
-    src = open('src/render.c').read()
+    # the list lives in its own header now (src/internal/rp_gl_funcs.h):
+    # render.c and the wasm GL check (#241 S3) include it, so the three
+    # cannot drift. The boundary anchors below still cover the old home.
+    src = open('src/internal/rp_gl_funcs.h').read()
 except OSError as e:
-    print("GL ABI GATE: FAIL - cannot read src/render.c (%s)" % e); sys.exit(1)
+    print("GL ABI GATE: FAIL - cannot read src/internal/rp_gl_funcs.h (%s)" % e); sys.exit(1)
 
-m = re.search(r'#define\s+AME_GL_FUNCS\(X\)(.*?)(?=\n/\*\s*NOTE:|\n#ifdef\s+AME_GL_DIRECT|\n#define\s+AME_GL_DECL)',
+m = re.search(r'#define\s+AME_GL_FUNCS\(X\)(.*?)(?=\n/\*\s*NOTE:|\n#ifdef\s+AME_GL_DIRECT|\n#define\s+AME_GL_DECL|\n#endif)',
               src, re.S)
 if not m:
-    print("GL ABI GATE: FAIL - no AME_GL_FUNCS(X) list found in src/render.c;")
+    print("GL ABI GATE: FAIL - no AME_GL_FUNCS(X) list found in src/internal/rp_gl_funcs.h;")
     print("      either the loader was renamed (update this gate) or the parse is stale.")
     print("      Refusing to report PASS: an unfound list is not a clean list.")
     sys.exit(1)
 
 body = re.sub(r'/\*.*?\*/', '', m.group(1), flags=re.S)   # comments are not entries
-pairs = re.findall(r'X\(\s*([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*\)', body)
+# [\s\\]* not \s*: multi-line entries carry the macro line-continuation
+# backslash (X(CHECKFRAMEBUFFERSTATUS, \<newline> CheckFramebufferStatus))
+# and those were the entries slipping past the check - the exact
+# multi-line shape the CLEARDEPTH incident used.
+pairs = re.findall(r'X\([\s\\]*([A-Za-z0-9_]+)[\s\\]*,[\s\\]*([A-Za-z0-9_]+)[\s\\]*\)', body)
 if not pairs:
     print("GL ABI GATE: FAIL - the list parsed to 0 entries. That is a stale")
     print("      regex, not a clean tree; see the note above.")

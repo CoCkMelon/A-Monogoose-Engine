@@ -34,7 +34,7 @@ command -v emcc >/dev/null 2>&1 || {
 # carries its own loop and runtime surface (ame_sim_time etc.), so
 # app_runtime.c / app_sdlpull.c here would duplicate every one of those
 # symbols at link time - the same split web/build.sh's WEB_EXCLUDE makes.
-EXCLUDE="app_sdl.c app_web.c app_sdlpull.c app_runtime.c input_asyncinput.c dialogue_yaml.c audio_backend_miniaudio.c"
+EXCLUDE="app_sdl.c app_web.c app_sdlpull.c app_runtime.c input_asyncinput.c dialogue.c dialogue_yaml.c audio_backend_miniaudio.c rhi_wgpu.c"
 ENGINE=""
 for _f in src/*.c; do
     _b=${_f#src/}

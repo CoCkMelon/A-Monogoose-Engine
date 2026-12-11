@@ -154,6 +154,11 @@ list(FILTER AME_ENGINE_SRC EXCLUDE REGEX ".*/app_sdlpull\.c$")
 # the Emscripten bootstrap is web-only (needs <emscripten/*>, built by
 # web/build.sh, never by desktop CMake): keep it out of the glob too
 list(FILTER AME_ENGINE_SRC EXCLUDE REGEX ".*/app_web\.c$")
+# the WebGPU backend (W3b) needs SDLop's headers (<SDL3/SDLop_webgpu.h>),
+# which no desktop or Emscripten build has: it joins ONLY the wasm
+# builds that carry SDLop - tools/web_rhi_wgpu_check.sh (the backend
+# probe) and tools/web_boot_check.sh --gpu (the app boot) are its gates.
+list(FILTER AME_ENGINE_SRC EXCLUDE REGEX ".*/rhi_wgpu\.c$")
 # The bootstrap a game compiles (build.txt rule 7) follows the app
 # backend choice - selected BELOW, after AME_WITH_APP_BACKEND is parsed
 # (a condition on a variable set later in the file is always false: that
@@ -680,6 +685,17 @@ function(ame_components_for dim)
     # reverse; the include graph said otherwise.
     ame_component(render ${dim})
     if(TARGET ame_comp_render_${dim}d)
+        # the GL backend of the renderer's GPU interface (W3a, #241):
+        # rhi_gl.c implements rhi.h over GL, and render.c is moving onto
+        # it group by group (queries, shaders, uniforms, layouts/buffers/
+        # draws done; ~240 GL call sites remain in the core until the
+        # texture/target/state/compute groups land - the interface
+        # exists, the flip is in progress). target_sources, NOT its own
+        # component - rhi_gl is render's BACKEND, so AME_WITH_RENDER=OFF
+        # takes it along and nothing may link it apart from the core it
+        # serves.
+        target_sources(ame_comp_render_${dim}d
+            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/rhi_gl.c)
         # render DOES call camera (camera_world_top_left_y_up, for the
         # y-up/y-down screen-origin path). A grep for "camera_" in render.c
         # missed it; the LINK found it. Recorded so the edge is visible.

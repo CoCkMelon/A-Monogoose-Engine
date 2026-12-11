@@ -18,9 +18,22 @@
  * a strong definition in the same translation unit would be a
  * redefinition error. Across translation units the strong one wins.
  */
-#define main ame_web_bootstrap_main /* the bootstrap's own entry point */
+#define SDL_MAIN_HANDLED 1 /* SDL_main.h must not emit its main() glue: this
+                            * TU owns the entry. Mirrors tests/test_drop_scale.c
+                            * - the old "#define main ame_web_bootstrap_main"
+                            * renamed the bootstrap's own main, which the
+                            * callback port removed; the glue is what collides
+                            * now. */
 #include "../../src/app_web.c"
-#undef main
+#undef main /* AND THIS IS NOT DECORATIVE. SDL_main.h has two independent
+             * branches: HANDLED suppresses the app-entry GLUE, but the
+             * "#define main SDL_main" rename fires on SDL_MAIN_USE_CALLBACKS
+             * (which app_web.c defines for itself), outside the HANDLED
+             * guard. Without this line the test's main(void) collides with
+             * the renamed prototype: "conflicting types for 'SDL_main'".
+             * An earlier commit deleted it on bad advice and the emcc job
+             * caught it - both lines are load-bearing, for different
+             * branches. */
 
 #include <ame/input.h>
 
