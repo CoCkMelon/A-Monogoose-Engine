@@ -26,7 +26,10 @@ OUT="$WORK/ame_gpu_check.wasm"
 # the pin, same discipline as the other gates - a live upstream pinned
 # by SHA, never by branch.
 SDLOP_REPO="https://github.com/SodoMita/SDLop.git"
-SDLOP_SHA="0091ec73a05eeda145cda2d1e9eb7f099a22840c"
+# The pin is NOT typed here: tools/sdlop_pin.sh is the only copy (see its
+# header for why five copies drifted). SDLOP_SHA=... still overrides, for
+# pointing a gate at a candidate pin by hand.
+SDLOP_SHA="${SDLOP_SHA:-$(sh "$ROOT/tools/sdlop_pin.sh")}"
 
 say() { printf '\n=== %s ===\n' "$1"; }
 fail() { printf '\n::error::%s\n' "$1" >&2; exit 1; }
@@ -69,11 +72,19 @@ fi
 # ---------------------------------------------------------------------------
 say "SDLop's wasm target (its own toolchain file)"
 # ---------------------------------------------------------------------------
-rm -rf "$BUILD"
-cmake -S "$SDLOP_SRC" -B "$BUILD" -G Ninja \
-    -DCMAKE_TOOLCHAIN_FILE=cmake/wasm32-wasi.cmake \
-    -DCMAKE_BUILD_TYPE=Release
-cmake --build "$BUILD" -j
+# Keyed by the pin, because W3b.1 (tools/web_rhi_wgpu_check.sh) runs later in
+# the same CI job against this same directory: a matching stamp means the
+# second gate reuses this build instead of compiling SDLop again.
+if [ "$(cat "$BUILD/.sdlop_sha" 2>/dev/null)" = "$SDLOP_SHA" ] && [ -f "$BUILD/libsdlop.a" ]; then
+    say "reusing the wasm build of $SDLOP_SHA in this work dir"
+else
+    rm -rf "$BUILD"
+    cmake -S "$SDLOP_SRC" -B "$BUILD" -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE=cmake/wasm32-wasi.cmake \
+        -DCMAKE_BUILD_TYPE=Release
+    cmake --build "$BUILD" -j
+    printf '%s\n' "$SDLOP_SHA" > "$BUILD/.sdlop_sha"
+fi
 [ -f "$BUILD/libsdlop.a" ] || fail "no libsdlop.a"
 [ -f "$BUILD/web/sdlop.mjs" ] || fail "no web/sdlop.mjs in the build dir"
 

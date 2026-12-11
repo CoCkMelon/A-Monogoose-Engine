@@ -1,0 +1,162 @@
+name: apt packages (deb pool cached)
+description: >
+  apt-get install, with the .deb pool restored from the Actions cache and a hit
+  path that touches no network at all.
+
+  WHY THIS EXISTS. Run 47908885595: wall clock 5.53 min, and ONE job owned it -
+  windows (MinGW-w64 cross) at 332 s, of which 283 s was `sudo apt-get update &&
+  sudo apt-get install gcc/g++-mingw-w64-x86-64 cmake ninja-build`. The
+  compilers that buys are used for 42 s. Across that run, apt/toolchain steps
+  were 709 s (37 % of all step time) against 357 s of test runs.
+
+  The time is not package volume, it is the network. The same 22-package line
+  took 168 s in `linux`, 154 s in `tsan`, and 20 s in `asan` and
+  `valgrind-uninit` - same image, same run. Run 47918500365 then showed the
+  other end of the distribution: the valgrind job's install sat for 1449 s and
+  the package job's for 788 s, while every job that had a warm pool finished in
+  21-44 s. An unbounded network call in a job whose real work is 50 s is how a
+  run goes from 5 minutes to 25.
+
+  SO: A HIT MUST NOT TOUCH THE NETWORK. A `.complete` marker is written only at
+  the end of a successful miss; when it is restored, the pool holds every .deb
+  this list resolved to, and `dpkg -i` installs them locally. `apt-get update`
+  is not run at all on that path. On a miss the apt calls are wrapped in
+  `timeout` and given per-connection timeouts and retries, so a stalled mirror
+  fails in minutes, loudly, instead of hanging silently for half an hour.
+
+  WHY A DEB POOL AND NOT AN INSTALLED PREFIX. The repo already caches SDL3 as a
+  prefix (see sdl3-unix), so unpacking apt into /tmp was the obvious move. It
+  was rejected: a prefix of X11/GL/mesa -dev packages needs PKG_CONFIG_PATH,
+  -L/-I, LD_LIBRARY_PATH and LIBGL_DRIVERS_PATH to line up, and a miss on that
+  plumbing is a confusing link error rather than a slow step. The pool changes
+  nothing about where files land - `dpkg -i` and `apt-get install` produce the
+  same tree - and it removes the part that varies: the network.
+
+inputs:
+  packages:
+    description: >
+      Space-separated apt package list. It is part of the cache key, so two jobs
+      with different lists get different pools instead of thrashing one entry.
+    required: true
+  cache-rev:
+    description: >
+      Bump to invalidate every pool. The key hashes the package list and the
+      runner image but not apt's own resolution, so this is the escape hatch if
+      a mirror ever serves something unexpected.
+    required: false
+    default: "1"
+
+runs:
+  using: composite
+  steps:
+    - name: runner image identity
+      id: image
+      shell: bash
+      # Same rule as .github/actions/sdl3-unix: the cached bytes are binaries, so
+      # the image is in the key and `ubuntu-latest` stays safe to pin to.
+      run: echo "id=${ImageOS:-selfhosted}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+
+    - name: key for this package list
+      id: list
+      shell: bash
+      env:
+        PKGS: ${{ inputs.packages }}
+      run: |
+        set -euo pipefail
+        # Sorted and whitespace-normalised, so reformatting the list in ci.yml
+        # does not throw the pool away.
+        slug=$(printf '%s\n' $PKGS | LC_ALL=C sort -u | tr '\n' ' ' | md5sum | cut -c1-12)
+        echo "slug=$slug" >> "$GITHUB_OUTPUT"
+
+    - name: cache the .deb pool
+      id: pool
+      uses: actions/cache@v4
+      with:
+        path: ${{ github.workspace }}/.apt-debs
+        key: aptdebs-${{ steps.image.outputs.id }}-rev${{ inputs.cache-rev }}-${{ steps.list.outputs.slug }}
+        # No restore-keys on purpose: a pool from a different image or list is
+        # not wrong, but `.complete` would then be a lie, and the whole point of
+        # the marker is that a hit needs no verification beyond dpkg's own.
+    - name: install
+      shell: bash
+      env:
+        PKGS: ${{ inputs.packages }}
+        POOL: ${{ github.workspace }}/.apt-debs
+      run: |
+        set -euo pipefail
+        sudo mkdir -p "$POOL"
+        started=$(date +%s)
+
+        # ---------------- hit path: no apt, no network ----------------
+        # `.complete` means: this pool contains the full .deb closure for this
+        # exact package list on this exact image, verified when it was built.
+        if [ -f "$POOL/.complete" ]; then
+          echo "deb pool: hit - installing from the pool, apt is not run"
+          if sudo dpkg -i "$POOL"/*.deb > /tmp/dpkg-pool.log 2>&1; then
+            uninstalled=""
+            for p in $PKGS; do
+              dpkg-query -W -f='${Status}' "$p" 2>/dev/null \
+                | grep -q "install ok installed" || uninstalled="$uninstalled $p"
+            done
+            if [ -z "$uninstalled" ]; then
+              du -sh "$POOL" | sed 's/^/deb pool: /'
+              echo "deb pool: installed in $(( $(date +%s) - started ))s without touching the network"
+              exit 0
+            fi
+            echo "::warning::pool hit but these are not installed:$uninstalled - falling back to apt"
+          else
+            echo "::warning::dpkg -i from the pool failed - falling back to apt"
+            tail -20 /tmp/dpkg-pool.log || true
+          fi
+        fi
+
+        # ---------------- miss path: fetch what is missing ----------------
+        # Timeouts are the point of this block. `timeout` bounds the whole call;
+        # the Acquire options bound each connection and retry a few times, so a
+        # half-dead mirror costs minutes and says so, rather than 24 minutes of
+        # silence (run 47918500365, the valgrind job).
+        APT_OPTS="-o Dir::Cache::archives=$POOL -o APT::Sandbox::User=root \
+        -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+        -o Acquire::Retries=2"
+
+        timeout 300 sudo apt-get update \
+          || echo "::warning::apt-get update failed or timed out; trying the install anyway"
+
+        # A SILENT SUCCESS is the other way this block goes wrong, and it
+        # happened: run 48540160921, the miniaudio job, `apt-get update` exited
+        # 0 after fetching FOUR index files - all of them packages.microsoft.com,
+        # no Ubuntu archive - and the install then died on twenty
+        # "E: Unable to locate package" lines. The dummy job on the same image,
+        # same cache key, same instant fetched 68 index lines including
+        # us-west-2.ec2.archive.ubuntu.com and passed. The `||` above cannot
+        # catch that: the update did not fail, it just knew almost nothing.
+        # So check that the first package has a candidate before asking for it,
+        # retry the update once (transient sources happen), and only then name
+        # the real cause instead of printing a wall of "Unable to locate".
+        first_pkg="$(printf '%s\n' $PKGS | head -1)"
+        if ! apt-cache policy "$first_pkg" 2>/dev/null | grep -q 'Candidate: [^(]'; then
+          echo "::warning::apt-get update produced no candidate for '$first_pkg' - retrying it once"
+          timeout 120 sudo apt-get update || true
+        fi
+        if ! apt-cache policy "$first_pkg" 2>/dev/null | grep -q 'Candidate: [^(]'; then
+          echo "::error::apt has no candidate for '$first_pkg' after two updates: this runner's apt sources are degraded, not this package list. Indexes it did fetch:"
+          apt-get indextargets --format '$(URI)' 2>/dev/null | sed 's/^/apt index: /' || true
+          exit 1
+        fi
+
+        # shellcheck disable=SC2086 # $PKGS and $APT_OPTS are lists
+        timeout 900 sudo apt-get install -y --no-install-recommends $APT_OPTS --download-only $PKGS
+        # shellcheck disable=SC2086
+        timeout 900 sudo apt-get install -y --no-install-recommends $APT_OPTS $PKGS
+
+        # Hand the pool back to the runner user: apt runs as root and creates
+        # partial/ root-owned 700, so `du` fails as the runner user (that failed
+        # the whole step on the first run of this action) and actions/cache
+        # could not read it either. partial/ is in-flight scratch, never a
+        # cache entry.
+        sudo rm -rf "$POOL/partial"
+        sudo chown -R "$(id -u):$(id -g)" "$POOL"
+        touch "$POOL/.complete"
+
+        du -sh "$POOL" | sed 's/^/deb pool: /'
+        echo "deb pool: filled in $(( $(date +%s) - started ))s (marker written, next run has no network here)"

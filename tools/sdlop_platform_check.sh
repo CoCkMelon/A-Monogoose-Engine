@@ -64,7 +64,10 @@ ROOT="${1:-$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)}"
 cd "$ROOT"
 
 SDLOP_REPO="https://github.com/SodoMita/SDLop.git"
-SDLOP_SHA="54fd173fe56002b9a2affffbeb93a56e8ce73466"
+# The pin is NOT typed here: tools/sdlop_pin.sh is the only copy (see its
+# header for why five copies drifted). SDLOP_SHA=... still overrides, for
+# pointing a gate at a candidate pin by hand.
+SDLOP_SHA="${SDLOP_SHA:-$(sh "$ROOT/tools/sdlop_pin.sh")}"
 
 WORK="${AME_SDLOP_WORK:-${TMPDIR:-/tmp}/ame-sdlop-check}"
 SDLOP_SRC="$WORK/sdlop"
@@ -105,28 +108,56 @@ got="$(git -C "$SDLOP_SRC" rev-parse HEAD)"
 [ "$got" = "$SDLOP_SHA" ] || fail "SDLop checkout is $got, expected $SDLOP_SHA"
 
 rm -rf "$SDLOP_BUILD" "$PREFIX"
-cmake -S "$SDLOP_SRC" -B "$SDLOP_BUILD" -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release \
-    $CC_BIN \
-    -DSDLop_BUILD_TESTS=OFF \
-    -DSDLop_BUILD_EXAMPLES=OFF \
-    -DSDLop_BUILD_BENCHMARKS=OFF \
-    -DSDLop_BUILD_TOOLS=OFF
-cmake --build "$SDLOP_BUILD"
 
 # SDLop ships no install() rules, so the prefix is assembled here. The layout
 # is the one AME_SDLOP_ROOT documents: lib/libsdlop.a and include/SDL3/.
 # The headers are SDLop's own copies of the SDL 3.4.20 public headers, which
 # is what makes unmodified SDL3 source compile against it.
-mkdir -p "$PREFIX/lib" "$PREFIX/include"
-cp "$SDLOP_BUILD/libsdlop.a" "$PREFIX/lib/libsdlop.a"
-cp -r "$SDLOP_SRC/include/SDL3" "$PREFIX/include/"
+if [ -n "${AME_SDLOP_DIST:-}" ]; then
+    # SDLop's own CI built this commit (tools/sdlop_dist.sh verified the
+    # BUILD_INFO commit against the pin before this ran). Same prefix layout,
+    # no compile: the library and headers are the dev package upstream ships.
+    built="$(sed -n 's/^commit: *//p' "$AME_SDLOP_DIST/BUILD_INFO.txt" | head -1)"
+    echo "prefix: SDLop's own CI build of $built (no compile here)"
+    mkdir -p "$PREFIX/lib" "$PREFIX/include"
+    cp "$AME_SDLOP_DIST/lib/libsdlop.a" "$PREFIX/lib/libsdlop.a"
+    cp -r "$AME_SDLOP_DIST/include/." "$PREFIX/include/"
+else
+    cmake -S "$SDLOP_SRC" -B "$SDLOP_BUILD" -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        $CC_BIN \
+        -DSDLop_BUILD_TESTS=OFF \
+        -DSDLop_BUILD_EXAMPLES=OFF \
+        -DSDLop_BUILD_BENCHMARKS=OFF \
+        -DSDLop_BUILD_TOOLS=OFF
+    cmake --build "$SDLOP_BUILD"
+    mkdir -p "$PREFIX/lib" "$PREFIX/include"
+    cp "$SDLOP_BUILD/libsdlop.a" "$PREFIX/lib/libsdlop.a"
+    cp -r "$SDLOP_SRC/include/SDL3" "$PREFIX/include/"
+fi
 [ -f "$SDLOP_SRC/LICENSE" ] && cp "$SDLOP_SRC/LICENSE" "$PREFIX/LICENSE"
 [ -f "$PREFIX/lib/libsdlop.a" ] || fail "SDLop produced no libsdlop.a"
 [ -f "$PREFIX/include/SDL3/SDL.h" ] || fail "SDLop prefix has no include/SDL3/SDL.h"
 say "SDLop prefix"
 ls -l "$PREFIX/lib/libsdlop.a"
 sha256sum "$PREFIX/lib/libsdlop.a" | cut -c1-24
+
+# ---------------------------------------------------------------------------
+say "the prefix's headers are the SDL version this repo expects"
+# ---------------------------------------------------------------------------
+# SDLop VENDORS its own copy of the SDL3 public headers, and the engine compiles
+# against whatever that copy says, so a pin move can change the engine's compile
+# environment without changing a line of the engine. Nothing else in this tree
+# notices: the gates check that it builds, which it does. So the number is
+# asserted here against the pin file, where a bump has to be written down.
+VER_H="$PREFIX/include/SDL3/SDL_version.h"
+[ -f "$VER_H" ] || fail "the prefix has no include/SDL3/SDL_version.h"
+hdr_ver="$(awk '/^#define SDL_(MAJOR|MINOR|MICRO)_VERSION[ \t]/ {print $3}' "$VER_H" \
+           | paste -sd. -)"
+want_ver="$(sh "$ROOT/tools/sdlop_pin.sh" --sdlver)"
+[ "$hdr_ver" = "$want_ver" ] \
+    || fail "SDLop's headers claim SDL $hdr_ver, tools/sdlop_pin.sh expects $want_ver - if the pin really moved past a header bump, say so there"
+echo "headers claim SDL $hdr_ver (asserted, not just printed)"
 
 # ---------------------------------------------------------------------------
 say "engine configured against the sdlop platform backend"
