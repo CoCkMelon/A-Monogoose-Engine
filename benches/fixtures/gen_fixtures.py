@@ -39,8 +39,15 @@ def dialogue_yaml(n_lines: int, name: str) -> str:
     ]
     assert n_lines >= 8
     # Forward-only label targets: the bench walk must terminate; cycles are
-    # covered by tests/test_dialogue_rt.c, not here.
-    labels = {} if n_lines <= 8 else {40: "mid", 80: "deep", 130: "endzone"}
+    # covered by tests/test_dialogue_rt.c, not here. Only labels that fit
+    # inside the scene exist - a choice must never target a missing label
+    # (dangling targets are refusal cases, not shipped shape).
+    labels = (
+        {}
+        if n_lines <= 8
+        else {i: nm for i, nm in ((40, "mid"), (80, "deep"), (130, "endzone"))
+              if i < n_lines}
+    )
     label_list = sorted(labels.items())
     choice_slot = 5 if n_lines <= 8 else 7
 
@@ -189,7 +196,6 @@ def settings_table_h(n_rows: int) -> str:
         )
         live = "true" if i % 3 == 0 else "false"
         has_num = t in ("int", "float")
-        num = f"{i * 10}.0" if t == "float" else f"{{ .i = {i * 10} }}"
         if t == "float":
             minv = f"{{ .type = AME_SETTING_FLOAT, .as.f = 0.0 }}"
             maxv = f"{{ .type = AME_SETTING_FLOAT, .as.f = 1000.0 }}"

@@ -54,7 +54,7 @@ const ame_dialogue_scene bench_dialogue_medium = {
     .line[44] = { .speaker = "Venera", .text = "Line 44. With enough skill anything is fun.", .label = "", .portrait = "", .on_count = 0, .choice_count = 0 },
     .line[45] = { .speaker = "Venera", .text = "Line 45. With enough skill anything is fun.", .label = "", .portrait = "", .on_count = 0, .choice_count = 0 },
     .line[46] = { .speaker = "Venera", .text = "Line 46. With enough skill anything is fun.", .label = "", .portrait = "", .on_count = 0, .choice_count = 0 },
-    .line[47] = { .speaker = "Venera", .text = "", .label = "", .portrait = "", .on_count = 0, .choice_count = 2, .choice[0] = { .button = "Keep going", .target = "deep" }, .choice[1] = { .button = "Stop here", .target = "" } },
+    .line[47] = { .speaker = "Venera", .text = "", .label = "", .portrait = "", .on_count = 0, .choice_count = 2, .choice[0] = { .button = "Keep going", .target = "" }, .choice[1] = { .button = "Stop here", .target = "" } },
     .line[48] = { .speaker = "Venera", .text = "Line 48. With enough skill anything is fun.", .label = "", .portrait = "", .on_count = 0, .choice_count = 0 },
     .line[49] = { .speaker = "Venera", .text = "Line 49. With enough skill anything is fun.", .label = "", .portrait = "", .on_count = 0, .choice_count = 0 },
     .line[50] = { .speaker = "Venera", .text = "Line 50. With enough skill anything is fun.", .label = "", .portrait = "", .on_count = 0, .choice_count = 0 },

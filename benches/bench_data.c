@@ -28,6 +28,7 @@
  *        cross targets: see BENCH_REPORT.md Method (emcc+node for wasm32,
  *        gcc-arm-linux-gnueabihf+qemu-arm-static for the armv7 TCG proxy).
  * Run:   ./build/benches/bench_data [fixdir] [obj_large] [catalog]
+ *        [level_gen]
  */
 #define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
@@ -87,9 +88,9 @@ static double time_ms(op_fn fn, void *arg) {
     double t0 = now_ns();
     fn(arg);
     double probe = now_ns() - t0;
-    int iters = (int)(2.0e8 / (probe > 1.0 ? probe : 1.0));
+    double want = 2.0e8 / (probe > 1.0 ? probe : 1.0);
+    int iters = want > 1.0e8 ? 100000000 : (int)want;
     if (iters < 1) iters = 1;
-    if (iters > 20000) iters = 20000;
     double b[5];
     for (int bi = 0; bi < 5; bi++) {
         t0 = now_ns();
@@ -280,13 +281,15 @@ static void bench_dialogue(const char *fixdir) {
     row_size("resident size, ame_dialogue_scene (per scene)",
              (double)sizeof(ame_dialogue_scene) / 1024.0, "KiB",
              "(fixed cap: AME_DLG_LINES=256)");
-#ifdef AME_BENCH_HAVE_FYAML
-    row_size("artifact, dialogue_large.yaml source",
-             file_kb("benches/fixtures/dialogue_large.yaml"), "KiB", NULL);
-    row_size("artifact, dialogue_large_baked.c emitted",
-             file_kb("benches/fixtures/dialogue_large_baked.c"), "KiB",
-             "(compiled into .rodata; .o size in BENCH_REPORT.md)");
-#endif
+    {
+        char apath[512];
+        snprintf(apath, sizeof apath, "%s/dialogue_large.yaml", fixdir);
+        row_size("artifact, dialogue_large.yaml source", file_kb(apath), "KiB",
+                 NULL);
+        snprintf(apath, sizeof apath, "%s/dialogue_large_baked.c", fixdir);
+        row_size("artifact, dialogue_large_baked.c emitted", file_kb(apath),
+                 "KiB", "(compiled into .rodata; .o size in BENCH_REPORT.md)");
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -336,7 +339,8 @@ static void op_obj_walk(void *v) {
     mesh_walk_sink(&g_mesh);
 }
 
-static void bench_levels(const char *fixdir, const char *obj_large) {
+static void bench_levels(const char *fixdir, const char *obj_large,
+                          const char *level_gen) {
     printf("LEVELS - ame_obj_parse/load_file runtime vs level_to_c.py bake\n");
     char path[512];
     const char *labels[3] = {"obj_small.obj", "obj_medium.obj",
@@ -391,9 +395,9 @@ static void bench_levels(const char *fixdir, const char *obj_large) {
     row_cold("cold load, ame_obj_load_file end-to-end (biscuit.obj)",
              time_ms(op_obj_load_file, &ctx), NULL);
     row_size("artifact, biscuit.obj source (runtime path)",
-             file_kb("assets/level/biscuit.obj"), "KiB", NULL);
+             file_kb(obj_large), "KiB", NULL);
     row_size("artifact, level_gen.c emitted (bake path)",
-             file_kb("examples/biscuit/level_gen.c"), "KiB",
+             file_kb(level_gen), "KiB",
              "(compiled in; segs/boxes/markers/tris arrays)");
 }
 
@@ -437,15 +441,88 @@ static void op_set_lookup(void *v) {
     g_sink += acc;
 }
 
+/* One full recurring pipeline pass over the catalog: bind every bindable
+ * row the way settings.h prescribes (LIVE rows take a NULL applier,
+ * non-live rows need one to become implemented), stage a changed value
+ * on every valued row (alternating phases so each pass re-dirties the
+ * previous pass's values), then apply. Measured BEFORE this rewrite the
+ * row lied twice over: live rows rejected the non-NULL applier (bind
+ * silently failed) and apply() skipped clean rows after the first
+ * iteration, so most timed iterations measured near nothing. */
+static ame_setting_value mutated_value(const ame_setting_info *info,
+                                       const ame_setting_value *base,
+                                       const ame_settings *s, const char *id,
+                                       char *sbuf, size_t sbuf_sz) {
+    ame_setting_value v = *base;
+    switch (info->type) {
+    case AME_SETTING_BOOL:
+        v.as.b = !base->as.b;
+        break;
+    case AME_SETTING_INT: {
+        int64_t x = base->as.i + 1;
+        if (info->has_max && x > info->max.as.i) x = base->as.i - 1;
+        if (info->has_min && x < info->min.as.i) x = base->as.i;
+        v.as.i = x;
+        break;
+    }
+    case AME_SETTING_FLOAT: {
+        double x = base->as.f + 1.0;
+        if (info->has_max && x > info->max.as.f) x = base->as.f - 1.0;
+        if (info->has_min && x < info->min.as.f) x = base->as.f;
+        v.as.f = x;
+        break;
+    }
+    case AME_SETTING_ENUM: {
+        size_t n = info->option_count, idx = 0;
+        for (size_t i = 0; i < n; i++) {
+            const char *o = ame_settings_option_at(s, id, i);
+            if (base->as.s && o && !strcmp(base->as.s, o)) {
+                idx = i + 1;
+                break;
+            }
+        }
+        if (n) v.as.s = ame_settings_option_at(s, id, idx % n);
+        break;
+    }
+    case AME_SETTING_STRING:
+        snprintf(sbuf, sbuf_sz, "%s~", base->as.s ? base->as.s : "x");
+        v.as.s = sbuf;
+        break;
+    default:
+        break;
+    }
+    return v;
+}
+
+static int s_phase;
+
 static void op_set_bind_apply(void *v) {
     struct set_ctx *c = (struct set_ctx *)v;
     size_t n = ame_settings_count(c->s);
+    int phase = s_phase++;
     for (size_t k = 0; k < n; k++) {
         ame_setting_info info;
         ame_settings_info_at(c->s, k, &info);
         if (info.type == AME_SETTING_HEADER || info.type == AME_SETTING_SPACER)
             continue;
-        ame_settings_bind(c->s, info.id, sink_applier, NULL);
+        ame_settings_bind(c->s, info.id, info.live ? NULL : sink_applier, NULL);
+    }
+    char sbuf[96];
+    for (size_t k = 0; k < n; k++) {
+        ame_setting_info info;
+        ame_settings_info_at(c->s, k, &info);
+        if (info.type == AME_SETTING_HEADER || info.type == AME_SETTING_SPACER ||
+            info.type == AME_SETTING_ACTION)
+            continue;
+        ame_setting_value base;
+        if (!ame_settings_default(c->s, info.id, &base))
+            continue;
+        ame_setting_value val =
+            mutated_value(&info, &base, c->s, info.id, sbuf, sizeof sbuf);
+        if (phase & 1)
+            ame_settings_set(c->s, info.id, &val);
+        else
+            ame_settings_set(c->s, info.id, &base);
     }
     g_sink += (double)ame_settings_apply(c->s);
 }
@@ -453,8 +530,12 @@ static void op_set_bind_apply(void *v) {
 static void op_static_walk(void *v) {
     (void)v;
     double acc = 0;
-    for (size_t k = 0; k < BENCH_SETTINGS_LARGE_ROWS; k++)
-        acc += (double)k_static_table[k].id[0] + k_static_table[k].type;
+    for (size_t k = 0; k < BENCH_SETTINGS_LARGE_ROWS; k++) {
+        /* copy the row exactly like ame_settings_info_at does - a field
+         * peek would flatter the static table unfairly */
+        ame_setting_info dst = k_static_table[k];
+        acc += (double)dst.id[0] + dst.type + (double)dst.live;
+    }
     g_sink += acc;
 }
 
@@ -495,7 +576,7 @@ static void bench_settings(const char *fixdir, const char *catalog) {
         snprintf(name, sizeof name, "hot lookup, info_at full walk (%s)",
                  FX[i].label);
         row_other(name, time_ms(op_set_lookup, &ctx) * 1e3, "us", NULL);
-        snprintf(name, sizeof name, "hot bind+apply, all rows (%s)",
+        snprintf(name, sizeof name, "hot bind+set+apply, full pass (%s)",
                  FX[i].label);
         row_other(name, time_ms(op_set_bind_apply, &ctx) * 1e3, "us", NULL);
         snprintf(name, sizeof name, "heap for created catalog (%s)",
@@ -524,11 +605,15 @@ static void bench_settings(const char *fixdir, const char *catalog) {
               "(same info_at shape, no runtime create)");
     row_size("resident size, static table (100 rows)",
              (double)sizeof(k_static_table) / 1024.0, "KiB", NULL);
-    row_size("artifact, settings_large.toml source",
-             file_kb("benches/fixtures/settings_large.toml"), "KiB", NULL);
-    row_size("artifact, settings_large_table.h emitted",
-             file_kb("benches/fixtures/settings_large_table.h"), "KiB",
-             "(compiled into .rodata)");
+    {
+        char apath[512];
+        snprintf(apath, sizeof apath, "%s/settings_large.toml", fixdir);
+        row_size("artifact, settings_large.toml source", file_kb(apath), "KiB",
+                 NULL);
+        snprintf(apath, sizeof apath, "%s/settings_large_table.h", fixdir);
+        row_size("artifact, settings_large_table.h emitted", file_kb(apath),
+                 "KiB", "(compiled into .rodata)");
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -538,6 +623,7 @@ int main(int argc, char **argv) {
     const char *obj_large = argc > 2 ? argv[2] : "assets/level/biscuit.obj";
     const char *catalog =
         argc > 3 ? argv[3] : "examples/biscuit/settings_catalog.toml";
+    const char *level_gen = argc > 4 ? argv[4] : "examples/biscuit/level_gen.c";
 
     printf("bench_data: authored-data load (runtime parse vs bake) - #8 S21\n");
     printf("B1 budget: 1000 ms cold authored-data load per target "
@@ -567,7 +653,7 @@ int main(int argc, char **argv) {
 
     bench_dialogue(fixdir);
     printf("\n");
-    bench_levels(fixdir, obj_large);
+    bench_levels(fixdir, obj_large, level_gen);
     printf("\n");
     bench_settings(fixdir, catalog);
     printf("\nsink=%g\n", (double)g_sink);
