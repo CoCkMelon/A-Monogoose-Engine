@@ -1,0 +1,12 @@
+scene: bench_small
+speakers: {G: Glitcher, V: Venera, K: Kettle}
+default speaker: G
+lines:
+  - "Line 0. With enough skill anything is fun."
+  - "Line 1. With enough skill anything is fun."
+  - "Line 2. With enough skill anything is fun."
+  - {V: "Beat 3. Press ENTER.", portrait: worried, on: [unlock_car_jump, play_chime]}
+  - "Line 4. With enough skill anything is fun."
+  - choices: [{Keep going: }, {Stop here: }]
+  - "Line 6. With enough skill anything is fun."
+  - "Line 7. With enough skill anything is fun."

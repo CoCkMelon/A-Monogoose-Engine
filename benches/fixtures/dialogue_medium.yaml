@@ -1,0 +1,68 @@
+scene: bench_medium
+speakers: {G: Glitcher, V: Venera, K: Kettle}
+default speaker: G
+lines:
+  - "Line 0. With enough skill anything is fun."
+  - "Line 1. With enough skill anything is fun."
+  - "Line 2. With enough skill anything is fun."
+  - {V: "Beat 3. Press ENTER.", portrait: worried, on: [unlock_car_jump, play_chime]}
+  - "Line 4. With enough skill anything is fun."
+  - "Line 5. With enough skill anything is fun."
+  - "Line 6. With enough skill anything is fun."
+  - choices: [{Keep going: mid}, {Stop here: }]
+  - "Line 8. With enough skill anything is fun."
+  - "Line 9. With enough skill anything is fun."
+  - "Line 10. With enough skill anything is fun."
+  - {K: "Checkpoint 11, onward."}
+  - "Line 12. With enough skill anything is fun."
+  - "Line 13. With enough skill anything is fun."
+  - "Line 14. With enough skill anything is fun."
+  - "Line 15. With enough skill anything is fun."
+  - "Line 16. With enough skill anything is fun."
+  - "Line 17. With enough skill anything is fun."
+  - "Line 18. With enough skill anything is fun."
+  - "Line 19. With enough skill anything is fun."
+  - "Line 20. With enough skill anything is fun."
+  - "Line 21. With enough skill anything is fun."
+  - "Line 22. With enough skill anything is fun."
+  - {K: "Beat 23. Press ENTER.", portrait: worried, on: [unlock_car_jump, play_chime]}
+  - "Line 24. With enough skill anything is fun."
+  - "Line 25. With enough skill anything is fun."
+  - "Line 26. With enough skill anything is fun."
+  - choices: [{Keep going: mid}, {Stop here: }]
+  - "Line 28. With enough skill anything is fun."
+  - "Line 29. With enough skill anything is fun."
+  - "Line 30. With enough skill anything is fun."
+  - {K: "Checkpoint 31, onward."}
+  - "Line 32. With enough skill anything is fun."
+  - "Line 33. With enough skill anything is fun."
+  - "Line 34. With enough skill anything is fun."
+  - "Line 35. With enough skill anything is fun."
+  - "Line 36. With enough skill anything is fun."
+  - "Line 37. With enough skill anything is fun."
+  - "Line 38. With enough skill anything is fun."
+  - "Line 39. With enough skill anything is fun."
+  - "mid: Section 40."
+  - "Line 41. With enough skill anything is fun."
+  - "Line 42. With enough skill anything is fun."
+  - {V: "Beat 43. Press ENTER.", portrait: worried, on: [unlock_car_jump, play_chime]}
+  - "Line 44. With enough skill anything is fun."
+  - "Line 45. With enough skill anything is fun."
+  - "Line 46. With enough skill anything is fun."
+  - choices: [{Keep going: deep}, {Stop here: }]
+  - "Line 48. With enough skill anything is fun."
+  - "Line 49. With enough skill anything is fun."
+  - "Line 50. With enough skill anything is fun."
+  - {K: "Checkpoint 51, onward."}
+  - "Line 52. With enough skill anything is fun."
+  - "Line 53. With enough skill anything is fun."
+  - "Line 54. With enough skill anything is fun."
+  - "Line 55. With enough skill anything is fun."
+  - "Line 56. With enough skill anything is fun."
+  - "Line 57. With enough skill anything is fun."
+  - "Line 58. With enough skill anything is fun."
+  - "Line 59. With enough skill anything is fun."
+  - "Line 60. With enough skill anything is fun."
+  - "Line 61. With enough skill anything is fun."
+  - "Line 62. With enough skill anything is fun."
+  - {K: "Beat 63. Press ENTER.", portrait: worried, on: [unlock_car_jump, play_chime]}

@@ -69,6 +69,40 @@ target_compile_options(bench_toml PRIVATE -O3 -Wall -Wextra -Werror)
 add_test(NAME bench_toml COMMAND bench_toml)
 set_tests_properties(bench_toml PROPERTIES LABELS "bench")
 
+# #8 S21: authored-data load - runtime parse vs bake (dialogue libfyaml vs
+# dlg2c, levels ame_obj_parse vs level_to_c.py, settings create+validate+
+# bind vs a static generated ame_setting_info table). Fixtures are shipped
+# shape (benches/fixtures/ + assets/level/biscuit.obj + the biscuit
+# settings catalog). Needs the obj/settings/mesh components; the dialogue
+# LOADER is optional - without libfyaml the bench reports the loader rows
+# as n/a and measures the dlg2c-baked runtime path instead (the walker/
+# loader split). Always run from the repo root (fixture paths are
+# relative); ctest does that via WORKING_DIRECTORY.
+set(_bench_data_available TRUE)
+foreach(_dep obj settings mesh dialogue)
+    if(_dep IN_LIST AME_ABSENT_COMPONENTS)
+        set(_bench_data_available FALSE)
+    endif()
+endforeach()
+if(_bench_data_available)
+    add_executable(bench_data bench_data.c
+        fixtures/dialogue_small_baked.c
+        fixtures/dialogue_medium_baked.c
+        fixtures/dialogue_large_baked.c)
+    target_link_libraries(bench_data PRIVATE ame::3d)
+    if(FYAML_FOUND)
+        target_compile_definitions(bench_data PRIVATE AME_BENCH_HAVE_FYAML=1)
+    endif()
+    target_compile_options(bench_data PRIVATE
+        -O3 -ffp-contract=off -Wall -Wextra -Werror)
+    add_test(NAME bench_data COMMAND bench_data)
+    set_tests_properties(bench_data PROPERTIES LABELS "bench"
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+else()
+    message(STATUS "benches: skipping 'bench_data' - needs obj, settings,"
+                   " mesh and dialogue components")
+endif()
+
 # App-owned persistence paths; skip if any used engine component is absent.
 # Release is needed for the linked engine and Biscuit sources, too.
 set(_bench_biscuit_available TRUE)
