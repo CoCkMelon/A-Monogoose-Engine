@@ -4495,7 +4495,19 @@ ame_error_code rp_sort_batch_prepare(int count, int bucket_count) {
                        bucket_count);
         return AME_ERR_INVALID_ARGUMENT;
     }
-    bool want_gpu = rp_caps()->compute_available;
+    /* THE SORT'S GPU LANE IS GL-ONLY (the 8c928c0 audit): its kernels
+     * come from RUNTIME GLSL (compute_program prepends #version) and
+     * its results come back through rhi_buffer_read - a construction
+     * the wgpu build cannot run. Claiming compute_available there
+     * armed the lane, the kernel compile failed mid-frame, and
+     * rp_end_frame DROPPED the batch instead of sorting on the CPU.
+     * The caps agree automatically: no GPU buffers allocate, so
+     * count_on_gpu/scan_on_gpu report false and the CPU path runs. */
+#if defined(AME_RHI_WGPU)
+    const bool want_gpu = false;
+#else
+    const bool want_gpu = rp_caps()->compute_available;
+#endif
     if (g_sort.prepared && g_sort.count >= count && g_sort.buckets >= bucket_count
         && (!want_gpu || (g_sort.keys_buf > 0 && g_sort.hist_buf > 0)))
         return AME_ERR_OK;
@@ -4880,10 +4892,17 @@ static GLuint compute_program(const char *src) {
     }
     /* The live context's version line is prepended here, exactly as the draw
      * path does for its shaders - a kernel written once must run on whatever
-     * the driver actually gave us (measured: a 3.3 request often yields 4.5). */
+     * the driver actually gave us (measured: a 3.3 request often yields 4.5).
+     * WGSL kernels carry their own module syntax: no #version (the 8c928c0
+     * audit - the prepend broke every WGSL source on the wgpu build), the
+     * same rule as compile()'s defs. */
+#if defined(AME_RHI_WGPU)
+    const char *head = "";
+#else
     char head[64];
     snprintf(head, sizeof head, "#version %d%d0 core\n",
              g_compute_major, g_compute_minor);
+#endif
     const char *parts[2] = { head, src };
     GLuint sh = rhi_shader_create(RHI_STAGE_COMPUTE, 2, parts);
     if (!sh) {
@@ -5049,9 +5068,14 @@ static GLuint compute_geometry_program(void) {
         ame_set_error(AME_ERR_SHADER_SOURCE, "geom_expand.comp is not baked");
         return 0;
     }
+    /* WGSL's baked module has no #version (the 8c928c0 audit) */
+#if defined(AME_RHI_WGPU)
+    const char *head = "";
+#else
     char head[64];
     snprintf(head, sizeof head, "#version %d%d0 core\n",
              g_compute_major, g_compute_minor);
+#endif
     const char *parts[2] = { head, src };
     GLuint sh = rhi_shader_create(RHI_STAGE_COMPUTE, 2, parts);
     if (!sh) {

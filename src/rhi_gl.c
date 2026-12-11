@@ -392,10 +392,19 @@ bool rhi_buffer_read(int buf, void *out, size_t bytes) {
                               ? GL_ELEMENT_ARRAY_BUFFER : GL_ARRAY_BUFFER;
     glBindBuffer(target, bufs[buf].id);
     glGetBufferSubData_(target, 0, (long long)bytes, out);
-#else
-    (void)buf; (void)out; (void)bytes;
-#endif
     return glGetError() == GL_NO_ERROR;
+#else
+    /* NO READ ON THE DIRECT-BIND TARGETS (the 8c928c0 audit): GLES has
+     * no glGetBufferSubData and the map-based trio is the missing set
+     * this build reports at runtime - returning the error flag here
+     * read as SUCCESS with out untouched, the exact failure mode the
+     * bool-verdict rule exists to prevent. */
+    (void)buf; (void)out; (void)bytes;
+    ame_set_error(AME_ERR_UNSUPPORTED,
+                  "rhi_gl: buffer read needs glGetBufferSubData (the "
+                  "direct-bind targets do not link it)");
+    return false;
+#endif
 }
 
 void rhi_buffer_destroy(int buf) {
@@ -972,6 +981,15 @@ bool rhi_read_pixels(int target, int x, int y, int w, int h, void *out) {
      * gate: a WebGL texImage2D that disliked an internalformat made the
      * capture fail as "AME_ERR_OK: success") */
     while (glGetError() != GL_NO_ERROR) {}
+    /* BOUNDS AND LIVENESS (the 8c928c0 audit): the handle is 0 (the
+     * window) or a USED target slot - an unchecked index reads a freed
+     * slot's stale fbo name or runs off the table entirely */
+    if (target != 0 && (target < 0 || target > tgts_n ||
+                        !tgts[target].used)) {
+        ame_set_error(AME_ERR_INVALID_ARGUMENT,
+                      "rhi_gl: readback target is not live");
+        return false;
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, target ? tgts[target].fbo : 0);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, out);
@@ -1040,9 +1058,11 @@ int rhi_query_int(int what) {
         /* OWNED entries first: GL reuses raw IDs, so a stale adopted
          * entry can shadow a live owned one if the scan meets it first */
         for (int i = 1; i <= tgts_n; i++)
-            if (!tgts[i].external && tgts[i].fbo == (unsigned)v) return i;
+            if (tgts[i].used && !tgts[i].external &&
+                tgts[i].fbo == (unsigned)v) return i;
         for (int i = 1; i <= tgts_n; i++)
-            if (tgts[i].external && tgts[i].fbo == (unsigned)v) return i;
+            if (tgts[i].used && tgts[i].external &&
+                tgts[i].fbo == (unsigned)v) return i;
         /* EXTERNAL target - a host's own FBO (the embedded case every
          * capture path insists on: a test's framebuffer, a page's). The
          * core rebinds what the query returned, so adopt the raw name as
@@ -1064,9 +1084,11 @@ int rhi_query_int(int what) {
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &v);
         if (v == 0) return 0;
         for (int i = 1; i <= texs_n; i++)
-            if (!texs[i].external && texs[i].id == (unsigned)v) return i;
+            if (texs[i].used && !texs[i].external &&
+                texs[i].id == (unsigned)v) return i;
         for (int i = 1; i <= texs_n; i++)
-            if (texs[i].external && texs[i].id == (unsigned)v) return i;
+            if (texs[i].used && texs[i].external &&
+                texs[i].id == (unsigned)v) return i;
         /* external texture (same adoption rule as targets) */
         {
             int hnd = alloc_slot((void **)&texs, &texs_cap, &texs_n,

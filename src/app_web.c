@@ -184,6 +184,11 @@ static void web_shutdown(void);
  * the init runs exactly once, whichever callback got there first. */
 static int g_engine_inited;
 static int g_ready_polls;
+static int g_rhi_started;   /* rhi_start ran: the backend owns resources
+                             * even if the device never arrived */
+static int g_engine_live;   /* set only after app_init succeeds: the app-
+                             * dependent teardown must not run against a
+                             * half-built engine (e81b62d review) */
 
 void ame_request_quit(void) {
     /* the host's loop ends at the NEXT iteration (SDLOP_MainFrame sees a
@@ -335,7 +340,9 @@ static SDL_AppResult on_event(SDL_Event *e) {
              * web_engine_init re-queries the pixel size when it runs. On GL
              * the init already happened in SDL_AppInit, so this stays the
              * same unconditional path it always was. */
-            if (g_engine_inited) {
+            if (g_engine_live) { /* LIVE, not inited (the 8c928c0 audit):
+                                  * a resize after a FAILED app_init must
+                                  * not call into the dead engine's hooks */
                 rp_viewport(pw, ph);
                 app_resize(pw, ph);
             }
@@ -449,17 +456,27 @@ static void web_shutdown(void) {
     if (g_quit_called)
         return;
     g_quit_called = 1;
-    app_quit();
-    audio_shutdown();
-    for (int g = 0; g < AME_GAMEPAD_MAX; g++)
-        web_gp_close(g);
-    rp_shutdown();
+    /* EVERY STEP GUARDS ITS OWN STATE (the 8c928c0 audit): a partial
+     * bring-up - a failed app_init, a refused device, a broken context -
+     * must still release what DID start. The old all-or-nothing engine
+     * gate skipped the whole teardown and leaked the context, the window,
+     * SDL itself and the log. */
+    if (g_engine_live) {
+        app_quit();
+        rp_shutdown();
+    }
+    if (g_engine_inited) { /* web_engine_init got as far as audio_init */
+        audio_shutdown();
+        for (int g = 0; g < AME_GAMEPAD_MAX; g++)
+            web_gp_close(g);
+    }
 #if defined(AME_RHI_WGPU)
     /* The WebGPU backend owns its device, surface and handle tables and
      * rp_shutdown does NOT release them (the GL backend is torn down with
      * its context below). Without this the device leaks on quit - harmless
      * in a tab teardown, a real leak in the probe/embedding case. */
-    rhi_shutdown();
+    if (g_rhi_started)
+        rhi_shutdown();
 #endif
     if (g_gl) {
         SDL_GL_DestroyContext(g_gl);
@@ -478,9 +495,6 @@ static void web_shutdown(void) {
  * the loop resolution). Called from SDL_AppInit when the backend is already
  * ready (every GL build) and from SDL_AppIterate the first time rhi_ready()
  * turns true (WebGPU, where the device lands asynchronously). */
-static int g_engine_live; /* set only after app_init succeeds: teardown
-                           * must not run against a half-built engine
-                           * (e81b62d review) */
 
 static SDL_AppResult web_engine_init(void) {
     g_engine_inited = 1;
@@ -603,6 +617,7 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
      * window it draws into here. On GL this is just the record (ready at
      * once); on WebGPU it starts the adapter/device chain. */
     rhi_start(g_window);
+    g_rhi_started = 1;
 
 #if !defined(AME_RHI_WGPU)
     g_gl = SDL_GL_CreateContext(g_window);
@@ -756,10 +771,9 @@ SDL_AppResult SDL_AppIterate(void *appstate) {
 void SDL_AppQuit(void *appstate, SDL_AppResult result) {
     (void)appstate;
     (void)result;
-    /* teardown only against a LIVE engine: SDL_AppInit may have failed
-     * before web_engine_init, or app_init itself may have failed -
-     * app_quit over a half-built engine is a use-after-failure
-     * (e81b62d review) */
-    if (g_engine_live)
-        web_shutdown();
+    /* web_shutdown's steps guard their own state (the 8c928c0 audit):
+     * a run that failed BEFORE the engine went live still releases its
+     * window, context, SDL and log - only the app-dependent half is
+     * gated, and it is gated inside. */
+    web_shutdown();
 }

@@ -767,6 +767,17 @@ jobs:
         run: |
           PATH="$HOME/.cargo/bin:$PATH" \
             python3 tools/shader_wgsl_bake.py shaders "$RUNNER_TEMP/wgsl-out"
+      - name: the WGSL module table's drift row
+        # generated/shaders_wgsl_gen.c/.h is the baked table the wgpu
+        # build compiles (the sRGB pair lives in it as table keys). Its
+        # checker guards on glslang+naga and prints SKIP naming THIS
+        # job when they are absent - and the drift job's row does
+        # exactly that, so THIS job has to actually run the check: a
+        # SKIP naming a job that never ran it is how a stale table
+        # stayed green (the 2026-12-11 post-merge finding on #274).
+        run: |
+          PATH="$HOME/.cargo/bin:$PATH" \
+            sh tools/shader_wgsl_gen_check.sh .
 
   android-cross:
     name: android (NDK cross, build-only coverage)

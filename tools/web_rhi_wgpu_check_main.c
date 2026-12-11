@@ -385,16 +385,32 @@ static void run_checks(void) {
     rhi_buffer_destroy(tvbo);
     rhi_buffer_destroy(tibo);
 
+    /* THE READBACK'S REFUSALS (the 8c928c0 audit): a rect outside the
+     * source and a handle past the table are refused by name - not read
+     * out of bounds and not a stale slot's fbo. */
+    ame_clear_error();
+    ok("a readback rect outside the target is refused",
+       !rhi_read_pixels(tc, 0, 4, 8, 8, rb_shot) &&
+       ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+    ame_clear_error();
+    ok("a readback target past the table is refused",
+       !rhi_read_pixels(9999, 0, 0, 8, 8, rb_shot) &&
+       ame_last_error_code() == AME_ERR_INVALID_ARGUMENT);
+
     /* THE TWO-PHASE READBACK (rhi.h's contract): the first call encodes
      * the copy and answers AME_ERR_ASYNC_PENDING; the completion lands
      * on a LATER iterate (the map resolves when the host's loop turns).
      * Rows are handed through AS STORED (the texture's row 0 is the
      * image bottom - the viewport flip's GL convention), so the mock's
-     * row pattern (source row r = byte r+1) reads back in order. */
+     * row pattern (source row r = byte r+1) reads back in order.
+     * THE REQUEST IS A SUB-RECT on purpose (0,2 8x4): the rect's GL y
+     * must reach the copy's ORIGIN unflipped - the pair (direct origin,
+     * straight rows) is what keeps a sub-rect consistent with the full
+     * capture, and the mock pins the origin value it received. */
     rb_target = tc;
     ame_clear_error();
     ok("the readback request answers AME_ERR_ASYNC_PENDING",
-       !rhi_read_pixels(tc, 0, 0, 8, 8, rb_shot) &&
+       !rhi_read_pixels(tc, 0, 2, 8, 4, rb_shot) &&
        ame_last_error_code() == AME_ERR_ASYNC_PENDING);
     rb_phase = 1;
     /* the frame carrying the copy must CLOSE (submit) here - exactly
@@ -452,7 +468,7 @@ SDL_AppResult SDL_AppIterate(void *appstate) {
          * real device) and this check is what keeps that bug out */
         ame_clear_error();
         ok("the poll that starts the map answers AME_ERR_ASYNC_PENDING",
-           !rhi_read_pixels(rb_target, 0, 0, 8, 8, rb_shot) &&
+           !rhi_read_pixels(rb_target, 0, 2, 8, 4, rb_shot) &&
            ame_last_error_code() == AME_ERR_ASYNC_PENDING);
         rb_phase = 2;
         return SDL_APP_CONTINUE;
@@ -465,9 +481,9 @@ SDL_AppResult SDL_AppIterate(void *appstate) {
      * so row 0 of the answer carries byte 1. */
     ame_clear_error();
     ok("the readback lands later with bottom-up rows",
-       rhi_read_pixels(rb_target, 0, 0, 8, 8, rb_shot) &&
+       rhi_read_pixels(rb_target, 0, 2, 8, 4, rb_shot) &&
        ame_last_error_code() == AME_ERR_OK &&
-       rb_shot[0] == 1 && rb_shot[7 * 8 * 4] == 8);
+       rb_shot[0] == 1 && rb_shot[3 * 8 * 4] == 4);
     done = 1;
     printf("%s", report);
     printf("checks: %d  failed: %d\n", checks, failed);
