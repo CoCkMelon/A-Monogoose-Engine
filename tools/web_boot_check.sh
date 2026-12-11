@@ -135,7 +135,8 @@ for _f in src/*.c; do
     _b=${_f#src/}
     case "$_b" in
         app_sdl.c|app_web.c|app_sdlpull.c|app_runtime.c|input_asyncinput.c|\
-        dialogue.c|audio_backend_sdl3.c|audio_backend_miniaudio.c|\
+        dialogue.c|dialogue_yaml.c|audio_backend_sdl3.c|\
+        audio_backend_miniaudio.c|\
         "$RHI_EXCLUDE") continue;;
     esac
     ENGINE="$ENGINE $_f"
