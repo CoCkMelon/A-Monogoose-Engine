@@ -119,6 +119,10 @@ else
     rm -rf "$G"
 fi
 cp "$ROOT/web/ame_audio.mjs" "$ROOT/web/wasi_shim.mjs" "$ROOT/docs/web/"
+# THE SITE'S FACE: the engine's own pixel typeface (assets/fonts) - the
+# page sells the games and wears their font (web/index.html @font-face).
+mkdir -p "$ROOT/docs/fonts"
+cp "$ROOT/assets/fonts/Unifont.otf" "$ROOT/assets/fonts/Unifont-LICENSE.txt" "$ROOT/docs/fonts/"
 cp "$ROOT/web/index.html" "$ROOT/docs/index.html"
 cp "$ROOT/web/loader.js" "$OUT/loader.js"
 

@@ -44,17 +44,20 @@ async function ameProbe() {
   return out;
 }
 
-/* the reactor's loader-facing surface, in the names the cards use */
+/* the reactor's loader-facing surface, in THE PAGE'S NAMES (the
+ * data-action contract and the test selectors both spell these with a
+ * leading underscore - the emcc module's export names; the cards and
+ * tests/web do not move for the loader). */
 function ameActions(app) {
   const ex = app.exports;
   const call = (name) => (...a) => { const f = ex[name]; return typeof f === "function" ? f(...a) : undefined; };
   return {
-    ame_set_running: call("ame_set_running"),
-    ame_audio_resume: call("ame_audio_resume"),
-    biscuit_request_save: call("biscuit_request_save"),
-    biscuit_request_watch_toggle: call("biscuit_request_watch_toggle"),
-    biscuit_request_watch_save: call("biscuit_request_watch_save"),
-    biscuit_request_sync_retry: call("biscuit_request_sync_retry"),
+    _ame_set_running: call("ame_set_running"),
+    _ame_audio_resume: call("ame_audio_resume"),
+    _biscuit_request_save: call("biscuit_request_save"),
+    _biscuit_request_watch_toggle: call("biscuit_request_watch_toggle"),
+    _biscuit_request_watch_save: call("biscuit_request_watch_save"),
+    _biscuit_request_sync_retry: call("biscuit_request_sync_retry"),
     /* PROFILE BYTE EXCHANGE stays inside the wasm: no filesystem or
      * persistence operation occurs. The C side limits the buffer and
      * serializes imports on its fixed step. Never retain a memory view
@@ -115,13 +118,13 @@ async function amePlay(card) {
        * policy) and the engine's (ame_audio_resume - the device attach;
        * a no-op until the mixer exists, so the eager call below is
        * safe on the deferred WebGPU boot too) */
-      const resume = () => { audio.resume(); mod.ame_audio_resume(); };
+      const resume = () => { audio.resume(); mod._ame_audio_resume(); };
       btn.addEventListener("click", resume);
       canvas.addEventListener("pointerdown", resume);
     } catch (e) {
       status.textContent = "audio unavailable: " + (e && e.message ? e.message : e);
     }
-    if (typeof mod.ame_audio_resume === "function") mod.ame_audio_resume();
+    if (typeof mod._ame_audio_resume === "function") mod._ame_audio_resume();
     card.querySelectorAll("[data-action]").forEach((control) => { control.disabled = false; });
     if (typeof mod.ameProfileImportBytes === "function" && typeof mod.ameProfileExportBytes === "function")
       card.querySelectorAll("[data-profile-import], [data-profile-export]").forEach((control) => { control.disabled = false; });
@@ -144,7 +147,7 @@ async function amePlay(card) {
 
 /* pause off-screen games so one rAF loop runs at a time */
 function ameWatch(card) {
-  const setRun = (r) => { if (card._mod && card._mod.ame_set_running) card._mod.ame_set_running(r); };
+  const setRun = (r) => { if (card._mod && card._mod._ame_set_running) card._mod._ame_set_running(r); };
   new IntersectionObserver((es) => es.forEach((e) => setRun(e.isIntersecting ? 1 : 0)))
     .observe(card.querySelector("canvas"));
 }
