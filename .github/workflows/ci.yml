@@ -683,6 +683,15 @@ jobs:
         run: sh tools/web_gl_check.sh
       - name: the W3b.1 WebGPU backend gate (the resource layer)
         run: sh tools/web_rhi_wgpu_check.sh
+      - name: the W3c.2c capture-parity gate (real pixels, both backends)
+        # The gate that turns "the two backends draw the same thing" from
+        # a sentence into a recurring fact (the 2026-12-12 post-merge
+        # audit: a gate only ever run by hand is a measurement, not a
+        # gate). It reuses THIS job's two SDLop trees, builds the probe
+        # reactor twice (rhi_gl / rhi_wgpu), boots both in the same
+        # Chromium here, and compares the frames BYTE-FOR-BYTE. Its own
+        # puppeteer-core install is one-time into the work dir.
+        run: sh tools/web_capture_parity_check.sh
 
   web-sdlop-from-source:
     name: "web (SDLop: the pinned SHA builds from source, its own suites pass)"
@@ -767,6 +776,17 @@ jobs:
         run: |
           PATH="$HOME/.cargo/bin:$PATH" \
             python3 tools/shader_wgsl_bake.py shaders "$RUNNER_TEMP/wgsl-out"
+      - name: the WGSL module table's drift row
+        # generated/shaders_wgsl_gen.c/.h is the baked table the wgpu
+        # build compiles (the sRGB pair lives in it as table keys). Its
+        # checker guards on glslang+naga and prints SKIP naming THIS
+        # job when they are absent - and the drift job's row does
+        # exactly that, so THIS job has to actually run the check: a
+        # SKIP naming a job that never ran it is how a stale table
+        # stayed green (the 2026-12-11 post-merge finding on #274).
+        run: |
+          PATH="$HOME/.cargo/bin:$PATH" \
+            sh tools/shader_wgsl_gen_check.sh .
 
   android-cross:
     name: android (NDK cross, build-only coverage)
@@ -1636,7 +1656,7 @@ jobs:
           [ "$n" -gt 0 ] || { echo "::error::macOS ran no tests"; exit 1; }
 
   web:
-    name: web (Emscripten C23 compile)
+    name: "web (bundles + web checks: the S6 SDLop lane)"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -1645,30 +1665,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      # PINNED: 7.0.1 is the toolchain that byte-reproduces the committed
-      # docs/games bundles. "latest" (7.0.2) fails before reading our code
-      # with "unexpected binaryen version: 134 (expected 133)
-      # [-Wversion-check] [-Werror]" - an upstream emsdk packaging mismatch.
-      # See pages.yml for the full measurement; bump deliberately, with a
-      # bundle rebuild + verification.
-      - uses: emscripten-core/setup-emsdk@v16
-        with:
-          version: 7.0.1
-      # ONE bundle build now: the AME_WEB_AUDIO=miniaudio Emscripten variant
-      # is deleted (the "miniaudio must not reach the web" rule is ENFORCED -
-      # see the compile-guard step below), so there is nothing to
-      # parallelise. This step used to drive both variants concurrently; the
-      # old comment claimed they "share no output", which was true of a
-      # scratch-OUT branch and false here - with the variant gone,
-      # web/build.sh writes straight into docs/games for every build (its
-      # only mkdir is "mkdir -p $OUT"), so two concurrent invocations were a
-      # race on the output directory. The #224 committed-bundles gate sees
-      # that output and is untouched by anything here. (The comment's other
-      # claim held and still does: the emscripten port cache is file-locked
-      # around writes - tools/cache.py, cache.lock - so concurrent builds
-      # wait rather than duplicate it.)
-      - name: compile bundles
-        run: sh web/build.sh
+      # NO EMSCRIPTEN (S6): the bundles are SDLop reactors (zig,
+      # wasm32-wasi), the runtime is the pin's web/*.mjs + its generated
+      # webgl_glue.mjs, and the pinned library arrives as the RELEASE
+      # ASSET (tools/sdlop_dist.sh) instead of a from-source build.
+      - name: compile bundles (SDLop reactors)
+        run: |
+          pip3 install --user --break-system-packages ziglang
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          sh tools/sdlop_dist.sh web-wasm32-Release "$RUNNER_TEMP/sdlop-dist-web"
+          AME_SDLOP_DIST="$RUNNER_TEMP/sdlop-dist-web" sh web/build.sh
       # web/build.sh writes straight into docs/games, so the tree now holds the
       # bundles this source builds. The wasm-freshness job used to install
       # emsdk again (29 s) and rebuild them (52 s) to learn the same bytes.
@@ -1707,40 +1713,70 @@ jobs:
           # it here costs no toolchain and gives the demo its own visible
           # status check - the second-pass review's minor note on #271.
           node tools/web_audio_demo_check.mjs web/audio_preview.wasm
-      - name: verify JavaScript bundles
+      - name: the Emscripten surface is gone (S6 gate)
+        run: sh tools/emscripten_gone_check.sh
+      - name: verify the site's bundles
         run: |
-          for f in docs/games/*.js; do node --check "$f"; done
+          node --check web/loader.js
           node --check web/ame_audio.mjs
+          node --check web/wasi_shim.mjs
           node tests/web/test_ame_audio.mjs
           test -s docs/index.html
+          for f in docs/games/*.wasm; do test -s "$f"; done
+          test -s docs/games/loader.js
+      # CHROMIUM WITHOUT APT: this job's runners have shipped degraded
+      # apt sources twice in a row ("no candidate for chromium after two
+      # updates"), and a gate that cannot provision its browser is a
+      # gate that stops testing anything without failing loudly. The
+      # browser comes from the same npm tree as puppeteer-core.
+      - name: install puppeteer-core + Chromium (the smoke's browser)
+        run: |
+          npm install --prefix "$RUNNER_TEMP/site-smoke" puppeteer-core @puppeteer/browsers
+          cd "$RUNNER_TEMP/site-smoke"
+          npx @puppeteer/browsers install chrome@stable --path "$RUNNER_TEMP/chrome"
+      - name: the site boots a game on WebGPU (the loader smoke)
+        # THE USERS' PATH: web/loader.js's backend pick + canvas claim +
+        # the reactor boot on the card's canvas - the one path the boot
+        # gates and the parity gate do not cover (they run their own
+        # probes). Proves the BOOT; the presented pixels are the capture
+        # parity gate's claim (and headless software WebGPU's canvas
+        # drop is named in its header).
+        run: |
+          export PUPPETEER_CORE="$RUNNER_TEMP/site-smoke/node_modules/puppeteer-core"
+          export CHROME_PATH="$(find "$RUNNER_TEMP/chrome" -type f -name chrome | head -1)"
+          sh tools/web_site_smoke_check.sh
       - name: run settings data and profile export in WebAssembly
+        # zig -> wasm32-wasi + node's WASI (tools/wasi_run.mjs): the S6
+        # shape for every web test harness - the emcc single-file
+        # invocations left with the Emscripten bundles.
         run: |
-          emcc -std=c23 -Wall -Wextra -Werror -Iinclude src/fs.c src/error.c \
-            src/settings.c src/internal/toml_private.c tests/test_settings_export.c \
-            -sENVIRONMENT=node -sSINGLE_FILE=1 -o "$RUNNER_TEMP/settings-export.js"
-          node "$RUNNER_TEMP/settings-export.js"
-          emcc -std=c23 -Wall -Wextra -Werror -Iinclude src/fs.c src/error.c \
-            src/settings.c src/internal/toml_private.c tests/test_settings.c \
-            -sENVIRONMENT=node -sSINGLE_FILE=1 -o "$RUNNER_TEMP/settings-data.js"
-          node "$RUNNER_TEMP/settings-data.js"
-      # #208 section 4: the web bootstrap hands the game a dropped file's
-      # position in CSS pixels while the engine's contract is window
-      # pixels, so on a 2x display the game was told half the truth. The
-      # web bootstrap is Emscripten-only, so this suite cannot be a ctest
-      # target: it is built with emcc and run under Node, like the other
-      # web probes. It INCLUDES src/app_web.c, so it drives the real
-      # handler with a real SDL event.
-      - name: test the drop coordinate scale in WebAssembly
-        run: |
-          sh tests/web/build_drop_scale_test.sh "$RUNNER_TEMP/drop-scale-web"
-          node "$RUNNER_TEMP/drop-scale-web/drop-scale-web.js"
+          pip3 install --user --break-system-packages ziglang
+          # THE MODULE FORM, not the zig binary: the runner overrides
+          # HOME during steps, so pip's console scripts and $HOME/.local
+          # disagree about where "zig" lives - "python3 -m ziglang" is
+          # where the package actually is (the gates' shim says it too).
+          python3 -m ziglang cc -target wasm32-wasi -std=gnu2x -O2 -Wall -Wextra -Werror -Iinclude -Isrc \
+            src/fs.c src/error.c src/settings.c src/internal/toml_private.c \
+            tests/test_settings_export.c -lm -o "$RUNNER_TEMP/settings-export.wasm"
+          node tools/wasi_run.mjs "$RUNNER_TEMP/settings-export.wasm"
+          python3 -m ziglang cc -target wasm32-wasi -std=gnu2x -O2 -Wall -Wextra -Werror -Iinclude -Isrc \
+            src/fs.c src/error.c src/settings.c src/internal/toml_private.c \
+            tests/test_settings.c -lm -o "$RUNNER_TEMP/settings-data.wasm"
+          node tools/wasi_run.mjs "$RUNNER_TEMP/settings-data.wasm"
       - name: test browser runner failure propagation
         run: python3 tests/web/test_biscuit_runner.py
-      - name: build instrumented Biscuit browser test
-        run: sh tests/web/build_biscuit_full.sh "$RUNNER_TEMP/biscuit-browser" --instrument
-      - name: test Biscuit browser persistence
-        timeout-minutes: 5
-        run: python3 tests/web/run_biscuit_full_browser.py "$RUNNER_TEMP/biscuit-browser"
+      # THE EMSCRIPTEN-ONLY WEB SUITES STEP HERE (S6, named so the
+      # coverage is visibly gone rather than silently gone):
+      #   - the drop-scale harness (tests/web/build_drop_scale_test.sh:
+      #     app_web.c + a synthesized SDL drop event under emcc);
+      #   - the instrumented Biscuit browser suite (build_biscuit_full +
+      #     run_biscuit_full_browser: the IDBFS persistence round trip).
+      # Both are emcc build scripts and cannot run without the toolchain
+      # S6 deleted. Their coverage returns as wasi/reactor conversions:
+      # drop-scale is mechanical (the boot-gate shape), the Biscuit one
+      # is gated on the S5 ruling (issue #3) - its subject IS the
+      # persistence the ruling gives or withholds. The plan's STEP 6
+      # carries both by name.
   wasm-freshness:
     name: web bundles match the sources (committed docs/ is Pages)
     runs-on: ubuntu-latest

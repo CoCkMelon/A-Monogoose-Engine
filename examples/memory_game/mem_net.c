@@ -6,6 +6,43 @@
  * indirection and mem_close/poll wrappers). */
 #include "mem_net.h"
 
+#include <string.h> /* the shared codec tail: memcpy/memset on every target */
+
+#if defined(__wasi__)
+/* NO SOCKET TRANSPORT ON THE WASI TARGET (S6): wasm32-wasi has no BSD
+ * sockets at all - the Emscripten bundle this replaces got them from
+ * its JS host. The multiplayer transport is the S24 seam (#242: a
+ * WebSocket transport behind mem_net.h's shape); until it lands the
+ * socket layer refuses by name instead of failing to compile. The
+ * mirror and the state codec below are pure code and stay live. */
+#include <stdio.h>
+static void mem_net_no_transport(void) {
+    static int said;
+    if (!said) {
+        said = 1;
+        fprintf(stderr, "mem_net: no transport on this build "
+                        "(the S24 WebSocket seam)\n");
+    }
+}
+int mem_net_listen(uint16_t port) {
+    (void)port; mem_net_no_transport(); return -1;
+}
+void mem_net_close(int fd) { (void)fd; }
+int mem_net_accept(int lst) { (void)lst; return -1; }
+int mem_net_connect(const char *host, uint16_t port, int timeout_ms) {
+    (void)host; (void)port; (void)timeout_ms;
+    mem_net_no_transport(); return -1;
+}
+int mem_net_send(int fd, uint8_t type, uint8_t a, uint8_t b, uint8_t c,
+                 const void *payload, uint16_t len) {
+    (void)fd; (void)type; (void)a; (void)b; (void)c; (void)payload; (void)len;
+    return -1;
+}
+void mem_net_rx_init(mem_net_rx *rx) { if (rx) rx->have = 0; }
+int mem_net_rx_step(mem_net_rx *rx, int fd, mem_msgv *out) {
+    (void)rx; (void)fd; (void)out; return -1; /* peer gone: there is none */
+}
+#else
 #ifdef _WIN32
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
@@ -254,6 +291,8 @@ int mem_net_rx_step(mem_net_rx *rx, int fd, mem_msgv *out) {
  * the sibling branch's codec): a host-endian memcpy would silently
  * corrupt card angles on mixed-endian peers. The float is bit-cast to
  * uint32 IN MEMORY (host), then SERIALIZED as explicit LE bytes. */
+#endif /* !__wasi__ */
+
 static void put_f32_le(uint8_t *p, float v) {
     uint32_t b;
     memcpy(&b, &v, 4);

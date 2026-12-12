@@ -1,26 +1,27 @@
 #include "web_persist.h"
 #include <ame/error.h>
 #include <ame/fs.h>
-#include <emscripten.h>
+#include <stdio.h>
 
+/* THE PAGE HOOKS, STUBBED PENDING THE LOADER BRIDGE (S5, issue #3):
+ * the five EM_JS channels below were the Emscripten Module surface -
+ * storage-ready latch, status line, dirty flag, startup-failure marker,
+ * save-lock release. The page channel that replaces them is the loader
+ * bridge at the WASI seam (the shape tools/web_capture_parity/host.html
+ * proves); until that lands these log and no-op. The BROWSER-LOCK
+ * semantics went with the synchronous Emscripten boot that needed them.
+ */
 typedef enum { WEB_DISABLED, WEB_READY, WEB_BUSY, WEB_FAILED, WEB_STOPPING } WebState;
 static WebState state;
 static const char *pref(void) { return "/biscuit-prefs/"; }
-EM_JS(int, preloaded, (void), { return Module.ameBiscuitStorageReady === true; });
-EM_JS(void, status, (const char *message), {
-    if (typeof Module.ameBiscuitStatus === 'function')
-        Module.ameBiscuitStatus(UTF8ToString(message));
-});
-EM_JS(void, dirty, (int value), { Module.ameBiscuitDirty = !!value; });
-EM_JS(void, mark_startup_failed, (void), {
-    Module.ameBiscuitStartupError = 'Biscuit could not initialize its renderer or assets.';
-});
-EM_JS(void, release_lock, (void), {
-    if (typeof Module.ameBiscuitRelease === 'function') {
-        Module.ameBiscuitRelease();
-        Module.ameBiscuitRelease = null;
-    }
-});
+static void status(const char *message) {
+    fprintf(stderr, "biscuit: %s\n", message);
+}
+static void dirty(int value) { (void)value; }
+static void mark_startup_failed(void) {
+    fprintf(stderr, "biscuit: startup failed (renderer or assets)\n");
+}
+static void release_lock(void) {}
 static void sync_done(int ok, void *user) {
     (void)user;
     if (state == WEB_STOPPING) {
@@ -41,15 +42,17 @@ static void sync_done(int ok, void *user) {
     }
 }
 bool bf_web_persist_init(void) {
-    if (!preloaded()) {
-        state = WEB_DISABLED;
-        ame_log(AME_LOG_WARN, "Biscuit: browser storage not populated; refusing startup");
-        return false;
-    }
+    /* NO BROWSER STORE ON THIS BUILD (S5 is open on issue #3): run
+     * DEGRADED rather than refuse - a game that plays is a better
+     * answer than one that will not start because its saves cannot
+     * survive a reload. can_write() stays false so the save button
+     * says what is true; the bridge turns it back on. */
+    state = WEB_DISABLED;
     ame_fs_ops ops = {.pref_path = pref};
     ame_fs_set_ops(&ops);
-    state = WEB_READY;
-    status("Browser storage ready.");
+    status("Saves do not persist in this build yet (issue #3).");
+    ame_log(AME_LOG_WARN, "Biscuit: browser persistence unavailable (S5 open); "
+                          "running with session-only state");
     return true;
 }
 bool bf_web_persist_can_write(void) {

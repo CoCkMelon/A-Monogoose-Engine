@@ -32,7 +32,7 @@
  * the web cannot open.
  *
  * The guard tests __wasm__, not __EMSCRIPTEN__ || __wasi__. clang defines
- * __wasm__ for EVERY wasm32 target - emscripten, wasi and a bare
+ * __wasm__ for EVERY wasm32 target - the old JS-hosted one, wasi and a bare
  * wasm32-freestanding alike - and defines it on no native target, so it
  * is the one macro that says "this is the web" without a list to keep in
  * sync. Naming the two concrete toolchains instead left bare wasm32

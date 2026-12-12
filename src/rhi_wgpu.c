@@ -1018,6 +1018,20 @@ static void helper_rewind(void) {
     clear_cache.cursor = blit_cache.cursor = 0;
 }
 
+/* Forget every slot bound to a DYING view (the 8c928c0 audit): the
+ * slots key on the raw WGPUTextureView pointer, so a view released
+ * here and re-allocated at the same address later would match a bind
+ * group built on the dead one. The self-blit's snapshot view dies
+ * every call - the exact churn that reuses addresses. */
+static void helper_forget_view(rw_helper_cache *c, WGPUTextureView v) {
+    for (size_t i = 0; i < c->slots_n; i++)
+        if (c->slots[i].view == v) {
+            if (c->slots[i].group) wgpuBindGroupRelease(c->slots[i].group);
+            c->slots[i].group = NULL;
+            c->slots[i].view = NULL;
+        }
+}
+
 static rw_helper_pipeline *helper_variant(rw_helper_cache *c,
                                           WGPUTextureFormat format,
                                           unsigned mask) {
@@ -1492,7 +1506,13 @@ static void shader_release(int s) {
 }
 
 void rhi_shader_destroy(int shader) {
-    if (!rhi_shader_ok(shader)) return;
+    /* LIVENESS, NOT OK-NESS (the 8c928c0 audit): a shader that failed
+     * async validation is exactly the one callers destroy (render.c's
+     * compile-failure paths) - gating on rhi_shader_ok() made destroy a
+     * no-op there and leaked the slot, module, reflection map and diag
+     * (and again at rhi_shutdown, which destroys every slot). */
+    if (!shaders || shader < 0 || shader >= shaders_n || !shaders[shader].used)
+        return;
     shaders[shader].alive = false;
     shader_release(shader);
 }
@@ -2470,43 +2490,57 @@ static void draw(size_t count, size_t first, bool indexed) {
          * against the CURRENT pass target's height; st.vp stays
          * GL-convention because rhi.h's state queries are GL-shaped. */
         int th = pass.target ? tgts[pass.target].h : surf.h;
-        wgpuRenderPassEncoderSetViewport(g_pass, (float)st.vp[0],
-                                         (float)(th - st.vp[1] - st.vp[3]),
-                                         (float)st.vp[2], (float)st.vp[3], 0, 1);
-        wgpuRenderPassEncoderSetPipeline(g_pass, pipeline);
-        write_uniform_ring(p, offsets);
-        wgpuRenderPassEncoderSetBindGroup(g_pass, 0, group, p->uniforms, offsets);
-        /* Slots follow the pipeline's first-use order over the captures:
-         * the slot index of a buffer is the number of DISTINCT buffers
-         * first captured before it; a buffer seen earlier is already bound. */
-        for (size_t i = 0; l && i < l->n; i++) {
-            int vbuf = l->attribs[i].buf;
-            size_t slot = 0;
-            bool dup = false;
-            for (size_t k = 0; k < i; k++) {
-                if (l->attribs[k].buf == vbuf) { dup = true; break; }
-                bool first = true;
-                for (size_t m = 0; m < k; m++)
-                    if (l->attribs[m].buf == l->attribs[k].buf) {
-                        first = false;
-                        break;
-                    }
-                if (first) slot++;
+        int tw = pass.target ? tgts[pass.target].w : surf.w;
+        /* VALIDATE + CLAMP (the 8c928c0 audit): WebGPU validates the
+         * viewport rect against the attachment where GL clamps, and a
+         * GL-shaped st.vp can be degenerate or out of bounds - an
+         * unclamped rect here was a device-side validation error for
+         * the whole pass. Clamp like the GL drivers do; a rect that
+         * clamps to nothing draws nothing, which is also what GL does
+         * with a zero-sized viewport. */
+        float vx = st.vp[0], vy = (float)th - st.vp[1] - st.vp[3];
+        float vw = st.vp[2], vh = st.vp[3];
+        if (vx < 0) { vw += vx; vx = 0; }
+        if (vy < 0) { vh += vy; vy = 0; }
+        if (vx + vw > (float)tw) vw = (float)tw - vx;
+        if (vy + vh > (float)th) vh = (float)th - vy;
+        if (vw > 0 && vh > 0) {
+            wgpuRenderPassEncoderSetViewport(g_pass, vx, vy, vw, vh, 0, 1);
+            wgpuRenderPassEncoderSetPipeline(g_pass, pipeline);
+            write_uniform_ring(p, offsets);
+            wgpuRenderPassEncoderSetBindGroup(g_pass, 0, group, p->uniforms, offsets);
+            /* Slots follow the pipeline's first-use order over the captures:
+             * the slot index of a buffer is the number of DISTINCT buffers
+             * first captured before it; a buffer seen earlier is already bound. */
+            for (size_t i = 0; l && i < l->n; i++) {
+                int vbuf = l->attribs[i].buf;
+                size_t slot = 0;
+                bool dup = false;
+                for (size_t k = 0; k < i; k++) {
+                    if (l->attribs[k].buf == vbuf) { dup = true; break; }
+                    bool first = true;
+                    for (size_t m = 0; m < k; m++)
+                        if (l->attribs[m].buf == l->attribs[k].buf) {
+                            first = false;
+                            break;
+                        }
+                    if (first) slot++;
+                }
+                if (dup) continue;
+                wgpuRenderPassEncoderSetVertexBuffer(g_pass, (uint32_t)slot,
+                                                     bufs[vbuf].buf, 0,
+                                                     bufs[vbuf].bytes);
             }
-            if (dup) continue;
-            wgpuRenderPassEncoderSetVertexBuffer(g_pass, (uint32_t)slot,
-                                                 bufs[vbuf].buf, 0,
-                                                 bufs[vbuf].bytes);
-        }
-        if (indexed) {
-            wgpuRenderPassEncoderSetIndexBuffer(g_pass, bufs[ibuf].buf, index_format,
-                                                0, bufs[ibuf].bytes);
-            wgpuRenderPassEncoderDrawIndexed(g_pass, (uint32_t)count, 1,
-                                              (uint32_t)first, 0, 0);
-        } else {
-            wgpuRenderPassEncoderDraw(g_pass, (uint32_t)count, 1, (uint32_t)first, 0);
-        }
+            if (indexed) {
+                wgpuRenderPassEncoderSetIndexBuffer(g_pass, bufs[ibuf].buf, index_format,
+                                                    0, bufs[ibuf].bytes);
+                wgpuRenderPassEncoderDrawIndexed(g_pass, (uint32_t)count, 1,
+                                                  (uint32_t)first, 0, 0);
+            } else {
+                wgpuRenderPassEncoderDraw(g_pass, (uint32_t)count, 1, (uint32_t)first, 0);
+            }
         if (!pass.target && pass.colors && count) surf.drew = true;
+        }
     }
     free(offsets);
 }
@@ -2742,6 +2776,7 @@ void rhi_blit(int src, int dst, int sx, int sy, int sw, int sh,
         float full[] = { 0, 0, (float)tgts[src].w, (float)tgts[src].h };
         float identity[] = { 0, 0, 1, 1 };
         if (!record_blit(view, scratch, tgts[src].format, full, identity, false)) {
+            helper_forget_view(&blit_cache, scratch);
             wgpuTextureViewRelease(scratch);
             return;
         }
@@ -2751,7 +2786,10 @@ void rhi_blit(int src, int dst, int sx, int sy, int sw, int sh,
     WGPUTextureFormat format = dst ? tgts[dst].format : g_surface_format;
     if (destination && record_blit(view, destination, format, vp, uv, true) && !dst)
         surf.drew = true;
-    if (scratch) wgpuTextureViewRelease(scratch);
+    if (scratch) {
+        helper_forget_view(&blit_cache, scratch);
+        wgpuTextureViewRelease(scratch);
+    }
 }
 
 static void raster_shutdown(void) {
@@ -3037,10 +3075,18 @@ typedef struct {
     bool failed;    /* the map was refused */
 } rw_capture;
 static rw_capture g_capture;
+/* STALE-CAPTURE GUARD (the 8c928c0 audit): a map's callback outlives
+ * rhi_shutdown/rhi_init and would otherwise write its verdict into a
+ * LATER capture's state. Every reset moves the generation; the map
+ * carries it as userdata and a callback that does not match is a
+ * no-op. */
+static unsigned g_capture_gen;
 
 static void on_capture_map(WGPUMapAsyncStatus status,
                          WGPUStringView msg, void *u1, void *u2) {
-    (void)u1; (void)u2;
+    (void)u2;
+    if ((unsigned)(uintptr_t)u1 != g_capture_gen)
+        return; /* a stale capture's map (shutdown/reinit raced it) */
     if (status != WGPUMapAsyncStatus_Success) {
         g_capture.failed = true;
         ame_set_errorf(AME_ERR_PLATFORM,
@@ -3052,8 +3098,16 @@ static void on_capture_map(WGPUMapAsyncStatus status,
 }
 
 static void capture_reset(void) {
-    if (g_capture.buf) wgpuBufferUnmap(g_capture.buf);
-    if (g_capture.buf) wgpuBufferRelease(g_capture.buf);
+    g_capture_gen++;
+    if (g_capture.buf) {
+        /* unmap only what mapped (or is mapping): on a never-mapped
+         * buffer the call is a no-op the API does not need, and on a
+         * PENDING map it cancels - the cancellation callback is exactly
+         * the stale-write case the generation eats */
+        if (g_capture.map_issued)
+            wgpuBufferUnmap(g_capture.buf);
+        wgpuBufferRelease(g_capture.buf);
+    }
     g_capture = (rw_capture){0};
 }
 
@@ -3079,6 +3133,7 @@ bool rhi_read_pixels(int target, int x, int y, int w, int h, void *out) {
             WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
             cb.mode = WGPUCallbackMode_AllowSpontaneous;
             cb.callback = on_capture_map;
+            cb.userdata1 = (void *)(uintptr_t)g_capture_gen;
             (void)wgpuBufferMapAsync(g_capture.buf, WGPUMapMode_Read, 0,
                                      (size_t)g_capture.pitch * (size_t)g_capture.h,
                                      cb);
@@ -3141,6 +3196,7 @@ bool rhi_read_pixels(int target, int x, int y, int w, int h, void *out) {
      * refusing: the offscreen probe never asked for target 0). */
     WGPUTexture src_handle;
     WGPUTextureFormat src_fmt;
+    int src_w, src_h;
     if (target == 0) {
         if (!surf.tex) {
             ame_set_error(AME_ERR_INVALID_ARGUMENT,
@@ -3149,14 +3205,30 @@ bool rhi_read_pixels(int target, int x, int y, int w, int h, void *out) {
         }
         src_handle = surf.tex;
         src_fmt = g_surface_format;
+        src_w = surf.w;
+        src_h = surf.h;
     } else {
-        if (!tgts[target].used || !tgts[target].color_tex) {
+        /* BOUNDS AND LIVENESS FIRST (the 8c928c0 audit): the handle is
+         * 1..tgts_n and USED - an unchecked index reads tgts[0] or a
+         * NULL table (the capture after rp_end_frame produced exactly
+         * that handle) */
+        if (!tgts || target < 0 || target > tgts_n ||
+            !tgts[target].used || !tgts[target].color_tex) {
             ame_set_error(AME_ERR_INVALID_ARGUMENT,
                           "rhi_wgpu: readback target has no colour attachment");
             return false;
         }
         src_handle = texs[tgts[target].color_tex].tex;
         src_fmt = tgts[target].format;
+        src_w = tgts[target].w;
+        src_h = tgts[target].h;
+    }
+    if (x < 0 || y < 0 || w > src_w || h > src_h ||
+        x > src_w - w || y > src_h - h) {
+        ame_set_errorf(AME_ERR_INVALID_ARGUMENT,
+                       "rhi_wgpu: readback rect %d,%d %dx%d is outside the "
+                       "%dx%d source", x, y, w, h, src_w, src_h);
+        return false;
     }
     if (src_fmt != WGPUTextureFormat_RGBA8Unorm &&
         src_fmt != WGPUTextureFormat_RGBA8UnormSrgb &&
@@ -3188,12 +3260,29 @@ bool rhi_read_pixels(int target, int x, int y, int w, int h, void *out) {
     l.bytesPerRow = (uint32_t)pitch;
     WGPUTexelCopyTextureInfo src_tex = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
     src_tex.texture = src_handle;
+    /* ORIGIN STAYS GL-DIRECT, paired with the straight copy-out below:
+     * buffer row r must be image row y+r (glReadPixels' rect), and the
+     * copy hands back texture rows in order - so origin.y = y. The
+     * UPLOAD's region origin is the flipped one (H - y - h) because its
+     * staging flips rows too (two flips, one pair); flipping this
+     * origin without flipping the copy-out would unpair the readback
+     * and mirror every sub-rect against the full capture (the 8c928c0
+     * audit proposed exactly that; the full-rect parity measurement
+     * cannot distinguish y from H-y-h - both are 0 there - so the
+     * pairing is what decides). */
     src_tex.origin = (WGPUOrigin3D){ (uint32_t)x, (uint32_t)y, 0 };
     WGPUExtent3D size = { (uint32_t)w, (uint32_t)h, 1 };
     if (!ensure_encoder()) {
         capture_reset();
         return false;
     }
+    /* THE COPY IS NOT A PASS: an encoder holds at most ONE open pass,
+     * so whatever the frame left open closes first (the audit's
+     * ordering rule). The raster pass reopens on the next draw with
+     * LoadOp_Load - open_pass consumes pass.clear at its end, so the
+     * reopen cannot re-clear. */
+    close_compute();
+    close_pass();
     WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
     dst.layout = l;
     dst.buffer = g_capture.buf;

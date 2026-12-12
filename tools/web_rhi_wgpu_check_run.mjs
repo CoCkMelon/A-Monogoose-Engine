@@ -25,6 +25,7 @@ let submits = 0, writes = 0, textures = 0;
 let draws = 0, passes = 0, pipelines = 0, bindGroups = 0;
 let shaderSourceErrors = 0;
 let readbackCopies = 0;
+let readbackOriginY = -1;
 const shaders = [];
 let computePipelines = 0, computePasses = 0, dispatches = 0, computeBindGroups = 0;
 let surfaceConfigures = 0, surfaceAcquires = 0, surfaceSubmits = 0;
@@ -123,6 +124,10 @@ function drawEncoder() {
         // BOTTOM-UP contract: the first output row must carry the source's
         // LAST row's pattern
         readbackCopies += 1;
+        /* the rect's GL y must reach the copy's ORIGIN unflipped (the
+         * 8c928c0 audit's formula debate): pinned below as the pair's
+         * one observable half */
+        readbackOriginY = (src && src.origin && src.origin.y) || 0;
         const pitch = Number(dst.bytesPerRow) || 256;
         const h = Number(size.height), w = Number(size.width);
         const data = dst.buffer && dst.buffer.data;
@@ -421,6 +426,16 @@ async function main() {
     }
     if (readbackCopies < 1) {
         console.error('FAIL readback: no copyTextureToBuffer reached the mock');
+        short = true;
+    }
+    /* the probe's rect is (0, 2, 8, 4): the GL y reaches the copy's
+     * ORIGIN unflipped - the (direct origin, straight rows) pair keeps
+     * a sub-rect consistent with the full capture (the 8c928c0 audit's
+     * flip proposal would mirror sub-rects against it) */
+    if (readbackCopies > 0 && readbackOriginY !== 2) {
+        console.error('FAIL readback origin: rect y=2 reached the copy as '
+            + `origin.y=${readbackOriginY} (expected 2: the one-flip-point rule `
+            + 'pairs the readback with a DIRECT origin and straight rows)');
         short = true;
     }
     if (shaderSourceErrors > 0) {

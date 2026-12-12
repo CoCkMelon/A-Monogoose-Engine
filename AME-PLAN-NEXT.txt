@@ -191,11 +191,35 @@ STEP 6 - Emscripten removal, S2-S6 (#241's plan)   [CLAIMED: THIS
        the golden gate's tolerance.
     S4 app_web.c loop -> sdlop_web_frame; EM_ASM/selector code deleted.
     S5 fs.c persistence gap (no storage import in SDLop's 28 - a DECISION
-       for the thread: upstream imports or drop web persistence) +
-       biscuit's six EM_JS.
+       for the thread: upstream imports or drop web persistence).
+       The decision + its options + the evidence went to #3 on 2026-12-12
+       (three options: upstream imports, drop, or a loader-side WASI-fs
+       bridge - the seam tools/web_capture_parity/host.html already
+       proves; recommendation: the bridge, with upstream as the
+       migration). NOTHING LANDS HERE UNTIL THE THREAD RULES.
+    S5-adjacent (landed with S6, before the ruling): the six EM_JS page
+       hooks are the loader bridge's shape now - app.c keeps the JS->C
+       exports (BF_WEB_EXPORT), web_persist.c's C->JS half logs through
+       stubs, and the game RUNS DEGRADED (saves do not persist; the save
+       button says so) rather than refusing to start. The bridge turns
+       them back on.
     S6 delete Emscripten: web/build.sh emsdk path, the web (Emscripten
-       C23 compile) job, re-pin the bundles against zig output.
-       GATE: grep -rn emscripten src include examples -> zero.
+       C23 compile) job, re-pin the bundles against zig output. DONE
+       (this commit): the bundles are SDLop reactors (zig, wasm32-wasi)
+       built through tools/web_reactor_build.sh - the SAME TU assembly
+       the gates use; web/loader.js boots them through web/sdlop.mjs and
+       attaches the wasm audio sink (web/ame_audio.mjs: the #266 P4
+       handoff - the Pages builds get sound); the runtime is fetched at
+       the pin (web/*.mjs + its generated webgl_glue.mjs); the emcc
+       test-harness invocations became zig + tools/wasi_run.mjs; pages.yml
+       and the CI job lost their emsdk pins.
+       GATE: tools/emscripten_gone_check.sh (grep -rn emscripten src
+       include examples -> zero) - its own CI step.
+       NAMED REMAINDER (coverage visibly parked, not silently gone):
+       the drop-scale harness (mechanical - the boot-gate shape) and the
+       instrumented Biscuit browser suite (gated on S5: its subject IS
+       the persistence the ruling gives or withholds) are emcc build
+       scripts and step out of CI until their wasi conversions land.
   The claim supersedes the [other lane] line above it per the operator
   directive; announced on #3 and #241 in the same push. The S5 decision
   comes back to the thread before that step lands.
@@ -287,6 +311,12 @@ STEP 7 - the WebGPU pivot: another renderer for another API
             window at the GL level now - rp_read_pixels is the
             frame's pixels), W3b 34/34, both boot checks, parity
             byte-identical.                DONE (this commit)
+            CI-ENFORCED (the 2026-12-12 post-merge audit's demand:
+            a gate only ever run by hand is a measurement, not a
+            gate): the web-sdlop job runs
+            tools/web_capture_parity_check.sh as its own step after
+            W3b.1, reusing the job's two SDLop trees - the claim now
+            has recurring proof, not a run somebody did once.
             DESIGN (2026-12-09): deferred capture. WebGPU cannot
             satisfy rp_read_pixels' synchronous contract (mapAsync
             needs the host's event loop - spinning inside wasm can
@@ -303,6 +333,19 @@ STEP 7 - the WebGPU pivot: another renderer for another API
             one-flip-point rule pairs with 2b.6's upload flip) so
             rp_read_pixels' bottom-up contract holds on both backends
             and its own top-down flip is backend-neutral.
+    W3c.3  THE SITE RUNS WEBGPU (the pivot's user-facing coda): every
+           game builds twice - the WebGPU reactor is the PRIMARY the
+           loader boots and the GL reactor is the runtime FALLBACK for a
+           browser with no adapter (web/build.sh asserts each artifact
+           carries its own backend). web/loader.js picks per a real
+           adapter probe, claims the card's canvas through the SDLop
+           first-window getElementById("canvas") seam (a FIFO claim
+           queue - N concurrent games each bind their own canvas), and
+           pairs the audio resumes (the AudioContext's + the engine's)
+           on one gesture. The loader smoke
+           (tools/web_site_smoke_check.sh) boots a game on WebGPU in a
+           real browser - the users' path, which no other gate covered -
+           and runs in CI.                 DONE (this commit series)
   GATES: web_sdlop_check / web_gl_check / web_boot_check (S2-S4),
   web_gpu_check (W1), web_rhi_wgpu_check (W3b), render_gl_surface_check
   (the 0-gl-call pin), gl_targets_check, tools/generated_check.

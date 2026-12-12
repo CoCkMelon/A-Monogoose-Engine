@@ -37,20 +37,21 @@ jobs:
         with:
           node-version: 22
 
-      # PINNED: 7.0.1 is the toolchain that byte-reproduces the committed
-      # docs/games bundles (md5-identical, measured 2026-12-04). "latest"
-      # rolled to 7.0.2 on the runner, whose emcc fails BEFORE reading any
-      # of our code: "unexpected binaryen version: 134 (expected 133)
-      # [-Wversion-check] [-Werror]" - an upstream packaging mismatch, not
-      # a build-script problem. Every other toolchain here is pinned for
-      # the same reason (SDL 3.4.16, NDK r27c, gradle 7.5). Bump this pin
-      # deliberately, with a bundle rebuild + verification, not by drift.
-      - uses: emscripten-core/setup-emsdk@v16
-        with:
-          version: 7.0.1
+      # NO EMSCRIPTEN (S6): zig + the pinned SDLop RELEASE ASSET build
+      # the bundles as wasm32-wasi reactors; web/build.sh fetches the
+      # runtime at the same pin. Everything is pinned for the same
+      # reason (SDL 3.4.16, NDK r27c, gradle 7.5): bump deliberately,
+      # with a bundle rebuild + verification, not by drift.
+      - name: toolchain (zig, via pip)
+        run: |
+          pip3 install --user --break-system-packages ziglang
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: build (emcc -> docs/games/*.js, single file each)
-        run: sh web/build.sh
+      - name: SDLop prebuilt for the pin (release asset)
+        run: sh tools/sdlop_dist.sh web-wasm32-Release "$RUNNER_TEMP/sdlop-dist-web"
+
+      - name: build (zig -> docs/games/*.wasm + the runtime)
+        run: AME_SDLOP_DIST="$RUNNER_TEMP/sdlop-dist-web" sh web/build.sh
 
       - name: refresh docs/ when the build changed
         run: |

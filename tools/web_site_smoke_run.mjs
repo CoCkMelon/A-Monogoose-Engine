@@ -1,0 +1,104 @@
+#!/usr/bin/env node
+/*
+  tools/web_site_smoke_run.mjs - boot the SITE (docs/) in a real browser
+  and prove the LOADER works: the flavor pick (WebGPU primary, GL
+  fallback), the runtime fetch, the reactor boot, and the engine's own
+  provenance line.
+
+  This is the one path no other gate covers: the boot gates run the
+  reactors under node/the mock; the parity gate runs its own probe app.
+  The SITE's loader (web/loader.js) is what the users actually touch.
+
+  Known limit (named in tools/web_capture_parity_check.sh's header):
+  headless Chromium's software WebGPU drops the device at the first
+  canvas texture, so this smoke proves the BOOT, not the presented
+  pixels - those are the capture-parity gate's claim.
+
+    node tools/web_site_smoke_run.mjs <docs-dir> <game> [--expect webgpu|gl]
+*/
+import http from "node:http";
+import { createReadStream, existsSync, statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { extname, join, resolve } from "node:path";
+import { createRequire } from "node:module";
+
+const [dir, game, ...rest] = process.argv.slice(2);
+if (!dir || !game) {
+    console.error("usage: node tools/web_site_smoke_run.mjs <docs-dir> <game> [--expect webgpu|gl]");
+    process.exit(2);
+}
+const expect = rest.includes("--expect") ? rest[rest.indexOf("--expect") + 1] : null;
+
+function findChrome() {
+    for (const name of [process.env.CHROME_PATH, process.env.CHROMIUM_PATH]) {
+        if (name && existsSync(name)) return name;
+    }
+    for (const name of ["chromium", "chromium-browser", "google-chrome"]) {
+        try { return execFileSync("which", [name], { encoding: "utf8" }).trim(); }
+        catch { /* next */ }
+    }
+    return null;
+}
+function findPuppeteer() {
+    const require = createRequire(import.meta.url);
+    for (const d of [join(resolve("."), "node_modules"), process.env.PUPPETEER_CORE].filter(Boolean)) {
+        try { return require(require.resolve("puppeteer-core", { paths: [d] })); }
+        catch { /* next */ }
+    }
+    return null;
+}
+
+const MIME = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript",
+               ".wasm": "application/wasm", ".css": "text/css" };
+const server = http.createServer((req, res) => {
+    const p = join(resolve(dir), decodeURIComponent(req.url.split("?")[0]));
+    if (!existsSync(p) || !statSync(p).isFile()) return res.writeHead(404).end("no");
+    res.writeHead(200, { "content-type": MIME[extname(p)] || "application/octet-stream" });
+    createReadStream(p).pipe(res);
+});
+await new Promise((r) => server.listen(0, "127.0.0.1", r));
+
+const chrome = findChrome(), puppeteer = findPuppeteer();
+if (!chrome || !puppeteer) {
+    console.error("smoke: need Chromium (CHROME_PATH) and puppeteer-core (PUPPETEER_CORE)");
+    process.exit(2);
+}
+const url = `http://127.0.0.1:${server.address().port}/index.html?play=AmeLine`;
+const browser = await puppeteer.launch({
+    executablePath: chrome, headless: true,
+    args: ["--no-sandbox", "--disable-dev-shm-usage", "--enable-unsafe-swiftshader",
+           "--enable-unsafe-webgpu", "--use-webgpu-adapter=swiftshader"] });
+let verdict = 1;
+try {
+    const page = await browser.newPage();
+    const log = [];
+    page.on("console", (m) => log.push(m.text()));
+    await page.goto(url, { waitUntil: "load", timeout: 30000 });
+    /* the deep link auto-clicks Play; give the boot a few seconds, then
+     * the log decides (the provenance line is the app's own) */
+    await new Promise((r) => setTimeout(r, 8000));
+    const text = log.join("\n");
+    const booted = /line_draw: sort=/.test(text);
+    const flavor = /renderer=SDLop webgpu bridge/.test(text) ? "webgpu"
+                 : /renderer=/.test(text) ? "gl" : null;
+    const status = await page.evaluate(() => {
+        const el = document.querySelector(".game .st");
+        return el ? el.textContent : "(no card status)";
+    });
+    if (!booted) {
+        console.error("SMOKE FAIL: the engine's provenance line never appeared");
+        console.error("card status: " + status);
+        console.error(text.split("\n").join("\n"));
+    } else if (expect && flavor !== expect) {
+        console.error(`SMOKE FAIL: expected the ${expect} flavor, got ${flavor}`);
+    } else {
+        console.log(`SMOKE OK: ${game} booted on ${flavor}`);
+        verdict = 0;
+    }
+} catch (e) {
+    console.error("SMOKE FAIL: " + (e && e.message ? e.message : e));
+} finally {
+    await browser.close();
+    server.close();
+}
+process.exit(verdict);

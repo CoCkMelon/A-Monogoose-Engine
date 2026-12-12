@@ -83,15 +83,26 @@ fi
 [ -f "$BUILD/web/sdlop.mjs" ] || fail "no web/sdlop.mjs in the build dir"
 
 say "the rhi_wgpu probe (W3b.1)"
+# render.c AND ITS TABLE ARE IN THE LINK (flagged in four consecutive
+# audits; finally closed here): the gate's link trace is what catches a
+# backend missing a core-called entry point - the class that hid the VBO
+# trio behind an app-level shim. A probe that links only rhi_wgpu.c
+# validates the backend against ITSELF; the core is the real consumer,
+# and every core-side blocker in this lane was found by hand-tracing
+# because this file never compiled the core it validates. The probe
+# still drives rhi.h directly - render.c rides along for the link.
 zig cc -target wasm32-wasi -mexec-model=reactor -std=gnu2x -O2 \
     -ffp-contract=off -Wall -Wextra -Werror -DAME_2D=1 \
     -DSDLOP_WEB=1 \
-    -I"$ROOT/include" -I"$ROOT/src" -I"$SDLOP_SRC/include" \
+    -I"$ROOT/include" -I"$ROOT/src" -I"$ROOT/generated" \
+    -I"$ROOT/external/khronos" -I"$SDLOP_SRC/include" \
     -Wl,--export=__main_void -Wl,-z,stack-size=1048576 -Wl,--strip-debug \
     "$ROOT/tools/web_rhi_wgpu_check_main.c" \
     "$ROOT/src/rhi_wgpu.c" \
     "$ROOT/src/error.c" \
     "$ROOT/src/fs.c" \
+    "$ROOT/src/render.c" \
+    "$ROOT/generated/shaders_wgsl_gen.c" \
     "$BUILD/libsdlop.a" -lm -o "$OUT"
 echo "built: $OUT"
 

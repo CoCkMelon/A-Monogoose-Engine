@@ -7,9 +7,19 @@
 <meta name="description" content="A Mongoose Engine games compiled from C to WebAssembly. No ports, no rewrites: the same C23 sources as desktop.">
 <style>
   :root { color-scheme: dark; }
+  /* THE ENGINE'S OWN FACE (assets/fonts/Unifont.otf): the games ship
+   * this pixel face - the site that sells them should not open in a
+   * system font the visitor's OS picked. swap so text is readable while
+   * the face loads; sans-serif is only the fallback. */
+  @font-face {
+    font-family: "ame-unifont";
+    src: url("fonts/Unifont.otf") format("opentype");
+    font-display: swap;
+  }
   body { margin: 0 auto; max-width: 900px; padding: 24px 16px 64px;
          background: #0b0e11; color: #d7dde3;
-         font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+         font: 15px/1.5 "ame-unifont", system-ui, sans-serif; }
+  code { font-family: "ame-unifont", ui-monospace, monospace; }
   h1 { font-size: 22px; margin: 0 0 4px; }
   p.sub { margin: 0 0 24px; color: #8b949e; }
   p.sub code, .game code { color: #7ee2a8; }
@@ -32,33 +42,34 @@
 <body>
 <h1>ame-next — the C engine, in your browser</h1>
 <p class="sub">Each game below is <code>web/build.sh</code> output: the same C23 sources as
-desktop, compiled with Emscripten to a single <code>.js</code> (WASM inlined). The only
-page loader starts each bundle on demand. Click Play — bundles lazy-load per game.</p>
+desktop, compiled with <code>zig</code> to wasm32-wasi reactors on SDLop. The loader
+boots each on <b>WebGPU</b> (rhi_wgpu + baked WGSL) and falls back to GL where no
+adapter exists. Click Play — one reactor lazy-loads per game.</p>
 
-<div class="game" data-js="memory_game.js" data-factory="AmeMemory">
+<div class="game" data-game="memory_game" data-factory="AmeMemory">
   <h2>Memory — competitive pairs (3D)</h2>
   <p>Two players alternate opening cards on a 3D table. Local hot-seat: click two cards per turn.</p>
   <div class="wrap"><canvas id="game-memory" style="aspect-ratio:16/9" width="1280" height="720" tabindex="0"></canvas></div>
   <button>Play</button><span class="st"></span>
 </div>
 
-<div class="game" data-js="raymarch.js" data-factory="AmeRm">
+<div class="game" data-game="raymarch" data-factory="AmeRm">
   <h2>Raymarch Arcade (CPU SDF)</h2>
   <p>Software raymarcher into one dynamic texture. Arrows / A,D to move, Esc quits.</p>
   <div class="wrap"><canvas id="game-raymarch" style="aspect-ratio:16/9" width="1280" height="720" tabindex="0"></canvas></div>
   <button>Play</button><span class="st"></span>
 </div>
 
-<div class="game" data-js="line_draw.js" data-factory="AmeLine">
+<div class="game" data-game="line_draw" data-factory="AmeLine">
   <h2>Line Draw</h2>
   <p>Freehand sketch: hold the mouse to draw. C clears.</p>
   <div class="wrap"><canvas id="game-line" style="aspect-ratio:4/3" width="800" height="600" tabindex="0"></canvas></div>
   <button>Play</button><span class="st"></span>
 </div>
 
-<div class="game" data-js="biscuit.js" data-factory="AmeBiscuit">
+<div class="game" data-game="biscuit" data-factory="AmeBiscuit">
   <h2>Biscuit Fuel</h2>
-  <p>Drive with W/S and A/D. Browser storage needs a secure context and one open Biscuit tab.</p>
+  <p>Drive with W/S and A/D. Saves do not persist in this build yet (issue #3); the save button says so.</p>
   <div class="wrap"><canvas id="game-biscuit" style="aspect-ratio:16/9" width="1280" height="720" tabindex="0"></canvas></div>
   <button>Play</button><span class="st" role="status" aria-live="polite"></span>
   <div class="biscuit-controls">
@@ -75,7 +86,7 @@ page loader starts each bundle on demand. Click Play — bundles lazy-load per g
 </div>
 
 <footer>Source: <a href="https://github.com/CoCkMelon/A-Monogoose-Engine">A-Monogoose-Engine</a>
-· build: <code>web/build.sh</code> (emcc, SDL3 port, single-file WASM)</footer>
+· build: <code>web/build.sh</code> (zig + SDLop: wasm32-wasi reactors, WebGPU primary, GL fallback)</footer>
 <script src="games/loader.js"></script>
 </body>
 </html>

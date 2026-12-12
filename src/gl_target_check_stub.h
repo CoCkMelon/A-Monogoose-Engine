@@ -3,7 +3,7 @@
  * WHY A STUB AND NOT A REAL HEADER: the check exists to compile the
  * AME_GL_DIRECT branch on a machine that may have no GLES headers at all, and
  * the property it must preserve is that the 4.3 COMPUTE ENUMS ARE ABSENT -
- * that absence is exactly what broke the emscripten build (round 1 of three).
+ * that absence is exactly what broke the legacy web build (round 1 of three).
  * The vendored glcorearb.h would supply those enums and defeat the check;
  * <GLES3/gl3.h> makes the check refuse to run wherever the header is missing.
  *
