@@ -47,7 +47,14 @@ jobs:
           pip3 install --user --break-system-packages ziglang
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
+      # The token is what keeps this step's pin check off the unauthenticated
+      # GitHub API (60 req/h per IP, shared across the runner). Without it this
+      # step - and therefore the DEPLOY - dies on a bare "HTTP 403" whenever
+      # the runner's neighbours have spent the budget. Same secret the CI
+      # SDLop lanes already use.
       - name: SDLop prebuilt for the pin (release asset)
+        env:
+          SDLOP_ARTIFACT_TOKEN: ${{ secrets.SDLOP_ARTIFACT_TOKEN }}
         run: sh tools/sdlop_dist.sh web-wasm32-Release "$RUNNER_TEMP/sdlop-dist-web"
 
       - name: build (zig -> docs/games/*.wasm + the runtime)
