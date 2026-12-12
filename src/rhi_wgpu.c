@@ -83,7 +83,17 @@ static int g_layout, g_array_binding, g_index_type = RHI_TYPE_U32;
 /* the uniform kinds come first: is_uniform() is a range test */
 enum { RW_FLOAT, RW_INT, RW_VEC2, RW_VEC3, RW_VEC4, RW_MAT4, RW_TEXTURE2D,
        RW_DEPTH2D, RW_STORAGE, RW_IMAGE2D };
-typedef struct { char *name; int binding, type; WGPUTextureFormat format; } rw_reflect;
+typedef struct {
+    char *name;
+    int binding, type;
+    WGPUTextureFormat format;
+    /* UNIFORM placement inside the module's merged std140 block (the bake
+     * emits ONE DynamicUniformBuffer per module - WebGPU caps those at 8
+     * per pipeline layout, so one block per uniform cannot express a 3D
+     * program's 10). Zero for every other kind. */
+    unsigned offset, size;     /* byte offset and size inside the block */
+    unsigned block;            /* the block's aligned extent, 0 = not a block root */
+} rw_reflect;
 
 /* image2d's FORMAT words (the bake's WGSL spellings) and the GL sized
  * format the core passes rhi_bind_image for the same storage format */
@@ -141,6 +151,19 @@ typedef struct {
     rw_group *groups;
     WGPUBuffer ring;
     size_t ring_slots, cursor, uniforms;
+    /* ONE DYNAMIC UNIFORM BUFFER PER MODULE. WebGPU's default (and the
+     * only value adapters actually offer) maxDynamicUniformBuffersPer-
+     * PipelineLayout is 8, and a vert/frag pair shares one pipeline
+     * layout, so a program cannot have one dynamic uniform per uniform.
+     * The bake merges each module's uniforms into one std140 block
+     * ("//ame-reflect: block N EXTENT"), so a program needs at most TWO -
+     * one for the vertex module, one for the fragment module - and the
+     * number is counted in blocks, not in uniforms. Each block is one
+     * whole ring SLOT, so the dynamic offsets are slot-aligned and any
+     * block size fits without a per-uniform stride. */
+    unsigned *block_binding;      /* the block binding of each dynamic buffer */
+    size_t *block_bytes;          /* its extent, in the reflect map's order */
+    size_t blocks, block_slot;    /* block_slot = per-block ring stride */
     uint64_t generation;
 } rw_program;
 static rw_program *programs;
@@ -1331,6 +1354,20 @@ static bool reflect_binding(rw_word word, int *binding) {
     return true;
 }
 
+/* Unsigned word -> u32, for the merged block's OFFSET/SIZE/STRIDE. */
+static bool reflect_u32(rw_word word, unsigned *out) {
+    if (!word.n) return false;
+    unsigned long long v = 0;
+    for (size_t i = 0; i < word.n; i++) {
+        int digit = word.p[i] - '0';
+        if (digit < 0 || digit > 9) return false;
+        v = v * 10u + (unsigned)digit;
+        if (v > UINT32_MAX) return false;
+    }
+    *out = (unsigned)v;
+    return true;
+}
+
 static int reflect_type(rw_word kind, rw_word type) {
     if (word_is(kind, "texture2d") && !type.n) return RW_TEXTURE2D;
     if (word_is(kind, "depth2d") && !type.n) return RW_DEPTH2D;
@@ -1364,10 +1401,54 @@ static const char *parse_reflect(const char *src, const char *end,
         rw_word number = reflect_word(&line, eol);
         rw_word kind = reflect_word(&line, eol);
         rw_word type = reflect_word(&line, eol);
+        /* The merged-block form carries three numbers after the type:
+         * OFFSET SIZE STRIDE. The block's own line is
+         * "//ame-reflect: block BINDING EXTENT". */
+        rw_word woff = reflect_word(&line, eol);
+        rw_word wsize = reflect_word(&line, eol);
+        rw_word wstride = reflect_word(&line, eol);
         int binding, t = reflect_type(kind, type);
+        /* The BLOCK line comes first: it has no TYPE word
+         * ("//ame-reflect: block N EXTENT"), so reflect_type rejects it. */
+        if (word_is(name, "block")) {
+            unsigned extent = 0;
+            /* The line is "block BINDING EXTENT" - three words, so the
+             * extent arrives in `kind` (there is no TYPE word). Require
+             * exactly that and nothing after it: reflect_word does not
+             * treat '\n' as space, so a trailing check here also proves
+             * no fourth word was read from the next line. */
+            if (!reflect_binding(number, &binding) || !kind.n || type.n ||
+                woff.n || reflect_word(&line, eol).n ||
+                !reflect_u32(kind, &extent) || !extent)
+                return "malformed //ame-reflect block extent";
+            /* Stamp the extent on the block's own binding: that entry is
+             * the program's one dynamic buffer, and the map lines for its
+             * members carry their offsets inside it. */
+            bool found = false;
+            for (size_t i = 0; i < *n; i++)
+                if ((*map)[i].type <= RW_MAT4 && (*map)[i].binding == binding) {
+                    (*map)[i].block = extent;
+                    found = true;
+                }
+            if (!found) return "//ame-reflect block precedes its members";
+            continue;
+        }
         if (!name.n || !reflect_binding(number, &binding) || t < 0 ||
             reflect_word(&line, eol).n)
             return "malformed //ame-reflect entry";
+        unsigned off = 0, sz = 0, stride = 0;
+        if (t == RW_TEXTURE2D || t == RW_DEPTH2D || t == RW_STORAGE ||
+            t == RW_IMAGE2D) {
+            if (woff.n || wsize.n || wstride.n)
+                return "malformed //ame-reflect entry";
+        } else if (!woff.n || !wsize.n || !wstride.n ||
+                   !reflect_u32(woff, &off) || !reflect_u32(wsize, &sz) ||
+                   !reflect_u32(wstride, &stride) || !stride || !sz ||
+                   off % stride)
+            /* The OFFSET must be aligned to the member's alignment, but its
+             * SIZE need not be a multiple of it: a vec3 is 12 bytes at 16
+             * alignment, so sz % stride is legitimately non-zero. */
+            return "malformed //ame-reflect uniform offset";
         WGPUTextureFormat format = WGPUTextureFormat_Undefined;
         if (t == RW_IMAGE2D) {
             for (size_t i = 0; i < sizeof image_formats / sizeof *image_formats; i++)
@@ -1380,7 +1461,7 @@ static const char *parse_reflect(const char *src, const char *end,
         *map = q;
         char *s = copy_name(name.p, name.n);
         if (!s) return "could not allocate a //ame-reflect name";
-        q[(*n)++] = (rw_reflect){ s, binding, t, format };
+        q[(*n)++] = (rw_reflect){ s, binding, t, format, off, sz, 0 };
     }
     return NULL;
 }
@@ -1641,7 +1722,12 @@ static void program_unlink(rw_program *p) {
     free(p->map);
     free(p->diag);
     p->ring = NULL;
+    free(p->block_binding);
+    free(p->block_bytes);
+    p->block_binding = NULL;
+    p->block_bytes = NULL;
     p->ring_slots = p->cursor = p->uniforms = 0;
+    p->blocks = p->block_slot = 0;
     p->layout = NULL;
     p->group = NULL;
     p->map = NULL;
@@ -1655,6 +1741,13 @@ static bool is_uniform(int type) {
 
 static size_t uniform_block_size(int type) {
     return type == RW_MAT4 ? 64 : 16;
+}
+
+/* Is this block binding already in the program's dynamic-buffer list? */
+static bool block_seen(const rw_program *p, int binding) {
+    for (size_t i = 0; i < p->blocks; i++)
+        if (p->block_binding[i] == (unsigned)binding) return true;
+    return false;
 }
 
 static size_t describe_binding(const rw_reflect *entry, bool compute,
@@ -1688,8 +1781,10 @@ static size_t describe_binding(const rw_reflect *entry, bool compute,
         e.storageTexture.viewDimension = WGPUTextureViewDimension_2D;
     } else {
         e.buffer.type = WGPUBufferBindingType_Uniform;
-        e.buffer.hasDynamicOffset = true;
-        e.buffer.minBindingSize = uniform_block_size(entry->type);
+        /* one DYNAMIC buffer per module's merged block (see rw_program) */
+        e.buffer.hasDynamicOffset = entry->block != 0;
+        e.buffer.minBindingSize = entry->block ? entry->block
+                                               : uniform_block_size(entry->type);
     }
     out[0] = e;
     return 1;
@@ -1720,6 +1815,10 @@ bool rhi_program_link(int program) {
         p->map = calloc(n, sizeof *p->map);
         entries = malloc(2 * n * sizeof *entries);
         if (!p->map || !entries) goto fail;
+        /* set BEFORE the loop: a fail path here calls program_unlink, whose
+         * forget_groups walks map_n entries, so it must never exceed the
+         * entries actually filled. */
+        p->map_n = n;
         for (size_t i = 0; i < n; i++) {
             const rw_reflect *entry = i < vn ? &shaders[vs].map[i] :
                                               &shaders[fs].map[i - vn];
@@ -1737,7 +1836,35 @@ bool rhi_program_link(int program) {
             if (!fs && (entry->type == RW_TEXTURE2D ||
                         entry->type == RW_DEPTH2D)) goto fail;
             p->map[i].entry = entry;
-            if (is_uniform(entry->type)) p->uniforms++;
+            /* Count DYNAMIC BUFFERS, i.e. merged blocks, not uniforms. The
+             * WebGPU cap the old per-uniform shape blew is per pipeline
+             * layout, so this is the number that matters. */
+            if (is_uniform(entry->type)) {
+                p->uniforms++;
+                if (!entry->block) {
+                    why = "a uniform has no merged std140 block in the bake";
+                    goto fail;
+                }
+                /* ONE LAYOUT ENTRY PER BLOCK, not per uniform: every uniform
+                 * of a module shares that module's single merged block, so
+                 * the second and later uniforms of a block reuse its binding
+                 * entry instead of declaring a duplicate one. */
+                if (block_seen(p, entry->binding)) continue;
+                why = "could not allocate the program's block list";
+                {
+                    unsigned *nb = realloc(p->block_binding,
+                                           (p->blocks + 1) * sizeof *nb);
+                    if (nb) p->block_binding = nb;
+                    size_t *ns = realloc(p->block_bytes,
+                                         (p->blocks + 1) * sizeof *ns);
+                    if (ns) p->block_bytes = ns;
+                    if (!nb || !ns) goto fail;
+                }
+                p->block_binding[p->blocks] = (unsigned)entry->binding;
+                p->block_bytes[p->blocks] = entry->block;
+                p->blocks++;
+                if (entry->block > p->block_slot) p->block_slot = entry->block;
+            }
             size_t added = describe_binding(entry, !fs, entries + en);
             for (size_t j = 0; j < en; j++)
                 for (size_t k = 0; k < added; k++)
@@ -1747,7 +1874,29 @@ bool rhi_program_link(int program) {
                     }
             en += added;
         }
-        p->map_n = n;
+        /* WebGPU consumes dynamic offsets in binding order, so the list
+         * must be sorted for write_uniform_ring's offsets[] to line up. */
+        for (size_t i = 1; i < p->blocks; i++)
+            for (size_t j = i; j > 0 && p->block_binding[j - 1] >
+                                        p->block_binding[j]; j--) {
+                unsigned tmp_b = p->block_binding[j];
+                p->block_binding[j] = p->block_binding[j - 1];
+                p->block_binding[j - 1] = tmp_b;
+                size_t tmp_s = p->block_bytes[j];
+                p->block_bytes[j] = p->block_bytes[j - 1];
+                p->block_bytes[j - 1] = tmp_s;
+            }
+        /* A dynamic uniform offset must be a multiple of
+         * minUniformBufferOffsetAlignment (WebGPU's baseline, and every
+         * adapter's value, is 256). Each block owns a whole ring slot, so
+         * pad the slot stride up to that - a 224-byte block gets a 256-byte
+         * slot and the offset stays legal, and the padding is simply never
+         * read (the layout's minBindingSize is the exact extent). */
+        if (p->block_slot) {
+            const size_t align = 256;
+            p->block_slot = (p->block_slot + align - 1) / align * align;
+            if (p->block_slot < align) p->block_slot = align;
+        }
     }
     WGPUBindGroupLayoutDescriptor d = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     d.entries = entries;
@@ -1806,7 +1955,15 @@ int rhi_uniform_loc(int program, const char *name) {
     if (p && name)
         for (size_t i = 0; i < p->map_n; i++)
             if (strcmp(p->map[i].entry->name, name) == 0)
-                return p->map[i].entry->binding;
+                /* THE MAP INDEX, NOT THE BINDING. Since a module's uniforms
+                 * all share its ONE merged block, the binding no longer
+                 * identifies a uniform - returning it made every uniform of
+                 * a module answer 32 and every write land in the first one
+                 * (u_vig and u_dst_srgb were silently overwriting u_tint).
+                 * The index is unique per reflected entry, which is what a
+                 * location has to be; 0 is a valid index and -1 stays the
+                 * only "not found". */
+                return (int)i;
     /* -1 WITHOUT an error: the core treats a miss as normal - a driver
      * may optimize a uniform away and render.c logs then continues ("a
      * -1 here is NOT fatal") - and a sticky error here would poison its
@@ -1822,9 +1979,10 @@ static rw_binding *uniform_slot(int loc) {
                       "current program and a valid location");
         return NULL;
     }
-    for (size_t i = 0; i < p->map_n; i++)
-        if (p->map[i].entry->binding == loc)
-            return &p->map[i];
+    /* `loc` is the map index rhi_uniform_loc returned (see it for why the
+     * binding cannot be the key any more). */
+    if ((size_t)loc < p->map_n && p->map[loc].entry)
+        return &p->map[loc];
     ame_set_errorf(AME_ERR_NOT_FOUND,
                    "rhi_wgpu: binding %d is not in the current program", loc);
     return NULL;
@@ -1852,6 +2010,13 @@ void rhi_uniform_2f(int loc, float x, float y) {
 
 void rhi_uniform_1i(int loc, int v) {
     rw_binding *u = uniform_slot(loc);
+    /* THE ENTRY DECIDES, not a type inferred from the binding. A texture's
+     * unit used to be recognised by scanning for an entry with the same
+     * binding - and since a module's uniforms now all share its merged
+     * block's binding, that scan found the TEXTURE instead and an integer
+     * uniform was silently recorded as a texture unit. rhi_uniform_loc
+     * returns a map index, so the entry here is exactly what was asked
+     * for. */
     if (u && (u->entry->type == RW_TEXTURE2D ||
               u->entry->type == RW_DEPTH2D)) {
         u->unit = v;
@@ -2259,19 +2424,32 @@ fail:
 
 /* ---- draw-time bind groups and uniform ring -------------------------- */
 static bool ensure_ring(rw_program *p) {
-    if (!p->uniforms) return true;
-    const size_t max_slots = UINT32_MAX / RW_UNIFORM_SLOT + 1u;
-    if (p->cursor >= max_slots / p->uniforms) {
+    if (!p->blocks) return true;
+    /* Each ring SLOT is one whole uniform BLOCK (the bake's merged std140
+     * block), so a slot is block_slot bytes and a block's dynamic offset
+     * is always slot-aligned. p->cursor counts RECORDS, not uniforms. */
+    if (!p->block_slot) {
+        ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: uniform ring has no block extent");
+        return false;
+    }
+    const size_t max_slots = UINT32_MAX / p->block_slot;
+    if (p->cursor >= max_slots) {
         ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: uniform ring offset overflow");
         return false;
     }
-    size_t need = (p->cursor + 1) * p->uniforms;
+    /* one slot PER BLOCK per record: the blocks of one record must not
+     * share an offset, or the second write lands on the first block's data. */
+    if (p->blocks > SIZE_MAX / (p->cursor + 1)) {
+        ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: uniform ring offset overflow");
+        return false;
+    }
+    size_t need = (p->cursor + 1) * p->blocks;
     if (need <= p->ring_slots) return true;
     size_t slots = p->ring_slots ? p->ring_slots : 1;
     while (slots < need) slots *= 2;
     WGPUBufferDescriptor d = WGPU_BUFFER_DESCRIPTOR_INIT;
     d.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
-    d.size = (uint64_t)slots * RW_UNIFORM_SLOT;
+    d.size = (uint64_t)slots * p->block_slot;
     WGPUBuffer ring = wgpuDeviceCreateBuffer(g_device, &d);
     if (!ring) {
         set_error_code(0x0505 /* GL_OUT_OF_MEMORY */);
@@ -2338,15 +2516,32 @@ static WGPUBindGroup draw_group(rw_program *p) {
         const rw_reflect *r = p->map[i].entry;
         uint32_t binding = (uint32_t)r->binding;
         int t = textures[i];
+        /* ONE ENTRY PER BLOCK: every uniform of a module shares the module's
+         * single merged block, so only its FIRST map entry declares the
+         * binding. A second entry for the same binding is a WebGPU
+         * validation error ("binding index N already used"). */
+        if (!t && is_uniform(r->type)) {
+            bool dup = false;
+            for (size_t k = 0; k < en && !dup; k++)
+                dup = entries[k].binding == binding && entries[k].buffer;
+            if (dup) continue;
+        }
         if (t) {
             entries[en++] = (WGPUBindGroupEntry){ .binding = binding,
                                                  .textureView = texs[t].view };
-            entries[en++] = (WGPUBindGroupEntry){ .binding = binding + 1,
-                                                 .sampler = texs[t].samp };
+            /* A depth2d binding has NO sampler at BINDING+1: the bake
+             * collapses its sampler pair away (describe_binding returns one
+             * entry for it), so declaring one here is a bind group the
+             * layout does not have - "binding index N not present in the
+             * bind group layout". */
+            if (r->type != RW_DEPTH2D)
+                entries[en++] = (WGPUBindGroupEntry){ .binding = binding + 1,
+                                                     .sampler = texs[t].samp };
         } else {
             entries[en++] = (WGPUBindGroupEntry){ .binding = binding,
                                                  .buffer = p->ring,
-                                                 .size = uniform_block_size(r->type) };
+                                                 .size = r->block ? r->block
+                                                     : uniform_block_size(r->type) };
         }
     }
     rw_group *q = malloc(sizeof *q + n * sizeof *textures);
@@ -2377,27 +2572,37 @@ done:
 }
 
 static void write_uniform_ring(rw_program *p, uint32_t *offsets) {
-    size_t slot = p->cursor * p->uniforms;
-    for (size_t i = 0; i < p->map_n; i++) {
-        const rw_binding *u = &p->map[i];
-        if (!is_uniform(u->entry->type)) continue;
-        uint32_t offset = (uint32_t)(slot++ * RW_UNIFORM_SLOT);
-        /* Slots follow the map; WebGPU consumes offsets in binding order
-         * even if the reflect lines were not emitted in that order. */
-        size_t rank = 0;
-        for (size_t j = 0; j < p->map_n; j++)
-            if (is_uniform(p->map[j].entry->type) &&
-                p->map[j].entry->binding < u->entry->binding)
-                rank++;
-        offsets[rank] = offset;
-        /* A fresh block must get zero padding too: this slot may have
-         * held a different value in the preceding frame. */
-        unsigned char block[64] = { 0 };
-        memcpy(block, u->data, u->len);
-        wgpuQueueWriteBuffer(g_queue, p->ring, offset, block,
-                             uniform_block_size(u->entry->type));
+    /* One record per draw/dispatch: every block gets a fresh slot, and the
+     * block's uniforms go into that slot at their std140 offsets. The
+     * uniform kinds are disjoint stack slots in the map, so the zeroed
+     * block also supplies the std140 padding the bake left between them. */
+    size_t slot = p->cursor * p->blocks;
+    if (p->blocks > SIZE_MAX / sizeof(unsigned char) / p->block_slot) return;
+    unsigned char *block = calloc(1, p->block_slot);
+    if (!block) {
+        ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: could not stage a uniform block");
+        return;
     }
-    if (p->uniforms) p->cursor++;
+    /* block_binding[] is kept in ascending BINDING order by the link, which
+     * is the order WebGPU consumes dynamic offsets in. */
+    for (size_t k = 0; k < p->blocks; k++) {
+        unsigned binding = p->block_binding[k];
+        /* block k owns slot+k: consecutive slots, so the vertex block and
+         * the fragment block of one record never alias each other. */
+        uint32_t offset = (uint32_t)((slot + k) * p->block_slot);
+        offsets[k] = offset;
+        memset(block, 0, p->block_slot);
+        for (size_t i = 0; i < p->map_n; i++) {
+            const rw_binding *u = &p->map[i];
+            const rw_reflect *r = u->entry;
+            if (!is_uniform(r->type) || r->binding != (int)binding) continue;
+            if (r->offset + u->len > p->block_slot) continue;
+            memcpy(block + r->offset, u->data, u->len);
+        }
+        wgpuQueueWriteBuffer(g_queue, p->ring, offset, block, p->block_slot);
+    }
+    free(block);
+    if (p->blocks) p->cursor++;
 }
 
 /* ---- draws ---------------------------------------------------------- */
@@ -2479,8 +2684,8 @@ static void draw(size_t count, size_t first, bool indexed) {
     if (!pipeline) return;
     WGPUBindGroup group = draw_group(p);
     if (!group) return;
-    uint32_t *offsets = p->uniforms ? calloc(p->uniforms, sizeof *offsets) : NULL;
-    if (p->uniforms && !offsets) {
+    uint32_t *offsets = p->blocks ? calloc(p->blocks, sizeof *offsets) : NULL;
+    if (p->blocks && !offsets) {
         ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: could not allocate uniform offsets");
         return;
     }
@@ -2508,7 +2713,7 @@ static void draw(size_t count, size_t first, bool indexed) {
             wgpuRenderPassEncoderSetViewport(g_pass, vx, vy, vw, vh, 0, 1);
             wgpuRenderPassEncoderSetPipeline(g_pass, pipeline);
             write_uniform_ring(p, offsets);
-            wgpuRenderPassEncoderSetBindGroup(g_pass, 0, group, p->uniforms, offsets);
+            wgpuRenderPassEncoderSetBindGroup(g_pass, 0, group, p->blocks, offsets);
             /* Slots follow the pipeline's first-use order over the captures:
              * the slot index of a buffer is the number of DISTINCT buffers
              * first captured before it; a buffer seen earlier is already bound. */
@@ -2975,7 +3180,8 @@ static WGPUBindGroup compute_group(rw_program *p) {
         } else {
             entries[i] = (WGPUBindGroupEntry){ .binding = binding,
                                                .buffer = p->ring,
-                                               .size = uniform_block_size(r->type) };
+                                               .size = r->block ? r->block
+                                                     : uniform_block_size(r->type) };
         }
     }
     WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
@@ -3016,8 +3222,8 @@ void rhi_dispatch(unsigned gx, unsigned gy, unsigned gz) {
     if (!pipeline || !ensure_ring(p)) return;
     WGPUBindGroup group = compute_group(p);
     if (!group) return;
-    uint32_t *offsets = p->uniforms ? calloc(p->uniforms, sizeof *offsets) : NULL;
-    if (p->uniforms && !offsets) {
+    uint32_t *offsets = p->blocks ? calloc(p->blocks, sizeof *offsets) : NULL;
+    if (p->blocks && !offsets) {
         ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: could not allocate uniform offsets");
         wgpuBindGroupRelease(group);
         return;
@@ -3034,7 +3240,7 @@ void rhi_dispatch(unsigned gx, unsigned gy, unsigned gz) {
     if (g_compute_pass) {
         write_uniform_ring(p, offsets);
         wgpuComputePassEncoderSetPipeline(g_compute_pass, pipeline);
-        wgpuComputePassEncoderSetBindGroup(g_compute_pass, 0, group, p->uniforms,
+        wgpuComputePassEncoderSetBindGroup(g_compute_pass, 0, group, p->blocks,
                                            offsets);
         wgpuComputePassEncoderDispatchWorkgroups(g_compute_pass, gx, gy, gz);
     }

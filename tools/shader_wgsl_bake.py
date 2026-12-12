@@ -116,6 +116,21 @@ def fix_mul_extended(src: str) -> str:
 
 FRAG_BINDING_BASE = 32  # fragment-stage bindings live here (see below)
 
+# std140/WGSL layout for the merged block (see wrap_uniforms): (SIZE, byte
+# ALIGNMENT) per GLSL type. A vec3 is the trap: it ALIGNS to 16 but is only
+# 12 bytes, so the scalar after it sits at +12, not +16. Same rule in
+# std140 and in WGSL's struct layout (vec3<f32> size 12, align 16), which
+# is what naga lays the merged struct out with - so these are the offsets
+# the GPU will actually read, not a convenient approximation of them.
+UNIFORM_LAYOUT = {
+    "float": (4, 4), "int": (4, 4), "uint": (4, 4), "bool": (4, 4),
+    "vec2": (8, 8), "ivec2": (8, 8), "uvec2": (8, 8),
+    "vec3": (12, 16), "ivec3": (12, 16), "uvec3": (12, 16),
+    "vec4": (16, 16), "ivec4": (16, 16), "uvec4": (16, 16),
+    # a matNxN is N COLUMNS, each rounded up to a vec4 slot
+    "mat2": (16, 8), "mat3": (48, 16), "mat4": (64, 16),
+}
+
 def wrap_uniforms(src: str, module_stage: str) -> str:
     plain, opaque = [], []
     # DEPTH SAMPLERS. GLSL cannot say "this sampler2D holds depth" and
@@ -232,11 +247,49 @@ def wrap_uniforms(src: str, module_stage: str) -> str:
     # have no vertex stage to collide with.
     if module_stage == "frag":
         counter[0] = FRAG_BINDING_BASE
-    for ty, name in plain:
+    # ONE UNIFORM BLOCK PER MODULE, NOT ONE PER UNIFORM.
+    # WebGPU caps DYNAMIC uniform buffers per PIPELINE LAYOUT at 8
+    # (maxDynamicUniformBuffersPerPipelineLayout; the spec's default, the
+    # guaranteed baseline, and what adapters actually hand out - Chromium's
+    # SwiftShader adapter reports exactly 8 and REJECTS requiredLimits
+    # above it). A vert/frag pair reflects its bindings into ONE layout, so
+    # the per-uniform shape put a 3D program's 8 vertex + 2 fragment
+    # uniforms (memory_game's lit pair) over that cap: the BindGroupLayout
+    # failed, then the PipelineLayout, then every draw. Merging the module's
+    # plain uniforms into a single std140 block spends ONE dynamic buffer
+    # per module, so the pair costs 2 no matter how many uniforms it
+    # declares.
+    #
+    # The merged block is std140-shaped, and the reflect map describes it:
+    #   //ame-reflect: NAME BINDING uniform TYPE OFFSET SIZE STRIDE
+    # One line per uniform and one `block` line naming the block extent.
+    # glsl map is NAME -> ONE block at offset 0, so the backend skips to
+    # each uniform's offset inside a single ring block per program.
+    if plain:
         b = next_binding()
-        block += (f"layout(binding={b}) uniform ame_u_{name} {{\n"
-                  f"    {ty} {name};\n}};\n")
-        reflect.append(f"{name} {b} uniform {ty}")
+        fields = []
+        off, align = 0, 1
+        for ty, name in plain:
+            size, base = UNIFORM_LAYOUT[ty]
+            off = (off + base - 1) // base * base
+            fields.append((ty, name, off))
+            reflect.append(f"{name} {b} uniform {ty} {off} {size} {base}")
+            off += size
+            if base > align:
+                align = base
+        # Round the struct's SIZE up to its own alignment. naga rejects a
+        # binding whose minBindingSize is short of what the shader reads
+        # ("the shader uses more bytes of the buffer (32) than the layout's
+        # minBindingSize (24)"), and rounding UP is never short. (WGSL
+        # itself does NOT round - a struct's size is the last member's end
+        # rounded to the struct alignment in some tooling and the raw end in
+        # others; rounding up is legal under both and the tail is never
+        # read.)
+        off = (off + align - 1) // align * align
+        reflect.append(f"block {b} {off}")
+        block += (f"layout(binding={b}) uniform ame_u_globals {{\n"
+                  + "".join(f"    {ty} {name};\n"
+                            for ty, name, _ in fields) + "};\n")
     for ty, name in opaque:
         b = next_binding()
         block += f"layout(binding={b}) uniform texture2D {name}_img;\n"
