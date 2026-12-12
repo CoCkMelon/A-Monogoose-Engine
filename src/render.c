@@ -3887,10 +3887,19 @@ skip_batch:
          * opaque write (a shader encode feeding a second, hardware
          * encode). So manual keeps the shader standing down even on
          * GLES; only the blited modes keep the pairing. */
-        rhi_uniform_1i(u_dst,
-                       S.present_active && S.live.srgb &&
-                       (!S.live.gles || S.present_mode == AME_RP_PRESENT_MANUAL)
-                           ? 1 : 0);
+#if defined(AME_RHI_WGPU)
+        /* WebGPU: the sRGB target is rgba8unorm-srgb, so the HARDWARE
+         * encodes on write and the shader's own encode must stand down -
+         * exactly the "app target is GL_SRGB8_ALPHA8" case the GL branch
+         * above already carves out. */
+        const int compose_dst_srgb = 1;
+#else
+        const int compose_dst_srgb =
+            S.present_active && S.live.srgb &&
+            (!S.live.gles || S.present_mode == AME_RP_PRESENT_MANUAL) ? 1 : 0;
+#endif
+        rhi_uniform_1i(u_dst, compose_dst_srgb);
+
         rhi_bind_texture(0, S.scene_tex);
         rhi_uniform_1i(u_ptex, 0);
         /* the app's POST pass owns S.post_tint/S.post_vig; the engine's

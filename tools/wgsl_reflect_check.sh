@@ -84,6 +84,27 @@ def check(name: str, wgsl: str) -> list:
         if len(words) < 3:
             errors.append(f"{name}: malformed line {line!r}")
             continue
+        if words[0] == "block":
+            # "block BINDING EXTENT": the merged std140 block's extent. It
+            # must name a binding the map otherwise claims, and the extent
+            # must cover every member's offset+size.
+            if len(words) != 3 or not words[1].isdigit() or not words[2].isdigit():
+                errors.append(f"{name}: malformed block line {line!r}")
+                continue
+            b, extent = int(words[1]), int(words[2])
+            if not decls.get(b, "").startswith("var<uniform>"):
+                errors.append(f"{name}: block {line!r} has no var<uniform> at "
+                              f"@binding({b})")
+            for ml in reflect_lines(wgsl):
+                mw = ml.split()[1:]
+                if len(mw) == 7 and mw[2] == "uniform" and mw[1].isdigit() \
+                        and int(mw[1]) == b:
+                    end = int(mw[4]) + int(mw[5])
+                    if end > extent:
+                        errors.append(f"{name}: {ml!r} ends at {end}, past the "
+                                      f"block extent {extent}")
+            claimed.add(b)
+            continue
         rname, num, kind, rest = words[0], words[1], words[2], words[3:]
         if not num.isdigit():
             errors.append(f"{name}: {rname}: binding {num!r} is not a number")
@@ -91,7 +112,10 @@ def check(name: str, wgsl: str) -> list:
         b = int(num)
         decl = decls.get(b, "")
         if kind == "uniform":
-            ok = len(rest) == 1 and decl.startswith("var<uniform>")
+            # the merged-block shape: TYPE OFFSET SIZE STRIDE
+            ok = len(rest) == 4 and rest[0][:1].isalpha() and \
+                all(x.isdigit() for x in rest[1:]) and \
+                decl.startswith("var<uniform>")
         elif kind == "texture2d":
             ok = not rest and "texture_2d<f32>" in decl and \
                 ": sampler" in decls.get(b + 1, "")
