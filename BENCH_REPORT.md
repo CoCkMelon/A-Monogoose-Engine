@@ -263,12 +263,13 @@ shipped settings fixture is `examples/biscuit/settings_catalog.toml`):
   batches, `volatile` sink, per-iteration-varying work, **median of 5
   adaptive batches** (~200 ms/batch), cold rows measure the full load
   call including internal allocation. **Run-to-run variance (run1 vs
-  run2 per target, same binary)**: in-memory parse rows ≥1 ms reproduce
-  within ±5% on x86-64 (biscuit.obj ±5%), within ±13% under TCG;
-  file-I/O rows (NODERAWFS) and sub-0.1 ms rows within ±30% (worst:
-  dialogue_medium ±26% x86-64, load_file ±24% wasm32, obj_medium ±28%
-  TCG). No pass/miss verdict changes between runs; the smallest margin
-  in the campaign is 47×.
+  run2 per target, same binary)**: this pair reproduces within ±6% on
+  rows ≥1 ms, ±11% on 0.1-1 ms rows, and tighter under TCG (±6%).
+  Across SESSIONS host load shifts absolute levels by up to ~1.5× on
+  microsecond rows (the ratio paragraph below cites ranges where that
+  matters); cold parse levels shift ~15-25% across sessions. No
+  pass/miss verdict ever changes; the smallest margin seen in the
+  campaign is 36×.
 - Raw runs: `benches/results/bench_data-<target>-run{1,2}.txt`
   (armv7 is one-shot per the no-emulator-loops rule).
 - **Targets, measured separately:**
@@ -290,10 +291,10 @@ shipped settings fixture is `examples/biscuit/settings_catalog.toml`):
 
 | fixture | dialogue runtime (libfyaml) | levels runtime (`ame_obj_parse`) | settings runtime (`create`+validate) |
 |---|---|---|---|
-| small | 0.023 **pass** (44443×) | 0.051 **pass** (19750×) | 0.017 **pass** (59117×) |
-| medium | 0.058 **pass** (17255×) | 0.246 **pass** (4071×) | 0.079 **pass** (12714×) |
-| large/shipped | 0.253 **pass** (3946×) | 1.181 **pass** (847×) | 0.430 **pass** (2324×) |
-| shipped sample | — | 1.421 **pass** (704×) `ame_obj_load_file` e2e | 0.032 **pass** (30987×) biscuit catalog |
+| small | 0.036 **pass** (27978×) | 0.074 **pass** (13540×) | 0.023 **pass** (43118×) |
+| medium | 0.089 **pass** (11183×) | 0.332 **pass** (3012×) | 0.091 **pass** (11048×) |
+| large/shipped | 0.335 **pass** (2982×) | 1.381 **pass** (724×) | 0.466 **pass** (2144×) |
+| shipped sample | — | 1.667 **pass** (600×) `ame_obj_load_file` e2e | 0.035 **pass** (28753×) biscuit catalog |
 
 Baked sides (dlg2c scene, level_to_c arrays, static table): **0.000 ms
 pass** — no load step, const data in the image.
@@ -302,10 +303,10 @@ pass** — no load step, const data in the image.
 
 | fixture | dialogue runtime | levels runtime | settings runtime |
 |---|---|---|---|
-| small | n/a (loader absent) | 0.076 **pass** (13214×) | 0.012 **pass** (81863×) |
-| medium | n/a (loader absent) | 0.305 **pass** (3276×) | 0.045 **pass** (22078×) |
-| large/shipped | n/a (loader absent) | 1.392 **pass** (719×) | 0.258 **pass** (3870×) |
-| shipped sample | — | 1.603 **pass** (624×) e2e | 0.015 **pass** (65972×) |
+| small | n/a (loader absent) | 0.104 **pass** (9601×) | 0.015 **pass** (66837×) |
+| medium | n/a (loader absent) | 0.413 **pass** (2423×) | 0.057 **pass** (17406×) |
+| large/shipped | n/a (loader absent) | 1.900 **pass** (526×) | 0.308 **pass** (3251×) |
+| shipped sample | — | 2.039 **pass** (490×) `ame_obj_load_file` e2e | 0.022 **pass** (46264×) biscuit catalog |
 
 Dialogue on wasm ships **baked only** (walker runs `dlg2c` scenes:
 walk cost ≈ desktop, see raw runs). That is a loader-availability fact,
@@ -315,15 +316,15 @@ not a budget miss.
 
 | fixture | dialogue runtime (libfyaml) | levels runtime | settings runtime |
 |---|---|---|---|
-| small | 0.330 **pass** (3032×) | 1.208 **pass** (828×) | 0.172 **pass** (5801×) |
-| medium | 0.925 **pass** (1081×) | 4.861 **pass** (206×) | 0.662 **pass** (1510×) |
-| large/shipped | 3.549 **pass** (282×) | 21.459 **pass** (47×) | 2.867 **pass** (349×) |
-| shipped sample | — | 21.210 **pass** (47×) e2e | 0.206 **pass** (4848×) |
+| small | 0.411 **pass** (2435×) | 1.529 **pass** (654×) | 0.208 **pass** (4815×) |
+| medium | 1.046 **pass** (956×) | 6.164 **pass** (162×) | 0.819 **pass** (1220×) |
+| large/shipped | 4.140 **pass** (242×) | 27.885 **pass** (36×) | 4.283 **pass** (233×) |
+| shipped sample | — | 28.089 **pass** (36×) `ame_obj_load_file` e2e | 0.321 **pass** (3111×) biscuit catalog |
 
-TCG/host parse ratios ≈ 12-20× — real armv7 devices are typically ~2-5×
+TCG/host parse ratios ≈ 9-20× — real armv7 devices are typically ~2-5×
 host, so every verdict above has extra margin in reality. The worst
-cold number on the whole campaign (biscuit.obj under TCG, 21.5 ms) is
-still **47× under B1**.
+cold number on the whole campaign (biscuit.obj under TCG, 27.9 ms) is
+still **36× under B1**.
 
 ## Bake amortisation (build-host tool times, median of 5)
 
@@ -332,9 +333,9 @@ paid on EVERY load. Amortised bake cost per load = T_bake / N:
 
 | type | bake tool | T_bake | /10 loads | /100 | /1000 | breakeven N vs runtime parse (large) |
 |---|---|---|---|---|---|---|
-| dialogue | `tools/dlg2c.c` (dialogue_large) | 1.4 ms | 0.14 ms | 0.014 ms | 0.0014 ms | **6 loads** (1.4 / 0.253) |
-| levels | `tools/level_to_c.py` (biscuit.json) | 80.7 ms | 8.1 ms | 0.81 ms | 0.081 ms | **68 loads** (80.7 / 1.181) |
-| settings | table emitter (`gen_fixtures.py`, incl. ~25 ms Python startup + all fixture writes; conservative) | 30.4 ms | 3.0 ms | 0.30 ms | 0.030 ms | **71 loads** (30.4 / 0.430) |
+| dialogue | `tools/dlg2c.c` (dialogue_large) | 1.4 ms | 0.14 ms | 0.014 ms | 0.0014 ms | **5 loads** (1.4 / 0.335) |
+| levels | `tools/level_to_c.py` (biscuit.json) | 80.7 ms | 8.1 ms | 0.81 ms | 0.081 ms | **59 loads** (80.7 / 1.381) |
+| settings | table emitter (`gen_fixtures.py`, incl. ~25 ms Python startup + all fixture writes; conservative) | 30.4 ms | 3.0 ms | 0.30 ms | 0.030 ms | **66 loads** (30.4 / 0.466) |
 
 Interpretation: for content loaded fewer times than the breakeven, the
 runtime path is cheaper end-to-end even before bake maintenance costs;
@@ -362,21 +363,23 @@ struct is the price of the no-malloc walker).
 ## Hot-path & secondary metrics (not cold loads)
 
 Full tables in `benches/results/`; highlights (x86-64): dialogue walk
-0.05-0.60 µs/scene identical runtime-vs-baked (same walker); mesh walk
-4.3 µs over biscuit's 2,392 tris; settings `info_at` full walk 0.79 µs
-(100 rows) vs static-table walk 0.117 µs (**~6.7×**, same per-row copy,
-no runtime indirection); `bind+set+apply` full pass 65.5 µs per
-100-row catalog (bind the way settings.h prescribes — live rows NULL
-applier — stage a toggled value on every row, apply the dirty pass).
-Honesty note: an earlier build of this row measured 19 µs because live
-rows silently rejected the applier and `apply` skipped rows left clean
-after the first iteration — both bugs fixed 2026-12-11 and the old raw
-runs deleted rather than cited. wasm32 and armv7 rows in the raw runs.
+0.07-0.91 µs/scene identical runtime-vs-baked (same walker); mesh walk
+5.1 µs over biscuit's 2,392 tris; settings `info_at` full walk
+0.8-1.7 µs (100 rows; run1 absorbed a host hiccup) vs static-table
+walk 0.126-0.128 µs (**~7× typical, 6.5-13× across runs**; same
+per-row copy, no runtime indirection); `bind+set+apply` full pass
+77.6 µs per 100-row catalog (bind the way settings.h prescribes —
+live rows NULL applier — stage a toggled value on every row, apply the
+dirty pass). Honesty note: an earlier build of this row measured 19 µs
+because live rows silently rejected the applier and `apply` skipped
+rows left clean after the first iteration — both bugs fixed 2026-12-11
+and the old raw runs deleted rather than cited. wasm32 and armv7 rows
+in the raw runs.
 
 ## Verdict
 
 **Every cold authored-data load passes B1 = 1000 ms on every target** —
-worst case 47× margin (biscuit.obj under TCG). Runtime parse is the
+worst case 36× margin (biscuit.obj under TCG). Runtime parse is the
 DEFAULT and stays default everywhere it exists; dialogue ships baked on
 wasm by loader availability, and the bake/amortisation table gives the
 exact breakevens if a future target ever approaches budget. Filed in #8.
