@@ -1732,8 +1732,8 @@ jobs:
       - name: install puppeteer-core + Chromium (the smoke's browser)
         run: |
           npm install --prefix "$RUNNER_TEMP/site-smoke" puppeteer-core @puppeteer/browsers
-          node "$RUNNER_TEMP/site-smoke/node_modules/@puppeteer/browsers/lib/cli.js" \
-            install chrome@stable --path "$RUNNER_TEMP/chrome"
+          cd "$RUNNER_TEMP/site-smoke"
+          npx @puppeteer/browsers install chrome@stable --path "$RUNNER_TEMP/chrome"
       - name: the site boots a game on WebGPU (the loader smoke)
         # THE USERS' PATH: web/loader.js's backend pick + canvas claim +
         # the reactor boot on the card's canvas - the one path the boot
