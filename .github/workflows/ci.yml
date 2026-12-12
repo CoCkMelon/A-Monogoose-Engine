@@ -1724,13 +1724,16 @@ jobs:
           test -s docs/index.html
           for f in docs/games/*.wasm; do test -s "$f"; done
           test -s docs/games/loader.js
-      - name: toolchain (chromium + puppeteer for the site smoke)
-        uses: ./.github/actions/apt-cache
-        with:
-          packages: >-
-            chromium
-      - name: install puppeteer-core
-        run: npm install --prefix "$RUNNER_TEMP/site-smoke" puppeteer-core
+      # CHROMIUM WITHOUT APT: this job's runners have shipped degraded
+      # apt sources twice in a row ("no candidate for chromium after two
+      # updates"), and a gate that cannot provision its browser is a
+      # gate that stops testing anything without failing loudly. The
+      # browser comes from the same npm tree as puppeteer-core.
+      - name: install puppeteer-core + Chromium (the smoke's browser)
+        run: |
+          npm install --prefix "$RUNNER_TEMP/site-smoke" puppeteer-core @puppeteer/browsers
+          node "$RUNNER_TEMP/site-smoke/node_modules/@puppeteer/browsers/lib/cli.js" \
+            install chrome@stable --path "$RUNNER_TEMP/chrome"
       - name: the site boots a game on WebGPU (the loader smoke)
         # THE USERS' PATH: web/loader.js's backend pick + canvas claim +
         # the reactor boot on the card's canvas - the one path the boot
@@ -1740,6 +1743,7 @@ jobs:
         # drop is named in its header).
         run: |
           export PUPPETEER_CORE="$RUNNER_TEMP/site-smoke/node_modules/puppeteer-core"
+          export CHROME_PATH="$(find "$RUNNER_TEMP/chrome" -type f -name chrome | head -1)"
           sh tools/web_site_smoke_check.sh
       - name: run settings data and profile export in WebAssembly
         # zig -> wasm32-wasi + node's WASI (tools/wasi_run.mjs): the S6
