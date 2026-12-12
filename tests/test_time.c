@@ -329,5 +329,50 @@ int main(void) {
         UT_ASSERT(t.acc == 0.0);
     }
     UT_OK();
+    /* --- the frame-cap helper (app_web.c: frame IS the wake) ----------- */
+    UT_CASE("cap_for_frame covers a whole frame, never fewer than the default");
+    /* 1 kHz at a 30 Hz worst frame = 34 steps (~33.3 ms + carry). This is
+     * the number that turns the web sim from 0.21x back to 1.0x. */
+    UT_ASSERT(ame_time_cap_for_frame(1000.0, 30.0) == 34);
+    UT_ASSERT(ame_time_cap_for_frame(1000.0, 60.0) == 17);
+    /* a 60 Hz policy needs 2 steps per frame, so the default floor wins */
+    UT_ASSERT(ame_time_cap_for_frame(60.0, 30.0) == AME_TIME_DEFAULT_MAX_STEPS);
+    UT_ASSERT(ame_time_cap_for_frame(1.0, 30.0) == AME_TIME_DEFAULT_MAX_STEPS);
+    /* degenerate inputs fall back instead of returning a wild cap */
+    UT_ASSERT(ame_time_cap_for_frame(0.0, 30.0) == 34);        /* default hz */
+    UT_ASSERT(ame_time_cap_for_frame(1000.0, 0.0) == 34);      /* default fps */
+    UT_ASSERT(ame_time_cap_for_frame(-1.0, -1.0) == 34);
+    UT_ASSERT(ame_time_cap_for_frame(NAN, NAN) == 34);
+    UT_ASSERT(ame_time_cap_for_frame(INFINITY, 30.0) == 34);
+    /* huge rates saturate rather than overflow int */
+    UT_ASSERT(ame_time_cap_for_frame(DBL_MAX, 1e-300) == INT_MAX);
+    UT_OK();
+
+    UT_CASE("a cap from cap_for_frame lets a 30 Hz wake keep real time");
+    {
+        /* the regression itself: one wake per frame, 1 kHz steps. With the
+         * engine default of 4 the sim loses 26 of every 33 ms; with the
+         * derived cap it keeps all of them. */
+        ame_loop_desc d = { .mode = AME_LOOP_FIXED, .hz = 1000.0,
+                            .max_steps = ame_time_cap_for_frame(1000.0, 30.0),
+                            .hitch_max = 0.25 };
+        ame_time_init(&t); ame_time_configure(&t, &d);
+        for (int i = 0; i < 30; i++)            /* 30 frames = 1 second */
+            run(&t, 1.0 / 30.0);
+        UT_ASSERT(t.dropped == 0);
+        UT_ASSERTF(t.time > 0.999 && t.time < 1.001, "sim kept %.4f s", t.time);
+
+        /* ...and the same run at the old default really did lose time, so the
+         * test above is not vacuous */
+        ame_loop_desc old = { .mode = AME_LOOP_FIXED, .hz = 1000.0,
+                              .max_steps = 4, .hitch_max = 0.25 };
+        ame_time_init(&t); ame_time_configure(&t, &old);
+        for (int i = 0; i < 30; i++)
+            run(&t, 1.0 / 30.0);
+        UT_ASSERTF(t.time < 0.13, "old cap should lose time, kept %.4f", t.time);
+        UT_ASSERT(t.dropped > 800);
+    }
+    UT_OK();
+
     return ut_done("time");
 }

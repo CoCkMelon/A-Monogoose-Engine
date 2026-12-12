@@ -85,6 +85,23 @@ typedef struct {
     uint64_t wakes;        /* plan() calls */
 } ame_time;
 
+/* How many fixed steps one WAKE must be allowed to run so that a wake which
+ * arrives once per frame does not gate. A bootstrap whose frame IS its only
+ * wake (the web: there is no logic thread, see src/app_web.c) must pass the
+ * frame interval here or the gate silently steals sim time - at 1 kHz with
+ * the default cap of 4, a 60 Hz frame runs the sim at 24% speed. A desktop
+ * bootstrap has a ~1 kHz logic thread and needs none of this.
+ *
+ *   hz             the FIXED step rate (<=0/non-finite -> AME_TIME_DEFAULT_HZ)
+ *   min_frame_hz   the slowest frame rate still considered healthy
+ *                  (<=0/non-finite -> 30)
+ *
+ * Returns max(AME_TIME_DEFAULT_MAX_STEPS, floor(hz / min_frame_hz) + 1): the
+ * +1 covers the accumulator's carry so a wake never rounds down. Never less
+ * than the default, so a caller can use it as a floor without losing the
+ * engine's own policy. Saturates at INT_MAX. */
+int ame_time_cap_for_frame(double hz, double min_frame_hz);
+
 /* Defaults: fixed 1000 Hz, max_steps 4, hitch 0.25 s, scale 1. */
 void ame_time_init(ame_time *t);
 /* Apply a policy (NULL = defaults). Keeps scale/clock state. */

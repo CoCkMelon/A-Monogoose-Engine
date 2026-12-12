@@ -4,6 +4,7 @@
  * per app, driven by whichever bootstrap owns the loop. */
 #include <ame/time.h>
 
+#include <limits.h>
 #include <math.h>
 
 ame_loop_desc ame_loop_defaults(void) {
@@ -13,6 +14,22 @@ ame_loop_desc ame_loop_defaults(void) {
     d.max_steps = AME_TIME_DEFAULT_MAX_STEPS;
     d.hitch_max = AME_TIME_DEFAULT_HITCH_MAX;
     return d;
+}
+
+int ame_time_cap_for_frame(double hz, double min_frame_hz) {
+    if (!isfinite(hz) || hz <= 0.0)
+        hz = AME_TIME_DEFAULT_HZ;
+    if (hz < 1.0)
+        hz = 1.0;                    /* same floor ame_time_configure() uses */
+    if (!isfinite(min_frame_hz) || min_frame_hz <= 0.0)
+        min_frame_hz = 30.0;
+    /* steps in one frame, plus the accumulator's carry */
+    double need = hz / min_frame_hz + 1.0;
+    if (!(need > (double)AME_TIME_DEFAULT_MAX_STEPS))
+        return AME_TIME_DEFAULT_MAX_STEPS;   /* also catches NaN */
+    if (need >= (double)INT_MAX)
+        return INT_MAX;
+    return (int)need;
 }
 
 void ame_time_init(ame_time *t) {

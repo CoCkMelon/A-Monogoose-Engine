@@ -1670,6 +1670,17 @@ jobs:
       # webgl_glue.mjs, and the pinned library arrives as the RELEASE
       # ASSET (tools/sdlop_dist.sh) instead of a from-source build.
       - name: compile bundles (SDLop reactors)
+        # THE TOKEN IS NOT OPTIONAL IN PRACTICE. sdlop_dist.sh reads the tag's
+        # commit from the GitHub API to prove the pin before downloading, and
+        # without a token that call is unauthenticated - 60 requests/hour per
+        # IP, shared by every job on the runner. Twice this job died on a bare
+        # "release v0.2.0: HTTP 403" while the HTTP calls themselves were
+        # fine; the S2 lane next door passed the same minute because it does
+        # set this secret. An authenticated call is also the honest one: it
+        # proves the pin against a rate limit we control instead of whatever
+        # the runner's neighbours left over.
+        env:
+          SDLOP_ARTIFACT_TOKEN: ${{ secrets.SDLOP_ARTIFACT_TOKEN }}
         run: |
           pip3 install --user --break-system-packages ziglang
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
