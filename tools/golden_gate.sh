@@ -62,8 +62,8 @@ BUILD=${1:-build}
 # Verified byte-for-byte in CI job 144435617227 and local clean builds.
 REF_BISCUIT=4189d2cdd5e33ad3d75c090950244cc7
 REF_BISCUIT_SIZE=1555215
-REF_GAME=ee291510d3294bccd2f426233cf2a58d
-REF_GAME_SIZE=158842
+REF_GAME=4527c76a59b9226e3a3f688b4c6df82b
+REF_GAME_SIZE=283608
 REF_RENDER=3b3a6c3c2981b22f8b3fedb6f517067b
 # App captures (ci.yml, 320x180). line_draw and text_pad are pinned; the
 # evidence is 3 local runs AND a CI run agreeing byte-for-byte:

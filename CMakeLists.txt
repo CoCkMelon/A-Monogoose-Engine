@@ -486,7 +486,7 @@ set(AME_COMPONENT_SRC audio audio_ray geometry kinematic camera follow level ren
                        time events prefab input input_asyncinput input_sdl
                        app_ime mesh
                        particles tilemap debug_watch dialogue obj settings save
-                       net)
+                       net vshadow)
 
 function(ame_component name dim)
     set(src "${CMAKE_CURRENT_SOURCE_DIR}/src/${name}.c")
@@ -849,6 +849,13 @@ function(ame_components_for dim)
     ame_component(mesh ${dim})
     if(TARGET ame_comp_mesh_${dim}d)
         target_link_libraries(ame_comp_mesh_${dim}d PUBLIC ame_core_${dim}d)
+    endif()
+    # vshadow: vertex-projected shadows (the cheap half of the shadow trade,
+    # docs/vshadow.txt). CPU only - fills an ame_mesh and a coverage grid, no
+    # renderer dependency - so it is a leaf on core like mesh.
+    ame_component(vshadow ${dim})
+    if(TARGET ame_comp_vshadow_${dim}d)
+        target_link_libraries(ame_comp_vshadow_${dim}d PUBLIC ame_core_${dim}d)
     endif()
     # obj: the OBJ loader. Needs fs to read the file (the one leaf that does).
     ame_component(obj ${dim})

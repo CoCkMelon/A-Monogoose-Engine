@@ -250,6 +250,7 @@ WHAT EXISTS TODAY (COMPLETE: every src/*.c is a component or core)
   ame::input_asyncinput_2d -> core, input
   ame::app_ime_2d / _3d    IME / text-input adapter.      -> core
   ame::mesh_2d / _3d       vertex buffers, CPU only.      -> core
+  ame::vshadow_2d / _3d    vertex-projected shadows.      -> core
   ame::obj_2d / _3d        OBJ loader.                    -> core (fs)
   ame::particles_2d / _3d  simulation.                    -> core, render
   ame::tilemap_2d / _3d    layers + chunking.             -> core, render

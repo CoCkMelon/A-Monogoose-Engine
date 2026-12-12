@@ -527,6 +527,14 @@ target_link_libraries(test_net_1d PRIVATE ame::net_2d)
 target_compile_definitions(test_net_1d PRIVATE AME_2D=1)
 add_test(NAME net_1d COMMAND test_net_1d)
 
+# vshadow: vertex-projected shadows. Pure CPU (projection math, silhouette
+# cancellation, the soft coverage field) - no GL, no rp, so the suite runs
+# headless like net_1d and pins the ported disk_alpha profile exactly.
+add_executable(test_vshadow test_vshadow.c)
+target_link_libraries(test_vshadow PRIVATE ame::vshadow_2d)
+target_compile_definitions(test_vshadow PRIVATE AME_2D=1)
+add_test(NAME vshadow COMMAND test_vshadow)
+
 add_executable(test_events test_events.c)
 target_link_libraries(test_events PRIVATE ame::2d Threads::Threads)
 target_compile_definitions(test_events PRIVATE AME_2D=1)
