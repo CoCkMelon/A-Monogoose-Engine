@@ -79,7 +79,14 @@ STEP POLICY (declared by the app; fixed 1000 Hz is the recommendation)
   OVERLOAD: GATE, DO NOT BURST-CATCH-UP.
     If a wake is late by more than max_steps steps (default 4), the excess
     is DROPPED and counted (ame_loop_dropped_steps()), so the sim runs in
-    slow motion instead of falling further behind. Burst catch-up is the
+    slow motion instead of falling further behind.
+    THE GATE IS PER WAKE, so what it is worth depends on the wake rate:
+    the desktop runtime's ~1 kHz logic thread makes 4 steps generous, but a
+    bootstrap whose only wake is the rendered frame gets just 4 ms per
+    frame - 0.21x speed at 53 fps. That is exactly how the web target ran
+    5x slow on both stacks. Such a bootstrap widens the gate with
+    ame_time_cap_for_frame() (docs/time.txt, "THE PER-WAKE GATE MUST COVER
+    A WAKE"); the desktop path does not need it and does not call it. Burst catch-up is the
     failure mode to avoid: it makes the frame longer, which drops the next
     wake too, and the backlog never clears. A server-authoritative online
     game wants exactly this gate - the drop counter is the signal that a

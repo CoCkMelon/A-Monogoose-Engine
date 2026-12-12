@@ -111,6 +111,47 @@ CLAMPS THAT PREVENT NONSENSE
   "a hitch longer than hitch_max is clamped before planning", "variable mode
   clamps a stall to hitch_max").
 
+THE PER-WAKE GATE MUST COVER A WAKE - ame_time_cap_for_frame()
+  max_steps is a PER WAKE budget, so what it is worth in sim time depends
+  entirely on how often the bootstrap wakes. That is a footgun, and it bit
+  the web target for the whole life of the SDLop port:
+
+    bootstrap          wakes/s   4 steps x wakes/s   sim speed
+    desktop (logic thread) 1000      4.00 s/s       1.0x (never gates)
+    web (frame is the wake)  53      0.21 s/s       0.21x  <-- 5x slow
+
+  The desktop runtime (src/app_runtime.c) owns a dedicated ~1 kHz logic
+  thread, so 4 steps per wake is generous. The web bootstrap
+  (src/app_web.c) has NO logic thread: its only wake is the rendered frame.
+  The same 4 therefore throws away ~19 ms of every 20 ms handed to it,
+  permanently. Measured on the deployed site (raymarch, sim clock read from
+  wasm memory): SDL3/Emscripten 58 wakes/s -> 0.233x, SDLop 53 wakes/s ->
+  0.214x, both with `dropped` rising ~6000 steps per 8 s. The two stacks
+  differed only in wake rate - not in policy, not in the clock, which
+  advanced 1.0000 s/s in both.
+
+  So a bootstrap whose frame IS its only wake must widen the gate:
+
+      int ame_time_cap_for_frame(double hz, double min_frame_hz);
+
+  It returns max(AME_TIME_DEFAULT_MAX_STEPS, floor(hz/min_frame_hz) + 1) -
+  the steps one whole frame needs (the +1 covers the accumulator's carry),
+  never below the engine default, saturating at INT_MAX. At 1 kHz with
+  min_frame_hz 30 that is 34 steps = 34 ms, so a frame at 30 Hz or better
+  never gates.
+
+  This does NOT weaken the overload rule below. hitch_max still clamps
+  real_dt to 0.25 s before the plan and the cap stays finite, so a frame
+  worse than min_frame_hz runs the sim slow - correctly, because it IS
+  slow - instead of bursting. dt stays exactly 1/hz and steps stay whole,
+  so determinism and replays are untouched: only the discard shrank.
+
+  app_web.c applies it as a FLOOR under the app's own request, so an app
+  that deliberately asks for a bigger gate still gets it. VARIABLE apps
+  are unaffected (a frame already IS a step) and the desktop bootstrap is
+  deliberately unchanged, since it has the logic thread. Verified after the
+  fix: raymarch 0.221 -> 1.000, line_draw 0.240 -> 1.003, dropped ~0.
+
 COUNTERS - WHAT TO LOG WHEN SOMETHING FEELS WRONG
     frame     steps committed            (sim progress)
     dropped   steps the gate discarded   (the overload signal)
@@ -152,3 +193,8 @@ CENSUS (S1, tests-only surface)
   ame_time_configure, ame_time_plan, ame_time_commit, ame_time_paused,
   ame_time_set_scale): platform bootstraps (src/app_sdl.c,
   src/app_web.c) and S26 pause/time-scale control.
+  ame_time_cap_for_frame is the one NON-tests entry point: it is public
+  because src/app_web.c (a bootstrap, outside this module) is what knows
+  the frame is its only wake. Its consumer is that bootstrapping file and
+  nothing else - it is arithmetic, not policy, and the desktop path never
+  calls it.
