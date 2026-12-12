@@ -23,5 +23,6 @@
 #include <ame/render.h>
 #include <ame/text.h>
 #include <ame/tilemap.h>
+#include <ame/vshadow.h>
 
 #endif /* AME_AME_ALL_H */

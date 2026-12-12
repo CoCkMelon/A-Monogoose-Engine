@@ -62,8 +62,25 @@ BUILD=${1:-build}
 # Verified byte-for-byte in CI job 144435617227 and local clean builds.
 REF_BISCUIT=4189d2cdd5e33ad3d75c090950244cc7
 REF_BISCUIT_SIZE=1555215
-REF_GAME=ee291510d3294bccd2f426233cf2a58d
-REF_GAME_SIZE=158842
+# RE-RECORDED WITH THE VSHADOW SWAP, STACK-NAMED LIKE line_draw. memory_game
+# now draws its card shadows as a 50%-alpha blended coverage quad, so the
+# capture carries blended colours and lands in the same driver-rounding
+# class the REF_LINE_DRAW note measures. Two known stacks:
+#
+#   4d1b81a3bdb4a5d5b564b692f4b5ce3f / 283491  ubuntu-latest, Mesa 24.x llvmpipe
+#   4527c76a59b9226e3a3f688b4c6df82b / 283608  Debian 13, Mesa 25.0.7 llvmpipe
+#
+# MEASURED, NOT ASSUMED (pixel diff of the two captures): 170 of 921,600
+# pixels differ, EVERY one by exactly 1/255 in one channel, ALL of them in
+# the shadow blend bands (luminance 134-198); no structural difference and
+# nothing outside the blend moves. The CPU side is not the source: the
+# coverage field is byte-identical under gcc -O0/-O3 and clang-19 -O2/-O3
+# on the probe scene (md5 3f5c10a704f8811c2460904468b66d58). A THIRD hash
+# is a code change and fails.
+REF_GAME_CI=4d1b81a3bdb4a5d5b564b692f4b5ce3f
+REF_GAME_CI_SIZE=283491
+REF_GAME_MESA25=4527c76a59b9226e3a3f688b4c6df82b
+REF_GAME_MESA25_SIZE=283608
 REF_RENDER=3b3a6c3c2981b22f8b3fedb6f517067b
 # App captures (ci.yml, 320x180). line_draw and text_pad are pinned; the
 # evidence is 3 local runs AND a CI run agreeing byte-for-byte:
@@ -172,7 +189,7 @@ else
     fi
 fi
 
-# --- game_shot.png: pinned, 3 runs -----------------------------------------
+# --- game_shot.png: two stack-named hashes (see REF_GAME_CI comment) -----
 G="$BUILD/game_shot.png"
 if ! have "$G"; then
     say "  FAIL game_shot.png is MISSING from $BUILD"
@@ -184,18 +201,19 @@ else
     sum=$(md5_of "$G")
     if [ "${GOLDEN_RECORD:-0}" = "1" ]; then
         say "  record game_shot.png  size=$size  md5=$sum"
-    elif [ "$size" != "$REF_GAME_SIZE" ]; then
-        say "  FAIL game_shot.png size is $size, reference is $REF_GAME_SIZE"
-        fails=$((fails + 1))
-    elif [ "$sum" != "$REF_GAME" ]; then
-        say "  FAIL game_shot.png md5 is $sum"
-        say "       reference            $REF_GAME"
-        say "       Three runner invocations and a clean local build agreed on"
-        say "       the reference (see header), so the PIXELS changed. Find the"
-        say "       change; do not re-record to make this pass."
-        fails=$((fails + 1))
+    elif [ "$sum" = "$REF_GAME_CI" ] && [ "$size" = "$REF_GAME_CI_SIZE" ]; then
+        say "  ok   game_shot.png  $sum (size $size) [CI/Mesa 24.x]"
+    elif [ "$sum" = "$REF_GAME_MESA25" ] && [ "$size" = "$REF_GAME_MESA25_SIZE" ]; then
+        say "  ok   game_shot.png  $sum (size $size) [Mesa 25.0.7]"
     else
-        say "  ok   game_shot.png  $sum (size $size)"
+        say "  FAIL game_shot.png md5 is $sum (size $size)"
+        say "       known stacks: $REF_GAME_CI / $REF_GAME_CI_SIZE = CI/Mesa 24.x,"
+        say "                     $REF_GAME_MESA25 / $REF_GAME_MESA25_SIZE = Mesa 25.0.7"
+        say "       (see the header: blended shadow colours round differently on"
+        say "       the two llvmpipe stacks, measured 170 px at 1/255; the field"
+        say "       itself is compiler-stable. A third hash is a code change.)"
+        say "       Find the change; do not re-record to make this pass."
+        fails=$((fails + 1))
     fi
 fi
 

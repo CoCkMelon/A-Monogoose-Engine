@@ -20,6 +20,7 @@
 #include <ame/particles.h>
 #include <ame/render.h>
 #include <ame/text.h>
+#include <ame/vshadow.h>
 
 #include <stdio.h>
 #include <inttypes.h>
@@ -98,9 +99,19 @@ static char g_shot_path[256];
 static ame_text_layout pair_layout[32];
 static int pair_layout_count;
 
-/* app-created render passes: the lit scene pass (shadow + post need no
- * per-frame handle: the shadow is armed by rp_shadow, post is uniform) */
+/* app-created render passes: the lit scene pass (the vertex shadow is
+ * vshadow's coverage quad in this pass; post is uniform) */
 static int g_lit_pass;
+
+/* Card shadows: the VERTEX-PROJECTED system (vshadow, docs/vshadow.txt)
+ * - the cards' quads project onto the table along the key light every
+ * frame and the soft field is one small coverage upload. This replaces
+ * the 2048^2 shadow-map pre-pass: same look class, no second pass over
+ * the batch and no depth buffer churn. */
+static ame_vshadow *g_vsh;
+static int g_vsh_tex = -1;
+#define VSH_FIELD 128
+static uint8_t g_vsh_cov[VSH_FIELD * VSH_FIELD];
 
 static void board_pos(int i, float out[3]) {
     int cx = i % GRID_COLS, cy = i / GRID_COLS;
@@ -212,12 +223,11 @@ ame_rp_desc d = {
         return 1;
     }
 
-    /* Passes the app needs: LIT for the table/cards, SHADOW for the key
-     * light's card shadows, POST for the subtle Stage 2 vignette. */
+    /* Passes the app needs: LIT for the table/cards, POST for the subtle
+     * Stage 2 vignette. No SHADOW pass: the cards' shadows are the
+     * vertex-projected vshadow field (see below), not a depth pre-pass. */
     ame_rp_pass_desc litd = { .kind = AME_RP_PASS_LIT };
     g_lit_pass = rp_pass_create(&litd);
-    ame_rp_pass_desc shd = { .kind = AME_RP_PASS_SHADOW };
-    rp_pass_create(&shd);
     ame_rp_pass_desc postd = { .kind = AME_RP_PASS_POST };
     rp_pass_create(&postd);
     rp_post(&(ame_rp_post){ .tint = { 1, 1, 1 }, .vignette = 0.28f });
@@ -230,12 +240,23 @@ ame_rp_desc d = {
     rp_point_light(&(ame_rp_point_light){ .pos = { 0.0f, 2.6f, 0.0f },
         .col = { 0.22f, 0.20f, 0.16f }, .range = 6.5f });
 
-    /* Stage 2 shadows: the key light casts the cards onto the table.
-     * Same travel direction as the key light; ortho box centered on
-     * the table, generous enough that the whole board resolves in the
-     * 2048 map. */
-    rp_shadow(&(ame_rp_shadow){ .dir = { -0.35f, -0.9f, -0.25f },
-        .center = { 0, 0, 0 }, .extent = 5.0f });
+    /* Card shadows: the key light casts the cards onto the table - as
+     * VERTEX-PROJECTED geometry (vshadow), not the 2048^2 shadow map.
+     * Direction matches the key light; the soft halfwidth is in world
+     * units at the table. The field texture is COVERAGE (comps 1) and is
+     * rewritten in place every frame. */
+    g_vsh = ame_vshadow_create();
+    if (g_vsh) {
+        static const float table_pt[3] = { 0, 0, 0 };
+        static const float up_n[3] = { 0, 1, 0 };
+        static const float key_dir[3] = { -0.35f, -0.9f, -0.25f };
+        ame_vshadow_receiver(g_vsh, table_pt, up_n);
+        ame_vshadow_light_dir(g_vsh, key_dir, 0.13f);
+        ame_vshadow_set_cull(g_vsh, false); /* card faces are single quads */
+        memset(g_vsh_cov, 0, sizeof g_vsh_cov);
+        g_vsh_tex = rp_load_texture(g_vsh_cov, VSH_FIELD, VSH_FIELD, 1,
+                                    false);
+    }
 
     if (text_init(true) >= 0) {
         /* face symbols are PIXEL-face ink printed on the card plane:
@@ -563,24 +584,33 @@ static float card_flip_lift(float angle_deg)
     return (CARD_H * 0.5f + 0.06f) * sa;
 }
 
-static void card_quad(const mem_snap *s, int i, float layer) {
-    /* flip = rotation about the card's X axis: local (px,pz) ->
-     * y' = pz*sin(a), z' = pz*cos(a). 0 deg = face down, 180 = face up. */
+/* world-space corners of card i's face quad (flip rotation + lift) -
+ * shared by the draw and the shadow soup so they can never disagree */
+static void card_corners(const mem_snap *s, int i, float q[4][3]) {
     float a = s->angle[i] * (float)AME_PI / 180.0f;
     float sa = sinf(a), ca = cosf(a);
     float cx = s->x[i];
     float cy = s->y[i] + s->lift[i] + card_flip_lift(s->angle[i]);
     float cz = s->z[i];
     float hw = CARD_W * 0.5f, hh = CARD_H * 0.5f;
-    float px[4] = { -hw, hw, hw, -hw };
-    float pz[4] = { -hh, -hh, hh, hh };
-    float q0[3], q1[3], q2[3], q3[3];
-    float *p[4] = { q0, q1, q2, q3 };
+    const float px[4] = { -hw, hw, hw, -hw };
+    const float pz[4] = { -hh, -hh, hh, hh };
     for (int k = 0; k < 4; k++) {
-        p[k][0] = cx + px[k];
-        p[k][1] = cy + pz[k] * sa + 0.005f;
-        p[k][2] = cz + pz[k] * ca;
+        q[k][0] = cx + px[k];
+        q[k][1] = cy + pz[k] * sa + 0.005f;
+        q[k][2] = cz + pz[k] * ca;
     }
+}
+
+static void card_quad(const mem_snap *s, int i, float layer) {
+    /* flip = rotation about the card's X axis: local (px,pz) ->
+     * y' = pz*sin(a), z' = pz*cos(a). 0 deg = face down, 180 = face up. */
+    float a = s->angle[i] * (float)AME_PI / 180.0f;
+    float sa = sinf(a), ca = cosf(a);
+    float corners[4][3];
+    card_corners(s, i, corners);
+    float *q0 = corners[0], *q1 = corners[1], *q2 = corners[2],
+          *q3 = corners[3];
     bool open_side = s->angle[i] > 90.0f;
     bool hovered = (i == s->hover);
     float tint[4];
@@ -843,6 +873,35 @@ int app_render(void) {
                   table_tint[3] },
         .layer = 0 });
     rp_set_lit(0);
+
+    /* card shadows: project the card quads onto the table (vshadow) and
+     * blend the soft field over it. The field quad is the table rect at
+     * +3mm; the depth test keeps it off the cards (the batch sorts
+     * textured quads after the white ones, so it lands LAST and the
+     * cards' depth already masks them). The field's basis for rn=+Y is
+     * bu=+x, bv=-z (vshadow.h), so the quad's v axis runs +z -> -z. */
+    if (g_vsh && g_vsh_tex >= 0) {
+        ame_vshadow_clear(g_vsh);
+        for (int i = 0; i < s->count; i++) {
+            float c[4][3];
+            card_corners(s, i, c);
+            ame_vshadow_add_tri(g_vsh, c[0], c[1], c[2]);
+            ame_vshadow_add_tri(g_vsh, c[0], c[2], c[3]);
+        }
+        static const float sc[3] = { 0, 0, 0 };
+        if (ame_vshadow_build(g_vsh)
+            && ame_vshadow_field(g_vsh, VSH_FIELD, VSH_FIELD, tw * 0.5f,
+                                 td * 0.5f, sc, g_vsh_cov)) {
+            rp_update_texture(g_vsh_tex, g_vsh_cov, VSH_FIELD, VSH_FIELD, 1);
+            rp_push_quad(&(ame_rp_quad){ .tex = g_vsh_tex,
+                .p0 = { -tw * 0.5f, 0.003f, td * 0.5f },
+                .p1 = { tw * 0.5f, 0.003f, td * 0.5f },
+                .p2 = { tw * 0.5f, 0.003f, -td * 0.5f },
+                .p3 = { -tw * 0.5f, 0.003f, -td * 0.5f },
+                .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                .tint = { 0.05f, 0.05f, 0.08f, 0.5f }, .layer = 5 });
+        }
+    }
 
     for (int i = 0; i < s->count; i++)
         card_quad(s, i, 10);

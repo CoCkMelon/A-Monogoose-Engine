@@ -1,0 +1,118 @@
+ame-next MODULE SPEC: vshadow - VERTEX-PROJECTED SHADOWS
+=====================================================================
+
+WHAT THIS IS
+A shadow system that costs CPU projection, not GPU passes. Caster
+triangles are projected onto a receiver PLANE along the light; the
+projected soup is drawn as ordinary unlit geometry (AME_RP_BLEND_ALPHA
+with a dark tint) or sampled into a small coverage grid for SOFT edges
+(comps-1 texture + rp_update_texture). No shadow map, no depth
+pre-pass, no PCF taps, no second pass over the batch.
+
+WHY (the trade, measured)
+The memory_game example carried the Stage 2 shadow-map pass: a
+depth-only re-draw of the lit batch through a 2048x2048 ortho light
+camera, 3x3 PCF on receive. That is the expensive half of the shadow
+trade - a second full pass plus a large depth buffer - and it was
+removed from the example as too slow for what it bought. The cards
+casting onto a FLAT table do not need a depth buffer at all: their
+quads project along the light, and the only quality question is the
+soft edge, which is a 2D coverage profile around the silhouette. This
+module is that system. Cost at the memory_game scene (16 card quads =
+32 caster triangles, 128x128 field over the 6x6 table): clear + add +
+build + field = 0.28-0.42 ms per frame, one 16 KB coverage upload
+(host x86-64, -O3; the field rasterizes per-triangle and per-edge
+bounding boxes, so the cost tracks silhouette size, not grid*soup).
+
+PROVENANCE (issue/PR record: recreated from the reference archive)
+The algorithm is recreated from the "dynamic-3d-shadow-system"
+reference (three.js + three-mesh-bvh). What is ported:
+  - the sharp pass: light-facing triangles projected onto the
+    receiver (the reference's flat mode; its heightfield Newton solve
+    is NOT ported - see V1 LIMITS);
+  - the soft pass: a continuous coverage field around the silhouette
+    with the reference's analytic circular-segment profile
+      disk_alpha(t) = 1/2 + (asin t + t*sqrt(1-t^2)) / pi
+    unchanged, and its rule that the NEAREST silhouette edge governs
+    the penumbra width;
+  - interior-edge cancellation (the reference's halfMap trick): a
+    shared triangle edge appears twice with opposite direction and
+    drops out, so two adjacent casters never paint a seam across the
+    middle of their shared shadow. Duplicate boundary halves are
+    dropped too (the reference's keptEdges duplicate check).
+What is NOT ported (deliberate v1 scope): sculpted/heightfield
+receivers (planar only), inter-body shadow shells (the reference's
+bodyShadows BVH per-vertex pass), the light-disk semishadow sampler,
+and the OBJ/PLY export.
+
+API WALKTHROUGH (include/ame/vshadow.h)
+1. ame_vshadow_create() - allocates the module; scratch grows by
+   doubling, never in steady state.
+2. ame_vshadow_receiver(vs, point, normal) - the plane. The field's
+   basis is FIXED by the normal: bu = |rn.y| < 0.9 ?
+   normalize(cross((0,1,0), rn)) : (1,0,0); bv = cross(rn, bu).
+   A receiver quad built from the same basis maps the field exactly
+   (the header carries the corner/uv recipe).
+3. ame_vshadow_light_dir(vs, dir, penumbra) - parallel projection
+   (dir = travel direction, rp_lighting's convention); or
+   ame_vshadow_light_point(vs, pos, penumbra) - projection radiating
+   from the light position (the reference's semantics; the penumbra
+   scales per silhouette edge by projection distance / light distance,
+   its lightRadius/dist angle). penumbra is the soft-edge HALFWIDTH in
+   world units at the receiver (directional case); <= 0 = sharp soup,
+   the field is then a binary mask.
+4. ame_vshadow_set_cull(vs, false) - single-surface casters (a
+   zero-thickness card face) block from BOTH sides; closed meshes keep
+   the default back-face cull. The engine's own shadow map drew with
+   no face culling for the same reason.
+5. Per frame: clear() -> add_tri()/add_mesh() -> build() -> draw:
+   - sharp: ame_vshadow_mesh() is the projected triangles (wound
+     toward the plane normal; push unlit with a dark tint);
+   - soft: ame_vshadow_field() fills a w*h coverage byte grid over a
+     rect of the plane -> rp_load_texture(..., comps 1) once,
+     rp_update_texture per frame, one blended quad over the receiver.
+   The memory_game example is the worked reference (mem_app.c): the
+   card corners feed the soup from the SAME helper the draw uses, so
+   the shadow cannot disagree with the card.
+
+THE FIELD (semantics)
+Sample (i,j) coverage: 255 deep inside the projected soup, 0 far
+outside, disk_alpha falloff across each silhouette edge over that
+edge's penumbra halfwidth. The nearest edge governs. The
+implementation is exact but not brute force: pass 1 rasterizes each
+projected triangle over its own bbox (occupancy), pass 2 scatters
+each silhouette edge over its bbox inflated by the widest penumbra
+(nearest-distance and its width per texel), pass 3 evaluates the
+profile. Texels beyond every inflated bbox keep the saturated level -
+which is exact, because coverage saturates at one penumbra width.
+
+PINS
+  disk_alpha(1) = 1, disk_alpha(0) = 0.5, disk_alpha(-1) = 0,
+  disk_alpha(0.5) = 0.804528... (tests/test_vshadow.c, exact).
+  Directional projection: (1,2,3) along (0,-1,0) onto y=0 -> (1,0,3).
+  Point-light perspective: light y=2, caster y=1 doubles the
+  footprint; light y=4 scales it 4/3 (tests pin both).
+  Interior edges cancel: a 2x1 rect of two quads has NO seam at the
+  shared edge at any penumbra (test pins the mid-edge level at 255).
+  game_shot.png (memory_game capture) carries the system's look:
+  REF_GAME in tools/golden_gate.sh.
+
+V1 LIMITS (honest list)
+- Planar receivers only. A heightfield receiver needs the reference's
+  Newton + bisection solve per vertex; not here yet.
+- No inter-body shells (body-on-body shadows). The cards-on-table case
+  does not need them; a stacked scene would.
+- Casters below the receiver plane are refused (their triangles drop).
+  The memory_game's flip lift keeps card corners above the table by
+  construction.
+- The point-light penumbra width is per-edge (the reference's angle
+  rule), evaluated at the edge midpoint - good, not photometric.
+
+CARE AND FEEDING
+CPU-only, GL-free, state-free beyond its own buffers: unit-testable
+without a context (tests/test_vshadow.c). The cost scales with caster
+triangle count (build) and silhouette size (field); the grid resolution
+is the caller's trade between edge smoothness and upload size. Keep
+the per-frame pattern clear/add/build/field in one place and reuse
+ONE geometry helper for both the draw and the soup (mem_app.c's
+card_corners) - two sources of card geometry WILL drift.

@@ -24,6 +24,9 @@ ARCHITECTURE - PASSES (v1: multipass, decided - see note after rule 5)
       the surface's albedo (the texture is multiplied in), so a shaded
       TEXTURED surface keeps its ambient instead of being crushed to
       black; for the engine's white texture the result is unchanged.
+      This is the EXPENSIVE half of the shadow trade; for planar
+      receivers the vertex-projected system (vshadow.txt) buys the
+      same look class with no extra pass, and memory_game uses it.
     - POST: scene renders into an offscreen RGBA8 target, then one
       fullscreen triangle composes it (tint multiply + vignette).
     - DSDF: the DSDF text program (text.txt); text glyph quads pushed
