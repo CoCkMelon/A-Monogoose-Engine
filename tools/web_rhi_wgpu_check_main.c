@@ -179,8 +179,12 @@ static void run_checks(void) {
     int loc_mix = rhi_uniform_loc(prog, "u_mix");
     int loc_tex = rhi_uniform_loc(prog, "tex");
     int loc_shadow = rhi_uniform_loc(prog, "u_shadow");
-    ok("uniform locations come from the //ame-reflect map (0, 32, 33, 35)",
-       loc_scale == 0 && loc_mix == 32 && loc_tex == 33 && loc_shadow == 35);
+    /* MAP INDICES, in reflect order: vs u_scale is entry 0, fs u_mix 1,
+     * tex 2, u_shadow 3. The bindings are 0/32/33/35 and are NOT locations
+     * - a module's uniforms share one merged block, so a binding cannot
+     * name a uniform. */
+    ok("uniform locations come from the //ame-reflect map (0, 1, 2, 3)",
+       loc_scale == 0 && loc_mix == 1 && loc_tex == 2 && loc_shadow == 3);
     /* the GL contract: a miss is -1 AND no error */
     ame_clear_error();
     int loc_unknown = rhi_uniform_loc(prog, "u_nowhere");
@@ -236,8 +240,14 @@ static void run_checks(void) {
     ok("compute WGSL module and storage/image reflect map link",
        cs && cp && rhi_shader_ok(cs) && compute_linked && rhi_program_ok(cp) &&
        ame_last_error_code() == AME_ERR_OK);
+    /* the uniform's LOCATION is its map index (0 = the first reflected
+     * entry: the storage buffer), never its binding: a module's uniforms
+     * all share the merged block's binding now. */
     int loc_count = rhi_uniform_loc(cp, "SCALE");
-    ok("stored baked reflect lines round-trip through the backend map", loc_count == 2);
+    ok("stored baked reflect lines round-trip through the backend map", loc_count >= 0);
+    ok("a uniform location is its map index, not the block's binding",
+       loc_count == 2 && rhi_uniform_loc(cp, "Params") == 0 &&
+       rhi_uniform_loc(cp, "OUT") == 1);
     ame_clear_error();
     rhi_use(cp);
     rhi_uniform_1i(loc_count, 4);

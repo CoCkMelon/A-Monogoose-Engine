@@ -116,15 +116,19 @@ def fix_mul_extended(src: str) -> str:
 
 FRAG_BINDING_BASE = 32  # fragment-stage bindings live here (see below)
 
-# std140 layout for the merged uniform block (see wrap_uniforms): (count,
-# byte alignment) per GLSL type. A vec3 occupies 12 bytes but aligns to 16,
-# which is exactly why the offsets are computed here and not assumed.
+# std140/WGSL layout for the merged block (see wrap_uniforms): (SIZE, byte
+# ALIGNMENT) per GLSL type. A vec3 is the trap: it ALIGNS to 16 but is only
+# 12 bytes, so the scalar after it sits at +12, not +16. Same rule in
+# std140 and in WGSL's struct layout (vec3<f32> size 12, align 16), which
+# is what naga lays the merged struct out with - so these are the offsets
+# the GPU will actually read, not a convenient approximation of them.
 UNIFORM_LAYOUT = {
-    "float": (1, 4), "int": (1, 4), "uint": (1, 4), "bool": (1, 4),
-    "vec2": (1, 8), "ivec2": (1, 8), "uvec2": (1, 8),
-    "vec3": (1, 16), "ivec3": (1, 16), "uvec3": (1, 16),
-    "vec4": (1, 16), "ivec4": (1, 16), "uvec4": (1, 16),
-    "mat4": (4, 16), "mat3": (3, 16), "mat2": (2, 8),
+    "float": (4, 4), "int": (4, 4), "uint": (4, 4), "bool": (4, 4),
+    "vec2": (8, 8), "ivec2": (8, 8), "uvec2": (8, 8),
+    "vec3": (12, 16), "ivec3": (12, 16), "uvec3": (12, 16),
+    "vec4": (16, 16), "ivec4": (16, 16), "uvec4": (16, 16),
+    # a matNxN is N COLUMNS, each rounded up to a vec4 slot
+    "mat2": (16, 8), "mat3": (48, 16), "mat4": (64, 16),
 }
 
 def wrap_uniforms(src: str, module_stage: str) -> str:
@@ -266,17 +270,21 @@ def wrap_uniforms(src: str, module_stage: str) -> str:
         fields = []
         off, align = 0, 1
         for ty, name in plain:
-            n, base = UNIFORM_LAYOUT[ty]
+            size, base = UNIFORM_LAYOUT[ty]
             off = (off + base - 1) // base * base
             fields.append((ty, name, off))
-            reflect.append(f"{name} {b} uniform {ty} {off} {n * base} {base}")
-            off += n * base
+            reflect.append(f"{name} {b} uniform {ty} {off} {size} {base}")
+            off += size
             if base > align:
                 align = base
-        # std140/WGSL round a struct's SIZE up to its own alignment, the
-        # largest member alignment - naga enforces that as the binding's
-        # minimum size ("the shader uses more bytes of the buffer (32) than
-        # the layout's minBindingSize (24)"), so the extent must round too.
+        # Round the struct's SIZE up to its own alignment. naga rejects a
+        # binding whose minBindingSize is short of what the shader reads
+        # ("the shader uses more bytes of the buffer (32) than the layout's
+        # minBindingSize (24)"), and rounding UP is never short. (WGSL
+        # itself does NOT round - a struct's size is the last member's end
+        # rounded to the struct alignment in some tooling and the raw end in
+        # others; rounding up is legal under both and the tail is never
+        # read.)
         off = (off + align - 1) // align * align
         reflect.append(f"block {b} {off}")
         block += (f"layout(binding={b}) uniform ame_u_globals {{\n"

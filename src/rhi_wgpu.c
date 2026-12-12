@@ -1443,8 +1443,11 @@ static const char *parse_reflect(const char *src, const char *end,
                 return "malformed //ame-reflect entry";
         } else if (!woff.n || !wsize.n || !wstride.n ||
                    !reflect_u32(woff, &off) || !reflect_u32(wsize, &sz) ||
-                   !reflect_u32(wstride, &stride) || !stride || off % stride ||
-                   sz % stride)
+                   !reflect_u32(wstride, &stride) || !stride || !sz ||
+                   off % stride)
+            /* The OFFSET must be aligned to the member's alignment, but its
+             * SIZE need not be a multiple of it: a vec3 is 12 bytes at 16
+             * alignment, so sz % stride is legitimately non-zero. */
             return "malformed //ame-reflect uniform offset";
         WGPUTextureFormat format = WGPUTextureFormat_Undefined;
         if (t == RW_IMAGE2D) {
@@ -1952,7 +1955,15 @@ int rhi_uniform_loc(int program, const char *name) {
     if (p && name)
         for (size_t i = 0; i < p->map_n; i++)
             if (strcmp(p->map[i].entry->name, name) == 0)
-                return p->map[i].entry->binding;
+                /* THE MAP INDEX, NOT THE BINDING. Since a module's uniforms
+                 * all share its ONE merged block, the binding no longer
+                 * identifies a uniform - returning it made every uniform of
+                 * a module answer 32 and every write land in the first one
+                 * (u_vig and u_dst_srgb were silently overwriting u_tint).
+                 * The index is unique per reflected entry, which is what a
+                 * location has to be; 0 is a valid index and -1 stays the
+                 * only "not found". */
+                return (int)i;
     /* -1 WITHOUT an error: the core treats a miss as normal - a driver
      * may optimize a uniform away and render.c logs then continues ("a
      * -1 here is NOT fatal") - and a sticky error here would poison its
@@ -1968,9 +1979,10 @@ static rw_binding *uniform_slot(int loc) {
                       "current program and a valid location");
         return NULL;
     }
-    for (size_t i = 0; i < p->map_n; i++)
-        if (p->map[i].entry->binding == loc)
-            return &p->map[i];
+    /* `loc` is the map index rhi_uniform_loc returned (see it for why the
+     * binding cannot be the key any more). */
+    if ((size_t)loc < p->map_n && p->map[loc].entry)
+        return &p->map[loc];
     ame_set_errorf(AME_ERR_NOT_FOUND,
                    "rhi_wgpu: binding %d is not in the current program", loc);
     return NULL;
@@ -1998,6 +2010,13 @@ void rhi_uniform_2f(int loc, float x, float y) {
 
 void rhi_uniform_1i(int loc, int v) {
     rw_binding *u = uniform_slot(loc);
+    /* THE ENTRY DECIDES, not a type inferred from the binding. A texture's
+     * unit used to be recognised by scanning for an entry with the same
+     * binding - and since a module's uniforms now all share its merged
+     * block's binding, that scan found the TEXTURE instead and an integer
+     * uniform was silently recorded as a texture unit. rhi_uniform_loc
+     * returns a map index, so the entry here is exactly what was asked
+     * for. */
     if (u && (u->entry->type == RW_TEXTURE2D ||
               u->entry->type == RW_DEPTH2D)) {
         u->unit = v;
@@ -2418,7 +2437,13 @@ static bool ensure_ring(rw_program *p) {
         ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: uniform ring offset overflow");
         return false;
     }
-    size_t need = p->cursor + 1;
+    /* one slot PER BLOCK per record: the blocks of one record must not
+     * share an offset, or the second write lands on the first block's data. */
+    if (p->blocks > SIZE_MAX / (p->cursor + 1)) {
+        ame_set_error(AME_ERR_PLATFORM, "rhi_wgpu: uniform ring offset overflow");
+        return false;
+    }
+    size_t need = (p->cursor + 1) * p->blocks;
     if (need <= p->ring_slots) return true;
     size_t slots = p->ring_slots ? p->ring_slots : 1;
     while (slots < need) slots *= 2;
@@ -2551,7 +2576,7 @@ static void write_uniform_ring(rw_program *p, uint32_t *offsets) {
      * block's uniforms go into that slot at their std140 offsets. The
      * uniform kinds are disjoint stack slots in the map, so the zeroed
      * block also supplies the std140 padding the bake left between them. */
-    size_t slot = p->cursor;
+    size_t slot = p->cursor * p->blocks;
     if (p->blocks > SIZE_MAX / sizeof(unsigned char) / p->block_slot) return;
     unsigned char *block = calloc(1, p->block_slot);
     if (!block) {
@@ -2562,7 +2587,9 @@ static void write_uniform_ring(rw_program *p, uint32_t *offsets) {
      * is the order WebGPU consumes dynamic offsets in. */
     for (size_t k = 0; k < p->blocks; k++) {
         unsigned binding = p->block_binding[k];
-        uint32_t offset = (uint32_t)(slot * p->block_slot);
+        /* block k owns slot+k: consecutive slots, so the vertex block and
+         * the fragment block of one record never alias each other. */
+        uint32_t offset = (uint32_t)((slot + k) * p->block_slot);
         offsets[k] = offset;
         memset(block, 0, p->block_slot);
         for (size_t i = 0; i < p->map_n; i++) {
