@@ -37,6 +37,9 @@
 #include <ame/input.h>
 #include <ame/render.h>
 
+#include <limits.h>
+#include <math.h>
+
 /* rhi_start/rhi_ready: the backend bring-up contract (src/internal/rhi.h).
  * Internal on purpose - the bootstrap is engine code, and the PUBLIC headers
  * do not grow a GPU-backend concept for one target's wiring. */
@@ -125,8 +128,35 @@ uint64_t ame_loop_dropped_steps(void) { return g_time.dropped; }
 double ame_sim_time(void) { return g_time.time; }
 void ame_loop_set_scale(float scale) { ame_time_set_scale(&g_time, scale); }
 
+/* The web frame IS the only wake (there is no logic thread here - see the
+ * file header), so the per-wake gate has to cover a whole FRAME of real time
+ * or the sim silently runs slow. On the desktop the 1 kHz logic thread wakes
+ * ~1000x/s, so `max_steps` 4 is generous; here the same 4 gates the sim to
+ * 4 ms per frame, i.e. 4 ms x 60 Hz = 24% speed for an app that renders at
+ * 60 Hz. Measured on the site (raymarch, headless Chromium): sim advanced
+ * 0.21-0.22 s per wall second on BOTH stacks - SDL3/Emscripten at 58 wakes/s
+ * and SDLop at 53 - with `dropped` climbing by ~6000 steps every 8 s. The
+ * discard tracks the wake rate exactly, which is why the two builds felt
+ * different without disagreeing about the clock: the wall clock was always
+ * right (unscaled_time advanced 1.0000 s/s), only the conversion to steps
+ * was losing time.
+ *
+ * So the cap is widened to cover one whole frame (ame_time_cap_for_frame():
+ * a frame at 30 Hz or better never gates). Something still has to gate, or a
+ * stalled frame becomes a catch-up storm: hitch_max caps real_dt at 0.25 s
+ * before the plan, and the cap itself stays finite, so a frame worse than
+ * 30 Hz runs the sim slow - as it should, because it IS slow - instead of
+ * bursting. Web-only on purpose: dt stays exactly 1/hz and steps stay whole,
+ * so the step policy, determinism and replays are untouched. */
+#define AME_WEB_MIN_FRAME_HZ 30.0
+
 static void resolve_loop(void) {
     ame_loop_desc d = app_loop();
+    if (d.mode != AME_LOOP_VARIABLE) { /* FIXED: the cap must cover a frame */
+        int cap = ame_time_cap_for_frame(d.hz, AME_WEB_MIN_FRAME_HZ);
+        if (cap > d.max_steps)
+            d.max_steps = cap;
+    }
     ame_time_configure(&g_time, &d);
     g_step_hook = g_time.variable ? app_step : app_fixed;
     g_hook_name = g_time.variable ? "app_step" : "app_fixed";
