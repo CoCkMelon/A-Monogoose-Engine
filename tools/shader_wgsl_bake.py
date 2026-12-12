@@ -116,6 +116,17 @@ def fix_mul_extended(src: str) -> str:
 
 FRAG_BINDING_BASE = 32  # fragment-stage bindings live here (see below)
 
+# std140 layout for the merged uniform block (see wrap_uniforms): (count,
+# byte alignment) per GLSL type. A vec3 occupies 12 bytes but aligns to 16,
+# which is exactly why the offsets are computed here and not assumed.
+UNIFORM_LAYOUT = {
+    "float": (1, 4), "int": (1, 4), "uint": (1, 4), "bool": (1, 4),
+    "vec2": (1, 8), "ivec2": (1, 8), "uvec2": (1, 8),
+    "vec3": (1, 16), "ivec3": (1, 16), "uvec3": (1, 16),
+    "vec4": (1, 16), "ivec4": (1, 16), "uvec4": (1, 16),
+    "mat4": (4, 16), "mat3": (3, 16), "mat2": (2, 8),
+}
+
 def wrap_uniforms(src: str, module_stage: str) -> str:
     plain, opaque = [], []
     # DEPTH SAMPLERS. GLSL cannot say "this sampler2D holds depth" and
@@ -232,11 +243,45 @@ def wrap_uniforms(src: str, module_stage: str) -> str:
     # have no vertex stage to collide with.
     if module_stage == "frag":
         counter[0] = FRAG_BINDING_BASE
-    for ty, name in plain:
+    # ONE UNIFORM BLOCK PER MODULE, NOT ONE PER UNIFORM.
+    # WebGPU caps DYNAMIC uniform buffers per PIPELINE LAYOUT at 8
+    # (maxDynamicUniformBuffersPerPipelineLayout; the spec's default, the
+    # guaranteed baseline, and what adapters actually hand out - Chromium's
+    # SwiftShader adapter reports exactly 8 and REJECTS requiredLimits
+    # above it). A vert/frag pair reflects its bindings into ONE layout, so
+    # the per-uniform shape put a 3D program's 8 vertex + 2 fragment
+    # uniforms (memory_game's lit pair) over that cap: the BindGroupLayout
+    # failed, then the PipelineLayout, then every draw. Merging the module's
+    # plain uniforms into a single std140 block spends ONE dynamic buffer
+    # per module, so the pair costs 2 no matter how many uniforms it
+    # declares.
+    #
+    # The merged block is std140-shaped, and the reflect map describes it:
+    #   //ame-reflect: NAME BINDING uniform TYPE OFFSET SIZE STRIDE
+    # One line per uniform and one `block` line naming the block extent.
+    # glsl map is NAME -> ONE block at offset 0, so the backend skips to
+    # each uniform's offset inside a single ring block per program.
+    if plain:
         b = next_binding()
-        block += (f"layout(binding={b}) uniform ame_u_{name} {{\n"
-                  f"    {ty} {name};\n}};\n")
-        reflect.append(f"{name} {b} uniform {ty}")
+        fields = []
+        off, align = 0, 1
+        for ty, name in plain:
+            n, base = UNIFORM_LAYOUT[ty]
+            off = (off + base - 1) // base * base
+            fields.append((ty, name, off))
+            reflect.append(f"{name} {b} uniform {ty} {off} {n * base} {base}")
+            off += n * base
+            if base > align:
+                align = base
+        # std140/WGSL round a struct's SIZE up to its own alignment, the
+        # largest member alignment - naga enforces that as the binding's
+        # minimum size ("the shader uses more bytes of the buffer (32) than
+        # the layout's minBindingSize (24)"), so the extent must round too.
+        off = (off + align - 1) // align * align
+        reflect.append(f"block {b} {off}")
+        block += (f"layout(binding={b}) uniform ame_u_globals {{\n"
+                  + "".join(f"    {ty} {name};\n"
+                            for ty, name, _ in fields) + "};\n")
     for ty, name in opaque:
         b = next_binding()
         block += f"layout(binding={b}) uniform texture2D {name}_img;\n"

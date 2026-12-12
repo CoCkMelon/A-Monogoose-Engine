@@ -139,19 +139,21 @@ static void run_checks(void) {
      * mock compiles no WGSL: the map parsing and the call sequence are
      * what this gate tests. */
     static const char vs_src[] =
-        "@group(0) @binding(0) var<uniform> u_scale: f32;\n"
+        "@group(0) @binding(0) var<uniform> globals: ame_u_globals;\n"
         "@vertex fn main(@location(0) pos: vec2f) -> @builtin(position) vec4f\n"
-        "{ return vec4f(pos * u_scale, 0.0, 1.0); }\n"
-        "//ame-reflect: u_scale 0 uniform float\n";
+        "{ return vec4f(pos * globals.u_scale, 0.0, 1.0); }\n"
+        "//ame-reflect: u_scale 0 uniform float 0 4 4\n"
+        "//ame-reflect: block 0 4\n";
     static const char fs_src[] =
-        "@group(0) @binding(32) var<uniform> u_mix: f32;\n"
+        "@group(0) @binding(32) var<uniform> globals: ame_u_globals;\n"
         "@group(0) @binding(33) var tex: texture_2d<f32>;\n"
         "@group(0) @binding(34) var smp: sampler;\n"
         "@group(0) @binding(35) var u_shadow_img: texture_depth_2d;\n"
         "@fragment fn main() -> @location(0) vec4f\n"
         "{ return textureSampleLevel(tex, smp, vec2f(0.5), 0.0) * u_mix\n"
         "         + vec4f(textureLoad(u_shadow_img, vec2i(0), 0)); }\n"
-        "//ame-reflect: u_mix 32 uniform float\n"
+        "//ame-reflect: u_mix 32 uniform float 0 4 4\n"
+        "//ame-reflect: block 32 4\n"
         "//ame-reflect: tex 33 texture2d\n"
         "//ame-reflect: u_shadow 35 depth2d\n";
 
@@ -208,7 +210,7 @@ static void run_checks(void) {
         "struct Params {\n"
         "    p: array<i32>,\n"
         "}\n"
-        "struct ame_u_SCALE {\n"
+        "struct ame_u_globals {\n"
         "    SCALE: i32,\n"
         "}\n"
         "@group(0) @binding(1)\n"
@@ -216,7 +218,7 @@ static void run_checks(void) {
         "@group(0) @binding(0)\n"
         "var<storage, read_write> unnamed: Params;\n"
         "@group(0) @binding(2)\n"
-        "var<uniform> unnamed_1: ame_u_SCALE;\n"
+        "var<uniform> unnamed_1: ame_u_globals;\n"
         "fn main_1() {\n"
         "    textureStore(OUT, vec2i(0), vec4f(f32(unnamed.p[0] * unnamed_1.SCALE)));\n"
         "}\n"
@@ -224,7 +226,8 @@ static void run_checks(void) {
         "fn main() { main_1(); }\n"
         "//ame-reflect: Params 0 storage\n"
         "//ame-reflect: OUT 1 image2d rgba8unorm\n"
-        "//ame-reflect: SCALE 2 uniform int\n";
+        "//ame-reflect: SCALE 2 uniform int 0 4 4\n"
+        "//ame-reflect: block 2 4\n";
     const char *const compute_parts[1] = { compute_src };
     ame_clear_error();
     int cs = rhi_shader_create(RHI_STAGE_COMPUTE, 1, compute_parts);
