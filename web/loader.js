@@ -11,12 +11,37 @@
  * object loadSDLop returns plus the export table. */
 "use strict";
 
-function ameProbeGL() {
+/* THE CANVAS CLAIM QUEUE. SDLop's first window per runtime binds
+ * getElementById("canvas") - one lookup per host, and the host keeps the
+ * ELEMENT afterwards, not the id. The site's canvases are per-card
+ * (game-memory, game-line, ...), so each boot queues its canvas and the
+ * lookup consumes claims in order: N concurrent boots each get their
+ * own, regardless of how their async start-ups interleave. A boot that
+ * dies before its window existed pulls its claim back out. */
+const ameCanvasClaims = [];
+{
+  const origGet = Document.prototype.getElementById;
+  Document.prototype.getElementById = function (id) {
+    if (id === "canvas" && ameCanvasClaims.length) return ameCanvasClaims.shift();
+    return origGet.call(this, id);
+  };
+}
+
+/* THE BACKEND PICK: WebGPU is the site's PRIMARY (the bundles carry
+ * rhi_wgpu + the baked WGSL table); the GL reactor (rhi_gl) is the
+ * runtime FALLBACK for a browser with no WebGPU adapter. Probing asks
+ * for a real adapter and a real WebGL2 context - a bare "navigator.gpu
+ * exists" says nothing about whether a device can be had. */
+async function ameProbe() {
+  const out = { gpu: false, gl: false };
+  try {
+    if (navigator.gpu && await navigator.gpu.requestAdapter()) out.gpu = true;
+  } catch (e) { /* no adapter: the GL fallback is the answer */ }
   try {
     const c = document.createElement("canvas");
-    if (!c.getContext("webgl2")) return "WebGL2 unavailable (GPU disabled or blocked)";
-    return null;
-  } catch (e) { return "WebGL2 probe threw: " + e; }
+    if (c.getContext("webgl2")) out.gl = true;
+  } catch (e) { /* same */ }
+  return out;
 }
 
 /* the reactor's loader-facing surface, in the names the cards use */
@@ -59,15 +84,22 @@ async function amePlay(card) {
   btn.disabled = true;
   let audio = null;
   try {
-    const glProblem = ameProbeGL();
-    if (glProblem) throw new Error(glProblem);
-    status.textContent = "loading " + card.dataset.wasm + " …";
+    const probe = await ameProbe();
+    const flavor = probe.gpu ? "webgpu" : probe.gl ? "gl" : null;
+    if (!flavor) throw new Error(
+      "no WebGPU adapter and no WebGL2 (GPU disabled or blocked)");
+    ameCanvasClaims.push(canvas);
+    const wasm = "games/" + card.dataset.game + (flavor === "gl" ? "-gl" : "") + ".wasm";
+    status.textContent = "loading " + wasm + " (" + flavor + ") …";
     const [{ loadSDLop }, { attachAudio }] = await Promise.all([
       import("../web/sdlop.mjs"), import("../web/ame_audio.mjs") ]);
     status.textContent = "starting…";
     const app = await loadSDLop({
-      wasm: "games/" + card.dataset.wasm,
-      onLog: (line) => { if (card.dataset.verbose === "1") console.log(line); },
+      wasm,
+      /* the app's own log (stdout AND stderr land here): the boot
+       * provenance line, named refusals, the works. Sparse - a dozen
+       * lines per boot - and the only channel a page user can report */
+      onLog: (line) => console.log(line),
     });
     app.installWindowListeners();
     const mod = ameActions(app);
@@ -79,7 +111,11 @@ async function amePlay(card) {
      * policy releases the context from any of them). */
     try {
       audio = attachAudio(app.exports, {});
-      const resume = () => audio.resume();
+      /* BOTH resumes on one gesture: the AudioContext's (the autoplay
+       * policy) and the engine's (ame_audio_resume - the device attach;
+       * a no-op until the mixer exists, so the eager call below is
+       * safe on the deferred WebGPU boot too) */
+      const resume = () => { audio.resume(); mod.ame_audio_resume(); };
       btn.addEventListener("click", resume);
       canvas.addEventListener("pointerdown", resume);
     } catch (e) {
@@ -96,6 +132,10 @@ async function amePlay(card) {
       if (code) status.textContent = "exited with code " + code;
     });
   } catch (e) {
+    /* a boot that died before its window existed must not leave its
+     * canvas claim for the next boot to consume */
+    const i = ameCanvasClaims.indexOf(canvas);
+    if (i >= 0) ameCanvasClaims.splice(i, 1);
     status.textContent = "error: " + (e && e.message ? e.message : e);
     btn.disabled = false;
     btn.style.display = "";

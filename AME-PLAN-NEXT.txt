@@ -333,6 +333,19 @@ STEP 7 - the WebGPU pivot: another renderer for another API
             one-flip-point rule pairs with 2b.6's upload flip) so
             rp_read_pixels' bottom-up contract holds on both backends
             and its own top-down flip is backend-neutral.
+    W3c.3  THE SITE RUNS WEBGPU (the pivot's user-facing coda): every
+           game builds twice - the WebGPU reactor is the PRIMARY the
+           loader boots and the GL reactor is the runtime FALLBACK for a
+           browser with no adapter (web/build.sh asserts each artifact
+           carries its own backend). web/loader.js picks per a real
+           adapter probe, claims the card's canvas through the SDLop
+           first-window getElementById("canvas") seam (a FIFO claim
+           queue - N concurrent games each bind their own canvas), and
+           pairs the audio resumes (the AudioContext's + the engine's)
+           on one gesture. The loader smoke
+           (tools/web_site_smoke_check.sh) boots a game on WebGPU in a
+           real browser - the users' path, which no other gate covered -
+           and runs in CI.                 DONE (this commit series)
   GATES: web_sdlop_check / web_gl_check / web_boot_check (S2-S4),
   web_gpu_check (W1), web_rhi_wgpu_check (W3b), render_gl_surface_check
   (the 0-gl-call pin), gl_targets_check, tools/generated_check.

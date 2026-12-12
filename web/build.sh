@@ -17,14 +17,15 @@
 # release asset unpacked by tools/sdlop_dist.sh).
 #
 # The TU assembly is tools/web_reactor_build.sh's ALONE (the gates share
-# it); this file names the games. RHI BACKEND: default = rhi_gl (the GL
-# build, the bundle-bearing one); AME_RHI_FLAVOR=gpu builds rhi_wgpu
-# instead (the WebGPU pivot's backend, W3c).
+# it); this file names the games. EACH GAME BUILDS TWICE: the WebGPU
+# reactor (rhi_wgpu, the site's PRIMARY - the WebGPU pivot reaching the
+# users) and the GL reactor (rhi_gl, the runtime FALLBACK the loader
+# picks when a browser has no WebGPU adapter). Same sources; one rhi
+# backend and one shader-table column per binary.
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 OUT="$ROOT/docs/games"
-FLAVOR="${AME_RHI_FLAVOR:-gl}"
 
 # The SDLop work dir: the S2 gate's tree by default (its lib + web/).
 WORK="${AME_SDLOP_WORK:-/tmp/ame-sdlop-web-check}"
@@ -48,10 +49,13 @@ done
 
 build_game() { # name dim title w h factory extra-flags... -- sources...
     name=$1; dim=$2; title=$3; w=$4; h=$5; factory=$6; shift 6
-    echo "web: $name ($dim, ${w}x${h})"
+    echo "web: $name ($dim, ${w}x${h}, webgpu + gl fallback)"
     # shellcheck disable=SC2086
-    sh "$ROOT/tools/web_reactor_build.sh" "$ROOT" "$WORK" "$FLAVOR" \
+    sh "$ROOT/tools/web_reactor_build.sh" "$ROOT" "$WORK" gpu \
         "$OUT/$name.wasm" "$title" "$w" "$h" "$dim" "$@"
+    # shellcheck disable=SC2086
+    sh "$ROOT/tools/web_reactor_build.sh" "$ROOT" "$WORK" gl \
+        "$OUT/$name-gl.wasm" "$title" "$w" "$h" "$dim" "$@"
 }
 
 cd "$ROOT"
@@ -117,6 +121,25 @@ fi
 cp "$ROOT/web/ame_audio.mjs" "$ROOT/web/wasi_shim.mjs" "$ROOT/docs/web/"
 cp "$ROOT/web/index.html" "$ROOT/docs/index.html"
 cp "$ROOT/web/loader.js" "$OUT/loader.js"
+
+# FLAVOR ASSERTION: the primary MUST link the WebGPU backend and the
+# fallback must NOT - the loader picks on that fact. (The wgpu build
+# also carries the platform's GL trampoline imports - render.c's caps
+# resolution pulls them - and sdlop.mjs provides the module either way;
+# the BACKEND is what distinguishes the two.)
+node - <<'NODE'
+const { readFileSync, readdirSync } = require("node:fs");
+const dir = "docs/games";
+let bad = 0;
+for (const f of readdirSync(dir).filter((n) => n.endsWith(".wasm"))) {
+    const m = new WebAssembly.Module(readFileSync(dir + "/" + f));
+    const mods = new Set(WebAssembly.Module.imports(m).map((i) => i.module));
+    const gl = f.endsWith("-gl.wasm");
+    const ok = gl ? !mods.has("wgpu") : mods.has("wgpu");
+    if (!ok) { console.error(`build.sh: ${f} has the wrong rhi backend`); bad++; }
+}
+process.exit(bad ? 1 : 0);
+NODE
 
 # Static page sources (hand-maintained, no build step of their own) and
 # one wasm per game.

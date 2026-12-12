@@ -235,8 +235,14 @@ void ame_audio_resume(void) {
     /* idempotent: covers attach-before-gesture. On this target the audio
      * device is the wasm web sink; the UNLOCK gesture is the page's
      * AudioContext.resume() in web/ame_audio.mjs (handle.resume()), which
-     * the loader calls from the same user event that calls this. */
-    audio_attach_sdl();
+     * the loader calls from the same user event that calls this.
+     * RESUME IS A NO-OP UNTIL THE MIXER EXISTS: the WebGPU boot defers
+     * engine init past the page's first resume call, and an attach
+     * before audio_init latches AME_ERR_NOT_INITIALIZED - which the
+     * bring-up poll then read as "the backend failed" and killed the
+     * boot (found by the site loader smoke on the WebGPU flavor). */
+    if (audio_sample_rate() > 0)
+        audio_attach_sdl();
 }
 
 /* gamepad slots for the browser backend (same contract as native SDL:
