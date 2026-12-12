@@ -48,6 +48,21 @@ int main(int argc, char **argv) {
                 argv[0]);
         return 2;
     }
+    /* the symbol lands in generated C verbatim: reject anything that is
+     * not a plain C identifier instead of emitting invalid C */
+    const char *sym = argv[2];
+    if (!( (sym[0] >= 'A' && sym[0] <= 'Z') || (sym[0] >= 'a' && sym[0] <= 'z')
+           || sym[0] == '_' )) {
+        fprintf(stderr, "dlg2c: symbol '%s' is not a C identifier\n", sym);
+        return 2;
+    }
+    for (const char *p = sym + 1; *p; p++) {
+        if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z')
+              || (*p >= '0' && *p <= '9') || *p == '_')) {
+            fprintf(stderr, "dlg2c: symbol '%s' is not a C identifier\n", sym);
+            return 2;
+        }
+    }
     static ame_dialogue_scene s;
     char err[256];
     if (!ame_dlg_load_yaml(argv[1], &s, err, sizeof err)) {
@@ -55,11 +70,11 @@ int main(int argc, char **argv) {
         return 1;
     }
     FILE *f = fopen(argv[3], "w");
-    g_out = f;
     if (!f) {
         fprintf(stderr, "dlg2c: cannot write %s\n", argv[3]);
         return 1;
     }
+    g_out = f;
     fprintf(f, "/* baked by tools/dlg2c.c from %s - do not edit */\n",
             argv[1]);
     fprintf(f, "#include \"ame/dialogue.h\"\n");
@@ -101,7 +116,13 @@ int main(int argc, char **argv) {
         fprintf(f, " },\n");
     }
     fprintf(f, "};\n");
-    fclose(f);
+    /* a silently truncated bake is worse than a failed one: the next
+     * build would link half a scene */
+    if (ferror(f) || fclose(f) != 0) {
+        fprintf(stderr, "dlg2c: write failed for %s (output truncated)\n",
+                argv[3]);
+        return 1;
+    }
     printf("dlg2c: %s -> %s (%d lines)\n", argv[1], argv[3], s.count);
     return 0;
 }

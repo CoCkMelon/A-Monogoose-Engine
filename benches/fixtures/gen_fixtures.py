@@ -203,8 +203,12 @@ def settings_table_h(n_rows: int) -> str:
             minv = f"{{ .type = AME_SETTING_INT, .as.i = 0 }}"
             maxv = f"{{ .type = AME_SETTING_INT, .as.i = 1000 }}"
         else:
-            minv = "{0}"
-            maxv = "{0}"
+            # no range declared (has_min/has_max false) - still tag the
+            # value with the row's own type so the emitted table is what a
+            # real generator would produce, not a zero-init that claims
+            # AME_SETTING_BOOL
+            minv = f"{{ .type = {tmap} }}"
+            maxv = f"{{ .type = {tmap} }}"
         out.append(
             "    { .id = \"cat%d.row%d\", .category = \"cat%d\", .label = \"Row %d\","
             % (c, i, c, i)
