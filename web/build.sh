@@ -126,6 +126,13 @@ cp "$ROOT/assets/fonts/Unifont.otf" "$ROOT/assets/fonts/Unifont-LICENSE.txt" "$R
 cp "$ROOT/web/index.html" "$ROOT/docs/index.html"
 cp "$ROOT/web/loader.js" "$OUT/loader.js"
 
+# THE OUTPUT MODES ARE 100644, always: the freshness gate compares
+# modes too, and a rebuild that flips the exec bit is a red that says
+# nothing about the bytes (zig writes the output executable; git's
+# diff saw "old mode 100755 / new mode 100644" on every bundle).
+chmod 644 "$OUT"/*.wasm "$OUT"/loader.js "$ROOT"/docs/web/*.mjs \
+    "$ROOT"/docs/index.html "$ROOT"/docs/fonts/* 2>/dev/null || true
+
 # FLAVOR ASSERTION: the primary MUST link the WebGPU backend and the
 # fallback must NOT - the loader picks on that fact. (The wgpu build
 # also carries the platform's GL trampoline imports - render.c's caps
