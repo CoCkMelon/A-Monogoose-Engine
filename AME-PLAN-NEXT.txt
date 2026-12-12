@@ -287,6 +287,12 @@ STEP 7 - the WebGPU pivot: another renderer for another API
             window at the GL level now - rp_read_pixels is the
             frame's pixels), W3b 34/34, both boot checks, parity
             byte-identical.                DONE (this commit)
+            CI-ENFORCED (the 2026-12-12 post-merge audit's demand:
+            a gate only ever run by hand is a measurement, not a
+            gate): the web-sdlop job runs
+            tools/web_capture_parity_check.sh as its own step after
+            W3b.1, reusing the job's two SDLop trees - the claim now
+            has recurring proof, not a run somebody did once.
             DESIGN (2026-12-09): deferred capture. WebGPU cannot
             satisfy rp_read_pixels' synchronous contract (mapAsync
             needs the host's event loop - spinning inside wasm can

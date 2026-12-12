@@ -683,6 +683,15 @@ jobs:
         run: sh tools/web_gl_check.sh
       - name: the W3b.1 WebGPU backend gate (the resource layer)
         run: sh tools/web_rhi_wgpu_check.sh
+      - name: the W3c.2c capture-parity gate (real pixels, both backends)
+        # The gate that turns "the two backends draw the same thing" from
+        # a sentence into a recurring fact (the 2026-12-12 post-merge
+        # audit: a gate only ever run by hand is a measurement, not a
+        # gate). It reuses THIS job's two SDLop trees, builds the probe
+        # reactor twice (rhi_gl / rhi_wgpu), boots both in the same
+        # Chromium here, and compares the frames BYTE-FOR-BYTE. Its own
+        # puppeteer-core install is one-time into the work dir.
+        run: sh tools/web_capture_parity_check.sh
 
   web-sdlop-from-source:
     name: "web (SDLop: the pinned SHA builds from source, its own suites pass)"
