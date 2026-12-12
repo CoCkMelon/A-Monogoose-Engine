@@ -1,0 +1,98 @@
+name: chrome for testing (pinned, cached)
+description: >
+  A pinned Google Chrome for Testing build, restored from the Actions cache and
+  exported as CHROME_PATH. The gates take the browser from that variable
+  (`tools/web_sdlop_check.sh:153` reads CHROME_PATH first and only then falls
+  back to `command -v chromium`), so nothing else in the workflow changes.
+
+  WHY NOT `apt-get install chromium`. On this image Ubuntu's `chromium` is not a
+  browser, it is a SNAP SHIM: `chromium-browser 2:1snap1-0ubuntu4` unpacks to a
+  postinst that contacts the snap store and installs snap `chromium`. Measured
+  on trunk, 2026-12-06 (run 49014737958): the deb pool HIT, `dpkg -i` ran that
+  postinst inline - "=> Installing the chromium snap / ==> Checking connectivity
+  with the snap store" - and then exited non-zero on the shim itself, so the
+  action took its miss path, ran `apt-get update`, and installed the same shim
+  again. Two store installs per run, and the pool's 17 MB of cmake/ninja could
+  never have contained the payload. The step that was "pooled" therefore spent
+  63-79 s on a good run and 502 s on a bad one (the other job 196 s), taking the
+  run from 3m10 to 10m02 while every gate step stayed flat. 8 of 8 inspected
+  runs took the fallback path; the action's own promise ("a hit must not touch
+  the network") was false for these two lists.
+
+  So the browser is fetched the way `web (bundles + web checks: the S6 SDLop
+  lane)` already fetches it - from Chrome for Testing - but with the two things
+  that job does not do: the VERSION IS PINNED (the snap auto-refreshed under the
+  gates, so pixel results could move without a commit) and the tree is CACHED
+  (that job re-downloads 200 MB every run). 200 MB zip, ~414 MB unpacked, one
+  download per version.
+
+  BUMPING THE PIN. The version is the input below; the current stable is in
+  https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json
+  (channels.Stable.version). A bump re-runs every browser gate against a new
+  engine, which is the point of pinning it: it is a decision, not a side effect
+  of when the job happened to run. The version is printed in the step log
+  (`chrome --version`) so the log says which engine made the measurement.
+
+inputs:
+  version:
+    description: >
+      Exact Chrome for Testing version (linux64). Pinned rather than `@stable`:
+      see the header. Bump deliberately.
+    required: false
+    default: "159.0.8154.59"
+  dest:
+    description: Where to unpack the tree. Cached wholesale.
+    required: false
+    default: chrome-for-testing
+
+runs:
+  using: composite
+  steps:
+    - name: cache the browser
+      id: cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/${{ inputs.dest }}
+        key: chrome-for-testing-linux64-${{ inputs.version }}
+
+    - name: download (cache miss only)
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        DEST: ${{ runner.temp }}/${{ inputs.dest }}
+      run: |
+        set -euo pipefail
+        # A pinned URL, bounded. `--max-time` is the same discipline as the deb
+        # pool's miss path did not have: an unbounded download in a job whose
+        # real work is 50 s is how a run goes from 3 minutes to 10.
+        url="https://storage.googleapis.com/chrome-for-testing-public/${VERSION}/linux64/chrome-linux64.zip"
+        echo "chrome-for-testing: $url"
+        rm -rf "$DEST" "$RUNNER_TEMP/cft.zip"
+        mkdir -p "$DEST"
+        curl -fsSL --retry 2 --retry-delay 3 --connect-timeout 20 --max-time 600 \
+          -o "$RUNNER_TEMP/cft.zip" "$url"
+        unzip -q "$RUNNER_TEMP/cft.zip" -d "$DEST"
+        rm -f "$RUNNER_TEMP/cft.zip"
+        # The zip is not always mode-preserving through every unzip; the binary
+        # has to be executable or the gate's `[ -x ]` check fails for a reason
+        # that has nothing to do with the browser.
+        find "$DEST" -type f -name chrome -exec chmod +x {} +
+        du -sh "$DEST" | sed 's/^/chrome-for-testing: /'
+
+    - name: export CHROME_PATH
+      shell: bash
+      env:
+        DEST: ${{ runner.temp }}/${{ inputs.dest }}
+      run: |
+        set -euo pipefail
+        chrome="$(find "$DEST" -type f -name chrome -path '*chrome-linux64/*' | head -1)"
+        if [ -z "$chrome" ] || [ ! -x "$chrome" ]; then
+          echo "::error::no executable chrome under $DEST - the cache entry or the unzip is broken, not the gate"
+          find "$DEST" -maxdepth 2 | head -20
+          exit 1
+        fi
+        # The engine version belongs in the log: it is the thing a pixel
+        # comparison is relative to, and the snap it replaced changed under us.
+        "$chrome" --version
+        echo "CHROME_PATH=$chrome" >> "$GITHUB_ENV"

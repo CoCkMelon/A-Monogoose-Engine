@@ -643,14 +643,20 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      # Chromium from apt is ~500 MB of debs: the most network-dependent install
-      # in the workflow (390 s on one run, 79 s on the next). Pooled like the
-      # rest, and split from zig so the cache key tracks the apt list only.
-      - name: toolchain (cmake/ninja/chromium; deb pool cached)
+      # Chromium is NOT in this list. On this image apt's `chromium` is a snap
+      # shim (2:1snap1-0ubuntu4): its postinst contacts the snap store, so the
+      # pool's "hit" path made a network call, `dpkg -i` then exited non-zero on
+      # the shim, and the fallback installed the same snap again - 63-79 s on a
+      # good run, 502 s on 2026-12-06 (run 49014737958, run wall 3m10 -> 10m02
+      # with every gate step flat). The browser comes from the pinned Chrome for
+      # Testing action below instead; see its header for the measurements.
+      - name: toolchain (cmake/ninja; deb pool cached)
         uses: ./.github/actions/apt-cache
         with:
           packages: >-
-            cmake ninja-build chromium
+            cmake ninja-build
+      - name: chromium (pinned Chrome for Testing; cached)
+        uses: ./.github/actions/chrome-for-testing
       - name: toolchain (zig, via pip)
         run: |
           pip3 install --user --break-system-packages ziglang
@@ -719,11 +725,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: toolchain (cmake/ninja/chromium; deb pool cached)
+      # No chromium here either, for the reason written on the sibling job: the
+      # apt package is a snap shim, and this job needs a browser only for S2.
+      - name: toolchain (cmake/ninja; deb pool cached)
         uses: ./.github/actions/apt-cache
         with:
           packages: >-
-            cmake ninja-build chromium
+            cmake ninja-build
+      - name: chromium (pinned Chrome for Testing; cached)
+        uses: ./.github/actions/chrome-for-testing
       - name: toolchain (zig, via pip)
         run: |
           pip3 install --user --break-system-packages ziglang
@@ -1739,12 +1749,14 @@ jobs:
       # apt sources twice in a row ("no candidate for chromium after two
       # updates"), and a gate that cannot provision its browser is a
       # gate that stops testing anything without failing loudly. The
-      # browser comes from the same npm tree as puppeteer-core.
-      - name: install puppeteer-core + Chromium (the smoke's browser)
+      # browser is the pinned, cached Chrome for Testing action the two
+      # SDLop web jobs use - so this smoke and the parity gate now run the
+      # same engine, and neither re-downloads it every run.
+      - name: chromium (pinned Chrome for Testing; cached)
+        uses: ./.github/actions/chrome-for-testing
+      - name: install puppeteer-core (the smoke's driver)
         run: |
-          npm install --prefix "$RUNNER_TEMP/site-smoke" puppeteer-core @puppeteer/browsers
-          cd "$RUNNER_TEMP/site-smoke"
-          npx @puppeteer/browsers install chrome@stable --path "$RUNNER_TEMP/chrome"
+          npm install --prefix "$RUNNER_TEMP/site-smoke" puppeteer-core
       - name: the site boots a game on WebGPU (the loader smoke)
         # THE USERS' PATH: web/loader.js's backend pick + canvas binding +
         # the reactor boot on the card's canvas - the one path the boot
@@ -1757,7 +1769,8 @@ jobs:
         # WebGPU's canvas drop is named in its header).
         run: |
           export PUPPETEER_CORE="$RUNNER_TEMP/site-smoke/node_modules/puppeteer-core"
-          export CHROME_PATH="$(find "$RUNNER_TEMP/chrome" -type f -name chrome | head -1)"
+          # CHROME_PATH comes from the chrome-for-testing action's $GITHUB_ENV;
+          # exporting it here as well would silently shadow the pin.
           sh tools/web_site_smoke_check.sh
       - name: run settings data and profile export in WebAssembly
         # zig -> wasm32-wasi + node's WASI (tools/wasi_run.mjs): the S6

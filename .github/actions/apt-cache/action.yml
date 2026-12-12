@@ -24,6 +24,20 @@ description: >
   `timeout` and given per-connection timeouts and retries, so a stalled mirror
   fails in minutes, loudly, instead of hanging silently for half an hour.
 
+  WHAT A POOL CANNOT HOLD: ubuntu-26.04's `chromium` is not a browser, it is
+  `chromium-browser 2:1snap1-0ubuntu4`, a SNAP SHIM whose postinst contacts the
+  snap store. Pooled, it broke the promise above rather than serving it: the
+  `.complete` marker was set, the hit path ran `dpkg -i`, the shim's postinst
+  installed snap `chromium` over the network AND then exited non-zero, and the
+  miss path reinstalled the same shim - two store installs per run for 17 MB of
+  pool. Measured on trunk 2026-12-06 (run 49014737958): 63-79 s normally, 502 s
+  on that run, 8/8 inspected runs on the fallback. The fix was to stop asking
+  apt for it: `.github/actions/chrome-for-testing` pins and caches the browser
+  instead. The rule this leaves behind: a package whose payload is NOT in its
+  .deb (snap, and anything else that fetches at postinst) does not belong in a
+  package list here - the pool would cache the shim and the network call would
+  happen anyway, on the path that claims it does not.
+
   WHY A DEB POOL AND NOT AN INSTALLED PREFIX. The repo already caches SDL3 as a
   prefix (see sdl3-unix), so unpacking apt into /tmp was the obvious move. It
   was rejected: a prefix of X11/GL/mesa -dev packages needs PKG_CONFIG_PATH,
