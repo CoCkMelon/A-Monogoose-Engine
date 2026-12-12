@@ -185,6 +185,8 @@ async function amePlay(card) {
     app.start().then((code) => {
       if (code) status.textContent = "exited with code " + code;
     });
+    /* parked while off-screen once it has drawn (see ameWatch) */
+    if (typeof card._watchStart === "function") card._watchStart();
   } catch (e) {
     /* a boot that died before its window existed leaves no claim behind
      * (the binding is per host, and the host is gone) - but undo it in
@@ -196,16 +198,92 @@ async function amePlay(card) {
   }
 }
 
-/* NO VISIBILITY PAUSE (the live-site report: "it updates only when
- * that black rect is in view"). The old IntersectionObserver parked a
- * started game whenever its canvas left the viewport - and parked it at
- * BOOT when the card was below the fold, so the deep link and the
- * click-then-scroll case froze on a black rect until the page was
- * scrolled to it. A game the visitor explicitly started keeps running;
- * the tab-hidden throttle the browser already applies is the only
- * pause. ame_set_running stays the engine's export for a future
- * in-card pause control. */
-function ameWatch() {}
+/* PARKING OFF-SCREEN GAMES: the frame budget is shared, not additive.
+ *
+ * Every started game runs its own requestAnimationFrame loop and, on every
+ * tick, a full engine step: input, sim, submit, present. Four cards open
+ * means four of those per screen refresh, which is why four running games
+ * in this browser each settle at roughly a quarter of the frame rate.
+ *
+ * The engine has always supported being parked: src/app_web.c returns
+ * SDL_APP_CONTINUE from sdlop_web_frame when g_paused is set, BEFORE any
+ * input, simulation or rendering, and ame_set_running() is the exported
+ * control (its own comment: "the loader pauses off-screen games 'so one
+ * rAF loop runs at a time'"). The SDL3-era loader wired exactly that to an
+ * IntersectionObserver; the WebGPU rewrite dropped it and nothing replaced
+ * it, so every started game now renders forever whether or not anyone can
+ * see it.
+ *
+ * WHY THIS DOES NOT REINTRODUCE THE OLD BUG. That observer was reported as
+ * "it only updates when the black rect is in view" because it parked a game
+ * the instant it went off-screen - including at boot, when every card but
+ * the first starts below the fold, so a deep-linked or just-started game
+ * sat frozen and black until scrolled to. Two rules prevent that here:
+ *
+ *   1. NEVER PARK A COLD BOOT. Parking only arms after the app has produced
+ *      frames, so a card below the fold still draws; it is parked warm.
+ *   2. PARK, DON'T FREEZE. ame_set_running(1) resumes the same loop, and the
+ *      engine's ame_time_plan clamps the delta, so returning to a card
+ *      continues its clock instead of fast-forwarding it.
+ *
+ * rootMargin keeps a 200px band around the viewport so a card being scrolled
+ * past does not thrash pause/resume on every wheel tick. One shared rAF
+ * ticker drives every watcher: the thing being conserved is frame budget, so
+ * watching must not cost a loop per card. */
+const ameWatchers = [];
+(function ameWatchTicker() {
+  if (typeof requestAnimationFrame !== "function") return;
+  const tick = () => {
+    for (const watch of ameWatchers) {
+      try { watch.poll(); } catch (e) { /* a watcher must never break the page */ }
+    }
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+})();
+
+function ameWatch(card, app, mod) {
+  if (typeof IntersectionObserver !== "function") return;
+  const canvas = card.querySelector("canvas");
+  if (!canvas || typeof mod._ame_set_running !== "function") return;
+  /* the app's own frame counter: it advances only while the engine is
+   * actually running, so it is the honest "is this warm yet" signal */
+  const rendered = () => (app.frameCount || 0) > 0;
+  let parked = false;
+  let seen = false;      /* has the observer reported at all */
+  const setParked = (on) => {
+    if (on === parked) return;
+    parked = on;
+    mod._ame_set_running(on ? 0 : 1);
+  };
+  const offscreen = () => {
+    const r = canvas.getBoundingClientRect();
+    const vh = typeof innerHeight === "number" ? innerHeight : 0;
+    return r.bottom < -200 || r.top > vh + 200;
+  };
+  const apply = (visible) => {
+    if (!rendered()) return;            /* rule 1: never park a cold boot */
+    setParked(!visible);
+  };
+  const io = new IntersectionObserver((entries) => {
+    seen = true;
+    for (const e of entries) apply(e.isIntersecting);
+  }, { rootMargin: "200px" });
+  io.observe(canvas);
+  /* The observer fires on threshold crossings only. A card that starts
+   * below the fold and is never scrolled into view needs this poll to be
+   * parked once its frames exist; once parked it costs two DOM reads a
+   * second, which is nothing next to a parked game's zero. */
+  let ticks = 0;
+  ameWatchers.push({
+    poll() {
+      if (++ticks % 30 !== 0) return;
+      apply(!offscreen());
+    },
+  });
+}
+
+
 
 document.querySelectorAll(".game").forEach((card) => {
   card.querySelector("button").addEventListener("click", () => amePlay(card));
@@ -259,7 +337,8 @@ document.querySelectorAll(".game").forEach((card) => {
       }
     });
   }
-  ameWatch(card);
+  /* parked while off-screen once it has drawn - see ameWatch */
+  card._watchStart = () => ameWatch(card, card._app, card._mod);
 });
 
 /* deep link (also the headless-test hook): ?play=AmeMemory|AmeRm|AmeLine|AmeBiscuit */

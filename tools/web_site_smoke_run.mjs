@@ -76,6 +76,48 @@ const browser = await puppeteer.launch({
 let verdict = 1;
 try {
     const page = await browser.newPage();
+    /* THE DRAW COUNTER, installed before the page runs: a parked app still
+     * receives an empty sdlop_web_frame call, so the host's frameCount
+     * advances while nothing renders. GL draws are the honest work signal. */
+    await page.evaluateOnNewDocument(() => {
+        window.__smokeDraws = 0;
+        window.__smokeId = "";
+        const patch = (proto) => {
+            if (!proto) return;
+            for (const k of ["drawArrays", "drawElements",
+                             "drawArraysInstanced", "drawElementsInstanced"]) {
+                const orig = proto[k];
+                if (!orig || orig.__smoke) continue;
+                const wrapped = function (...a) {
+                    if (window.__smokeId && this.canvas && this.canvas.id === window.__smokeId) {
+                        window.__smokeDraws++;
+                    }
+                    return orig.apply(this, a);
+                };
+                wrapped.__smoke = true;
+                proto[k] = wrapped;
+            }
+        };
+        patch(window.WebGL2RenderingContext && WebGL2RenderingContext.prototype);
+        patch(window.WebGLRenderingContext && WebGLRenderingContext.prototype);
+        /* THIS SMOKE RUNS THE WEBGPU FLAVOR, so the GL patch above never
+         * fires. Count the engine's render submits instead: every rendered
+         * frame configures its surface pass and calls draw() at least once,
+         * while a parked app submits nothing at all. */
+        const gp = window.GPUQueue;
+        if (gp && gp.prototype) {
+            for (const k of ["submit", "writeBuffer"]) {
+                const orig = gp.prototype[k];
+                if (!orig || orig.__smoke) continue;
+                const wrapped = function (...a) {
+                    if (window.__smokeId) window.__smokeDraws++;
+                    return orig.apply(this, a);
+                };
+                wrapped.__smoke = true;
+                gp.prototype[k] = wrapped;
+            }
+        }
+    });
     const log = [];
     page.on("console", (m) => log.push(m.text()));
     await page.goto(url, { waitUntil: "load", timeout: 30000 });
@@ -86,32 +128,60 @@ try {
     const booted = /line_draw: sort=/.test(text);
     const flavor = /renderer=SDLop webgpu bridge/.test(text) ? "webgpu"
                  : /renderer=/.test(text) ? "gl" : null;
-    /* THE OFFSCREEN FREEZE (the live-site report: "it updates only
-     * when that black rect is in view"): scroll the card out of sight
-     * and assert the game KEEPS PAINTING - the canvas samples must
-     * differ over a second. The old loader's IntersectionObserver
-     * parked the game at boot or on scroll-away; this fails on it. */
-    let updates = "not-run";
+    /* LIVENESS AND PARKING. Two properties, and they pull in opposite
+     * directions, so the old "keeps updating offscreen" assertion is no
+     * longer the right one: the loader now PARKS an off-screen game on
+     * purpose (ame_set_running(0)), because every started game runs its own
+     * rAF loop and four of them share one frame budget - the reason the
+     * site felt slow next to the SDL3 build.
+     *
+     * What must hold instead:
+     *   IN VIEW      -> it draws (the "frozen black rect" bug stays dead)
+     *   OUT OF VIEW  -> it parks, and SAYS so (the engine logs "web: paused")
+     *   BACK IN VIEW -> it RESUMES and draws again (parking must not be a
+     *                   one-way trap, which is what the old observer's
+     *                   boot-time park effectively was)
+     *
+     * The signal is DRAWS, not the host's frameCount: a parked app still
+     * gets an empty sdlop_web_frame call, so frameCount advances while
+     * nothing is rendered. Counting GL draws measures the work. */
+    let liveness = "not-run";
     if (booted) {
-        /* line_draw is a MIDDLE card: at scroll-top it sits fully below
-         * the fold - the exact "started it, scrolled away" position.
-         * The freeze's fingerprint is the ENGINE's pause line (the
-         * loader's visibility observer called ame_set_running(0)): a
-         * started game that goes quiet must have SAID so. No line +
-         * the host's frame counter advancing = the loop ran freely. */
-        await page.evaluate(() => window.scrollTo(0, 0));
-        await new Promise((r) => setTimeout(r, 1500));
-        const paused = /web: paused/.test(log.join("\n"));
-        const frames = () => page.evaluate((g) => {
-            const card = document.querySelector(`.game[data-game="${g}"]`);
-            const app = card && card._app;
-            return app ? (app.frameCount || app.frames || 0) : -1;
-        }, game);
-        const a = await frames();
+        const draws = async (ms) => {
+            await page.evaluate((g) => {
+                window.__smokeId = document.querySelector(`.game[data-game="${g}"] canvas`).id;
+                window.__smokeDraws = 0;
+            }, game);
+            await new Promise((r) => setTimeout(r, ms));
+            return page.evaluate(() => window.__smokeDraws);
+        };
+        const cardSel = `.game[data-game="${game}"]`;
+        /* 1. IN VIEW: scroll to it and require real drawing */
+        await page.evaluate((sel) => document.querySelector(sel).scrollIntoView({ block: "center" }), cardSel);
         await new Promise((r) => setTimeout(r, 1200));
-        const b = await frames();
-        updates = paused ? "frozen-offscreen"
-                 : (a >= 0 && b > a) ? "updates-offscreen" : "no-host";
+        const inViewDraws = await draws(2000);
+        /* 2. OUT OF VIEW: scroll far away, require it to park (no draws) */
+        await page.evaluate(() => window.scrollTo(0, 0));
+        await page.evaluate((sel) => {
+            const c = document.querySelector(sel).querySelector("canvas");
+            c.dataset.smokeBelow = "1";
+        }, cardSel);
+        await new Promise((r) => setTimeout(r, 1800));
+        const awayDraws = await draws(2000);
+        /* 3. BACK IN VIEW: require it to resume drawing */
+        await page.evaluate((sel) => document.querySelector(sel).scrollIntoView({ block: "center" }), cardSel);
+        await new Promise((r) => setTimeout(r, 1500));
+        const backDraws = await draws(2000);
+        const said = log.join("\n");
+        liveness = inViewDraws === 0 ? "no-draws-in-view"
+                 : awayDraws > 0 ? "not-parked-offscreen"
+                 : backDraws === 0 ? "did-not-resume"
+                 : "draws-in-view-parks-offscreen-resumes";
+        if (liveness !== "draws-in-view-parks-offscreen-resumes") {
+            console.error(`  liveness detail: in-view=${inViewDraws} away=${awayDraws} back=${backDraws}` +
+                          ` pauseLines=${(said.match(/web: paused/g) || []).length}` +
+                          ` resumeLines=${(said.match(/web: resumed/g) || []).length}`);
+        }
     }
     /* WHERE THE PICTURE LANDS (the reported regression: "game canvases
      * appear at the bottom of the page instead of their dedicated rect,
@@ -163,16 +233,16 @@ try {
         console.error("SMOKE FAIL: the engine's provenance line never appeared");
         console.error("card status: " + status);
         console.error(text.split("\n").join("\n"));
-    } else if (updates !== "updates-offscreen") {
-        console.error(`SMOKE FAIL: the started game froze offscreen (${updates})`);
+    } else if (liveness !== "draws-in-view-parks-offscreen-resumes") {
+        console.error(`SMOKE FAIL: liveness/parking is wrong (${liveness})`);
     } else if (!placement.ok) {
         console.error(`SMOKE FAIL: the game's canvas is not in its card's rect - ${placement.why}`);
         console.error("placement: " + JSON.stringify(placement));
     } else if (expect && flavor !== expect) {
         console.error(`SMOKE FAIL: expected the ${expect} flavor, got ${flavor}`);
     } else {
-        console.log(`SMOKE OK: ${game} booted on ${flavor}, keeps updating offscreen, `
-                  + `and paints into its card's canvas (${placement.box[0]}x${placement.box[1]})`);
+        console.log(`SMOKE OK: ${game} booted on ${flavor}, paints into its card's canvas `
+                  + `(${placement.box[0]}x${placement.box[1]}), draws in view, parks offscreen, resumes`);
         verdict = 0;
     }
 } catch (e) {
