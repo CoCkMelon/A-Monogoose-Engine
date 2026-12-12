@@ -11,20 +11,64 @@
  * object loadSDLop returns plus the export table. */
 "use strict";
 
-/* THE CANVAS CLAIM QUEUE. SDLop's first window per runtime binds
- * getElementById("canvas") - one lookup per host, and the host keeps the
- * ELEMENT afterwards, not the id. The site's canvases are per-card
- * (game-memory, game-line, ...), so each boot queues its canvas and the
- * lookup consumes claims in order: N concurrent boots each get their
- * own, regardless of how their async start-ups interleave. A boot that
- * dies before its window existed pulls its claim back out. */
-const ameCanvasClaims = [];
-{
-  const origGet = Document.prototype.getElementById;
-  Document.prototype.getElementById = function (id) {
-    if (id === "canvas" && ameCanvasClaims.length) return ameCanvasClaims.shift();
-    return origGet.call(this, id);
-  };
+/* THE CANVAS BINDING. SDLop's first window per runtime binds
+ * getElementById("canvas") and keeps the ELEMENT afterwards, not the id.
+ * The site's canvases are per-card (game-memory, game-line, ...), so the
+ * host has to be told which element is its "canvas".
+ *
+ * WHY NOT A QUEUE CONSUMED ON LOOKUP (what this replaced, and the bug it
+ * caused). The page used to intercept Document.prototype.getElementById
+ * and shift a claimed canvas off a queue on the first "canvas" lookup. But
+ * the host asks BEFORE it creates the window - sdlop_host_available(),
+ * sdlop_host_canvas_width() and _height() each do their own lookup during
+ * SDL init - so the queue was already empty by the time
+ * sdlop_host_win_create() asked for real. That lookup returned null, the
+ * host took its fallback, CREATED A CANVAS OF ITS OWN and appended it to
+ * <body>: the game rendered into a fresh element at the BOTTOM OF THE PAGE
+ * while the card's own canvas stayed in its rect - still wired for input,
+ * because pointer events belong to the card - so clicks landed on an empty
+ * canvas and the picture was somewhere else entirely.
+ *
+ * THE FIX: bind per host, not per lookup. Every canvas lookup the host
+ * makes goes through its own doc() seam (it holds no DOM reference of its
+ * own), so each boot gets a scoped view of the document that answers
+ * "canvas" with THIS card's canvas every time - availability probe, width,
+ * height and window creation alike - and delegates everything else to the
+ * real document. Nothing is consumed, so any number of probes is fine, and
+ * two cards booting at once cannot steal each other's canvas. The runtime
+ * itself is vendored from a pinned SDLop SHA (tools/sdlop_pin.sh), so this
+ * has to be fixable from the page, not by editing docs/web/sdlop.mjs. */
+function ameBindCanvas(app, canvas) {
+  const realDoc = typeof document !== "undefined" ? document : null;
+  if (!realDoc) return;
+  const scoped = new Proxy(realDoc, {
+    get(target, prop) {
+      if (prop === "getElementById") {
+        return (id) => (id === "canvas" ? canvas : target.getElementById(id));
+      }
+      /* read against the TARGET, not the proxy: Document's properties are
+       * mostly accessors on the prototype (body, title, fullscreenElement,
+       * …) and running their getters with the proxy as `this` throws
+       * "Illegal invocation" in a real browser */
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+    set(target, prop, value) {
+      return Reflect.set(target, prop, value, target);
+    },
+    has(target, prop) {
+      return Reflect.has(target, prop);
+    },
+  });
+  if (typeof app.doc !== "function") {
+    /* the seam this depends on: named loudly, because a silent skip puts
+     * the game back at the bottom of the page */
+    throw new Error("SDLop host has no doc() seam - cannot bind the card's canvas");
+  }
+  const realDocFn = app.doc.bind(app);
+  app.doc = () => scoped;
+  /* a boot that dies still has to leave the page as it found it */
+  return () => { app.doc = realDocFn; };
 }
 
 /* THE BACKEND PICK: WebGPU is the site's PRIMARY (the bundles carry
@@ -86,12 +130,12 @@ async function amePlay(card) {
   const btn = card.querySelector("button");
   btn.disabled = true;
   let audio = null;
+  let releaseCanvas = null;
   try {
     const probe = await ameProbe();
     const flavor = probe.gpu ? "webgpu" : probe.gl ? "gl" : null;
     if (!flavor) throw new Error(
       "no WebGPU adapter and no WebGL2 (GPU disabled or blocked)");
-    ameCanvasClaims.push(canvas);
     const wasm = "games/" + card.dataset.game + (flavor === "gl" ? "-gl" : "") + ".wasm";
     status.textContent = "loading " + wasm + " (" + flavor + ") …";
     const [{ loadSDLop }, { attachAudio }] = await Promise.all([
@@ -104,6 +148,10 @@ async function amePlay(card) {
        * lines per boot - and the only channel a page user can report */
       onLog: (line) => console.log(line),
     });
+    /* this boot's window binds THIS card's canvas - see ameBindCanvas:
+     * every lookup the host makes (availability, width, height, window
+     * creation) answers with it, so no probe can starve the real one */
+    releaseCanvas = ameBindCanvas(app, canvas);
     app.installWindowListeners();
     const mod = ameActions(app);
     card._mod = mod;
@@ -138,10 +186,10 @@ async function amePlay(card) {
       if (code) status.textContent = "exited with code " + code;
     });
   } catch (e) {
-    /* a boot that died before its window existed must not leave its
-     * canvas claim for the next boot to consume */
-    const i = ameCanvasClaims.indexOf(canvas);
-    if (i >= 0) ameCanvasClaims.splice(i, 1);
+    /* a boot that died before its window existed leaves no claim behind
+     * (the binding is per host, and the host is gone) - but undo it in
+     * case the host outlived the failure */
+    if (releaseCanvas) releaseCanvas();
     status.textContent = "error: " + (e && e.message ? e.message : e);
     btn.disabled = false;
     btn.style.display = "";

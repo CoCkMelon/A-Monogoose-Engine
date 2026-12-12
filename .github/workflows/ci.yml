@@ -1735,12 +1735,15 @@ jobs:
           cd "$RUNNER_TEMP/site-smoke"
           npx @puppeteer/browsers install chrome@stable --path "$RUNNER_TEMP/chrome"
       - name: the site boots a game on WebGPU (the loader smoke)
-        # THE USERS' PATH: web/loader.js's backend pick + canvas claim +
+        # THE USERS' PATH: web/loader.js's backend pick + canvas binding +
         # the reactor boot on the card's canvas - the one path the boot
         # gates and the parity gate do not cover (they run their own
-        # probes). Proves the BOOT; the presented pixels are the capture
-        # parity gate's claim (and headless software WebGPU's canvas
-        # drop is named in its header).
+        # probes). Proves the BOOT and PLACEMENT - the host's window must
+        # bind the card's own canvas inside its .wrap, with no stray canvas
+        # appended to <body> (the reported "game renders at the bottom of
+        # the page while the card's rect takes the input"); the presented
+        # pixels are the capture parity gate's claim (and headless software
+        # WebGPU's canvas drop is named in its header).
         run: |
           export PUPPETEER_CORE="$RUNNER_TEMP/site-smoke/node_modules/puppeteer-core"
           export CHROME_PATH="$(find "$RUNNER_TEMP/chrome" -type f -name chrome | head -1)"

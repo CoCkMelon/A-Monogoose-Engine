@@ -9,6 +9,11 @@
   reactors under node/the mock; the parity gate runs its own probe app.
   The SITE's loader (web/loader.js) is what the users actually touch.
 
+  It also owns CANVAS PLACEMENT: the host's window must bind the card's
+  own canvas, inside the card's .wrap, with no stray canvas appended to
+  <body> - that fallback is how a game ends up painting at the bottom of
+  the page while the card's rect keeps the pointer input.
+
   Known limit (named in tools/web_capture_parity_check.sh's header):
   headless Chromium's software WebGPU drops the device at the first
   canvas texture, so this smoke proves the BOOT, not the presented
@@ -108,6 +113,48 @@ try {
         updates = paused ? "frozen-offscreen"
                  : (a >= 0 && b > a) ? "updates-offscreen" : "no-host";
     }
+    /* WHERE THE PICTURE LANDS (the reported regression: "game canvases
+     * appear at the bottom of the page instead of their dedicated rect,
+     * while still receiving input on that rect"). The loader binds each
+     * boot to its card's canvas; if that binding misses, SDLop's
+     * win_create falls back to fabricating a canvas and appending it to
+     * <body> - so the game paints into a stray element at the end of the
+     * page while the card's own canvas keeps the input handlers. Assert
+     * the host's canvas IS the card's, that it lives in the card's
+     * .wrap, and that the page grew no stray canvas. */
+    const placement = await page.evaluate((g) => {
+        const card = document.querySelector(`.game[data-game="${g}"]`);
+        if (!card) return { ok: false, why: "no card for " + g };
+        const cardCanvas = card.querySelector("canvas");
+        const app = card._app;
+        const hostCanvases = app && app.canvases ? [...app.canvases.values()] : [];
+        if (!cardCanvas) return { ok: false, why: "the card has no canvas" };
+        if (!hostCanvases.length) return { ok: false, why: "the host bound no canvas" };
+        const bound = hostCanvases.map((c) => c.canvas);
+        const foreign = bound.filter((c) => c !== cardCanvas);
+        if (foreign.length) {
+            return { ok: false, why: "the host paints into a canvas that is not the card's",
+                     boundIds: bound.map((c) => c.id),
+                     parents: bound.map((c) => (c.parentNode && c.parentNode.className) || "(none)") };
+        }
+        /* in the card's rect, not merely present somewhere */
+        const wrap = card.querySelector(".wrap");
+        if (wrap && !wrap.contains(cardCanvas)) {
+            return { ok: false, why: "the canvas left the card's .wrap" };
+        }
+        /* the fabricated-fallback fingerprint: a canvas parented to body */
+        const strays = [...document.querySelectorAll("body > canvas")].map((c) => c.id || "(no id)");
+        if (strays.length) {
+            return { ok: false, why: "stray canvas(y) appended to <body>", strays };
+        }
+        const box = cardCanvas.getBoundingClientRect();
+        if (box.width < 100 || box.height < 100) {
+            return { ok: false, why: "the card's canvas has no real layout box",
+                     box: [Math.round(box.width), Math.round(box.height)] };
+        }
+        return { ok: true, box: [Math.round(box.width), Math.round(box.height)] };
+    }, game);
+
     const status = await page.evaluate(() => {
         const el = document.querySelector(".game .st");
         return el ? el.textContent : "(no card status)";
@@ -118,10 +165,14 @@ try {
         console.error(text.split("\n").join("\n"));
     } else if (updates !== "updates-offscreen") {
         console.error(`SMOKE FAIL: the started game froze offscreen (${updates})`);
+    } else if (!placement.ok) {
+        console.error(`SMOKE FAIL: the game's canvas is not in its card's rect - ${placement.why}`);
+        console.error("placement: " + JSON.stringify(placement));
     } else if (expect && flavor !== expect) {
         console.error(`SMOKE FAIL: expected the ${expect} flavor, got ${flavor}`);
     } else {
-        console.log(`SMOKE OK: ${game} booted on ${flavor} and keeps updating offscreen`);
+        console.log(`SMOKE OK: ${game} booted on ${flavor}, keeps updating offscreen, `
+                  + `and paints into its card's canvas (${placement.box[0]}x${placement.box[1]})`);
         verdict = 0;
     }
 } catch (e) {
