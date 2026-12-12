@@ -230,7 +230,17 @@ static void sync_mouse_scale(void) {
  * LINKER (--export=ame_set_running --export=ame_audio_resume in
  * web/build.sh), not by a toolchain attribute: the source stays free of
  * any one toolchain's export spelling. */
-void ame_set_running(int r) { g_paused = r ? 0 : 1; }
+void ame_set_running(int r) {
+    int was = g_paused;
+    g_paused = r ? 0 : 1;
+    /* ONE LOG LINE PER TRANSITION: a game that goes quiet must say so
+     * ("web: paused" - the page asked) - silence is indistinguishable
+     * from a hung engine otherwise, and the site smoke asserts the
+     * pause never fires behind the visitor's back. */
+    if (was != g_paused)
+        ame_log(AME_LOG_INFO, g_paused ? "web: paused (the page asked)"
+                                       : "web: resumed");
+}
 void ame_audio_resume(void) {
     /* idempotent: covers attach-before-gesture. On this target the audio
      * device is the wasm web sink; the UNLOCK gesture is the page's
