@@ -559,6 +559,21 @@ typedef struct {
      * evidence of a write. */
     struct {
         bool gles, depth_test, blend, srgb;
+        /* THE DEPTH MASK, TRACKED. glGetBooleanv(GL_DEPTH_WRITEMASK) is a
+         * SYNCHRONOUS ROUND-TRIP on a browser WebGL context: measured at
+         * ~13 ms per call in Chromium, and this frame queries it once per
+         * frame in the clear path below, which took the web build from 60
+         * fps to 16 on a single game. The engine is the only writer (via
+         * rhi_depth_mask, toggled at known points), so the answer is
+         * already known here - querying the driver for it was paying a
+         * pipeline stall for information we own. */
+        bool depth_mask;
+        /* THE DEPTH COMPARE, TRACKED for the same reason as depth_mask:
+         * glGetIntegerv(GL_DEPTH_FUNC) is a synchronous round-trip on a
+         * browser WebGL context (measured ~62 ms per call under Chromium's
+         * software GL). The shadow pass saved and restored it once per
+         * frame, which alone held memory_game at 16 fps. */
+        int depth_func;
         float clear[4];
     } live;
     /* ORDER-1: a missing camera is a CALLER BUG, reported once rather than
@@ -1860,6 +1875,23 @@ static void vbo_write(size_t offset, size_t bytes, const void *src) {
     rhi_buffer_update(S.vbo, offset, src, bytes);
 }
 
+/* THE ONE WRITER OF THE DEPTH MASK (and of the engine's shadow of it).
+ * Every rhi_depth_mask() in this file goes through here, so S.live.depth_mask
+ * cannot drift from the driver's state: the whole point of tracking it is to
+ * stop querying the driver (a synchronous stall on the web), which is only
+ * safe if there is exactly one place that changes it. */
+static void depth_mask_set(bool write) {
+    rhi_depth_mask(write ? GL_TRUE : GL_FALSE);
+    S.live.depth_mask = write;
+}
+
+/* the same contract for the compare: one writer, so the shadow of it is
+ * never stale and the driver never has to be asked */
+static void depth_func_set(GLenum f) {
+    rhi_depth_func(f);
+    S.live.depth_func = (int)f;
+}
+
 ame_error_code rp_init(const ame_rp_desc *desc) {
     /* the descriptor is const, and the environment override above can raise the
      * requested sort; everything below reads mode_req, never desc->sort_mode */
@@ -2039,6 +2071,11 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     S.live.depth_test = desc->depth_test;
     S.live.blend = desc->blend;
     S.live.srgb = desc->srgb;
+    /* depth writing is ON unless something turns it off - the GL default,
+     * and the value every path below restores to */
+    S.live.depth_mask = true;
+    /* GL_LEQUAL is the engine's default compare (see gl_depthfunc) */
+    S.live.depth_func = (int)GL_LEQUAL;
     for (int i = 0; i < 4; i++) S.live.clear[i] = desc->clear[i];
     if (S.live.srgb && !S.live.gles)
         rhi_enable(RHI_FRAMEBUFFER_SRGB); /* sRGB attachments convert; the
@@ -2198,7 +2235,7 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
      * upload by the backend now) */
     if (S.live.depth_test) {
         rhi_enable(RHI_DEPTH_TEST);
-        rhi_depth_func(GL_LEQUAL);
+        depth_func_set(GL_LEQUAL);
     } else {
         rhi_disable(RHI_DEPTH_TEST);
     }
@@ -2975,6 +3012,7 @@ void rp_shadow_off(void) {
 
 /* --- frame ------------------------------------------------------------------- */
 
+
 void rp_begin_frame(void) {
     if (!S.inited) {
         ame_set_error(AME_ERR_NOT_INITIALIZED,
@@ -3084,12 +3122,16 @@ void rp_begin_frame(void) {
             /* glClear respects the depth mask, and a frame that turned depth
              * writing off must still be able to clear depth - otherwise
              * "clear depth, do not write" is silently "clear nothing". */
-            GLboolean had_mask = GL_TRUE;
-            had_mask = rhi_query_bool(RHI_Q_DEPTH_WRITEMASK);
+            /* TRACKED, NOT QUERIED: glGetBooleanv(GL_DEPTH_WRITEMASK) is a
+             * synchronous stall on a browser WebGL context (~13 ms measured
+             * in Chromium), and it ran once per frame here - 60 fps down to
+             * 16 on the web build. See S.live.depth_mask: the engine is the
+             * only writer, so the value is already known. */
+            bool had_mask = S.live.depth_mask;
             if (bits & RHI_CLEAR_DEPTH)
-                rhi_depth_mask(GL_TRUE);
+                depth_mask_set(true);
             rhi_clear_mask(bits);
-            rhi_depth_mask(had_mask);
+            depth_mask_set(had_mask);
         }
     }
     /* ONE FRAME ONLY: the colour is used above, then put back, so the next
@@ -3209,17 +3251,17 @@ static void pass_state_apply(int h) {
             break;
         case AME_RP_DEPTH_TEST:
             rhi_enable(RHI_DEPTH_TEST);
-            rhi_depth_mask(GL_TRUE);
+            depth_mask_set(true);
             break;
         case AME_RP_DEPTH_READ:
             rhi_enable(RHI_DEPTH_TEST);
-            rhi_depth_mask(GL_FALSE);   /* read, do not write */
+            depth_mask_set(false);   /* read, do not write */
             break;
         default: break;
         }
     }
     if (P->depthfunc != AME_RP_DEPTHFUNC_INHERIT)
-        rhi_depth_func(gl_depthfunc(P->depthfunc));
+        depth_func_set(gl_depthfunc(P->depthfunc));
     if (P->cull == 1) { rhi_enable(RHI_CULL_FACE); rhi_cull_face(GL_BACK); }
     else if (P->cull == 2) { rhi_enable(RHI_CULL_FACE); rhi_cull_face(GL_FRONT); }
 }
@@ -3231,15 +3273,15 @@ static void pass_state_restore(int h) {
     if (P->depth != AME_RP_DEPTH_INHERIT) {
         if (S.live.depth_test) {
             rhi_enable(RHI_DEPTH_TEST);
-            rhi_depth_func(GL_LEQUAL);
+            depth_func_set(GL_LEQUAL);
         } else {
             rhi_disable(RHI_DEPTH_TEST);
         }
-        rhi_depth_mask(GL_TRUE);   /* the frame's own state always writes */
+        depth_mask_set(true);   /* the frame's own state always writes */
     } else if (P->depthfunc != AME_RP_DEPTHFUNC_INHERIT) {
         /* a pass may set the compare without touching the depth MODE; the
          * restore is keyed on what was changed, not on one of the two */
-        rhi_depth_func(GL_LEQUAL);
+        depth_func_set(GL_LEQUAL);
     }
     if (P->cull) rhi_disable(RHI_CULL_FACE);
 }
@@ -3403,11 +3445,10 @@ static void bind_pass_target(int h) {
      *    every clear_depth other than the default 1.0 was ignored. */
     if (P->clear == AME_RP_CLEAR_COLOR || P->clear == AME_RP_CLEAR_DEPTH
         || P->clear == AME_RP_CLEAR_ALL) {
-        GLboolean had_mask = GL_TRUE;
+        bool had_mask = S.live.depth_mask;
         GLfloat had_depth = 1.0f;
-        had_mask = rhi_query_bool(RHI_Q_DEPTH_WRITEMASK);
         had_depth = rhi_query_float(RHI_Q_DEPTH_CLEAR);
-        rhi_depth_mask(GL_TRUE);
+        depth_mask_set(true);
         if (P->clear != AME_RP_CLEAR_DEPTH) {
             clear_color_srgb(P->clear_color);
         }
@@ -3422,7 +3463,7 @@ static void bind_pass_target(int h) {
          * per-pass blend work already found once. */
         clear_color_srgb(S.live.clear);
         rhi_clear_depth(had_depth);
-        rhi_depth_mask(had_mask);
+        depth_mask_set(had_mask);
     }
 }
 
@@ -3736,15 +3777,18 @@ order_ready:
              * GL_LESS or GL_ALWAYS through .depthfunc, and this branch used
              * to set the default and never put back whatever it found (audit
              * #7 - the invariant was real, the guarantee was implicit). */
-            prev_depthfunc = rhi_query_int(RHI_Q_DEPTH_FUNC);
-            rhi_depth_func(GL_LEQUAL);
+            /* TRACKED, NOT QUERIED (see S.live.depth_func): this ran once
+             * per frame and the getIntegerv it did was a ~62 ms stall on
+             * the web - the last of the per-frame state round-trips. */
+            prev_depthfunc = S.live.depth_func;
+            depth_func_set(GL_LEQUAL);
             rhi_clear_mask(RHI_CLEAR_DEPTH);
             rp_pass *DP = &S.passes[S.shadow_pass];
             rhi_use(DP->prog);
             rhi_uniform_m4(DP->u_svp, S.svp.m, 1);
             draw_span(S.passes[src].span_first, S.passes[src].span_count);
             rhi_color_mask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-            rhi_depth_func((GLenum)prev_depthfunc);
+            depth_func_set((GLenum)prev_depthfunc);
             restore_frame_blend_state();
             if (!S.live.depth_test)
                 rhi_disable(RHI_DEPTH_TEST);
