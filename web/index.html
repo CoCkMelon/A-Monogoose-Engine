@@ -35,28 +35,28 @@
 desktop, compiled with Emscripten to a single <code>.js</code> (WASM inlined). The only
 page loader starts each bundle on demand. Click Play — bundles lazy-load per game.</p>
 
-<div class="game" data-js="memory_game.js" data-factory="AmeMemory">
+<div class="game" data-wasm="memory_game.wasm" data-factory="AmeMemory">
   <h2>Memory — competitive pairs (3D)</h2>
   <p>Two players alternate opening cards on a 3D table. Local hot-seat: click two cards per turn.</p>
   <div class="wrap"><canvas id="game-memory" style="aspect-ratio:16/9" width="1280" height="720" tabindex="0"></canvas></div>
   <button>Play</button><span class="st"></span>
 </div>
 
-<div class="game" data-js="raymarch.js" data-factory="AmeRm">
+<div class="game" data-wasm="raymarch.wasm" data-factory="AmeRm">
   <h2>Raymarch Arcade (CPU SDF)</h2>
   <p>Software raymarcher into one dynamic texture. Arrows / A,D to move, Esc quits.</p>
   <div class="wrap"><canvas id="game-raymarch" style="aspect-ratio:16/9" width="1280" height="720" tabindex="0"></canvas></div>
   <button>Play</button><span class="st"></span>
 </div>
 
-<div class="game" data-js="line_draw.js" data-factory="AmeLine">
+<div class="game" data-wasm="line_draw.wasm" data-factory="AmeLine">
   <h2>Line Draw</h2>
   <p>Freehand sketch: hold the mouse to draw. C clears.</p>
   <div class="wrap"><canvas id="game-line" style="aspect-ratio:4/3" width="800" height="600" tabindex="0"></canvas></div>
   <button>Play</button><span class="st"></span>
 </div>
 
-<div class="game" data-js="biscuit.js" data-factory="AmeBiscuit">
+<div class="game" data-wasm="biscuit.wasm" data-factory="AmeBiscuit">
   <h2>Biscuit Fuel</h2>
   <p>Drive with W/S and A/D. Browser storage needs a secure context and one open Biscuit tab.</p>
   <div class="wrap"><canvas id="game-biscuit" style="aspect-ratio:16/9" width="1280" height="720" tabindex="0"></canvas></div>

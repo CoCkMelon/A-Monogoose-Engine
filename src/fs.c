@@ -8,55 +8,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef __EMSCRIPTEN__
-#include <emscripten.h>
-typedef struct {
-    void (*callback)(int, void *);
-    void *user;
-} ame_fs_sync_request;
-
-/* Kept in the WASM export table so the JS callback can hand ownership of the
- * request back to C. Release it before invoking user code, including when a
- * callback starts the next sync. */
-EMSCRIPTEN_KEEPALIVE void ame_fs_web_complete(void *opaque, int ok)
-{
-    ame_fs_sync_request *req = opaque;
-    void (*callback)(int, void *) = req->callback;
-    void *user = req->user;
-    free(req);
-    if (callback)
-        callback(ok, user);
-}
-
-/* IDBFS must have been mounted and populated by the app before first use.
- * A successful sync of MEMFS would be a false promise of browser persistence,
- * so check the actual pref-path mount before calling the global FS sync. */
-EM_JS(void, ame_fs_web_sync, (const char *pref, void *request), {
-    var completed = false;
-    function done(ok) {
-        if (completed) return;
-        completed = true;
-        _ame_fs_web_complete(request, ok);
-    }
-    if (Module.ameFsSyncBusy) { done(0); return; }
-    try {
-        var node = FS.lookupPath(UTF8ToString(pref)).node;
-        if (typeof IDBFS === 'undefined' || !node.mount || node.mount.type !== IDBFS) {
-            done(0);
-            return;
-        }
-        Module.ameFsSyncBusy = true;
-        FS.syncfs(false, function(err) {
-            Module.ameFsSyncBusy = false;
-            done(err ? 0 : 1);
-        });
-    } catch (e) {
-        Module.ameFsSyncBusy = false;
-        done(0);
-    }
-});
-#endif
-
+/* THE WEB-SYNC HALF LEFT WITH EMSCRIPTEN (S6). What replaces it is the
+ * S5 decision, live on issue #3: upstream SDLop storage imports, a
+ * loader-side WASI-fs bridge (the seam tools/web_capture_parity/
+ * host.html already proves), or no web persistence at all. Until that
+ * ruling, ame_fs_sync answers as native does: there is no browser
+ * storage to flush. */
 #ifdef _WIN32
 #include <windows.h>
 #include <direct.h>
@@ -367,17 +324,10 @@ int ame_fs_replace_file(const char *tmp_path, const char *dst_path)
 
 void ame_fs_sync(void (*callback)(int ok, void *user), void *user)
 {
-#ifdef __EMSCRIPTEN__
-    ame_fs_sync_request *req = malloc(sizeof *req);
-    if (!req) {
-        if (callback) callback(0, user);
-        return;
-    }
-    req->callback = callback;
-    req->user = user;
-    ame_fs_web_sync(ame_fs_pref_path(), req);
-#else
+    /* Nothing to flush to: no browser storage on any target today (the
+     * S5 ruling on issue #3 gives the web one). This is NOT fsync - the
+     * name means "flush the browser-backed store", and native never had
+     * one either. */
     if (callback)
-        callback(1, user); /* native has no browser-backed sync; not fsync */
-#endif
+        callback(1, user);
 }

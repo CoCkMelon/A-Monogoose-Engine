@@ -49,12 +49,12 @@ command -v npm >/dev/null 2>&1 || fail "npm is required"
 
 say "build the probe reactor, GL flavor"
 sh "$ROOT/tools/web_reactor_build.sh" "$ROOT" "$GL_WORK" gl \
-    tools/web_capture_parity/parity_app.c "$GL_WORK/ame_parity.wasm" \
-    "Capture Parity - ame-next"
+    "$GL_WORK/ame_parity.wasm" "Capture Parity - ame-next" 800 600 2D \
+    -- tools/web_capture_parity/parity_app.c
 say "build the probe reactor, --gpu flavor"
 sh "$ROOT/tools/web_reactor_build.sh" "$ROOT" "$GPU_WORK" gpu \
-    tools/web_capture_parity/parity_app.c "$GPU_WORK/ame_parity.wasm" \
-    "Capture Parity - ame-next"
+    "$GPU_WORK/ame_parity.wasm" "Capture Parity - ame-next" 800 600 2D \
+    -- tools/web_capture_parity/parity_app.c
 
 # puppeteer-core once, into the work dir (the lockfile-free install is
 # SDLop's own practice in tests/web; kept out of the repo tree on purpose)

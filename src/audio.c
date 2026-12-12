@@ -225,7 +225,7 @@ void audio_attach_sdl(void) {
         AME_AUDIO_BACKEND_WEB, AME_AUDIO_BACKEND_DUMMY,
     };
 #elif defined(__EMSCRIPTEN__)
-    /* the LEGACY emscripten bundles: sdl3 leads (the SDL port's audio is
+    /* the LEGACY web bundles: sdl3 leads (the SDL port's audio is
      * what drains today), then dummy. NO web sink here, for the same
      * measured reason as the desktop chain below: nothing on this
      * target calls ame_web_audio_drain() (the page loader only calls

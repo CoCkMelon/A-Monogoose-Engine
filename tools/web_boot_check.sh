@@ -116,7 +116,7 @@ fi
 FLAVOR=gl
 [ "$GPU" -eq 1 ] && FLAVOR=gpu
 sh "$ROOT/tools/web_reactor_build.sh" "$ROOT" "$WORK" "$FLAVOR" \
-    examples/line_draw/line_app.c "$OUT" "Line Draw - ame-next"
+    "$OUT" "Line Draw - ame-next" 800 600 2D -- examples/line_draw/line_app.c
 
 set +e
 if [ "$GPU" -eq 1 ]; then

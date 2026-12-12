@@ -20,15 +20,19 @@
 #include <ame/unity.h>
 #ifdef BF_WEB_PERSIST
 #include "web_persist.h"
-#include <emscripten.h>
+/* WASM EXPORT MARKER (S6): the loader calls these - the browser buttons
+ * and the profile UI are JS->C. The bundle build names them in
+ * -Wl,--export=; the attribute keeps -O2 from dropping them. The old
+ * BF_WEB_EXPORT was this same pair of facts in one macro. */
+#define BF_WEB_EXPORT __attribute__((used))
 /* Browser buttons request actions; FixedUpdate (app_fixed) remains the sole writer. */
 static int web_save_request, web_watch_toggle_request, web_watch_save_request, web_retry_request;
 static int web_watch_reset_request;
-EMSCRIPTEN_KEEPALIVE void biscuit_request_save(void) { web_save_request = 1; }
-EMSCRIPTEN_KEEPALIVE void biscuit_request_watch_toggle(void) { web_watch_toggle_request = 1; }
-EMSCRIPTEN_KEEPALIVE void biscuit_request_watch_save(void) { web_watch_save_request = 1; }
-EMSCRIPTEN_KEEPALIVE void biscuit_request_sync_retry(void) { web_retry_request = 1; }
-EMSCRIPTEN_KEEPALIVE void biscuit_request_watch_reset(void) { web_watch_reset_request = 1; }
+BF_WEB_EXPORT void biscuit_request_save(void) { web_save_request = 1; }
+BF_WEB_EXPORT void biscuit_request_watch_toggle(void) { web_watch_toggle_request = 1; }
+BF_WEB_EXPORT void biscuit_request_watch_save(void) { web_watch_save_request = 1; }
+BF_WEB_EXPORT void biscuit_request_sync_retry(void) { web_retry_request = 1; }
+BF_WEB_EXPORT void biscuit_request_watch_reset(void) { web_watch_reset_request = 1; }
 #endif
 #ifdef BF_WITH_SAVE
 #include "save_game.h"
@@ -99,17 +103,17 @@ static void apply_preset(const char *span, size_t len, const char *name)
 #define BF_PROFILE_MAX 1048576
 static unsigned char web_profile_buffer[BF_PROFILE_MAX + 1];
 static int web_profile_pending; /* byte count + 1; zero means idle */
-EMSCRIPTEN_KEEPALIVE unsigned char *biscuit_profile_buffer(void) {
+BF_WEB_EXPORT unsigned char *biscuit_profile_buffer(void) {
     return web_profile_pending ? NULL : web_profile_buffer;
 }
-EMSCRIPTEN_KEEPALIVE int biscuit_profile_import(int len) {
+BF_WEB_EXPORT int biscuit_profile_import(int len) {
     if (web_profile_pending || len < 0 || len > BF_PROFILE_MAX)
         return 0;
     web_profile_pending = len + 1;
     return 1;
 }
 /* Browser calls this synchronously from a click; the web app has no pthreads. */
-EMSCRIPTEN_KEEPALIVE int biscuit_profile_export(void) {
+BF_WEB_EXPORT int biscuit_profile_export(void) {
     if (web_profile_pending)
         return -1;
     size_t len = 0;
@@ -118,10 +122,12 @@ EMSCRIPTEN_KEEPALIVE int biscuit_profile_export(void) {
         return -1;
     return (int)len;
 }
-EM_JS(void, profile_notice, (const char *message), {
-    if (typeof Module.ameBiscuitProfileStatus === 'function')
-        Module.ameBiscuitProfileStatus(UTF8ToString(message));
-});
+/* C->JS status line for the profile UI. The page channel is the loader
+ * bridge (the S5 seam); until it lands this logs, and the UI's own
+ * toasts carry the user-facing text. */
+static void profile_notice(const char *message) {
+    fprintf(stderr, "biscuit profile: %s\n", message);
+}
 #endif
 #endif
 #ifdef BF_WITH_SAVE

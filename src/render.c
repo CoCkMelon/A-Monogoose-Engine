@@ -3,7 +3,7 @@
  * plus app-created lit/shadow/DSDF/post/custom passes over ONE shared
  * batch (sort key = pass, texture, layer). GL entry points load through
  * an injected proc getter (SDL_GL_GetProcAddress / eglGetProcAddress /
- * emscripten). GLSL lives in shaders/ (baked to generated/shaders_gen),
+ * the old JS-hosted target). GLSL lives in shaders/ (baked to generated/shaders_gen),
  * composed with #include at init. */
 #include <ame/render.h>
 #include <ame/fs.h>

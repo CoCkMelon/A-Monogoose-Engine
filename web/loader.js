@@ -1,7 +1,14 @@
-/* ame-next web loader — the ONLY hand-written JS on the site (~70 lines).
- * Each game is one Emscripten single-file bundle compiled from the SAME C
- * as desktop (web/build.sh); this file just probes WebGL2, lazy-loads a
- * bundle on Play, and boots its factory on the card's canvas. */
+/* ame-next web loader — the ONLY hand-written JS on the site.
+ * Each game is one wasm32-wasi REACTOR (zig + SDLop; web/build.sh), booted
+ * through web/sdlop.mjs on the card's canvas. This file probes WebGL2,
+ * lazy-boots a reactor on Play, feeds its audio sink (web/ame_audio.mjs:
+ * attachAudio - the #266 P4 handoff, what makes the Pages builds get
+ * sound), and wires the loader-facing buttons (Biscuit's save/watch and
+ * the profile exchange) to the reactor's exports.
+ *
+ * The Emscripten factory world (Module[], _-prefixed cwrap names, the
+ * pre-run script) left with S6; everything a card needs is the host
+ * object loadSDLop returns plus the export table. */
 "use strict";
 
 function ameProbeGL() {
@@ -12,66 +19,92 @@ function ameProbeGL() {
   } catch (e) { return "WebGL2 probe threw: " + e; }
 }
 
-function ameLoadScript(src) {
-  return new Promise((res, rej) => {
-    const s = document.createElement("script");
-    s.src = src;
-    s.onload = () => res();
-    s.onerror = () => rej(new Error("failed to load " + src));
-    document.head.appendChild(s);
-  });
+/* the reactor's loader-facing surface, in the names the cards use */
+function ameActions(app) {
+  const ex = app.exports;
+  const call = (name) => (...a) => { const f = ex[name]; return typeof f === "function" ? f(...a) : undefined; };
+  return {
+    ame_set_running: call("ame_set_running"),
+    ame_audio_resume: call("ame_audio_resume"),
+    biscuit_request_save: call("biscuit_request_save"),
+    biscuit_request_watch_toggle: call("biscuit_request_watch_toggle"),
+    biscuit_request_watch_save: call("biscuit_request_watch_save"),
+    biscuit_request_sync_retry: call("biscuit_request_sync_retry"),
+    /* PROFILE BYTE EXCHANGE stays inside the wasm: no filesystem or
+     * persistence operation occurs. The C side limits the buffer and
+     * serializes imports on its fixed step. Never retain a memory view
+     * across growth - take a fresh one per call. */
+    ameProfileImportBytes: (bytes) => {
+      if (!(bytes instanceof Uint8Array) || bytes.length > 1048576) return false;
+      const p = ex.biscuit_profile_buffer && ex.biscuit_profile_buffer();
+      if (!p || typeof ex.biscuit_profile_import !== "function") return false;
+      new Uint8Array(ex.memory.buffer, p, bytes.length).set(bytes);
+      return ex.biscuit_profile_import(bytes.length) === 1;
+    },
+    ameProfileExportBytes: () => {
+      if (typeof ex.biscuit_profile_export !== "function" ||
+          typeof ex.biscuit_profile_buffer !== "function") return null;
+      const n = ex.biscuit_profile_export();
+      const p = ex.biscuit_profile_buffer();
+      if (n < 0 || n > 1048576 || !p) return null;
+      return new Uint8Array(ex.memory.buffer, p, n).slice();
+    },
+  };
 }
 
 async function amePlay(card) {
   const status = card.querySelector(".st");
   const canvas = card.querySelector("canvas");
   const btn = card.querySelector("button");
-  const file = card.dataset.js, factory = card.dataset.factory;
   btn.disabled = true;
-  let moduleOptions = null;
+  let audio = null;
   try {
     const glProblem = ameProbeGL();
     if (glProblem) throw new Error(glProblem);
-    status.textContent = "loading " + file + " …";
-    if (!window[factory]) await ameLoadScript("games/" + file);
-    const create = window[factory];
-    if (!create) throw new Error("factory " + factory + " missing after load");
+    status.textContent = "loading " + card.dataset.wasm + " …";
+    const [{ loadSDLop }, { attachAudio }] = await Promise.all([
+      import("../web/sdlop.mjs"), import("../web/ame_audio.mjs") ]);
     status.textContent = "starting…";
-    const profileStatus = card.querySelector("[data-profile-status]");
-    moduleOptions = { canvas, noExitRuntime: true,
-      ameBiscuitStatus: (message) => { status.textContent = message; },
-      ameBiscuitProfileStatus: (message) => {
-        if (!profileStatus) return;
-        const earlier = card._profileQueuedSelection && card._profileQueuedSelection !== card._profileSelection;
-        profileStatus.textContent = earlier ? "Earlier queued profile: " + message : message;
-        card._profileQueuedSelection = 0;
-      } };
-    const mod = await create(moduleOptions);
-    if (mod.ameBiscuitStorageError) throw new Error(mod.ameBiscuitStorageError);
-    if (mod.ameBiscuitStartupError) throw new Error(mod.ameBiscuitStartupError);
+    const app = await loadSDLop({
+      wasm: "games/" + card.dataset.wasm,
+      onLog: (line) => { if (card.dataset.verbose === "1") console.log(line); },
+    });
+    app.installWindowListeners();
+    const mod = ameActions(app);
     card._mod = mod;
-    card.querySelectorAll("[data-action]").forEach((control) => { control.disabled = false; });
-    if (typeof mod.ameProfileImportBytes === "function" && typeof mod.ameProfileExportBytes === "function" &&
-        typeof mod._biscuit_profile_buffer === "function" && typeof mod._biscuit_profile_import === "function" &&
-        typeof mod._biscuit_profile_export === "function")
-      card.querySelectorAll("[data-profile-import], [data-profile-export]").forEach((control) => { control.disabled = false; });
-    if (mod._ame_audio_resume) mod._ame_audio_resume();
-    btn.style.display = "none";
-    if (factory !== "AmeBiscuit") status.textContent = "";
-    canvas.focus();
-  } catch (e) {
-    if (moduleOptions && typeof moduleOptions.ameBiscuitRelease === "function") {
-      moduleOptions.ameBiscuitRelease();
-      moduleOptions.ameBiscuitRelease = null;
+    /* THE AUDIO: the wasm sink's host half pulls the mixer's interleaved
+     * PCM through ame_web_audio_drain and schedules it on the
+     * AudioContext. resume() belongs to a GESTURE: the Play click is one,
+     * and every later pointerdown on the canvas is another (autoplay
+     * policy releases the context from any of them). */
+    try {
+      audio = attachAudio(app.exports, {});
+      const resume = () => audio.resume();
+      btn.addEventListener("click", resume);
+      canvas.addEventListener("pointerdown", resume);
+    } catch (e) {
+      status.textContent = "audio unavailable: " + (e && e.message ? e.message : e);
     }
+    if (typeof mod.ame_audio_resume === "function") mod.ame_audio_resume();
+    card.querySelectorAll("[data-action]").forEach((control) => { control.disabled = false; });
+    if (typeof mod.ameProfileImportBytes === "function" && typeof mod.ameProfileExportBytes === "function")
+      card.querySelectorAll("[data-profile-import], [data-profile-export]").forEach((control) => { control.disabled = false; });
+    btn.style.display = "none";
+    if (card.dataset.factory !== "AmeBiscuit") status.textContent = "";
+    canvas.focus();
+    app.start().then((code) => {
+      if (code) status.textContent = "exited with code " + code;
+    });
+  } catch (e) {
     status.textContent = "error: " + (e && e.message ? e.message : e);
     btn.disabled = false;
+    btn.style.display = "";
   }
 }
 
 /* pause off-screen games so one rAF loop runs at a time */
 function ameWatch(card) {
-  const setRun = (r) => { if (card._mod && card._mod._ame_set_running) card._mod._ame_set_running(r); };
+  const setRun = (r) => { if (card._mod && card._mod.ame_set_running) card._mod.ame_set_running(r); };
   new IntersectionObserver((es) => es.forEach((e) => setRun(e.isIntersecting ? 1 : 0)))
     .observe(card.querySelector("canvas"));
 }
@@ -93,24 +126,20 @@ document.querySelectorAll(".game").forEach((card) => {
   if (importButton && exportButton && input && profileStatus) {
     importButton.addEventListener("click", () => input.click());
     input.addEventListener("change", async () => {
-      const file = input.files && input.files[0], module = card._mod;
       const selection = ++profileSelection;
-      card._profileSelection = selection;
-      input.value = ""; // choosing the same file twice must trigger change
-      if (!file || !module) return;
-      if (file.size > 1048576) { profileStatus.textContent = "Profile is larger than 1 MiB."; return; }
-      profileStatus.textContent = "Reading profile…";
+      const file = input.files && input.files[0];
+      input.value = "";
+      if (!file) return;
       try {
         const bytes = new Uint8Array(await file.arrayBuffer());
-        if (selection !== profileSelection || card._mod !== module) return;
-        if (bytes.length > 1048576 || !module.ameProfileImportBytes(bytes)) {
+        if (bytes.length > 1048576 || !card._mod || !card._mod.ameProfileImportBytes(bytes)) {
           profileStatus.textContent = "Could not queue profile; wait for the previous import.";
           return;
         }
         card._profileQueuedSelection = selection;
         profileStatus.textContent = "Profile queued; wait for the game to process it.";
       } catch (e) {
-        if (selection === profileSelection && card._mod === module)
+        if (selection === profileSelection)
           profileStatus.textContent = "Could not read profile.";
       }
     });

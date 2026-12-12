@@ -52,15 +52,6 @@
 #include <SDL3/SDL_main.h>
 #include <SDL3/SDL.h>
 
-#if defined(__EMSCRIPTEN__)
-/* The LEGACY Emscripten bundle (until S6 deletes it) still compiles this
- * file for emcc, where the SDL3 port's audio IS the device and the
- * canvas is named by hint. Both live behind this one guard so the wasm
- * target never sees them - the two targets diverge here on purpose
- * (the review that caught the regression: dropping them outright broke
- * the emcc bundle's WebGL context and its audio). */
-#include <emscripten/emscripten.h>
-#endif
 
 #ifndef AME_WEB_TITLE
 #define AME_WEB_TITLE "ame-next"
@@ -197,7 +188,7 @@ static int g_engine_live;   /* set only after app_init succeeds: the app-
 void ame_request_quit(void) {
     /* the host's loop ends at the NEXT iteration (SDLOP_MainFrame sees a
      * non-CONTINUE result and hands the exit code on); there is no
-     * emscripten_cancel_main_loop to call and nothing to tear down here -
+     * main-loop cancel API to call and nothing to tear down here -
      * teardown is SDL_AppQuit's, exactly once. */
     g_running = 0;
 }
@@ -550,31 +541,9 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     *appstate = NULL;
     g_argc = argc;
     g_argv = argv;
-#if defined(__EMSCRIPTEN__)
-    /* LEGACY Emscripten bundle (S6 deletes this branch): the SDL3
-     * port's audio IS the device there - the engine's chain picks
-     * AME_AUDIO_BACKEND_SDL3 - so audio is part of SDL_Init here. */
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
-        ame_set_errorf(AME_ERR_PLATFORM, "SDL_Init failed: %s", SDL_GetError());
-        ame_log_last_error();
-        return SDL_APP_FAILURE;
-    }
-    /* SDL3 looks up its canvas by SELECTOR, not by Module['canvas']
-     * (default "#canvas"): derive it from the id of the canvas the page
-     * actually gave this module, so N games can share one page. */
-    {
-        char sel[96] = "#canvas";
-        EM_ASM(
-            {
-                var c = Module['canvas'];
-                var id = (c && c.id) ? c.id : 'canvas';
-                stringToUTF8('#' + id, $0, $1);
-            },
-            sel, sizeof(sel));
-        sel[sizeof(sel) - 1] = '\0';
-        SDL_SetHint(SDL_HINT_EMSCRIPTEN_CANVAS_SELECTOR, sel);
-    }
-#else
+    /* THE ONE WEB PATH (S6): SDLop's wasm32-wasi target. The Emscripten
+     * branch (its SDL3-audio device + the Module['canvas'] selector
+     * hint) left with the emcc bundles this commit replaces. */
     /* NO SDL_INIT_AUDIO: SDLop implements no audio by design. The
      * engine's audio is the wasm web sink, wired by audio_init() +
      * audio_attach_sdl() below (the compiled-aware chain leads with
@@ -584,7 +553,6 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
         ame_log_last_error();
         return SDL_APP_FAILURE;
     }
-#endif
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD))
         ame_log(AME_LOG_WARN, "SDL_INIT_GAMEPAD failed: %s", SDL_GetError());
 #if !defined(AME_RHI_WGPU)
@@ -635,20 +603,12 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     }
     SDL_GL_SetSwapInterval(1);
 
-#if defined(__wasi__)
     /* The proc table is the web backend's generated trampolines
-     * (webgl_api.def -> tools/gen_webgl.py). The plan's getter is
-     * SDLop's raw lookup - context-free, unlike SDL_GL_GetProcAddress -
-     * so a resolution can never depend on make-current bookkeeping. */
+     * (webgl_api.def -> tools/gen_webgl.py). The getter is SDLop's raw
+     * lookup - context-free, unlike SDL_GL_GetProcAddress - so a
+     * resolution can never depend on make-current bookkeeping. */
     extern void *SDLOP_WebGLGetProcAddress(const char *name);
     rp_set_gl_loader((ame_gl_getproc_fn)SDLOP_WebGLGetProcAddress);
-#else
-    /* the legacy Emscripten bundle (until S6 deletes it): SDL's own
-     * getter, exactly the call this file made before the SDLop port.
-     * SDLOP_WebGLGetProcAddress does not exist in that link - the
-     * symbol lives in SDLop's generated glue. */
-    rp_set_gl_loader((ame_gl_getproc_fn)SDL_GL_GetProcAddress);
-#endif
 #endif /* !AME_RHI_WGPU */
 
     if (!rhi_ready()) {
