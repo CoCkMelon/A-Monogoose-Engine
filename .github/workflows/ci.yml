@@ -1755,11 +1755,11 @@ jobs:
           # HOME during steps, so pip's console scripts and $HOME/.local
           # disagree about where "zig" lives - "python3 -m ziglang" is
           # where the package actually is (the gates' shim says it too).
-          python3 -m ziglang cc -std=gnu2x -O2 -Wall -Wextra -Werror -Iinclude -Isrc \
+          python3 -m ziglang cc -target wasm32-wasi -std=gnu2x -O2 -Wall -Wextra -Werror -Iinclude -Isrc \
             src/fs.c src/error.c src/settings.c src/internal/toml_private.c \
             tests/test_settings_export.c -lm -o "$RUNNER_TEMP/settings-export.wasm"
           node tools/wasi_run.mjs "$RUNNER_TEMP/settings-export.wasm"
-          python3 -m ziglang cc -std=gnu2x -O2 -Wall -Wextra -Werror -Iinclude -Isrc \
+          python3 -m ziglang cc -target wasm32-wasi -std=gnu2x -O2 -Wall -Wextra -Werror -Iinclude -Isrc \
             src/fs.c src/error.c src/settings.c src/internal/toml_private.c \
             tests/test_settings.c -lm -o "$RUNNER_TEMP/settings-data.wasm"
           node tools/wasi_run.mjs "$RUNNER_TEMP/settings-data.wasm"
