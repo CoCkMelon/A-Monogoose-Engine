@@ -81,6 +81,33 @@ try {
     const booted = /line_draw: sort=/.test(text);
     const flavor = /renderer=SDLop webgpu bridge/.test(text) ? "webgpu"
                  : /renderer=/.test(text) ? "gl" : null;
+    /* THE OFFSCREEN FREEZE (the live-site report: "it updates only
+     * when that black rect is in view"): scroll the card out of sight
+     * and assert the game KEEPS PAINTING - the canvas samples must
+     * differ over a second. The old loader's IntersectionObserver
+     * parked the game at boot or on scroll-away; this fails on it. */
+    let updates = "not-run";
+    if (booted) {
+        /* line_draw is a MIDDLE card: at scroll-top it sits fully below
+         * the fold - the exact "started it, scrolled away" position.
+         * The freeze's fingerprint is the ENGINE's pause line (the
+         * loader's visibility observer called ame_set_running(0)): a
+         * started game that goes quiet must have SAID so. No line +
+         * the host's frame counter advancing = the loop ran freely. */
+        await page.evaluate(() => window.scrollTo(0, 0));
+        await new Promise((r) => setTimeout(r, 1500));
+        const paused = /web: paused/.test(log.join("\n"));
+        const frames = () => page.evaluate((g) => {
+            const card = document.querySelector(`.game[data-game="${g}"]`);
+            const app = card && card._app;
+            return app ? (app.frameCount || app.frames || 0) : -1;
+        }, game);
+        const a = await frames();
+        await new Promise((r) => setTimeout(r, 1200));
+        const b = await frames();
+        updates = paused ? "frozen-offscreen"
+                 : (a >= 0 && b > a) ? "updates-offscreen" : "no-host";
+    }
     const status = await page.evaluate(() => {
         const el = document.querySelector(".game .st");
         return el ? el.textContent : "(no card status)";
@@ -89,10 +116,12 @@ try {
         console.error("SMOKE FAIL: the engine's provenance line never appeared");
         console.error("card status: " + status);
         console.error(text.split("\n").join("\n"));
+    } else if (updates !== "updates-offscreen") {
+        console.error(`SMOKE FAIL: the started game froze offscreen (${updates})`);
     } else if (expect && flavor !== expect) {
         console.error(`SMOKE FAIL: expected the ${expect} flavor, got ${flavor}`);
     } else {
-        console.log(`SMOKE OK: ${game} booted on ${flavor}`);
+        console.log(`SMOKE OK: ${game} booted on ${flavor} and keeps updating offscreen`);
         verdict = 0;
     }
 } catch (e) {

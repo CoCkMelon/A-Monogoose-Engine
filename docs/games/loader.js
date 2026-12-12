@@ -107,6 +107,9 @@ async function amePlay(card) {
     app.installWindowListeners();
     const mod = ameActions(app);
     card._mod = mod;
+    /* the live host (frameCount is the loop's heartbeat; the smoke
+     * reads it, and a page debugger can too) */
+    card._app = app;
     /* THE AUDIO: the wasm sink's host half pulls the mixer's interleaved
      * PCM through ame_web_audio_drain and schedules it on the
      * AudioContext. resume() belongs to a GESTURE: the Play click is one,
@@ -145,12 +148,16 @@ async function amePlay(card) {
   }
 }
 
-/* pause off-screen games so one rAF loop runs at a time */
-function ameWatch(card) {
-  const setRun = (r) => { if (card._mod && card._mod._ame_set_running) card._mod._ame_set_running(r); };
-  new IntersectionObserver((es) => es.forEach((e) => setRun(e.isIntersecting ? 1 : 0)))
-    .observe(card.querySelector("canvas"));
-}
+/* NO VISIBILITY PAUSE (the live-site report: "it updates only when
+ * that black rect is in view"). The old IntersectionObserver parked a
+ * started game whenever its canvas left the viewport - and parked it at
+ * BOOT when the card was below the fold, so the deep link and the
+ * click-then-scroll case froze on a black rect until the page was
+ * scrolled to it. A game the visitor explicitly started keeps running;
+ * the tab-hidden throttle the browser already applies is the only
+ * pause. ame_set_running stays the engine's export for a future
+ * in-card pause control. */
+function ameWatch() {}
 
 document.querySelectorAll(".game").forEach((card) => {
   card.querySelector("button").addEventListener("click", () => amePlay(card));
