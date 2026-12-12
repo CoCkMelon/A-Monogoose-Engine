@@ -11,6 +11,57 @@
  * object loadSDLop returns plus the export table. */
 "use strict";
 
+/* THE BACKING STORE FOLLOWS THE CSS BOX.
+ *
+ * The engine is told a window size at build time (1280x720 for memory_game,
+ * 800x600 for line_draw) and SDLop sizes the canvas backing store from it.
+ * Nothing ever re-syncs that store to the box the page actually lays the
+ * canvas out in: the runtime's resize path only fires for FULLSCREEN
+ * (sdlop.mjs fitFullscreen), and the CSS here is `canvas { width: 100% }`,
+ * so a card that is 346 CSS px wide still renders 1280 device pixels and
+ * the compositor throws away three of every four.
+ *
+ * THAT is the performance gap against the Emscripten/SDL3 site, measured by running
+ * both builds side by side:
+ *
+ *            viewport   old buffer    new buffer (before this)
+ *            412px      346x194       1280x720
+ *            800px      734x412       1280x720
+ *           1200px      866x487       1280x720
+ *
+ * The old build's store tracked its CSS box exactly, because the Emscripten
+ * SDL3 port drove the same SDL_SetWindowSize/resize loop it uses on desktop.
+ * Here the store stayed at the build-time size forever, which is why a scene
+ * of twenty flat quads cost ~190ms of fragment work on a phone.
+ *
+ * So: once per boot, and again whenever the layout changes, match the
+ * backing store to the CSS box times the device pixel ratio - exactly what
+ * SDL3's emscripten backend does. The engine hears about it through
+ * sdlop_web_on_resize (the runtime's own syncSize does that), so the app
+ * re-lays-out at the real resolution instead of rendering into a mismatch.
+ * A card narrower than the design size therefore renders FEWER pixels and
+ * looks the same, because it is displayed smaller too. */
+function ameFitCanvas(canvas, app) {
+  const resize = () => {
+    const ratio = (typeof devicePixelRatio === "number" && devicePixelRatio > 0) ? devicePixelRatio : 1;
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(1, Math.round(rect.width * ratio));
+    const h = Math.max(1, Math.round(rect.height * ratio));
+    if (canvas.width === w && canvas.height === h) return;
+    canvas.width = w;
+    canvas.height = h;
+    /* the runtime reports the changed store to SDL through its own
+     * ResizeObserver/syncSize path; nothing else to tell it here */
+  };
+  resize();
+  if (typeof ResizeObserver === "function") {
+    const ro = new ResizeObserver(resize);
+    ro.observe(canvas);
+    return ro;
+  }
+  return null;
+}
+
 /* THE CANVAS BINDING. SDLop's first window per runtime binds
  * getElementById("canvas") and keeps the ELEMENT afterwards, not the id.
  * The site's canvases are per-card (game-memory, game-line, ...), so the
@@ -152,6 +203,8 @@ async function amePlay(card) {
      * every lookup the host makes (availability, width, height, window
      * creation) answers with it, so no probe can starve the real one */
     releaseCanvas = ameBindCanvas(app, canvas);
+    /* the backing store follows the card's CSS box - see ameFitCanvas */
+    card._fit = ameFitCanvas(canvas, app);
     app.installWindowListeners();
     const mod = ameActions(app);
     card._mod = mod;

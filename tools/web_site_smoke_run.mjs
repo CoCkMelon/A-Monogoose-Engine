@@ -225,6 +225,27 @@ try {
         return { ok: true, box: [Math.round(box.width), Math.round(box.height)] };
     }, game);
 
+    /* THE BACKING STORE MUST MATCH THE CSS BOX. The build bakes a design
+     * size (1280x720); the card lays the canvas out at whatever width the
+     * page gives it (346px on a phone). Rendering the design size into a
+     * 346px box means the compositor discards three of every four shaded
+     * pixels - the whole performance gap against the Emscripten/SDL3 site,
+     * measured by running both: OLD tracked its box exactly (346x194 at a
+     * 412px viewport), NEW stayed at 1280x720. Guard the invariant: the
+     * buffer is within a hair of the CSS box times the device ratio. */
+    const scaling = await page.evaluate((g) => {
+        const card = document.querySelector(`.game[data-game="${g}"]`);
+        const c = card && card.querySelector("canvas");
+        if (!c) return { ok: false, why: "no canvas" };
+        const r = c.getBoundingClientRect();
+        const ratio = (typeof devicePixelRatio === "number" && devicePixelRatio > 0) ? devicePixelRatio : 1;
+        const wantW = Math.round(r.width * ratio), wantH = Math.round(r.height * ratio);
+        const offW = Math.abs(c.width - wantW), offH = Math.abs(c.height - wantH);
+        return { ok: r.width > 0 && offW <= 2 && offH <= 2,
+                 why: `buffer ${c.width}x${c.height} vs CSS ${Math.round(r.width)}x${Math.round(r.height)} @${ratio}x`,
+                 waste: +((c.width * c.height) / Math.max(wantW * wantH, 1)).toFixed(2) };
+    }, game);
+
     const status = await page.evaluate(() => {
         const el = document.querySelector(".game .st");
         return el ? el.textContent : "(no card status)";
@@ -235,6 +256,9 @@ try {
         console.error(text.split("\n").join("\n"));
     } else if (liveness !== "draws-in-view-parks-offscreen-resumes") {
         console.error(`SMOKE FAIL: liveness/parking is wrong (${liveness})`);
+    } else if (!scaling.ok) {
+        console.error(`SMOKE FAIL: the backing store does not follow the card's box - ${scaling.why}`
+                    + ` (${scaling.waste}x the pixels it needs)`);
     } else if (!placement.ok) {
         console.error(`SMOKE FAIL: the game's canvas is not in its card's rect - ${placement.why}`);
         console.error("placement: " + JSON.stringify(placement));
