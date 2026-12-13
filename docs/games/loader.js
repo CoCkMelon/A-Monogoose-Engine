@@ -411,5 +411,11 @@ document.querySelectorAll(".game").forEach((card) => {
   if (!want) return;
   const card = [...document.querySelectorAll(".game")]
     .find((c) => c.dataset.factory.toLowerCase() === want.toLowerCase());
-  if (card) card.querySelector("button").click();
+  if (card) {
+    /* a ?play= link must SHOW the game: scroll it into view before the
+     * click so the visitor (and the headless smoke's screenshot) lands
+     * on the card that is about to run */
+    card.scrollIntoView({ block: "center" });
+    card.querySelector("button").click();
+  }
 })();
