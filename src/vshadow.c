@@ -39,17 +39,21 @@ typedef struct {
 } vsh_ptri;
 
 /* a directed silhouette candidate: projected endpoints, the penumbra
- * halfwidth at this edge, and the quantized identity keys */
+ * halfwidths at the two endpoints (the band interpolates along the
+ * edge - an edge running from a low tip to a high base sharpens toward
+ * the tip, the reference's travel rule), the third vertex's projected
+ * side for the silhouette test, and the quantized identity keys */
 typedef struct {
     float ax, ay, bx, by;
-    float w;
+    float wa, wb;
+    int sd;               /* side of the third vertex in canonical order */
     int32_t ka[2], kb[2]; /* quantized endpoints */
     int dir;              /* canonical order flag for the sweep */
 } vsh_hedge;
 
 typedef struct {
     float ax, ay, bx, by; /* boundary segment in plane coords */
-    float w;              /* penumbra halfwidth on the plane here */
+    float wa, wb;         /* penumbra halfwidth at the endpoints */
 } vsh_edge;
 
 struct ame_vshadow {
@@ -367,31 +371,27 @@ static bool vsh_project(const ame_vshadow *vs, const float v[3], float p3[3],
     return true;
 }
 
-/* penumbra halfwidth on the plane at the silhouette edge a-b. The
+/* penumbra halfwidth on the plane at one silhouette VERTEX. The
  * reference's sharpness is geometric, not a knob: its per-edge theta is
  * the light's angular halfsize (lightRadius / light_dist) and the band
  * scales with the projection travel, so the edge is a step where the
- * caster touches the receiver and softens with caster height.  Both
+ * caster touches the receiver and softens with caster height. Both
  * light kinds reduce to angular-halfsize x travel: dir has no light
  * distance (the parameter IS the slope), point divides by it. */
-static float vsh_edge_width(const ame_vshadow *vs, const float a3[3],
-                            const float b3[3], const float qa[2],
-                            const float qb[2])
+static float vsh_vert_width(const ame_vshadow *vs, const float v3[3],
+                            const float q[2])
 {
     if (vs->penumbra <= 0.0f)
         return 0.0f;
-    float mid[3] = { (a3[0] + b3[0]) * 0.5f, (a3[1] + b3[1]) * 0.5f,
-                     (a3[2] + b3[2]) * 0.5f };
-    float qm[2] = { (qa[0] + qb[0]) * 0.5f, (qa[1] + qb[1]) * 0.5f };
-    float proj[3], tolight[3], dv[3];
-    proj[0] = vs->rp[0] + vs->bu[0] * qm[0] + vs->bv[0] * qm[1];
-    proj[1] = vs->rp[1] + vs->bu[1] * qm[0] + vs->bv[1] * qm[1];
-    proj[2] = vs->rp[2] + vs->bu[2] * qm[0] + vs->bv[2] * qm[1];
-    v3sub(proj, mid, dv);
+    float proj[3], dv[3], tolight[3];
+    proj[0] = vs->rp[0] + vs->bu[0] * q[0] + vs->bv[0] * q[1];
+    proj[1] = vs->rp[1] + vs->bu[1] * q[0] + vs->bv[1] * q[1];
+    proj[2] = vs->rp[2] + vs->bu[2] * q[0] + vs->bv[2] * q[1];
+    v3sub(proj, v3, dv);
     float travel = sqrtf(v3dot(dv, dv));
     if (vs->light_kind == 0)
         return vs->penumbra * travel;
-    v3sub(mid, vs->lpos, tolight);
+    v3sub(v3, vs->lpos, tolight);
     float ld = sqrtf(v3dot(tolight, tolight));
     if (ld < 1e-4f)
         return vs->penumbra * travel;
@@ -399,38 +399,46 @@ static float vsh_edge_width(const ame_vshadow *vs, const float a3[3],
 }
 
 static void vsh_push_half(ame_vshadow *vs, const float a3[3], const float b3[3],
-                          const float qa[2], const float qb[2])
+                          const float qa[2], const float qb[2],
+                          const float qc[2])
 {
     int32_t ka[2] = { vsh_quant(qa[0]), vsh_quant(qa[1]) };
     int32_t kb[2] = { vsh_quant(qb[0]), vsh_quant(qb[1]) };
-    int cmp = (ka[0] != kb[0]) ? (ka[0] < kb[0] ? -1 : 1)
-                               : (ka[1] != kb[1] ? (ka[1] < kb[1] ? -1 : 1) : 0);
+    int cmp;
+    if (ka[0] != kb[0])
+        cmp = ka[0] < kb[0] ? -1 : 1;
+    else if (ka[1] != kb[1])
+        cmp = ka[1] < kb[1] ? -1 : 1;
+    else
+        cmp = 0;
     if (cmp == 0)
         return; /* degenerate projected edge */
     if (!vsh_grow((void **)&vs->half, &vs->half_cap, vs->half_count + 1,
                   sizeof *vs->half))
         return;
     vsh_hedge *h = &vs->half[vs->half_count++];
+    float wa, wb, ax, ay, bx, by, sd;
     if (cmp < 0) {
         memcpy(h->ka, ka, sizeof ka);
         memcpy(h->kb, kb, sizeof kb);
-        h->ax = qa[0];
-        h->ay = qa[1];
-        h->bx = qb[0];
-        h->by = qb[1];
+        ax = qa[0]; ay = qa[1]; bx = qb[0]; by = qb[1];
+        wa = vsh_vert_width(vs, a3, qa);
+        wb = vsh_vert_width(vs, b3, qb);
         h->dir = 0;
     } else {
         memcpy(h->ka, kb, sizeof kb);
         memcpy(h->kb, ka, sizeof ka);
-        h->ax = qb[0];
-        h->ay = qb[1];
-        h->bx = qa[0];
-        h->by = qa[1];
+        ax = qb[0]; ay = qb[1]; bx = qa[0]; by = qa[1];
+        wa = vsh_vert_width(vs, b3, qb);
+        wb = vsh_vert_width(vs, a3, qa);
         h->dir = 1;
     }
-    h->w = vsh_edge_width(vs, a3, b3, qa, qb);
+    h->ax = ax; h->ay = ay; h->bx = bx; h->by = by;
+    h->wa = wa; h->wb = wb;
+    /* side of the third vertex relative to the canonical a->b line */
+    sd = (bx - ax) * (qc[1] - ay) - (by - ay) * (qc[0] - ax);
+    h->sd = sd > 0.0f ? 1 : (sd < 0.0f ? -1 : 0);
 }
-
 /* --- build -------------------------------------------------------------- */
 
 static int vsh_hedge_cmp(const void *pa, const void *pb)
@@ -499,9 +507,9 @@ bool ame_vshadow_build(ame_vshadow *vs)
         }
 
         /* half-edges for silhouette cancellation (original winding) */
-        vsh_push_half(vs, s, s + 3, q[0], q[1]);
-        vsh_push_half(vs, s + 3, s + 6, q[1], q[2]);
-        vsh_push_half(vs, s + 6, s, q[2], q[0]);
+        vsh_push_half(vs, s, s + 3, q[0], q[1], q[2]);
+        vsh_push_half(vs, s + 3, s + 6, q[1], q[2], q[0]);
+        vsh_push_half(vs, s + 6, s, q[2], q[0], q[1]);
 
         /* the sharp mesh: wind toward the plane normal. The 2D cross of
          * the projected tri says which side faces +rn. */
@@ -533,10 +541,15 @@ bool ame_vshadow_build(ame_vshadow *vs)
         vs->out.vert_count += 3;
     }
 
-    /* cancellation sweep: same canonical endpoints, opposite direction
-     * = interior edge (drop both). Anything else keeps ONE boundary
-     * segment per endpoint pair (duplicate halves are dropped, like the
-     * reference's keptEdges duplicate check). */
+    /* silhouette sweep: same canonical endpoints. An edge shared by two
+     * half-edges (opposite winding) is kept iff both adjacent triangles
+     * project to the SAME side of it - the projected union's boundary, so
+     * a closed cone keeps its teardrop outline while its interior spokes
+     * and its base's near arc cancel. Opposite sides means the edge runs
+     * through the projected interior (the flat-sheet shared-edge case)
+     * and both halves drop. Unpaired leftovers (an open sheet's outline)
+     * keep ONE boundary segment per endpoint pair (duplicate halves are
+     * dropped, like the reference's keptEdges duplicate check). */
     if (vs->half_count > 0) {
         qsort(vs->half, (size_t)vs->half_count, sizeof *vs->half,
               vsh_hedge_cmp);
@@ -549,21 +562,35 @@ bool ame_vshadow_build(ame_vshadow *vs)
                    && vs->half[j].kb[0] == vs->half[i].kb[0]
                    && vs->half[j].kb[1] == vs->half[i].kb[1])
                 j++;
-            /* group [i, j): count direction 0 and 1 halves */
-            int n0 = 0, n1 = 0, keep = -1;
+            /* group [i, j): pair 0/1 halves (dir 2 = consumed) */
+            int keep = -1;
             for (int k = i; k < j; k++) {
-                if (vs->half[k].dir == 0) {
-                    n0++;
-                    if (keep < 0)
+                if (vs->half[k].dir != 0)
+                    continue;
+                int p = -1;
+                for (int m = i; m < j; m++) {
+                    if (vs->half[m].dir == 1) {
+                        p = m;
+                        break;
+                    }
+                }
+                if (p < 0)
+                    break; /* unpaired leftovers handled below */
+                int vote = vs->half[k].sd != 0 && vs->half[k].sd == vs->half[p].sd;
+                vs->half[k].dir = 2;
+                vs->half[p].dir = 2;
+                if (vote && keep < 0)
+                    keep = k;
+            }
+            if (keep < 0) {
+                for (int k = i; k < j; k++) {
+                    if (vs->half[k].dir != 2) {
                         keep = k;
-                } else {
-                    n1++;
-                    if (keep < 0)
-                        keep = k;
+                        break;
+                    }
                 }
             }
-            /* cancel as many 0/1 pairs as exist; keep one leftover */
-            if (n0 != n1 && keep >= 0) {
+            if (keep >= 0) {
                 if (!vsh_grow((void **)&vs->edges, &vs->edge_cap,
                               vs->edge_count + 1, sizeof *vs->edges))
                     return false;
@@ -573,7 +600,8 @@ bool ame_vshadow_build(ame_vshadow *vs)
                 e->ay = h->ay;
                 e->bx = h->bx;
                 e->by = h->by;
-                e->w = h->w;
+                e->wa = h->wa;
+                e->wb = h->wb;
             }
             i = j;
         }
@@ -612,7 +640,7 @@ static bool vsh_in_tri(const float q[6], float u, float v)
     return su >= -1e-4f && sv >= -1e-4f && su + sv <= 1.0f + 1e-4f;
 }
 
-static float vsh_seg_dist2(const vsh_edge *e, float u, float v)
+static float vsh_seg_dist2(const vsh_edge *e, float u, float v, float *tout)
 {
     float ex = e->bx - e->ax;
     float ey = e->by - e->ay;
@@ -624,6 +652,8 @@ static float vsh_seg_dist2(const vsh_edge *e, float u, float v)
         t = 0.0f;
     else if (t > 1.0f)
         t = 1.0f;
+    if (tout)
+        *tout = t;
     float qx = fx - ex * t;
     float qy = fy - ey * t;
     return qx * qx + qy * qy;
@@ -720,9 +750,12 @@ bool ame_vshadow_field(ame_vshadow *vs, int w, int h, float half_u,
      * saturated levels, so each edge scatters over its bbox inflated by
      * w_max - the exact nearest still wins via the < comparison. */
     float w_max = 0.0f;
-    for (int e = 0; e < vs->edge_count; e++)
-        if (vs->edges[e].w > w_max)
-            w_max = vs->edges[e].w;
+    for (int e = 0; e < vs->edge_count; e++) {
+        float wm = vs->edges[e].wa > vs->edges[e].wb ? vs->edges[e].wa
+                                                     : vs->edges[e].wb;
+        if (wm > w_max)
+            w_max = wm;
+    }
     if (vs->edge_count > 0 && w_max > 0.0f) {
         for (int e = 0; e < vs->edge_count; e++) {
             const vsh_edge *ed = &vs->edges[e];
@@ -743,11 +776,15 @@ bool ame_vshadow_field(ame_vshadow *vs, int w, int h, float half_u,
             for (int j = j0; j <= j1; j++) {
                 float vv = VSH_V_OF(j);
                 for (int i = i0; i <= i1; i++) {
-                    float d2 = vsh_seg_dist2(ed, VSH_U_OF(i), vv);
+                    float t;
+                    float d2 = vsh_seg_dist2(ed, VSH_U_OF(i), vv, &t);
                     int idx = j * w + i;
                     if (d2 < vs->f_dist[idx]) {
                         vs->f_dist[idx] = d2;
-                        vs->f_w[idx] = ed->w;
+                        /* the band interpolates along the edge: an edge
+                         * from a low tip to a high base sharpens toward
+                         * the tip (travel-scaled) */
+                        vs->f_w[idx] = ed->wa + (ed->wb - ed->wa) * t;
                     }
                 }
             }

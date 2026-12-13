@@ -989,23 +989,33 @@ int app_render(void) {
             static const float up_n[3] = { 0, 1, 0 };
             ame_vshadow_receiver(g_vsh_cur, rp, up_n);
             ame_vshadow_clear(g_vsh_cur);
-            /* The cone casts as its BASE DISK (a fan over the base
-             * ring), not as its 8 side faces. The side faces' shared
-             * apex-ring edges are topologically interior (each is two
-             * faces' boundary) and build() cancels them - which would
-             * leave the tip's teardrop tail with a hard rim - or, kept
-             * alive with reversed windings, they cut interior chords
-             * across the disk and suppress the core (measured: coverage
-             * never passed ~0.7). The fan's spokes cancel as interior,
-             * the ring stays as the outline: a soft disk with a full
-             * core, offset from the cone exactly like the tip's
-             * teardrop would be, minus the tail's few centimetres. */
+            /* The cone casts as the CLOSED solid (8 side faces + the
+             * base cap). build()'s silhouette rule keeps an edge iff
+             * both adjacent triangles project to the same side of it -
+             * the union's boundary - so the teardrop outline survives
+             * (the base's far arc and the two tangent spokes) while the
+             * interior spokes and the base's near arc cancel. The band
+             * interpolates along each edge between its endpoint widths
+             * (travel-scaled), so the tail by the tip is nearly hard
+             * and the base's band is soft - the ground-truth shape
+             * tools/vsh_ray.c ray-traces (mean |err| 0.19/255 vs the
+             * old fan's 0.49 with a missing tail, max 254). */
             for (int k = 0; k < 8; k++) {
                 ame_v3 b0 = cursor_cone_ring(&bc, r, k);
                 ame_v3 b1 = cursor_cone_ring(&bc, r, k + 1);
-                float t0[3] = { bc.x, bc.y, bc.z };
+                float ap[3] = { apex.x, apex.y, apex.z };
                 float t1[3] = { b0.x, b0.y, b0.z };
                 float t2[3] = { b1.x, b1.y, b1.z };
+                ame_vshadow_add_tri(g_vsh_cur, ap, t1, t2);
+            }
+            for (int k = 0; k < 8; k++) {
+                /* cap wound opposite the sides so the shared ring
+                 * edges pair up in the sweep */
+                ame_v3 b0 = cursor_cone_ring(&bc, r, k);
+                ame_v3 b1 = cursor_cone_ring(&bc, r, k + 1);
+                float t0[3] = { bc.x, bc.y, bc.z };
+                float t1[3] = { b1.x, b1.y, b1.z };
+                float t2[3] = { b0.x, b0.y, b0.z };
                 ame_vshadow_add_tri(g_vsh_cur, t0, t1, t2);
             }
             static const float sc[3] = { 0, 0, 0 };

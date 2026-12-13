@@ -131,6 +131,27 @@ V1 LIMITS (honest list)
 - The point-light penumbra width is per-edge (the reference's angle
   rule), evaluated at the edge midpoint - good, not photometric.
 
+SILHOUETTE + SHARPNESS (the ground-truth rule)
+build() keeps a shared edge iff both adjacent triangles project to the
+SAME side of its projected line - the projected union's boundary. A
+closed cone then keeps its teardrop outline (the base's far arc and the
+tangent spokes) while interior spokes and the base's near arc cancel;
+the flat-sheet shared-diagonal case still cancels (its two third
+vertices straddle the line) and open-sheet outlines are kept. An edge's
+penumbra band INTERPOLATES between its endpoint widths, each
+penumbra*travel(vertex) (dir lights) or penumbra*travel/light_dist
+(point lights) - so an edge from a low tip to a high base sharpens
+toward the tip: the contact point has a hard shadow and the blur grows
+with travel distance, exactly the reference's "sharpness depends on
+distance to the caster" behavior.
+
+tools/vsh_ray.c is the numeric yardstick: it ray-traces dense area-light
+soft shadows (64 stratified light-disk samples per pixel) for the cursor
+cone and the memory_game card grid and diffs them against
+ame_vshadow_field. cone_closed: mean |err| 0.19/255, max 37/255 (the old
+base-fan caster: mean 0.49, max 254 - a missing tip tail). Build/run:
+gcc -O2 -DAME_3D -Iinclude tools/vsh_ray.c src/vshadow.c -lm -o vsh_ray
+
 CARE AND FEEDING
 CPU-only, GL-free, state-free beyond its own buffers: unit-testable
 without a context (tests/test_vshadow.c). The cost scales with caster

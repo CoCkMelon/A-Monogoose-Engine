@@ -267,6 +267,34 @@ int main(void)
     }
     UT_ASSERT(ramp_far >= 10);
 
+    /* --- closed solids keep their silhouette ------------------------ */
+    /* a tetrahedron: every shared edge is kept iff its two triangles
+     * project to the same side of it (the union's boundary). The old
+     * drop-by-winding rule ate every edge of a closed solid and the
+     * field came out a hard step with no penumbra at all. */
+    ame_vshadow_clear(vs);
+    const float e0[3] = { -0.7f, 0.1f, -0.7f }, e1[3] = { 0.7f, 0.1f, -0.7f },
+                e2[3] = { 0, 0.1f, 0.8f }, e3[3] = { 0, 0.35f, -0.1f };
+    UT_ASSERT(ame_vshadow_add_tri(vs, e0, e2, e1) >= 0);
+    UT_ASSERT(ame_vshadow_add_tri(vs, e0, e1, e3) >= 0);
+    UT_ASSERT(ame_vshadow_add_tri(vs, e1, e2, e3) >= 0);
+    UT_ASSERT(ame_vshadow_add_tri(vs, e2, e0, e3) >= 0);
+    ame_vshadow_light_dir(vs, down, 0.4f);
+    UT_ASSERT(ame_vshadow_build(vs));
+    UT_ASSERT(ame_vshadow_field(vs, W, W, 2.0f, 2.0f, o, cov));
+    int tmid = W / 2 + W * (W / 2);
+    int trow = W * (W / 2);
+    UT_ASSERT(cov[tmid] == 255); /* full core, no interior seam */
+    int partial_all = 0;
+    for (int i = 0; i < W; i++) {
+        int c = cov[trow + i];
+        if (c > 0 && c < 255)
+            partial_all++;
+    }
+    /* bands on BOTH sides of the shadow (the row crosses left and
+     * right silhouettes); a hard step would give zero */
+    UT_ASSERT(partial_all >= 4);
+
     /* --- interior edges cancel: no seam across a shared edge -------- */
     /* 2x1 rect at y=1 (two quads, four tris): the shared edge at x=0
      * must NOT dip the coverage */

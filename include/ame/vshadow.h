@@ -14,6 +14,11 @@
  *
  *   a(t) = 1/2 + (asin t + t*sqrt(1 - t^2)) / pi      t clamped to [-1, 1]
  *
+ * The silhouette is the projected union's boundary (a shared edge is
+ * kept iff both adjacent triangles fall on the same side of its
+ * projection) and an edge's band interpolates between its endpoints'
+ * travel-scaled widths - see docs/vshadow.txt and tools/vsh_ray.c.
+ *
  * Two outputs per build, both derived from ONE projected soup:
  *   - ame_vshadow_mesh(): the projected triangles themselves (sharp).
  *   - ame_vshadow_field(): a w*h coverage grid on the receiver, for
