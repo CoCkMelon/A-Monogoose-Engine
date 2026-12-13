@@ -234,7 +234,10 @@ async function amePlay(card) {
     if (typeof mod.ameProfileImportBytes === "function" && typeof mod.ameProfileExportBytes === "function")
       card.querySelectorAll("[data-profile-import], [data-profile-export]").forEach((control) => { control.disabled = false; });
     btn.style.display = "none";
-    if (card.dataset.factory !== "AmeBiscuit") status.textContent = "";
+    /* THE RUNNING FLAVOR STAYS VISIBLE: "playing (webgpu)" answers the
+     * visitor's first question (which backend am I on?) and makes every
+     * headless screenshot self-proving. */
+    status.textContent = "playing (" + flavor + ")";
     canvas.focus();
     app.start().then((code) => {
       if (code) status.textContent = "exited with code " + code;
@@ -415,7 +418,7 @@ document.querySelectorAll(".game").forEach((card) => {
     /* a ?play= link must SHOW the game: scroll it into view before the
      * click so the visitor (and the headless smoke's screenshot) lands
      * on the card that is about to run */
-    card.scrollIntoView({ block: "center" });
+    card.scrollIntoView({ block: "start" });
     card.querySelector("button").click();
   }
 })();
