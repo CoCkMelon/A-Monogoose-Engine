@@ -346,9 +346,52 @@ STEP 7 - the WebGPU pivot: another renderer for another API
            (tools/web_site_smoke_check.sh) boots a game on WebGPU in a
            real browser - the users' path, which no other gate covered -
            and runs in CI.                 DONE (this commit series)
+  W3c.4  THE SITE GAMES MAKE SOUND (the user asked; PulseAudio proved
+           the answer was NO): recorded the live site through a PA null
+           sink (module-null-sink + parec on amedummy.monitor) while
+           driving the games with trusted input. The recordings carried
+           ZERO frames of game audio while the same rig recorded a
+           browser oscillator at full level (peak 8192 = 0.25 fs) - so
+           the rig was fine and every Pages build was SILENT. ROOT
+           CAUSE: the web sink is a PUSH ring the page drains
+           (web/ame_audio.mjs -> ame_web_audio_drain) and nothing on
+           wasm pulls the mixer (SDLop has no audio callback by design;
+           audio_backend_sdl3.c's pull path is not in the reactor) -
+           app_web.c's frame never fed the device, so the ring stayed
+           empty and the AudioWorklet zero-filled forever. FIX:
+           audio.c's audio_pump_device(now_seconds) (the push-device
+           pump, wall-clock owed-frames like app_runtime's
+           audio_pump_backend) called from SDL_AppIterate every frame -
+           even while parked, so the ring never underruns into the
+           page's silence. RECORDED AFTER THE FIX: Biscuit's synth
+           cues through Firefox -> PA monitor at peak 5898 (= the
+           0.16/0.18 hurt/switch gains x 32768) and memory_game's
+           flip/match/miss cues at 7373 (0.225) - saved as
+           workspace audio-recordings/*.wav (artifacts, not repo).
+           WHICH EXAMPLES HAVE AUDIO: biscuit (bf_audio.c: pickup,
+           jump, mine, hurt, saw, switch, win, die, checkpoint cues)
+           and memory_game (flip/match/miss/win) DO; line_draw and
+           raymarch are silent BY DESIGN (no audio calls). The
+           dedicated audio demos (audio_opus, audio_pan, audio_ray,
+           component_audio) are not on the site. Named learnings: (1)
+           the drain taps must run CONCURRENTLY with the input - the
+           cues are 70-330 ms synth envelopes and a tap scheduled
+           after a key press misses them (the measurement that first
+           looked like a Chrome-only input bug); (2) Biscuit's intro
+           is a 12-line modal dialogue that gates jump AND switch, and
+           its S5 web-persist gate silently blocks quit (ESC) - both
+           are game UX facts a driver must know.  DONE (this commit)
+           GATE: tools/web_audio_pump_check.sh (CI, web-sdlop): boots
+           Biscuit on the site, clears the dialogue, drives cues with
+           trusted input and taps the wasm mixer through
+           ame_web_audio_drain - the ring must MOVE and the mixer must
+           SOUND. Would have caught this bug class at birth.
   GATES: web_sdlop_check / web_gl_check / web_boot_check (S2-S4),
   web_gpu_check (W1), web_rhi_wgpu_check (W3b), render_gl_surface_check
-  (the 0-gl-call pin), gl_targets_check, tools/generated_check.
+  (the 0-gl-call pin), gl_targets_check, tools/generated_check,
+  web_audio_pump_check (W3c.4's sound gate), web_site_smoke_check
+  (the loader's users' path), tools/web_capture_parity_check.sh
+  (W3c.2c's byte-exact browser capture parity).
 
 OPEN DECISIONS (not blocking; none of these are mine to close)
   - #181 closure (superseded; the pointer comment is in #134).
