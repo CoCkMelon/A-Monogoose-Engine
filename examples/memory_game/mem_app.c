@@ -126,6 +126,10 @@ static uint8_t g_vsh_cov[VSH_FIELD * VSH_FIELD];
 static ame_vshadow *g_vsh_cur;
 static int g_vsh_cur_tex = -1;
 static uint8_t g_vsh_cur_cov[VSH_FIELD_CUR * VSH_FIELD_CUR];
+/* one field texture per receiving card face (max 3 near the cone) */
+#define VSH_FACE_SLOTS 3
+static int g_vsh_face_tex[VSH_FACE_SLOTS];
+static uint8_t g_vsh_face_cov[VSH_FACE_SLOTS][VSH_FIELD_CUR * VSH_FIELD_CUR];
 
 static void board_pos(int i, float out[3]) {
     int cx = i % GRID_COLS, cy = i / GRID_COLS;
@@ -293,6 +297,12 @@ ame_rp_desc d = {
         memset(g_vsh_cur_cov, 0, sizeof g_vsh_cur_cov);
         g_vsh_cur_tex = rp_load_texture(g_vsh_cur_cov, VSH_FIELD_CUR,
                                         VSH_FIELD_CUR, 1, false);
+        for (int i = 0; i < VSH_FACE_SLOTS; i++) {
+            memset(g_vsh_face_cov[i], 0, sizeof g_vsh_face_cov[i]);
+            g_vsh_face_tex[i] = rp_load_texture(g_vsh_face_cov[i],
+                                                VSH_FIELD_CUR, VSH_FIELD_CUR,
+                                                1, false);
+        }
     }
 
     if (text_init(true) >= 0) {
@@ -747,6 +757,28 @@ static void billboard_pose(float pose[16], float wx, float wy, float wz,
  * "table plane" 0.02; the cursor points at the CARDS' height now.
  * Returns false when the ray misses the board. Render thread reads the
  * latest input atomics (read-only) - sub-tick smooth, no sim mutation. */
+/* the card's live receiving plane: the face centre and its up-facing
+ * normal (the side the key light is on) from the flip transform */
+static void card_face_plane(const mem_snap *s, int i, float pt[3], float n[3])
+{
+    float a = s->angle[i] * (float)AME_PI / 180.0f;
+    float sa = sinf(a), ca = cosf(a);
+    float lift = s->lift[i] + card_flip_lift(s->angle[i]);
+    pt[0] = s->x[i];
+    pt[1] = s->y[i] + lift + 0.005f;
+    pt[2] = s->z[i];
+    n[0] = 0;
+    n[1] = -ca;
+    n[2] = sa;
+    /* the RECEIVING side is the one the camera sees (the shadow must
+     * land on the printed face the player is looking at): +z for this
+     * fixed camera, +y when the card is flat */
+    if (n[2] < 0.0f || (n[2] == 0.0f && n[1] < 0.0f)) {
+        n[1] = -n[1];
+        n[2] = -n[2];
+    }
+}
+
 static bool cursor_spot(const mem_snap *s, ame_v3 *out) {
     float mx, my;
     in_mouse_pos(&mx, &my);
@@ -768,21 +800,37 @@ static bool cursor_spot(const mem_snap *s, ame_v3 *out) {
 }
 
 /* the cursor cone's pose from its aim spot - shared by the draw and the
- * shadow soup so they can never disagree */
+ * shadow soup so they can never disagree. The cone stands off along the
+ * SURFACE normal (world +Y for the table or a flat card): on a tilted
+ * card a vertical cone would sink behind the face and never be seen,
+ * and its shadow would not land on the face either. */
 static void cursor_cone_pose(const mem_snap *s, const ame_v3 *spot,
-                             ame_v3 *apex, ame_v3 *bc, float *r) {
+                             ame_v3 *apex, ame_v3 *bc, float *r,
+                             ame_v3 *axis) {
     bool hot = s->hover >= 0;
     *r = hot ? 0.09f : 0.055f;
     float ch = hot ? 0.30f : 0.20f;   /* cone height */
-    *apex = ame_v3_add(*spot, ame_v3_(0, 0.02f, 0));
-    *bc = ame_v3_add(*apex, ame_v3_(0, ch, 0));
+    *axis = ame_v3_(0, 1, 0);
+    if (hot) {
+        float fp[3], fn[3];
+        card_face_plane(s, s->hover, fp, fn);
+        *axis = ame_v3_(fn[0], fn[1], fn[2]);
+    }
+    *apex = ame_v3_add(*spot, ame_v3_scale(*axis, 0.02f));
+    *bc = ame_v3_add(*apex, ame_v3_scale(*axis, ch));
 }
 
-/* ring point k of the cone's base - shared likewise */
-static ame_v3 cursor_cone_ring(const ame_v3 *bc, float r, int k) {
+/* ring point k of the cone's base - shared likewise. The ring lies in
+ * the plane perpendicular to the cone axis. */
+static ame_v3 cursor_cone_ring(const ame_v3 *bc, float r, int k,
+                               const ame_v3 *axis) {
     const int N = 8;
+    ame_v3 up = fabsf(axis->y) > 0.9f ? ame_v3_(1, 0, 0) : ame_v3_(0, 1, 0);
+    ame_v3 e1 = ame_v3_norm(ame_v3_cross(up, *axis));
+    ame_v3 e2 = ame_v3_cross(*axis, e1);
     float a = (float)k * (2.0f * (float)AME_PI / N);
-    return ame_v3_add(*bc, ame_v3_(cosf(a) * r, 0, sinf(a) * r));
+    return ame_v3_add(*bc, ame_v3_add(ame_v3_scale(e1, cosf(a) * r),
+                                      ame_v3_scale(e2, sinf(a) * r)));
 }
 
 /* in-scene SOFTWARE CURSOR: a shaded CONE pointing down at the cards
@@ -793,12 +841,12 @@ static void draw_cursor(const mem_snap *s) {
         return;
     bool hot = s->hover >= 0;
     float r;
-    ame_v3 apex, bc;
-    cursor_cone_pose(s, &p, &apex, &bc, &r);
+    ame_v3 apex, bc, axis;
+    cursor_cone_pose(s, &p, &apex, &bc, &r, &axis);
     const int N = 8;
     for (int k = 0; k < N; k++) {
-        ame_v3 b0 = cursor_cone_ring(&bc, r, k);
-        ame_v3 b1 = cursor_cone_ring(&bc, r, k + 1);
+        ame_v3 b0 = cursor_cone_ring(&bc, r, k, &axis);
+        ame_v3 b1 = cursor_cone_ring(&bc, r, k + 1, &axis);
         ame_v3 n = ame_v3_norm(ame_v3_cross(ame_v3_sub(b0, apex),
                                             ame_v3_sub(b1, apex)));
         /* engine-lit: amber when hot, dark bronze when idle */
@@ -972,85 +1020,178 @@ int app_render(void) {
         }
     }
 
-    /* The cursor cone casts too: its own field, projected onto the AIM
-     * surface like the cards', drawn as one blended quad ABOVE the card
-     * faces (+3mm) so the shadow reads on the table AND across the cards -
-     * the card field under it is masked by the cards, this one is not. */
+    /* The cursor cone's shadow lands on every surface under it. One
+     * field per receiving plane: the TABLE (drawn just above the table
+     * AND any flat card resting on it) and, for cards lifted or
+     * mid-flip near the cone, each card's LIVE FACE plane - so moving
+     * cards catch the shadow exactly like stationary ones. (The old
+     * single quad rode one horizontal plane at the spot height: it
+     * sliced straight through a flipping card and vanished under a
+     * lifted one.) Each face field is projected onto that face's own
+     * plane along the same key light, remapped through
+     * ame_vshadow_basis() and clamped to the card rectangle. */
+    static int face_slots;
+    face_slots = 0;
     if (g_vsh_cur && g_vsh_cur_tex >= 0) {
         ame_v3 spot;
         if (cursor_spot(s, &spot)) {
             float r;
-            ame_v3 apex, bc;
-            cursor_cone_pose(s, &spot, &apex, &bc, &r);
-            /* project onto the AIM surface (the hovered card's face when
-             * there is one), and draw the field quad 3mm above it: the
-             * shadow then lands ON the card under the cursor instead of
-             * hiding behind it at table level. Idle, this is the resting
-             * card-face plane - the shadow reads on the table and the
-             * cards alike. */
-            float rp[3] = { 0, spot.y, 0 };
-            static const float up_n[3] = { 0, 1, 0 };
-            ame_vshadow_receiver(g_vsh_cur, rp, up_n);
+            ame_v3 apex, bc, axis;
+            cursor_cone_pose(s, &spot, &apex, &bc, &r, &axis);
+            float ap[3] = { apex.x, apex.y, apex.z };
+            float c0[3] = { bc.x, bc.y, bc.z };
+
+            /* the shared caster: the closed cone shell (8 sides + the
+             * base cap), the exact geometry draw_cursor shows. The
+             * module keeps the projected union's boundary and gives
+             * each silhouette edge its travel-scaled width (raytraced
+             * reference: tools/vsh_ray.c, tests/test_vshadow_rt.c) - a
+             * hard contact point at the tip, softening up the body. */
+#define CURSOR_CONE_SOUP()                                                     \
+            do {                                                               \
+                for (int k = 0; k < 8; k++) {                                  \
+                    ame_v3 b0 = cursor_cone_ring(&bc, r, k, &axis);           \
+                    ame_v3 b1 = cursor_cone_ring(&bc, r, k + 1, &axis);       \
+                    float t1[3] = { b0.x, b0.y, b0.z };                        \
+                    float t2[3] = { b1.x, b1.y, b1.z };                        \
+                    ame_vshadow_add_tri(g_vsh_cur, ap, t1, t2);                \
+                    ame_vshadow_add_tri(g_vsh_cur, c0, t1, t2);                \
+                }                                                              \
+            } while (0)
+
+            /* --- surface 0: the table plane ---------------------- */
+            static const float table_n[3] = { 0, 1, 0 };
+            static const float table_p[3] = { 0, 0, 0 };
+            ame_vshadow_receiver(g_vsh_cur, table_p, table_n);
             ame_vshadow_clear(g_vsh_cur);
-            /* The cone casts as its CLOSED shell: 8 side tris + 8 base-fan
-             * tris, the exact geometry draw_cursor shows. The module's
-             * outline classification keeps the shell's true silhouette and
-             * drops the chords inside the projected union, and the
-             * penumbra width is evaluated PER TEXEL from the silhouette's
-             * travel span (both pinned against the raytraced reference in
-             * tests/test_vshadow_rt.c): a hard contact ramp where the apex
-             * nearly touches the surface (travel ~2cm), widening along the
-             * teardrop to the rim's ~9cm band (travel ~35cm). The old
-             * base-disk-only workaround - forced by edges that cancelled
-             * or ate the core - blurred uniformly at the rim's travel
-             * everywhere and had no contact point at all. */
-            for (int k = 0; k < 8; k++) {
-                ame_v3 b0 = cursor_cone_ring(&bc, r, k);
-                ame_v3 b1 = cursor_cone_ring(&bc, r, k + 1);
-                float ap[3] = { apex.x, apex.y, apex.z };
-                float c0[3] = { bc.x, bc.y, bc.z };
-                float t1[3] = { b0.x, b0.y, b0.z };
-                float t2[3] = { b1.x, b1.y, b1.z };
-                ame_vshadow_add_tri(g_vsh_cur, ap, t1, t2);
-                ame_vshadow_add_tri(g_vsh_cur, c0, t1, t2);
-            }
-            const float ctr[3] = { spot.x, spot.y, spot.z };
+            CURSOR_CONE_SOUP();
+            const float ctr[3] = { spot.x, 0, spot.z };
             if (ame_vshadow_build(g_vsh_cur)
                 && ame_vshadow_field(g_vsh_cur, VSH_FIELD_CUR, VSH_FIELD_CUR,
                                      VSH_CUR_HALF, VSH_CUR_HALF, ctr,
                                      g_vsh_cur_cov)) {
                 rp_update_texture(g_vsh_cur_tex, g_vsh_cur_cov, VSH_FIELD_CUR,
                                   VSH_FIELD_CUR, 1);
-                /* clamp the quad to the table and remap its UVs to the
-                 * surviving slice of the window, so the cursor near an
-                 * edge never projects shadow onto the void beyond */
-                float xmin = spot.x - VSH_CUR_HALF, xmax = spot.x + VSH_CUR_HALF;
-                float zmin = spot.z - VSH_CUR_HALF, zmax = spot.z + VSH_CUR_HALF;
-                if (xmin < -tw * 0.5f)
-                    xmin = -tw * 0.5f;
-                if (xmax > tw * 0.5f)
-                    xmax = tw * 0.5f;
-                if (zmin < -td * 0.5f)
-                    zmin = -td * 0.5f;
-                if (zmax > td * 0.5f)
-                    zmax = td * 0.5f;
-                if (xmin < xmax && zmin < zmax) {
-                    float qy = spot.y + 0.003f;
+                /* one quad 8mm over the table: it also lies 3mm over
+                 * every FLAT card resting there (their faces are at
+                 * y=0.005), so the shadow reads on table and cards
+                 * alike; lifted cards are occluded by depth and get
+                 * their own face field below. Clamped to the table and
+                 * UV-remapped to the surviving slice of the window. */
+                float bu[3], bv[3];
+                ame_vshadow_basis(g_vsh_cur, bu, bv);
+                float u0 = -VSH_CUR_HALF, u1 = VSH_CUR_HALF;
+                float v0 = -VSH_CUR_HALF, v1 = VSH_CUR_HALF;
+                if (u0 < -tw * 0.5f) u0 = -tw * 0.5f;
+                if (u1 > tw * 0.5f) u1 = tw * 0.5f;
+                if (v0 < -td * 0.5f) v0 = -td * 0.5f;
+                if (v1 > td * 0.5f) v1 = td * 0.5f;
+                if (u0 < u1 && v0 < v1) {
                     float span = 2.0f * VSH_CUR_HALF;
-                    /* field texel (0,0) sits at (spot.x - half, spot.z +
-                     * half): u grows with +x, v with -z */
-                    rp_push_quad(&(ame_rp_quad){ .tex = g_vsh_cur_tex,
-                        .p0 = { xmin, qy, zmax },
-                        .p1 = { xmax, qy, zmax },
-                        .p2 = { xmax, qy, zmin },
-                        .p3 = { xmin, qy, zmin },
-                        .u0 = (xmin - spot.x + VSH_CUR_HALF) / span,
-                        .v0 = (spot.z + VSH_CUR_HALF - zmax) / span,
-                        .u1 = (xmax - spot.x + VSH_CUR_HALF) / span,
-                        .v1 = (spot.z + VSH_CUR_HALF - zmin) / span,
-                        .tint = { 0.05f, 0.05f, 0.08f, 0.5f }, .layer = 6 });
+                    float qy = 0.008f;
+                    float pc[4][2] = { { u0, v0 }, { u1, v0 }, { u1, v1 },
+                                       { u0, v1 } };
+                    ame_rp_quad q = { .tex = g_vsh_cur_tex,
+                        .tint = { 0.05f, 0.05f, 0.08f, 0.5f }, .layer = 6 };
+                    float *corners[4] = { q.p0, q.p1, q.p2, q.p3 };
+                    for (int k = 0; k < 4; k++) {
+                        corners[k][0] = ctr[0] + bu[0] * pc[k][0]
+                                                     + bv[0] * pc[k][1];
+                        corners[k][1] = qy;
+                        corners[k][2] = ctr[2] + bu[2] * pc[k][0]
+                                                     + bv[2] * pc[k][1];
+                    }
+                    q.u0 = (u0 + VSH_CUR_HALF) / span;
+                    q.v0 = (v0 + VSH_CUR_HALF) / span;
+                    q.u1 = (u1 + VSH_CUR_HALF) / span;
+                    q.v1 = (v1 + VSH_CUR_HALF) / span;
+                    rp_push_quad(&q);
                 }
             }
+
+            /* --- surfaces 1..3: nearby card faces that diverge from
+             * the table plane (hover lift or mid-flip) -------------- */
+            for (int i = 0; i < s->count && face_slots < 3; i++) {
+                float a = s->angle[i] * (float)AME_PI / 180.0f;
+                float sa = sinf(a);
+                float lift = s->lift[i] + card_flip_lift(s->angle[i]);
+                bool diverging = fabsf(sa) > 0.02f || lift > 0.01f;
+                if (!diverging)
+                    continue; /* flat card: the table quad covers it */
+                float dx = s->x[i] - spot.x, dz = s->z[i] - spot.z;
+                if (dx * dx + dz * dz > 1.3f * 1.3f)
+                    continue; /* outside the cone shadow's reach */
+                /* the card's live face plane: centre + up-facing normal */
+                float fpt[3], fn[3];
+                card_face_plane(s, i, fpt, fn);
+                ame_vshadow_receiver(g_vsh_cur, fpt, fn);
+                ame_vshadow_clear(g_vsh_cur);
+                CURSOR_CONE_SOUP();
+                /* window centred on the spot's projection into the
+                 * face plane, clamped to the card rectangle */
+                float sp[3] = { spot.x - fpt[0], spot.y - fpt[1],
+                                spot.z - fpt[2] };
+                float dn = sp[0] * fn[0] + sp[1] * fn[1] + sp[2] * fn[2];
+                float scp[3] = { spot.x - fn[0] * dn, spot.y - fn[1] * dn,
+                                 spot.z - fn[2] * dn };
+                if (ame_vshadow_build(g_vsh_cur)
+                    && ame_vshadow_field(g_vsh_cur, VSH_FIELD_CUR,
+                                         VSH_FIELD_CUR, VSH_CUR_HALF,
+                                         VSH_CUR_HALF, scp,
+                                         g_vsh_face_cov[face_slots])) {
+                    float bu[3], bv[3];
+                    ame_vshadow_basis(g_vsh_cur, bu, bv);
+                    float corners[4][3];
+                    card_corners(s, i, corners);
+                    float u0 = 1e9f, u1 = -1e9f, v0 = 1e9f, v1 = -1e9f;
+                    for (int k = 0; k < 4; k++) {
+                        float e[3] = { corners[k][0] - scp[0],
+                                       corners[k][1] - scp[1],
+                                       corners[k][2] - scp[2] };
+                        float uu = e[0] * bu[0] + e[1] * bu[1] + e[2] * bu[2];
+                        float vv = e[0] * bv[0] + e[1] * bv[1] + e[2] * bv[2];
+                        if (uu < u0) u0 = uu;
+                        if (uu > u1) u1 = uu;
+                        if (vv < v0) v0 = vv;
+                        if (vv > v1) v1 = vv;
+                    }
+                    if (u0 < -VSH_CUR_HALF) u0 = -VSH_CUR_HALF;
+                    if (u1 > VSH_CUR_HALF) u1 = VSH_CUR_HALF;
+                    if (v0 < -VSH_CUR_HALF) v0 = -VSH_CUR_HALF;
+                    if (v1 > VSH_CUR_HALF) v1 = VSH_CUR_HALF;
+                    if (u0 < u1 && v0 < v1) {
+                        rp_update_texture(g_vsh_face_tex[face_slots],
+                                          g_vsh_face_cov[face_slots],
+                                          VSH_FIELD_CUR, VSH_FIELD_CUR, 1);
+                        float span = 2.0f * VSH_CUR_HALF;
+                        float pc[4][2] = { { u0, v0 }, { u1, v0 }, { u1, v1 },
+                                           { u0, v1 } };
+                        ame_rp_quad q = {
+                            .tex = g_vsh_face_tex[face_slots],
+                            .tint = { 0.05f, 0.05f, 0.08f, 0.5f },
+                            .layer = 11 };
+                        float *corners[4] = { q.p0, q.p1, q.p2, q.p3 };
+                        for (int k = 0; k < 4; k++) {
+                            corners[k][0] = scp[0] + bu[0] * pc[k][0]
+                                                         + bv[0] * pc[k][1]
+                                            + fn[0] * 0.003f;
+                            corners[k][1] = scp[1] + bu[1] * pc[k][0]
+                                                         + bv[1] * pc[k][1]
+                                            + fn[1] * 0.003f;
+                            corners[k][2] = scp[2] + bu[2] * pc[k][0]
+                                                         + bv[2] * pc[k][1]
+                                            + fn[2] * 0.003f;
+                        }
+                        q.u0 = (u0 + VSH_CUR_HALF) / span;
+                        q.v0 = (v0 + VSH_CUR_HALF) / span;
+                        q.u1 = (u1 + VSH_CUR_HALF) / span;
+                        q.v1 = (v1 + VSH_CUR_HALF) / span;
+                        rp_push_quad(&q);
+                        face_slots++;
+                    }
+                }
+            }
+#undef CURSOR_CONE_SOUP
         }
     }
 

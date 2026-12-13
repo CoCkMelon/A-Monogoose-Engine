@@ -55,6 +55,12 @@ void ame_vshadow_destroy(ame_vshadow *vs);
 void ame_vshadow_receiver(ame_vshadow *vs, const float point[3],
                           const float normal[3]);
 
+/* The receiver basis currently in effect (the rule above), for callers
+ * that map field texels onto a receiving quad - the single source of
+ * truth so the quad and the field cannot drift apart. Either pointer may
+ * be NULL to skip that axis. */
+void ame_vshadow_basis(const ame_vshadow *vs, float bu[3], float bv[3]);
+
 /* The light. dir = the direction the light TRAVELS (rp_lighting's
  * convention); projection is parallel. pos = a point-light position;
  * projection radiates from it. penumbra is the light's softness SIZE:
