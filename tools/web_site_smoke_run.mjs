@@ -33,6 +33,14 @@ if (!dir || !game) {
     process.exit(2);
 }
 const expect = rest.includes("--expect") ? rest[rest.indexOf("--expect") + 1] : null;
+/* the pin must be ARMED or ABSENT, never malformed: a wrapper that
+ * mis-passes it used to parse to null and silently skip the flavour
+ * check (the class lint: a recorded constant must be compared by code
+ * that runs) */
+if (rest.includes("--expect") && (expect === undefined || !["webgpu", "gl"].includes(expect))) {
+    console.error("--expect needs webgpu|gl, got: " + expect);
+    process.exit(2);
+}
 
 function findChrome() {
     for (const name of [process.env.CHROME_PATH, process.env.CHROMIUM_PATH]) {

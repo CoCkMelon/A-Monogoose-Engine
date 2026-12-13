@@ -1771,7 +1771,13 @@ jobs:
           export PUPPETEER_CORE="$RUNNER_TEMP/site-smoke/node_modules/puppeteer-core"
           # CHROME_PATH comes from the chrome-for-testing action's $GITHUB_ENV;
           # exporting it here as well would silently shadow the pin.
-          sh tools/web_site_smoke_check.sh
+          # The pin: the smoke's own chromium flags request the swiftshader
+          # WebGPU adapter (--enable-unsafe-webgpu --use-webgpu-adapter=
+          # swiftshader), so a WebGPU adapter is provisioned BY THE GATE -
+          # the flavour this environment must take is webgpu, and a boot on
+          # gl is a loader regression, not an environment excuse (armed a
+          # push after the wrapper fix so the two never race).
+          SMOKE_EXPECT=webgpu sh tools/web_site_smoke_check.sh
       - name: the site's games make sound (the audio pump gate)
         # THE SILENT-PAGES GATE: the web sink is a push ring the page
         # drains (web/ame_audio.mjs) and nothing on wasm pulls the mixer
@@ -1841,18 +1847,21 @@ jobs:
         with:
           name: web-bundles
           path: docs/games
-      # WHY THIS JOB EXISTS. pages.yml regenerates docs/games/*.js on every
-      # push and only ever PUSHES. Nothing asked whether the committed bundles
+      # WHY THIS JOB EXISTS. pages.yml regenerates the docs/games bundles
+      # (*.wasm + loader.js) on every push and only ever PUSHES. Nothing asked whether the committed bundles
       # match the sources, so if that job fails, is cancelled, or races a
       # burst of merges (it runs with concurrency cancel-in-progress), the site
       # keeps serving the previous build - compiled from code no longer in the
       # repository - and every other check stays green. Same class as #118's
       # stale generated/shaders_gen.c, but worse: the bundles are the only
       # thing the browser ever runs.
-      # Was tools/web_bundle_check.sh, which rebuilds into a temp tree and
-      # compares bytes. The comparison is the same one; the rebuild is the web
-      # job's, so the script keeps its local use (it is what a developer runs
-      # without CI) but is not run here twice.
+      # This job IS the reproduction gate: the rebuild is the web job's
+      # (pinned emsdk, same checkout) and the comparison is the diff above.
+      # The old tools/web_bundle_check.sh was deleted here: it rebuilt with
+      # emcc (the toolchain S6 removed) and iterated docs/games/*.js (the
+      # artifacts the reactor migration replaced with *.wasm), so it could
+      # not run and could not check - a stale comment asserting its "local
+      # use" was the only thing keeping it.
       - name: committed bundles reproduce from this tree
         run: |
           git add -A docs/games
