@@ -249,6 +249,16 @@ void ame_vshadow_receiver(ame_vshadow *vs, const float point[3],
     vsh_basis(vs);
 }
 
+void ame_vshadow_basis(const ame_vshadow *vs, float bu[3], float bv[3])
+{
+    if (!vs)
+        return;
+    if (bu)
+        memcpy(bu, vs->bu, sizeof vs->bu);
+    if (bv)
+        memcpy(bv, vs->bv, sizeof vs->bv);
+}
+
 void ame_vshadow_light_dir(ame_vshadow *vs, const float dir[3], float penumbra)
 {
     if (!vs || !dir)

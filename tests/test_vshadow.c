@@ -303,6 +303,18 @@ int main(void)
     for (int i = 0; i < 64; i++)
         UT_ASSERT(cov[i] == 0);
 
+    /* --- basis getter: the documented rule, queryable --------------- */
+    {
+        static const float tn[3] = { 0, 0.70710678f, 0.70710678f };
+        float bu[3], bv[3];
+        ame_vshadow_receiver(vs, o, tn);
+        ame_vshadow_basis(vs, bu, bv);
+        UT_ASSERT(fabsf(bu[0] - 1.0f) < 1e-5f && fabsf(bu[1]) < 1e-5f
+                  && fabsf(bu[2]) < 1e-5f);
+        UT_ASSERT(fabsf(bv[1] - 0.70710678f) < 1e-5f
+                  && fabsf(bv[2] + 0.70710678f) < 1e-5f);
+    }
+
     /* --- refusals --------------------------------------------------- */
     UT_ASSERT(!ame_vshadow_field(NULL, 8, 8, 1, 1, o, cov));
     UT_ASSERT(!ame_vshadow_field(vs, 0, 8, 1, 1, o, cov));
