@@ -1875,12 +1875,27 @@ static void vbo_write(size_t offset, size_t bytes, const void *src) {
     rhi_buffer_update(S.vbo, offset, src, bytes);
 }
 
+#ifdef AME_RP_STATE_STATS
+static unsigned long g_state_calls, g_state_skips;
+__attribute__((destructor)) static void state_stats_dump(void) {
+    fprintf(stderr, "RP_STATE_STATS calls=%lu skipped=%lu applied=%lu\n",
+            g_state_calls, g_state_skips, g_state_calls - g_state_skips);
+}
+#endif
+
 /* THE ONE WRITER OF THE DEPTH MASK (and of the engine's shadow of it).
  * Every rhi_depth_mask() in this file goes through here, so S.live.depth_mask
  * cannot drift from the driver's state: the whole point of tracking it is to
  * stop querying the driver (a synchronous stall on the web), which is only
  * safe if there is exactly one place that changes it. */
 static void depth_mask_set(bool write) {
+#ifdef AME_RP_STATE_STATS
+    g_state_calls++;
+    if (S.live.depth_mask == write) { g_state_skips++; return; }
+#else
+    if (S.live.depth_mask == write)
+        return; /* shadow already matches the driver: skip the call */
+#endif
     rhi_depth_mask(write ? GL_TRUE : GL_FALSE);
     S.live.depth_mask = write;
 }
@@ -1888,6 +1903,13 @@ static void depth_mask_set(bool write) {
 /* the same contract for the compare: one writer, so the shadow of it is
  * never stale and the driver never has to be asked */
 static void depth_func_set(GLenum f) {
+#ifdef AME_RP_STATE_STATS
+    g_state_calls++;
+    if (S.live.depth_func == (int)f) { g_state_skips++; return; }
+#else
+    if (S.live.depth_func == (int)f)
+        return; /* same: the tracked value is the truth (see S.live) */
+#endif
     rhi_depth_func(f);
     S.live.depth_func = (int)f;
 }
@@ -2076,6 +2098,13 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     S.live.depth_mask = true;
     /* GL_LEQUAL is the engine's default compare (see gl_depthfunc) */
     S.live.depth_func = (int)GL_LEQUAL;
+    /* Establish the tracked state on the driver ONCE, so the setters
+     * below can skip calls when the shadow already matches. The raw GL
+     * defaults are (write=on, func=GL_LESS): without this the first
+     * depth_func_set(GL_LEQUAL) would be skipped as "redundant" while
+     * the driver is still at GL_LESS. */
+    rhi_depth_mask(GL_TRUE);
+    rhi_depth_func(GL_LEQUAL);
     for (int i = 0; i < 4; i++) S.live.clear[i] = desc->clear[i];
     if (S.live.srgb && !S.live.gles)
         rhi_enable(RHI_FRAMEBUFFER_SRGB); /* sRGB attachments convert; the

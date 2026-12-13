@@ -130,7 +130,20 @@ function ameBindCanvas(app, canvas) {
 async function ameProbe() {
   const out = { gpu: false, gl: false };
   try {
-    if (navigator.gpu && await navigator.gpu.requestAdapter()) out.gpu = true;
+    const a = navigator.gpu ? await navigator.gpu.requestAdapter() : null;
+    if (a) {
+      /* a DEVICE, not just an adapter: requestDevice() is where an
+       * unknown feature is refused (docs/web/webgpu.mjs - "requestDevice()
+       * is where an unknown feature is refused") and the engine refuses
+       * init on that failure. Adapter present + device refused must read
+       * gpu:false so the GL reactor is chosen - the exact shape of GPU
+       * blocklist states, which the old adapter-only probe sent into a
+       * webgpu boot with no fallback. */
+      try {
+        const d = await a.requestDevice();
+        if (d) { d.destroy(); out.gpu = true; }
+      } catch (e) { /* device refused: the GL fallback is the answer */ }
+    }
   } catch (e) { /* no adapter: the GL fallback is the answer */ }
   try {
     const c = document.createElement("canvas");
@@ -241,6 +254,12 @@ async function amePlay(card) {
     canvas.focus();
     app.start().then((code) => {
       if (code) status.textContent = "exited with code " + code;
+    }).catch((e) => {
+      /* a REJECTING start() is not an exit code: without this the card
+       * stays stuck at "starting\u2026", the button is already hidden,
+       * and nothing reports the failure (the exit-code branch only sees
+       * resolved exits) */
+      status.textContent = "error: " + (e && e.message ? e.message : e);
     });
     /* parked while off-screen once it has drawn (see ameWatch) */
     if (typeof card._watchStart === "function") card._watchStart();
