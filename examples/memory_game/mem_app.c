@@ -110,15 +110,14 @@ static int g_lit_pass;
  * the batch and no depth buffer churn. */
 static ame_vshadow *g_vsh;
 static int g_vsh_tex = -1;
-#define VSH_FIELD 128
+#define VSH_FIELD 256
 static uint8_t g_vsh_cov[VSH_FIELD * VSH_FIELD];
 
 /* the cursor cone casts its own field (g_vsh_cur): one blended quad
  * ABOVE the card faces, so the shadow reads on the table AND across the
- * cards - the card field below is masked by them. The field is finer
- * than the cards' (VSH_FIELD_CUR vs VSH_FIELD): the cone's blob is
- * ~11cm across and 128 texels over the 6-unit table smears it into a
- * few texels. */
+ * cards - the card field below is masked by them. Both fields run at
+ * 256 (2.3cm/texel over the 6-unit table): the cone's blob is only
+ * ~11cm across and coarser grids smear it into a few texels. */
 #define VSH_FIELD_CUR 256
 static ame_vshadow *g_vsh_cur;
 static int g_vsh_cur_tex = -1;
@@ -280,10 +279,12 @@ ame_rp_desc d = {
         static const float up_n[3] = { 0, 1, 0 };
         static const float key_dir[3] = { -0.35f, -0.9f, -0.25f };
         ame_vshadow_receiver(g_vsh_cur, table_pt, up_n);
-        /* the card field's 0.13 penumbra is sized for 57cm cards; at the
-         * cone's scale it swallows the whole blob (no umbra, a smudge).
-         * 0.045 keeps the same soft look language at the cone's size. */
-        ame_vshadow_light_dir(g_vsh_cur, key_dir, 0.045f);
+        /* one shared key light for both fields: penumbra is the light's
+         * angular slope now (docs/vshadow.txt), and the edge width
+         * scales with caster travel, so the 5mm-elevated cards get
+         * crisp contact edges while the 0.3m-high cone stays soft -
+         * no per-scale tuning. */
+        ame_vshadow_light_dir(g_vsh_cur, key_dir, 0.13f);
         ame_vshadow_set_cull(g_vsh_cur, false); /* open cone shell */
         memset(g_vsh_cur_cov, 0, sizeof g_vsh_cur_cov);
         g_vsh_cur_tex = rp_load_texture(g_vsh_cur_cov, VSH_FIELD_CUR,

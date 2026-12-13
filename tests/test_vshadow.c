@@ -235,6 +235,38 @@ int main(void)
         UT_ASSERT(cov[row * W + i + 1] <= cov[row * W + i]);
     UT_ASSERT(cov[row * W + 60] == 0); /* beyond the band: lit */
 
+    /* --- shadow sharpness: the band scales with caster travel ----- */
+    /* the same silhouette at two heights, penumbra 0.5 = the dir
+     * slope: halfwidth = penumbra * travel, so the near caster's edge
+     * is a short floored ramp and the far caster's is a wide band */
+    ame_vshadow_clear(vs);
+    const float h0[3] = { -1, 0.02f, -1 }, h1[3] = { 1, 0.02f, -1 },
+                h2[3] = { 1, 0.02f, 1 }, h3[3] = { -1, 0.02f, 1 };
+    ADD_QUAD_UP(vs, h0, h1, h2, h3);
+    ame_vshadow_light_dir(vs, down, 0.5f);
+    UT_ASSERT(ame_vshadow_build(vs));
+    UT_ASSERT(ame_vshadow_field(vs, W, W, 2.0f, 2.0f, o, cov));
+    int ramp_near = 0;
+    for (int i = 0; i < W; i++) {
+        int c = cov[row * W + i];
+        if (c > 0 && c < 255)
+            ramp_near++;
+    }
+    /* >= 1 pins the 0.75-texel width floor (raw 0.01 would alias to
+     * zero partials); <= 4 pins the sharpening itself */
+    UT_ASSERT(ramp_near >= 1 && ramp_near <= 4);
+    ame_vshadow_clear(vs);
+    ADD_QUAD_UP(vs, q0, q1, q2, q3); /* y=1: travel x50 */
+    UT_ASSERT(ame_vshadow_build(vs));
+    UT_ASSERT(ame_vshadow_field(vs, W, W, 2.0f, 2.0f, o, cov));
+    int ramp_far = 0;
+    for (int i = 0; i < W; i++) {
+        int c = cov[row * W + i];
+        if (c > 0 && c < 255)
+            ramp_far++;
+    }
+    UT_ASSERT(ramp_far >= 10);
+
     /* --- interior edges cancel: no seam across a shared edge -------- */
     /* 2x1 rect at y=1 (two quads, four tris): the shared edge at x=0
      * must NOT dip the coverage */

@@ -57,11 +57,15 @@ void ame_vshadow_receiver(ame_vshadow *vs, const float point[3],
 
 /* The light. dir = the direction the light TRAVELS (rp_lighting's
  * convention); projection is parallel. pos = a point-light position;
- * projection radiates from it. penumbra is the soft-edge halfwidth in
- * world units at the receiver for the directional case; the point case
- * scales it per silhouette edge by the projection distance, like the
- * reference's lightRadius/dist angle. penumbra <= 0 builds the sharp
- * soup only; the field is then a binary coverage mask. */
+ * projection radiates from it. penumbra is the light's softness SIZE:
+ * the point light's radius in world units, or the directional light's
+ * angular radius as a slope (tan theta). The soft-edge halfwidth at the
+ * receiver is the angular halfsize times the caster-to-receiver travel
+ * (penumbra * travel / light_dist for point, penumbra * travel for
+ * dir), so a silhouette edge is a step where the caster touches the
+ * receiver and softens with caster height - the reference's shadow
+ * sharpness, which is geometric, not a knob. penumbra <= 0 builds the
+ * sharp soup only; the field is then a binary coverage mask. */
 void ame_vshadow_light_dir(ame_vshadow *vs, const float dir[3],
                            float penumbra);
 void ame_vshadow_light_point(ame_vshadow *vs, const float pos[3],
@@ -110,7 +114,9 @@ const ame_mesh *ame_vshadow_mesh(const ame_vshadow *vs);
  *   p3 = center - bu*half_u + bv*half_v   (u0,v1) = (0,1)
  * (rp_push_quad's corner/uv order). Inside the sharp shadow coverage
  * saturates at 255; across a silhouette edge it falls off with
- * disk_alpha over the penumbra halfwidth. Rasterized (per-triangle and
+ * disk_alpha over the penumbra halfwidth, floored at 0.75 texel (the
+ * reference's theta floor) so near-contact edges antialias instead of
+ * aliasing. Rasterized (per-triangle and
  * per-edge bounding boxes, like the reference's bucketed step 5), so
  * the cost tracks silhouette size, not grid size times soup size. Grows
  * the module's scratch on demand. Returns false on bad args. */

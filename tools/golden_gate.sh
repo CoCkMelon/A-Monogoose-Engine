@@ -79,8 +79,8 @@ REF_BISCUIT_SIZE=1555215
 # is a code change and fails.
 REF_GAME_CI=4d1b81a3bdb4a5d5b564b692f4b5ce3f
 REF_GAME_CI_SIZE=283491
-REF_GAME_MESA25=4527c76a59b9226e3a3f688b4c6df82b
-REF_GAME_MESA25_SIZE=283608
+REF_GAME_MESA25=472225f50d14e2451d0922627a65bfad
+REF_GAME_MESA25_SIZE=210387
 REF_RENDER=3b3a6c3c2981b22f8b3fedb6f517067b
 # App captures (ci.yml, 320x180). line_draw and text_pad are pinned; the
 # evidence is 3 local runs AND a CI run agreeing byte-for-byte:
