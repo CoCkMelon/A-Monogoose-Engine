@@ -36,11 +36,16 @@ reference (three.js + three-mesh-bvh). What is ported:
       disk_alpha(t) = 1/2 + (asin t + t*sqrt(1-t^2)) / pi
     unchanged, and its rule that the NEAREST silhouette edge governs
     the penumbra width;
-  - interior-edge cancellation (the reference's halfMap trick): a
-    shared triangle edge appears twice with opposite direction and
-    drops out, so two adjacent casters never paint a seam across the
-    middle of their shared shadow. Duplicate boundary halves are
-    dropped too (the reference's keptEdges duplicate check).
+  - interior-edge rejection (the reference's halfMap trick, made
+    GEOMETRIC): duplicate halves collapse per segment, then a segment
+    survives only if one side of its midpoint is bare of projected
+    coverage - a chord inside the projected union (two covered sides)
+    drops, so adjacent casters never paint a seam across the middle of
+    their shared shadow and shells never eat their own umbra. Pure
+    winding cancellation is wrong for shells: a cone's true silhouette
+    is shared by two faces (cancelled into a hard rim) while its near
+    rim arc is topologically boundary but geometrically interior (kept
+    as a chord that suppressed the core to ~0.7 - measured).
 What is NOT ported (deliberate v1 scope): sculpted/heightfield
 receivers (planar only), inter-body shadow shells (the reference's
 bodyShadows BVH per-vertex pass), the light-disk semishadow sampler,
@@ -64,7 +69,13 @@ API WALKTHROUGH (include/ame/vshadow.h)
    caster-to-receiver travel (penumbra*travel/light_dist for point,
    penumbra*travel for dir) - the reference's shadow SHARPNESS, which
    is geometric, not a knob: a silhouette edge is a step where the
-   caster touches the receiver and softens with caster height.
+   caster touches the receiver and softens with caster height. The
+   width is evaluated PER TEXEL from the edge's endpoint travels, so
+   an edge spanning a travel range (a cone silhouette from its nearly
+   touching tip to its floating rim) is hard at the contact end and
+   widens along its length; one midpoint width per edge blurred such
+   edges uniformly (pinned against a raytraced reference in
+   tests/test_vshadow_rt.c).
    penumbra <= 0 = sharp soup, the field is then a binary mask.
 4. ame_vshadow_set_cull(vs, false) - single-surface casters (a
    zero-thickness card face) block from BOTH sides; closed meshes keep
@@ -89,12 +100,15 @@ API WALKTHROUGH (include/ame/vshadow.h)
    key light's angular size), so the 5mm-elevated cards keep crisp
    contact edges while a flip lifts the shadow soft mid-air, and the
    0.3m-high cone gets a soft 4cm band from the SAME value (0.13);
-   and the cone casts as its BASE DISK - the side faces' shared
-   apex-ring edges are topologically interior and cancel, which
-   hardens the tip tail, and keeping them alive with reversed windings
-   cuts interior chords that suppress the core (coverage never passed
-   ~0.7). The fan's spokes cancel, the ring stays: a soft disk with a
-   full core.
+   and the cone casts as its CLOSED shell (8 sides + 8 fan tris): the
+   geometric outline classification keeps the shell's true silhouette
+   and drops the chords inside the projected union, and the per-texel
+   travel width makes the tip's contact ramp hard while the teardrop
+   widens to the rim's band. (The earlier base-disk-only workaround -
+   forced by winding cancellation, which either hardened the tip tail
+   or suppressed the core to ~0.7 - blurred uniformly at one travel
+   and had no contact point; the raytraced reference in
+   tests/test_vshadow_rt.c is the referee that caught it.)
 
 THE FIELD (semantics)
 Sample (i,j) coverage: 255 deep inside the projected soup, 0 far
@@ -104,10 +118,11 @@ theta floor - so sub-texel near-contact edges antialias instead of
 aliasing). The nearest edge governs. The
 implementation is exact but not brute force: pass 1 rasterizes each
 projected triangle over its own bbox (occupancy), pass 2 scatters
-each silhouette edge over its bbox inflated by the widest penumbra
-(nearest-distance and its width per texel), pass 3 evaluates the
-profile. Texels beyond every inflated bbox keep the saturated level -
-which is exact, because coverage saturates at one penumbra width.
+each outline edge over its bbox inflated by its OWN maximum width
+(nearest-distance per texel, plus that nearest point's width from the
+endpoint-travel interpolation), pass 3 evaluates the profile. Texels
+beyond every inflated bbox keep the saturated level - which is exact,
+because coverage saturates at one penumbra width.
 
 PINS
   disk_alpha(1) = 1, disk_alpha(0) = 0.5, disk_alpha(-1) = 0,
@@ -117,6 +132,11 @@ PINS
   footprint; light y=4 scales it 4/3 (tests pin both).
   Interior edges cancel: a 2x1 rect of two quads has NO seam at the
   shared edge at any penumbra (test pins the mid-edge level at 255).
+  Raytraced ground truth (tests/test_vshadow_rt.c): per-texel
+  stratified light-disk sampling with two-sided triangle hits pins the
+  cursor-cone field - mean |field - rt| <= 0.05, hard contact ramp at
+  the tip (~1/5 of the rim band), band width scaling with cone height,
+  solid core (>= 250), and the flat resting-card quad unchanged.
   game_shot.png (memory_game capture) carries the system's look:
   REF_GAME in tools/golden_gate.sh.
 

@@ -38,18 +38,27 @@ typedef struct {
     float q[6]; /* projected 2D coords of 3 verts (u,v pairs) */
 } vsh_ptri;
 
-/* a directed silhouette candidate: projected endpoints, the penumbra
- * halfwidth at this edge, and the quantized identity keys */
+/* a directed silhouette candidate: projected endpoints, the TRAVEL of
+ * each endpoint (world vertex-to-projection distance; plus the endpoint's
+ * light distance for the point kind) and the quantized identity keys.
+ * The penumbra width is NOT one number per edge any more: it is evaluated
+ * per texel from the endpoint travels, so an edge that spans a travel
+ * range (a cone silhouette from its touching tip to its floating rim) is
+ * hard at the contact end and softens with height - the raytraced
+ * reference in tests/test_vshadow_rt.c pins the profile. */
 typedef struct {
     float ax, ay, bx, by;
-    float w;
+    float ta, tb;         /* endpoint travels (world) */
+    float la, lb;         /* endpoint-to-light distances (point kind) */
     int32_t ka[2], kb[2]; /* quantized endpoints */
     int dir;              /* canonical order flag for the sweep */
 } vsh_hedge;
 
 typedef struct {
     float ax, ay, bx, by; /* boundary segment in plane coords */
-    float w;              /* penumbra halfwidth on the plane here */
+    float ta, tb;         /* endpoint travels (world) */
+    float la, lb;         /* endpoint-to-light distances (point kind) */
+    float wmax;           /* width bound over the segment (scatter bbox) */
 } vsh_edge;
 
 struct ame_vshadow {
@@ -367,38 +376,29 @@ static bool vsh_project(const ame_vshadow *vs, const float v[3], float p3[3],
     return true;
 }
 
-/* penumbra halfwidth on the plane at the silhouette edge a-b. The
- * reference's sharpness is geometric, not a knob: its per-edge theta is
- * the light's angular halfsize (lightRadius / light_dist) and the band
- * scales with the projection travel, so the edge is a step where the
- * caster touches the receiver and softens with caster height.  Both
- * light kinds reduce to angular-halfsize x travel: dir has no light
- * distance (the parameter IS the slope), point divides by it. */
-static float vsh_edge_width(const ame_vshadow *vs, const float a3[3],
-                            const float b3[3], const float qa[2],
-                            const float qb[2])
+/* penumbra halfwidth at ONE point of an edge, from that point's travel.
+ * The reference's sharpness is geometric, not a knob: the band halfwidth
+ * is the light's angular halfsize x the caster-to-receiver travel, so an
+ * edge is a step where the caster touches the plane and softens with
+ * caster height. Both light kinds reduce to angular-halfsize x travel:
+ * dir has no light distance (the parameter IS the slope), point divides
+ * by it. Evaluated PER TEXEL over the edge's travel span (pass 2): the
+ * old one-width-per-edge midpoint value smeared travel-spanning edges -
+ * the cursor cone's tip-to-rim silhouette came out uniformly blurred
+ * instead of hard at the contact point. */
+static float vsh_width_at(const ame_vshadow *vs, float travel, float ld)
 {
     if (vs->penumbra <= 0.0f)
         return 0.0f;
-    float mid[3] = { (a3[0] + b3[0]) * 0.5f, (a3[1] + b3[1]) * 0.5f,
-                     (a3[2] + b3[2]) * 0.5f };
-    float qm[2] = { (qa[0] + qb[0]) * 0.5f, (qa[1] + qb[1]) * 0.5f };
-    float proj[3], tolight[3], dv[3];
-    proj[0] = vs->rp[0] + vs->bu[0] * qm[0] + vs->bv[0] * qm[1];
-    proj[1] = vs->rp[1] + vs->bu[1] * qm[0] + vs->bv[1] * qm[1];
-    proj[2] = vs->rp[2] + vs->bu[2] * qm[0] + vs->bv[2] * qm[1];
-    v3sub(proj, mid, dv);
-    float travel = sqrtf(v3dot(dv, dv));
     if (vs->light_kind == 0)
         return vs->penumbra * travel;
-    v3sub(mid, vs->lpos, tolight);
-    float ld = sqrtf(v3dot(tolight, tolight));
     if (ld < 1e-4f)
         return vs->penumbra * travel;
     return vs->penumbra * travel / ld;
 }
 
 static void vsh_push_half(ame_vshadow *vs, const float a3[3], const float b3[3],
+                          const float pa3[3], const float pb3[3],
                           const float qa[2], const float qb[2])
 {
     int32_t ka[2] = { vsh_quant(qa[0]), vsh_quant(qa[1]) };
@@ -411,6 +411,18 @@ static void vsh_push_half(ame_vshadow *vs, const float a3[3], const float b3[3],
                   sizeof *vs->half))
         return;
     vsh_hedge *h = &vs->half[vs->half_count++];
+    /* endpoint travels: world vertex-to-projection distances */
+    float da[3], db[3];
+    v3sub(pa3, a3, da);
+    v3sub(pb3, b3, db);
+    float ta = sqrtf(v3dot(da, da)), tb = sqrtf(v3dot(db, db));
+    float la = 0.0f, lb = 0.0f;
+    if (vs->light_kind != 0) {
+        v3sub(a3, vs->lpos, da);
+        v3sub(b3, vs->lpos, db);
+        la = sqrtf(v3dot(da, da));
+        lb = sqrtf(v3dot(db, db));
+    }
     if (cmp < 0) {
         memcpy(h->ka, ka, sizeof ka);
         memcpy(h->kb, kb, sizeof kb);
@@ -418,6 +430,10 @@ static void vsh_push_half(ame_vshadow *vs, const float a3[3], const float b3[3],
         h->ay = qa[1];
         h->bx = qb[0];
         h->by = qb[1];
+        h->ta = ta;
+        h->tb = tb;
+        h->la = la;
+        h->lb = lb;
         h->dir = 0;
     } else {
         memcpy(h->ka, kb, sizeof kb);
@@ -426,9 +442,64 @@ static void vsh_push_half(ame_vshadow *vs, const float a3[3], const float b3[3],
         h->ay = qb[1];
         h->bx = qa[0];
         h->by = qa[1];
+        h->ta = tb;
+        h->tb = ta;
+        h->la = lb;
+        h->lb = la;
         h->dir = 1;
     }
-    h->w = vsh_edge_width(vs, a3, b3, qa, qb);
+}
+
+/* barycentric containment, the reference's pointInTri2D verbatim:
+ * a=q[0..1], b=q[2..3], c=q[4..5], v0 = c-a, v1 = b-a, v2 = p-a. */
+static bool vsh_in_tri(const float q[6], float u, float v)
+{
+    float v0x = q[4] - q[0], v0y = q[5] - q[1];
+    float v1x = q[2] - q[0], v1y = q[3] - q[1];
+    float v2x = u - q[0], v2y = v - q[1];
+    float d00 = v0x * v0x + v0y * v0y;
+    float d01 = v0x * v1x + v0y * v1y;
+    float d02 = v0x * v2x + v0y * v2y;
+    float d11 = v1x * v1x + v1y * v1y;
+    float d12 = v1x * v2x + v1y * v2y;
+    float den = d00 * d11 - d01 * d01;
+    if (fabsf(den) < 1e-14f)
+        return false;
+    float su = (d11 * d02 - d01 * d12) / den;
+    float sv = (d00 * d12 - d01 * d02) / den;
+    return su >= -1e-4f && sv >= -1e-4f && su + sv <= 1.0f + 1e-4f;
+}
+
+/* is this projected segment part of the projected UNION's outline? The
+ * topological pair cancellation (one half per winding = interior) is
+ * wrong for shells: a cone's true outline edges are shared by two side
+ * faces and cancelled into a hard rim, while a topologically-boundary
+ * edge that lands INSIDE the union (the near rim arc under an oblique
+ * light) survives as a chord that eats the umbra (measured: the core
+ * never passed ~0.7). Classify geometrically instead: probe both sides
+ * of the segment midpoint against the projected triangles - covered on
+ * both sides = interior chord (drop), one side bare = union outline
+ * (keep). The probe offset stays above vsh_in_tri's boundary tolerance
+ * and far below any scene feature. */
+static bool vsh_seg_contour(const ame_vshadow *vs, const vsh_hedge *h)
+{
+    float ex = h->bx - h->ax, ey = h->by - h->ay;
+    float l2 = ex * ex + ey * ey;
+    if (l2 < 1e-14f)
+        return false; /* coincident endpoints: no band to give */
+    float len = sqrtf(l2);
+    float nx = -ey / len, ny = ex / len;
+    float eps = 1e-3f * (1.0f + len);
+    float mx = (h->ax + h->bx) * 0.5f, my = (h->ay + h->by) * 0.5f;
+    bool plus = false, minus = false;
+    for (int t = 0; t < vs->ptri_count && !(plus && minus); t++) {
+        const float *q = vs->ptris[t].q;
+        if (!plus && vsh_in_tri(q, mx + nx * eps, my + ny * eps))
+            plus = true;
+        if (!minus && vsh_in_tri(q, mx - nx * eps, my - ny * eps))
+            minus = true;
+    }
+    return !(plus && minus);
 }
 
 /* --- build -------------------------------------------------------------- */
@@ -498,10 +569,11 @@ bool ame_vshadow_build(ame_vshadow *vs)
             pt->q[2 * k + 1] = q[k][1];
         }
 
-        /* half-edges for silhouette cancellation (original winding) */
-        vsh_push_half(vs, s, s + 3, q[0], q[1]);
-        vsh_push_half(vs, s + 3, s + 6, q[1], q[2]);
-        vsh_push_half(vs, s + 6, s, q[2], q[0]);
+        /* half-edges for the outline sweep (original winding); the
+         * projected points carry each endpoint's travel */
+        vsh_push_half(vs, s, s + 3, p3[0], p3[1], q[0], q[1]);
+        vsh_push_half(vs, s + 3, s + 6, p3[1], p3[2], q[1], q[2]);
+        vsh_push_half(vs, s + 6, s, p3[2], p3[0], q[2], q[0]);
 
         /* the sharp mesh: wind toward the plane normal. The 2D cross of
          * the projected tri says which side faces +rn. */
@@ -533,10 +605,12 @@ bool ame_vshadow_build(ame_vshadow *vs)
         vs->out.vert_count += 3;
     }
 
-    /* cancellation sweep: same canonical endpoints, opposite direction
-     * = interior edge (drop both). Anything else keeps ONE boundary
-     * segment per endpoint pair (duplicate halves are dropped, like the
-     * reference's keptEdges duplicate check). */
+    /* outline sweep: group the halves with equal canonical endpoints
+     * (duplicate halves and both windings collapse to ONE segment, like
+     * the reference's keptEdges duplicate check), then keep only the
+     * UNION-OUTLINE segments - vsh_seg_contour decides geometrically,
+     * so shells keep their true silhouettes and interior chords drop
+     * whichever way the windings happened to fall. */
     if (vs->half_count > 0) {
         qsort(vs->half, (size_t)vs->half_count, sizeof *vs->half,
               vsh_hedge_cmp);
@@ -549,31 +623,26 @@ bool ame_vshadow_build(ame_vshadow *vs)
                    && vs->half[j].kb[0] == vs->half[i].kb[0]
                    && vs->half[j].kb[1] == vs->half[i].kb[1])
                 j++;
-            /* group [i, j): count direction 0 and 1 halves */
-            int n0 = 0, n1 = 0, keep = -1;
-            for (int k = i; k < j; k++) {
-                if (vs->half[k].dir == 0) {
-                    n0++;
-                    if (keep < 0)
-                        keep = k;
-                } else {
-                    n1++;
-                    if (keep < 0)
-                        keep = k;
-                }
-            }
-            /* cancel as many 0/1 pairs as exist; keep one leftover */
-            if (n0 != n1 && keep >= 0) {
+            const vsh_hedge *h = &vs->half[i];
+            if (vsh_seg_contour(vs, h)) {
                 if (!vsh_grow((void **)&vs->edges, &vs->edge_cap,
                               vs->edge_count + 1, sizeof *vs->edges))
                     return false;
                 vsh_edge *e = &vs->edges[vs->edge_count++];
-                const vsh_hedge *h = &vs->half[keep];
                 e->ax = h->ax;
                 e->ay = h->ay;
                 e->bx = h->bx;
                 e->by = h->by;
-                e->w = h->w;
+                e->ta = h->ta;
+                e->tb = h->tb;
+                e->la = h->la;
+                e->lb = h->lb;
+                /* the width bound over the segment: both kinds are
+                 * ratios of linear interpolations, so the extreme sits
+                 * at an endpoint (f - c*g is linear in s). */
+                float wa = vsh_width_at(vs, h->ta, h->la);
+                float wb = vsh_width_at(vs, h->tb, h->lb);
+                e->wmax = wa > wb ? wa : wb;
             }
             i = j;
         }
@@ -592,27 +661,9 @@ const ame_mesh *ame_vshadow_mesh(const ame_vshadow *vs)
 
 /* --- the soft field ----------------------------------------------------- */
 
-/* barycentric containment, the reference's pointInTri2D verbatim:
- * a=q[0..1], b=q[2..3], c=q[4..5], v0 = c-a, v1 = b-a, v2 = p-a. */
-static bool vsh_in_tri(const float q[6], float u, float v)
-{
-    float v0x = q[4] - q[0], v0y = q[5] - q[1];
-    float v1x = q[2] - q[0], v1y = q[3] - q[1];
-    float v2x = u - q[0], v2y = v - q[1];
-    float d00 = v0x * v0x + v0y * v0y;
-    float d01 = v0x * v1x + v0y * v1y;
-    float d02 = v0x * v2x + v0y * v2y;
-    float d11 = v1x * v1x + v1y * v1y;
-    float d12 = v1x * v2x + v1y * v2y;
-    float den = d00 * d11 - d01 * d01;
-    if (fabsf(den) < 1e-14f)
-        return false;
-    float su = (d11 * d02 - d01 * d12) / den;
-    float sv = (d00 * d12 - d01 * d02) / den;
-    return su >= -1e-4f && sv >= -1e-4f && su + sv <= 1.0f + 1e-4f;
-}
-
-static float vsh_seg_dist2(const vsh_edge *e, float u, float v)
+/* squared distance from (u,v) to the segment; *s_out is the closest
+ * point's parameter along a->b (the travel interpolation weight) */
+static float vsh_seg_dist2(const vsh_edge *e, float u, float v, float *s_out)
 {
     float ex = e->bx - e->ax;
     float ey = e->by - e->ay;
@@ -624,6 +675,7 @@ static float vsh_seg_dist2(const vsh_edge *e, float u, float v)
         t = 0.0f;
     else if (t > 1.0f)
         t = 1.0f;
+    *s_out = t;
     float qx = fx - ex * t;
     float qy = fy - ey * t;
     return qx * qx + qy * qy;
@@ -715,40 +767,44 @@ bool ame_vshadow_field(ame_vshadow *vs, int w, int h, float half_u,
         }
     }
 
-    /* pass 2: distance to the NEAREST silhouette edge (and its width).
-     * Only texels within the widest penumbra of an edge can leave the
-     * saturated levels, so each edge scatters over its bbox inflated by
-     * w_max - the exact nearest still wins via the < comparison. */
-    float w_max = 0.0f;
-    for (int e = 0; e < vs->edge_count; e++)
-        if (vs->edges[e].w > w_max)
-            w_max = vs->edges[e].w;
-    if (vs->edge_count > 0 && w_max > 0.0f) {
-        for (int e = 0; e < vs->edge_count; e++) {
-            const vsh_edge *ed = &vs->edges[e];
-            float u0 = ed->ax < ed->bx ? ed->ax : ed->bx;
-            float u1 = ed->ax < ed->bx ? ed->bx : ed->ax;
-            float v0 = ed->ay < ed->by ? ed->ay : ed->by;
-            float v1 = ed->ay < ed->by ? ed->by : ed->ay;
-            int i0 = VSH_I_OF(u0 - w_max) - 1, i1 = VSH_I_OF(u1 + w_max) + 1;
-            int j0 = VSH_J_OF(v0 - w_max) - 1, j1 = VSH_J_OF(v1 + w_max) + 1;
-            if (i0 < 0)
-                i0 = 0;
-            if (j0 < 0)
-                j0 = 0;
-            if (i1 > w - 1)
-                i1 = w - 1;
-            if (j1 > h - 1)
-                j1 = h - 1;
-            for (int j = j0; j <= j1; j++) {
-                float vv = VSH_V_OF(j);
-                for (int i = i0; i <= i1; i++) {
-                    float d2 = vsh_seg_dist2(ed, VSH_U_OF(i), vv);
-                    int idx = j * w + i;
-                    if (d2 < vs->f_dist[idx]) {
-                        vs->f_dist[idx] = d2;
-                        vs->f_w[idx] = ed->w;
-                    }
+    /* pass 2: distance to the NEAREST silhouette edge AND the width at
+     * that nearest point: the edge's endpoint travels interpolate with
+     * the closest-point parameter, so a travel-spanning edge (the cone's
+     * tip-to-rim silhouette) is hard where it touches the receiver and
+     * widens with height instead of blurring at one midpoint value.
+     * Each edge scatters over its bbox inflated by its OWN wmax (the
+     * bound of its widths) - texels past it cannot leave the saturated
+     * levels through this edge, and the exact nearest still wins via
+     * the < comparison. */
+    for (int e = 0; e < vs->edge_count; e++) {
+        const vsh_edge *ed = &vs->edges[e];
+        if (ed->wmax <= 0.0f)
+            continue; /* zero travel or penumbra off: pass 3 goes binary */
+        float u0 = ed->ax < ed->bx ? ed->ax : ed->bx;
+        float u1 = ed->ax < ed->bx ? ed->bx : ed->ax;
+        float v0 = ed->ay < ed->by ? ed->ay : ed->by;
+        float v1 = ed->ay < ed->by ? ed->by : ed->ay;
+        int i0 = VSH_I_OF(u0 - ed->wmax) - 1, i1 = VSH_I_OF(u1 + ed->wmax) + 1;
+        int j0 = VSH_J_OF(v0 - ed->wmax) - 1, j1 = VSH_J_OF(v1 + ed->wmax) + 1;
+        if (i0 < 0)
+            i0 = 0;
+        if (j0 < 0)
+            j0 = 0;
+        if (i1 > w - 1)
+            i1 = w - 1;
+        if (j1 > h - 1)
+            j1 = h - 1;
+        for (int j = j0; j <= j1; j++) {
+            float vv = VSH_V_OF(j);
+            for (int i = i0; i <= i1; i++) {
+                float sp;
+                float d2 = vsh_seg_dist2(ed, VSH_U_OF(i), vv, &sp);
+                int idx = j * w + i;
+                if (d2 < vs->f_dist[idx]) {
+                    vs->f_dist[idx] = d2;
+                    vs->f_w[idx] = vsh_width_at(
+                        vs, ed->ta + sp * (ed->tb - ed->ta),
+                        ed->la + sp * (ed->lb - ed->la));
                 }
             }
         }

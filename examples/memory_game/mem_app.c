@@ -115,10 +115,14 @@ static uint8_t g_vsh_cov[VSH_FIELD * VSH_FIELD];
 
 /* the cursor cone casts its own field (g_vsh_cur): one blended quad
  * ABOVE the card faces, so the shadow reads on the table AND across the
- * cards - the card field below is masked by them. Both fields run at
- * 256 (2.3cm/texel over the 6-unit table): the cone's blob is only
- * ~11cm across and coarser grids smear it into a few texels. */
+ * cards - the card field below is masked by them. Both fields are 256^2,
+ * but the cursor's window is the 1m square around the aim spot
+ * (VSH_CUR_HALF), not the table: the cone's blob is ~25cm across, and at
+ * table scale (2.3cm/texel) it was ~11 texels - every penumbra structure
+ * magnified into a uniform smudge on screen. At 3.9mm/texel the contact
+ * ramp and the travel gradient actually resolve. */
 #define VSH_FIELD_CUR 256
+#define VSH_CUR_HALF 0.5f
 static ame_vshadow *g_vsh_cur;
 static int g_vsh_cur_tex = -1;
 static uint8_t g_vsh_cur_cov[VSH_FIELD_CUR * VSH_FIELD_CUR];
@@ -968,11 +972,10 @@ int app_render(void) {
         }
     }
 
-    /* The cursor cone casts too: its own field, projected to the table
-     * like the cards', drawn as one blended quad ABOVE the card faces
-     * (+3mm) so the shadow reads on the table AND across the cards - the
-     * card field under it is masked by the cards, this one is not. The
-     * cone is a zero-thickness open shell; see the winding note below. */
+    /* The cursor cone casts too: its own field, projected onto the AIM
+     * surface like the cards', drawn as one blended quad ABOVE the card
+     * faces (+3mm) so the shadow reads on the table AND across the cards -
+     * the card field under it is masked by the cards, this one is not. */
     if (g_vsh_cur && g_vsh_cur_tex >= 0) {
         ame_v3 spot;
         if (cursor_spot(s, &spot)) {
@@ -989,40 +992,64 @@ int app_render(void) {
             static const float up_n[3] = { 0, 1, 0 };
             ame_vshadow_receiver(g_vsh_cur, rp, up_n);
             ame_vshadow_clear(g_vsh_cur);
-            /* The cone casts as its BASE DISK (a fan over the base
-             * ring), not as its 8 side faces. The side faces' shared
-             * apex-ring edges are topologically interior (each is two
-             * faces' boundary) and build() cancels them - which would
-             * leave the tip's teardrop tail with a hard rim - or, kept
-             * alive with reversed windings, they cut interior chords
-             * across the disk and suppress the core (measured: coverage
-             * never passed ~0.7). The fan's spokes cancel as interior,
-             * the ring stays as the outline: a soft disk with a full
-             * core, offset from the cone exactly like the tip's
-             * teardrop would be, minus the tail's few centimetres. */
+            /* The cone casts as its CLOSED shell: 8 side tris + 8 base-fan
+             * tris, the exact geometry draw_cursor shows. The module's
+             * outline classification keeps the shell's true silhouette and
+             * drops the chords inside the projected union, and the
+             * penumbra width is evaluated PER TEXEL from the silhouette's
+             * travel span (both pinned against the raytraced reference in
+             * tests/test_vshadow_rt.c): a hard contact ramp where the apex
+             * nearly touches the surface (travel ~2cm), widening along the
+             * teardrop to the rim's ~9cm band (travel ~35cm). The old
+             * base-disk-only workaround - forced by edges that cancelled
+             * or ate the core - blurred uniformly at the rim's travel
+             * everywhere and had no contact point at all. */
             for (int k = 0; k < 8; k++) {
                 ame_v3 b0 = cursor_cone_ring(&bc, r, k);
                 ame_v3 b1 = cursor_cone_ring(&bc, r, k + 1);
-                float t0[3] = { bc.x, bc.y, bc.z };
+                float ap[3] = { apex.x, apex.y, apex.z };
+                float c0[3] = { bc.x, bc.y, bc.z };
                 float t1[3] = { b0.x, b0.y, b0.z };
                 float t2[3] = { b1.x, b1.y, b1.z };
-                ame_vshadow_add_tri(g_vsh_cur, t0, t1, t2);
+                ame_vshadow_add_tri(g_vsh_cur, ap, t1, t2);
+                ame_vshadow_add_tri(g_vsh_cur, c0, t1, t2);
             }
-            static const float sc[3] = { 0, 0, 0 };
+            const float ctr[3] = { spot.x, spot.y, spot.z };
             if (ame_vshadow_build(g_vsh_cur)
                 && ame_vshadow_field(g_vsh_cur, VSH_FIELD_CUR, VSH_FIELD_CUR,
-                                     tw * 0.5f, td * 0.5f, sc,
+                                     VSH_CUR_HALF, VSH_CUR_HALF, ctr,
                                      g_vsh_cur_cov)) {
                 rp_update_texture(g_vsh_cur_tex, g_vsh_cur_cov, VSH_FIELD_CUR,
                                   VSH_FIELD_CUR, 1);
-                float qy = spot.y + 0.003f;
-                rp_push_quad(&(ame_rp_quad){ .tex = g_vsh_cur_tex,
-                    .p0 = { -tw * 0.5f, qy, td * 0.5f },
-                    .p1 = { tw * 0.5f, qy, td * 0.5f },
-                    .p2 = { tw * 0.5f, qy, -td * 0.5f },
-                    .p3 = { -tw * 0.5f, qy, -td * 0.5f },
-                    .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
-                    .tint = { 0.05f, 0.05f, 0.08f, 0.5f }, .layer = 6 });
+                /* clamp the quad to the table and remap its UVs to the
+                 * surviving slice of the window, so the cursor near an
+                 * edge never projects shadow onto the void beyond */
+                float xmin = spot.x - VSH_CUR_HALF, xmax = spot.x + VSH_CUR_HALF;
+                float zmin = spot.z - VSH_CUR_HALF, zmax = spot.z + VSH_CUR_HALF;
+                if (xmin < -tw * 0.5f)
+                    xmin = -tw * 0.5f;
+                if (xmax > tw * 0.5f)
+                    xmax = tw * 0.5f;
+                if (zmin < -td * 0.5f)
+                    zmin = -td * 0.5f;
+                if (zmax > td * 0.5f)
+                    zmax = td * 0.5f;
+                if (xmin < xmax && zmin < zmax) {
+                    float qy = spot.y + 0.003f;
+                    float span = 2.0f * VSH_CUR_HALF;
+                    /* field texel (0,0) sits at (spot.x - half, spot.z +
+                     * half): u grows with +x, v with -z */
+                    rp_push_quad(&(ame_rp_quad){ .tex = g_vsh_cur_tex,
+                        .p0 = { xmin, qy, zmax },
+                        .p1 = { xmax, qy, zmax },
+                        .p2 = { xmax, qy, zmin },
+                        .p3 = { xmin, qy, zmin },
+                        .u0 = (xmin - spot.x + VSH_CUR_HALF) / span,
+                        .v0 = (spot.z + VSH_CUR_HALF - zmax) / span,
+                        .u1 = (xmax - spot.x + VSH_CUR_HALF) / span,
+                        .v1 = (spot.z + VSH_CUR_HALF - zmin) / span,
+                        .tint = { 0.05f, 0.05f, 0.08f, 0.5f }, .layer = 6 });
+                }
             }
         }
     }

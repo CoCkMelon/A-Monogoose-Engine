@@ -2257,12 +2257,18 @@ ame_error_code rp_init(const ame_rp_desc *desc) {
     /* unit 1 always holds a COMPLETE texture (an unsatisfied sampler is
      * undefined on llvmpipe, even unsampled): a 1x1 dummy until a
      * shadow pass binds the real depth texture "for life". The bind is
-     * the point - the dummy is LEFT bound on unit 1. */
+     * the point - the dummy is LEFT bound on unit 1. It is RGBA8, not
+     * COVERAGE: the coverage path picks GL_RED for 1-channel data, and
+     * GL_RED is not a valid WebGL2 internalformat (0x501 INVALID_VALUE -
+     * the web lane's only boot texture error, which left this very
+     * dummy INCOMPLETE there, the one thing it exists to prevent). The
+     * black RGBA8 dummy samples (0,0,0,1) exactly like GL_RED's single
+     * zero byte did, so desktop pixels are unchanged. */
     {
-        uint8_t one = 0;
-        S.unit1_dummy = rhi_texture_create(1, 1, RHI_TEX_COVERAGE);
+        uint8_t black[4] = { 0, 0, 0, 255 };
+        S.unit1_dummy = rhi_texture_create(1, 1, RHI_TEX_RGBA8);
         rhi_texture_params(S.unit1_dummy, false, true);
-        rhi_texture_upload(S.unit1_dummy, 0, 0, 1, 1, &one, 1);
+        rhi_texture_upload(S.unit1_dummy, 0, 0, 1, 1, black, 4);
         rhi_bind_texture(1, S.unit1_dummy);
     }
 
