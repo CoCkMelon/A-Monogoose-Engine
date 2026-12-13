@@ -186,6 +186,8 @@ void audio_shutdown(void) {
  * The four SDL3 calls and the legacy pull callback are all in
  * audio_backend_sdl3.c; nothing else in this file knows SDL exists. */
 
+static void au_pump_reset(void); /* the push-device pump below */
+
 void audio_attach_sdl(void) {
     if (S.attached)
         return;
@@ -268,15 +270,67 @@ void audio_attach_sdl(void) {
     for (int i = 0; i < (int)(sizeof chain / sizeof chain[0]) && !S.be; i++)
         S.be = ame_audio_backend_create(chain[i], S.rate, S.channels, 0);
     S.attached = S.be != NULL;
-    if (S.attached)
+    if (S.attached) {
+        au_pump_reset(); /* a fresh device re-syncs the pump clock */
         ame_log(AME_LOG_INFO, "audio_attach_sdl: device path %s",
                 ame_audio_backend_name(S.be));
+    }
 }
 
 void audio_detach_sdl(void) {
     ame_audio_backend_destroy(S.be); /* NULL-safe */
     S.be = NULL;
     S.attached = false;
+    au_pump_reset();
+}
+
+/* --- the push-device pump (#134): a PULL device mixes from its own
+ * callback (audio_backend_sdl3.c calls audio_render), but a PUSH device
+ * (the wasm web sink's ring, miniaudio's) must be FED: whoever owns the
+ * frame loop calls audio_pump_device() once per frame with the wall
+ * clock in seconds, and the mixer advances + submits exactly the frames
+ * the clock owes. The web bootstrap had NO such pump - nothing ever
+ * called audio_render on wasm, the web sink's ring stayed empty, and
+ * ame_web_audio_drain() zero-filled forever: every Pages build was
+ * silent (measured: the PulseAudio monitor captured 0 frames of game
+ * audio while the same rig recorded a browser oscillator at full
+ * level). MEASURED WITH: the PA-null-sink recording of Biscuit's sfx +
+ * tools/web_audio_pump_check.sh. */
+static double g_pump_next_t = -1.0; /* wall seconds the next frame is due */
+static float  g_pump_buf[1024 * 8]; /* <= 8 channels in 1024-frame chunks */
+
+static void au_pump_reset(void) {
+    g_pump_next_t = -1.0;
+}
+
+void audio_pump_device(double now_seconds) {
+    if (!S.attached || !S.be || S.rate <= 0)
+        return; /* no device yet (web: before web_engine_init) */
+    if (ame_audio_backend_active(S.be) == AME_AUDIO_BACKEND_SDL3)
+        return; /* pull device: its callback already drives audio_render */
+    if (S.channels > 8)
+        return; /* static chunk buffer bound; the engine runs 2 */
+    if (g_pump_next_t < 0.0) {
+        g_pump_next_t = now_seconds; /* arm the clock; no frames due yet */
+        return;
+    }
+    double due = (now_seconds - g_pump_next_t) * (double)S.rate;
+    if (due < 1.0)
+        return;
+    int want;
+    if (due > 8192.0) {
+        want = 8192;             /* a stalled tab loses TIME, never tries */
+        g_pump_next_t = now_seconds - (double)want / (double)S.rate;
+    } else {
+        want = (int)due;
+        g_pump_next_t += (double)want / (double)S.rate;
+    }
+    for (int left = want; left > 0;) {
+        int n = left > 1024 ? 1024 : left;
+        audio_render(g_pump_buf, n);
+        (void)ame_audio_backend_submit(S.be, g_pump_buf, n);
+        left -= n;
+    }
 }
 
 /* --- command queue (SPSC) -------------------------------------------------- */

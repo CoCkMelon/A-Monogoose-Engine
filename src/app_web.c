@@ -716,6 +716,14 @@ SDL_AppResult SDL_AppIterate(void *appstate) {
         if (r != SDL_APP_CONTINUE)
             return r;
     }
+    /* FEED THE PUSH DEVICE (audio.h's audio_pump_device contract): the
+     * web sink is a ring the PAGE drains (web/ame_audio.mjs attachAudio
+     * -> ame_web_audio_drain), and nothing on wasm pulls the mixer
+     * (SDLop has no audio callback by design), so the frame's wall
+     * clock is the mixer's only clock. This runs even while paused:
+     * the device keeps being fed (voices ring out; the ring never
+     * underruns into the page's zero-fill silence). */
+    audio_pump_device(ame_time_seconds());
     if (g_paused)
         return SDL_APP_CONTINUE; /* parked: alive but idle until resumed */
 

@@ -119,6 +119,15 @@ void audio_shutdown(void);
 void audio_attach_sdl(void);
 void audio_detach_sdl(void);
 
+/* Feed a PUSH device (the wasm web sink, miniaudio's ring) from the
+ * frame loop: pass the wall clock in seconds once per frame and the
+ * mixer advances + submits exactly the frames the clock owes. A PULL
+ * device (sdl3) ignores this - its callback already drives the mixer.
+ * The wasm build has no other clock for the mixer (SDLop has no audio
+ * callback by design), so app_web.c MUST call this every frame or the
+ * web sink's ring never fills and the page plays silence. */
+void audio_pump_device(double now_seconds);
+
 /* --- voices (logic thread; published via command queue) -------------------- */
 /* create a voice slot (setup: cfg is copied); returns id or -1 when full */
 int  audio_new_synth(const ame_synth_cfg *cfg);

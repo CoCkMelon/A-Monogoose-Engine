@@ -1772,6 +1772,20 @@ jobs:
           # CHROME_PATH comes from the chrome-for-testing action's $GITHUB_ENV;
           # exporting it here as well would silently shadow the pin.
           sh tools/web_site_smoke_check.sh
+      - name: the site's games make sound (the audio pump gate)
+        # THE SILENT-PAGES GATE: the web sink is a push ring the page
+        # drains (web/ame_audio.mjs) and nothing on wasm pulls the mixer
+        # (SDLop has no audio callback by design), so app_web.c's frame
+        # must call audio_pump_device() - miss it and every Pages build
+        # plays SILENCE while every other gate stays green (found by
+        # recording the site through a PulseAudio null sink: 0 frames of
+        # game audio while the same rig recorded a browser oscillator at
+        # full level). The run taps the wasm mixer through
+        # ame_web_audio_drain: the ring must move and the cues must mix
+        # to real PCM.
+        run: |
+          export PUPPETEER_CORE="$RUNNER_TEMP/site-smoke/node_modules/puppeteer-core"
+          sh tools/web_audio_pump_check.sh
       - name: run settings data and profile export in WebAssembly
         # zig -> wasm32-wasi + node's WASI (tools/wasi_run.mjs): the S6
         # shape for every web test harness - the emcc single-file
