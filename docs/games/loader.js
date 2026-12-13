@@ -218,6 +218,7 @@ async function amePlay(card) {
      * policy releases the context from any of them). */
     try {
       audio = attachAudio(app.exports, {});
+      ameAudioHandles.push(audio);
       /* BOTH resumes on one gesture: the AudioContext's (the autoplay
        * policy) and the engine's (ame_audio_resume - the device attach;
        * a no-op until the mixer exists, so the eager call below is
@@ -283,6 +284,16 @@ async function amePlay(card) {
  * past does not thrash pause/resume on every wheel tick. One shared rAF
  * ticker drives every watcher: the thing being conserved is frame budget, so
  * watching must not cost a loop per card. */
+/* THE GESTURE REGISTRY: Firefox's autoplay policy wants the resume INSIDE
+ * a user gesture, and a boot's own click is spent by the time the async
+ * imports resolve - so the resume listener is installed at PAGE LOAD and
+ * resumes every live audio handle on any later gesture (the boot click
+ * included, once it reaches the listener). */
+const ameAudioHandles = [];
+document.addEventListener("pointerdown", () => {
+  for (const h of ameAudioHandles) { try { h.resume(); } catch (e) { /* keep going */ } }
+}, { capture: true, passive: true });
+
 const ameWatchers = [];
 (function ameWatchTicker() {
   if (typeof requestAnimationFrame !== "function") return;
