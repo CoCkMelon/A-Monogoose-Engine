@@ -159,3 +159,13 @@ is the caller's trade between edge smoothness and upload size. Keep
 the per-frame pattern clear/add/build/field in one place and reuse
 ONE geometry helper for both the draw and the soup (mem_app.c's
 card_corners) - two sources of card geometry WILL drift.
+
+VERIFICATION TOOL (tools/vsh_ray.c)
+Standalone ray-traced yardstick for the rules above: it renders dense
+area-light soft shadows (64 stratified light-disk samples per pixel)
+for the cursor cone and the memory_game card grid and diffs them against
+ame_vshadow_field over the same scene, writing truth/vsh/diff PGMs per
+scene and printing mean/max |err| in 0..255 (SHADOW coverage). Measured
+on the closed-shell cone caster: mean 0.19/255, max 37/255; the old
+base-fan caster scored mean 0.49, max 254 (a missing tip tail). Build:
+gcc -O2 -DAME_3D -Iinclude tools/vsh_ray.c src/vshadow.c -lm -o vsh_ray
