@@ -113,6 +113,17 @@ static int g_vsh_tex = -1;
 #define VSH_FIELD 128
 static uint8_t g_vsh_cov[VSH_FIELD * VSH_FIELD];
 
+/* the cursor cone casts its own field (g_vsh_cur): one blended quad
+ * ABOVE the card faces, so the shadow reads on the table AND across the
+ * cards - the card field below is masked by them. The field is finer
+ * than the cards' (VSH_FIELD_CUR vs VSH_FIELD): the cone's blob is
+ * ~11cm across and 128 texels over the 6-unit table smears it into a
+ * few texels. */
+#define VSH_FIELD_CUR 256
+static ame_vshadow *g_vsh_cur;
+static int g_vsh_cur_tex = -1;
+static uint8_t g_vsh_cur_cov[VSH_FIELD_CUR * VSH_FIELD_CUR];
+
 static void board_pos(int i, float out[3]) {
     int cx = i % GRID_COLS, cy = i / GRID_COLS;
     float w = GRID_COLS * (CARD_W + GAP) - GAP;
@@ -256,6 +267,27 @@ ame_rp_desc d = {
         memset(g_vsh_cov, 0, sizeof g_vsh_cov);
         g_vsh_tex = rp_load_texture(g_vsh_cov, VSH_FIELD, VSH_FIELD, 1,
                                     false);
+    }
+
+    /* The cursor cone's own caster set: same receiver and key light, a
+     * separate field so the card shadows stay below the cards and the
+     * cursor's shadow rides above them. The texture is loaded AFTER
+     * g_vsh_tex on purpose - the batch sorts pass->tex->layer, so this
+     * quad draws last and neither shadow layer can mask the other. */
+    g_vsh_cur = ame_vshadow_create();
+    if (g_vsh_cur) {
+        static const float table_pt[3] = { 0, 0, 0 };
+        static const float up_n[3] = { 0, 1, 0 };
+        static const float key_dir[3] = { -0.35f, -0.9f, -0.25f };
+        ame_vshadow_receiver(g_vsh_cur, table_pt, up_n);
+        /* the card field's 0.13 penumbra is sized for 57cm cards; at the
+         * cone's scale it swallows the whole blob (no umbra, a smudge).
+         * 0.045 keeps the same soft look language at the cone's size. */
+        ame_vshadow_light_dir(g_vsh_cur, key_dir, 0.045f);
+        ame_vshadow_set_cull(g_vsh_cur, false); /* open cone shell */
+        memset(g_vsh_cur_cov, 0, sizeof g_vsh_cur_cov);
+        g_vsh_cur_tex = rp_load_texture(g_vsh_cur_cov, VSH_FIELD_CUR,
+                                        VSH_FIELD_CUR, 1, false);
     }
 
     if (text_init(true) >= 0) {
@@ -704,32 +736,64 @@ static void billboard_pose(float pose[16], float wx, float wy, float wz,
     pose[3] = 0; pose[7] = 0; pose[11] = 0; pose[15] = 1;
 }
 
-/* in-scene SOFTWARE CURSOR: a shaded CONE pointing down at the spot where
- * the mouse ray meets the table plane. Render thread reads the latest input
- * atomics (read-only) - sub-tick smooth, no sim mutation. */
-static void draw_cursor(const mem_snap *s) {
+/* where the cursor cone points: the live card surface under the mouse -
+ * the hovered card's face height (lift + flip included) when there is
+ * one, else the resting card-face plane. The old aim was a constant
+ * "table plane" 0.02; the cursor points at the CARDS' height now.
+ * Returns false when the ray misses the board. Render thread reads the
+ * latest input atomics (read-only) - sub-tick smooth, no sim mutation. */
+static bool cursor_spot(const mem_snap *s, ame_v3 *out) {
     float mx, my;
     in_mouse_pos(&mx, &my);
     float o[3], d[3];
     camera_screen_ray(&CAM, mx, my, o, d);
     if (d[1] > -1e-4f)
-        return; /* ray not pointing at the table */
-    float t = (0.02f - o[1]) / d[1];
+        return false; /* ray not pointing at the board */
+    float aim_y = 0.005f; /* resting card face (board_pos y + quad bias) */
+    if (s->hover >= 0 && s->hover < s->count) {
+        int h = s->hover;
+        aim_y = s->y[h] + s->lift[h] + card_flip_lift(s->angle[h]) + 0.005f;
+    }
+    float t = (aim_y - o[1]) / d[1];
     if (t < 0.0f || t > 100.0f)
-        return;
-    ame_v3 p = ame_v3_add(ame_v3_(o[0], o[1], o[2]),
-                          ame_v3_scale(ame_v3_(d[0], d[1], d[2]), t));
+        return false;
+    *out = ame_v3_add(ame_v3_(o[0], o[1], o[2]),
+                      ame_v3_scale(ame_v3_(d[0], d[1], d[2]), t));
+    return true;
+}
+
+/* the cursor cone's pose from its aim spot - shared by the draw and the
+ * shadow soup so they can never disagree */
+static void cursor_cone_pose(const mem_snap *s, const ame_v3 *spot,
+                             ame_v3 *apex, ame_v3 *bc, float *r) {
     bool hot = s->hover >= 0;
-    float r = hot ? 0.09f : 0.055f;
+    *r = hot ? 0.09f : 0.055f;
     float ch = hot ? 0.30f : 0.20f;   /* cone height */
-    ame_v3 apex = ame_v3_add(p, ame_v3_(0, 0.02f, 0));
-    ame_v3 bc   = ame_v3_add(apex, ame_v3_(0, ch, 0));
+    *apex = ame_v3_add(*spot, ame_v3_(0, 0.02f, 0));
+    *bc = ame_v3_add(*apex, ame_v3_(0, ch, 0));
+}
+
+/* ring point k of the cone's base - shared likewise */
+static ame_v3 cursor_cone_ring(const ame_v3 *bc, float r, int k) {
+    const int N = 8;
+    float a = (float)k * (2.0f * (float)AME_PI / N);
+    return ame_v3_add(*bc, ame_v3_(cosf(a) * r, 0, sinf(a) * r));
+}
+
+/* in-scene SOFTWARE CURSOR: a shaded CONE pointing down at the cards
+ * under the mouse. */
+static void draw_cursor(const mem_snap *s) {
+    ame_v3 p;
+    if (!cursor_spot(s, &p))
+        return;
+    bool hot = s->hover >= 0;
+    float r;
+    ame_v3 apex, bc;
+    cursor_cone_pose(s, &p, &apex, &bc, &r);
     const int N = 8;
     for (int k = 0; k < N; k++) {
-        float a0 = (float)k       * (2.0f * (float)AME_PI / N);
-        float a1 = (float)(k + 1) * (2.0f * (float)AME_PI / N);
-        ame_v3 b0 = ame_v3_add(bc, ame_v3_(cosf(a0) * r, 0, sinf(a0) * r));
-        ame_v3 b1 = ame_v3_add(bc, ame_v3_(cosf(a1) * r, 0, sinf(a1) * r));
+        ame_v3 b0 = cursor_cone_ring(&bc, r, k);
+        ame_v3 b1 = cursor_cone_ring(&bc, r, k + 1);
         ame_v3 n = ame_v3_norm(ame_v3_cross(ame_v3_sub(b0, apex),
                                             ame_v3_sub(b1, apex)));
         /* engine-lit: amber when hot, dark bronze when idle */
@@ -900,6 +964,65 @@ int app_render(void) {
                 .p3 = { -tw * 0.5f, 0.003f, -td * 0.5f },
                 .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
                 .tint = { 0.05f, 0.05f, 0.08f, 0.5f }, .layer = 5 });
+        }
+    }
+
+    /* The cursor cone casts too: its own field, projected to the table
+     * like the cards', drawn as one blended quad ABOVE the card faces
+     * (+3mm) so the shadow reads on the table AND across the cards - the
+     * card field under it is masked by the cards, this one is not. The
+     * cone is a zero-thickness open shell; see the winding note below. */
+    if (g_vsh_cur && g_vsh_cur_tex >= 0) {
+        ame_v3 spot;
+        if (cursor_spot(s, &spot)) {
+            float r;
+            ame_v3 apex, bc;
+            cursor_cone_pose(s, &spot, &apex, &bc, &r);
+            /* project onto the AIM surface (the hovered card's face when
+             * there is one), and draw the field quad 3mm above it: the
+             * shadow then lands ON the card under the cursor instead of
+             * hiding behind it at table level. Idle, this is the resting
+             * card-face plane - the shadow reads on the table and the
+             * cards alike. */
+            float rp[3] = { 0, spot.y, 0 };
+            static const float up_n[3] = { 0, 1, 0 };
+            ame_vshadow_receiver(g_vsh_cur, rp, up_n);
+            ame_vshadow_clear(g_vsh_cur);
+            /* The cone casts as its BASE DISK (a fan over the base
+             * ring), not as its 8 side faces. The side faces' shared
+             * apex-ring edges are topologically interior (each is two
+             * faces' boundary) and build() cancels them - which would
+             * leave the tip's teardrop tail with a hard rim - or, kept
+             * alive with reversed windings, they cut interior chords
+             * across the disk and suppress the core (measured: coverage
+             * never passed ~0.7). The fan's spokes cancel as interior,
+             * the ring stays as the outline: a soft disk with a full
+             * core, offset from the cone exactly like the tip's
+             * teardrop would be, minus the tail's few centimetres. */
+            for (int k = 0; k < 8; k++) {
+                ame_v3 b0 = cursor_cone_ring(&bc, r, k);
+                ame_v3 b1 = cursor_cone_ring(&bc, r, k + 1);
+                float t0[3] = { bc.x, bc.y, bc.z };
+                float t1[3] = { b0.x, b0.y, b0.z };
+                float t2[3] = { b1.x, b1.y, b1.z };
+                ame_vshadow_add_tri(g_vsh_cur, t0, t1, t2);
+            }
+            static const float sc[3] = { 0, 0, 0 };
+            if (ame_vshadow_build(g_vsh_cur)
+                && ame_vshadow_field(g_vsh_cur, VSH_FIELD_CUR, VSH_FIELD_CUR,
+                                     tw * 0.5f, td * 0.5f, sc,
+                                     g_vsh_cur_cov)) {
+                rp_update_texture(g_vsh_cur_tex, g_vsh_cur_cov, VSH_FIELD_CUR,
+                                  VSH_FIELD_CUR, 1);
+                float qy = spot.y + 0.003f;
+                rp_push_quad(&(ame_rp_quad){ .tex = g_vsh_cur_tex,
+                    .p0 = { -tw * 0.5f, qy, td * 0.5f },
+                    .p1 = { tw * 0.5f, qy, td * 0.5f },
+                    .p2 = { tw * 0.5f, qy, -td * 0.5f },
+                    .p3 = { -tw * 0.5f, qy, -td * 0.5f },
+                    .u0 = 0, .v0 = 0, .u1 = 1, .v1 = 1,
+                    .tint = { 0.05f, 0.05f, 0.08f, 0.5f }, .layer = 6 });
+            }
         }
     }
 
