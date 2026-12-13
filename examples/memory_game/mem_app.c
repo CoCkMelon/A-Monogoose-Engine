@@ -1033,8 +1033,56 @@ int app_render(void) {
     static int face_slots;
     face_slots = 0;
     if (g_vsh_cur && g_vsh_cur_tex >= 0) {
+        /* PERF: every field below is a 256x256 raster (~57 us of CPU)
+         * plus a 256KB coverage upload, so a scene that did not move
+         * must not pay for them again. The shadow quads are a pure
+         * function of the mouse, the camera's ray state and the
+         * snapshot; on a bit-identical input signature the previous
+         * frame's quads are simply pushed again (same order: table,
+         * then faces). The signature is deliberately over-inclusive -
+         * every live card's pose participates even when far from the
+         * cone - so a cache hit can never render a stale shadow. */
+        enum { VSH_SIG_N = 4 + 5 * MEM_MAX_CARDS + 18 };
+        typedef struct {
+            int valid, table_pushed, nfaces;
+            float sig[VSH_SIG_N];
+            ame_rp_quad q_table;
+            ame_rp_quad q_face[3];
+        } vsh_frame_cache;
+        static vsh_frame_cache fc;
+        float sig[VSH_SIG_N];
+        int ns = 0;
+        {
+            float mx, my;
+            in_mouse_pos(&mx, &my);
+            sig[ns++] = mx;
+            sig[ns++] = my;
+            sig[ns++] = (float)s->hover;
+            sig[ns++] = (float)s->count;
+            for (int i = 0; i < MEM_MAX_CARDS; i++) {
+                int live = i < s->count;
+                sig[ns++] = live ? s->x[i] : 0.0f;
+                sig[ns++] = live ? s->y[i] : 0.0f;
+                sig[ns++] = live ? s->z[i] : 0.0f;
+                sig[ns++] = live ? s->angle[i] : 0.0f;
+                sig[ns++] = live ? s->lift[i] : 0.0f;
+            }
+            for (int i = 0; i < 16; i++)
+                sig[ns++] = CAM.vp_inv.m[i];
+            sig[ns++] = (float)CAM.vw;
+            sig[ns++] = (float)CAM.vh;
+        }
         ame_v3 spot;
-        if (cursor_spot(s, &spot)) {
+        bool have_spot = cursor_spot(s, &spot);
+        bool vsh_hit = have_spot && fc.valid && ns == VSH_SIG_N
+                       && !memcmp(fc.sig, sig, sizeof sig);
+        if (vsh_hit) {
+            if (fc.table_pushed)
+                rp_push_quad(&fc.q_table);
+            for (int i = 0; i < fc.nfaces; i++)
+                rp_push_quad(&fc.q_face[i]);
+        }
+        if (have_spot && !vsh_hit) {
             float r;
             ame_v3 apex, bc, axis;
             cursor_cone_pose(s, &spot, &apex, &bc, &r, &axis);
@@ -1063,49 +1111,72 @@ int app_render(void) {
             static const float table_n[3] = { 0, 1, 0 };
             static const float table_p[3] = { 0, 0, 0 };
             ame_vshadow_receiver(g_vsh_cur, table_p, table_n);
-            ame_vshadow_clear(g_vsh_cur);
-            CURSOR_CONE_SOUP();
+            float bu[3], bv[3];
+            ame_vshadow_basis(g_vsh_cur, bu, bv);
             const float ctr[3] = { spot.x, 0, spot.z };
-            if (ame_vshadow_build(g_vsh_cur)
-                && ame_vshadow_field(g_vsh_cur, VSH_FIELD_CUR, VSH_FIELD_CUR,
-                                     VSH_CUR_HALF, VSH_CUR_HALF, ctr,
-                                     g_vsh_cur_cov)) {
-                rp_update_texture(g_vsh_cur_tex, g_vsh_cur_cov, VSH_FIELD_CUR,
-                                  VSH_FIELD_CUR, 1);
-                /* one quad 8mm over the table: it also lies 3mm over
-                 * every FLAT card resting there (their faces are at
-                 * y=0.005), so the shadow reads on table and cards
-                 * alike; lifted cards are occluded by depth and get
-                 * their own face field below. Clamped to the table and
-                 * UV-remapped to the surviving slice of the window. */
-                float bu[3], bv[3];
-                ame_vshadow_basis(g_vsh_cur, bu, bv);
-                float u0 = -VSH_CUR_HALF, u1 = VSH_CUR_HALF;
-                float v0 = -VSH_CUR_HALF, v1 = VSH_CUR_HALF;
-                if (u0 < -tw * 0.5f) u0 = -tw * 0.5f;
-                if (u1 > tw * 0.5f) u1 = tw * 0.5f;
-                if (v0 < -td * 0.5f) v0 = -td * 0.5f;
-                if (v1 > td * 0.5f) v1 = td * 0.5f;
-                if (u0 < u1 && v0 < v1) {
-                    float span = 2.0f * VSH_CUR_HALF;
+            /* Window = the TABLE RECT projected into the field basis
+             * around ctr, clipped to the field span. The u/v bounds are
+             * spot-centred, so the rect edges must be re-centred too:
+             * clamping to +/-tw/2 directly let the quad hang off the
+             * table edge over the void whenever the cone stood within
+             * half a field of a border (the pre-port code clamped the
+             * world-space window around the spot and was right). The
+             * window is computed BEFORE the raster: an empty window
+             * skips the field and the upload entirely. */
+            float u0 = 1e9f, u1 = -1e9f, v0 = 1e9f, v1 = -1e9f;
+            for (int k = 0; k < 4; k++) {
+                float cx = (k & 1) ? tw * 0.5f : -tw * 0.5f;
+                float cz = (k & 2) ? td * 0.5f : -td * 0.5f;
+                float e[3] = { cx - ctr[0], -ctr[1], cz - ctr[2] };
+                float uu = e[0] * bu[0] + e[1] * bu[1] + e[2] * bu[2];
+                float vv = e[0] * bv[0] + e[1] * bv[1] + e[2] * bv[2];
+                if (uu < u0) u0 = uu;
+                if (uu > u1) u1 = uu;
+                if (vv < v0) v0 = vv;
+                if (vv > v1) v1 = vv;
+            }
+            if (u0 < -VSH_CUR_HALF) u0 = -VSH_CUR_HALF;
+            if (u1 > VSH_CUR_HALF) u1 = VSH_CUR_HALF;
+            if (v0 < -VSH_CUR_HALF) v0 = -VSH_CUR_HALF;
+            if (v1 > VSH_CUR_HALF) v1 = VSH_CUR_HALF;
+            fc.table_pushed = 0;
+            if (u0 < u1 && v0 < v1) {
+                ame_vshadow_clear(g_vsh_cur);
+                CURSOR_CONE_SOUP();
+                if (ame_vshadow_build(g_vsh_cur)
+                    && ame_vshadow_field(g_vsh_cur, VSH_FIELD_CUR,
+                                         VSH_FIELD_CUR, VSH_CUR_HALF,
+                                         VSH_CUR_HALF, ctr,
+                                         g_vsh_cur_cov)) {
+                    rp_update_texture(g_vsh_cur_tex, g_vsh_cur_cov,
+                                      VSH_FIELD_CUR, VSH_FIELD_CUR, 1);
+                    /* one quad 8mm over the table: it also lies 3mm over
+                     * every FLAT card resting there (their faces are at
+                     * y=0.005), so the shadow reads on table and cards
+                     * alike; lifted cards are occluded by depth and get
+                     * their own face field below. UV-remapped to the
+                     * surviving slice of the window. */
                     float qy = 0.008f;
+                    float span = 2.0f * VSH_CUR_HALF;
                     float pc[4][2] = { { u0, v0 }, { u1, v0 }, { u1, v1 },
                                        { u0, v1 } };
                     ame_rp_quad q = { .tex = g_vsh_cur_tex,
                         .tint = { 0.05f, 0.05f, 0.08f, 0.5f }, .layer = 6 };
-                    float *corners[4] = { q.p0, q.p1, q.p2, q.p3 };
+                    float *qc[4] = { q.p0, q.p1, q.p2, q.p3 };
                     for (int k = 0; k < 4; k++) {
-                        corners[k][0] = ctr[0] + bu[0] * pc[k][0]
-                                                     + bv[0] * pc[k][1];
-                        corners[k][1] = qy;
-                        corners[k][2] = ctr[2] + bu[2] * pc[k][0]
-                                                     + bv[2] * pc[k][1];
+                        qc[k][0] = ctr[0] + bu[0] * pc[k][0]
+                                        + bv[0] * pc[k][1];
+                        qc[k][1] = qy;
+                        qc[k][2] = ctr[2] + bu[2] * pc[k][0]
+                                        + bv[2] * pc[k][1];
                     }
                     q.u0 = (u0 + VSH_CUR_HALF) / span;
                     q.v0 = (v0 + VSH_CUR_HALF) / span;
                     q.u1 = (u1 + VSH_CUR_HALF) / span;
                     q.v1 = (v1 + VSH_CUR_HALF) / span;
                     rp_push_quad(&q);
+                    fc.q_table = q;
+                    fc.table_pushed = 1;
                 }
             }
 
@@ -1125,8 +1196,7 @@ int app_render(void) {
                 float fpt[3], fn[3];
                 card_face_plane(s, i, fpt, fn);
                 ame_vshadow_receiver(g_vsh_cur, fpt, fn);
-                ame_vshadow_clear(g_vsh_cur);
-                CURSOR_CONE_SOUP();
+                ame_vshadow_basis(g_vsh_cur, bu, bv);
                 /* window centred on the spot's projection into the
                  * face plane, clamped to the card rectangle */
                 float sp[3] = { spot.x - fpt[0], spot.y - fpt[1],
@@ -1134,64 +1204,65 @@ int app_render(void) {
                 float dn = sp[0] * fn[0] + sp[1] * fn[1] + sp[2] * fn[2];
                 float scp[3] = { spot.x - fn[0] * dn, spot.y - fn[1] * dn,
                                  spot.z - fn[2] * dn };
-                if (ame_vshadow_build(g_vsh_cur)
-                    && ame_vshadow_field(g_vsh_cur, VSH_FIELD_CUR,
-                                         VSH_FIELD_CUR, VSH_CUR_HALF,
-                                         VSH_CUR_HALF, scp,
-                                         g_vsh_face_cov[face_slots])) {
-                    float bu[3], bv[3];
-                    ame_vshadow_basis(g_vsh_cur, bu, bv);
-                    float corners[4][3];
-                    card_corners(s, i, corners);
-                    float u0 = 1e9f, u1 = -1e9f, v0 = 1e9f, v1 = -1e9f;
-                    for (int k = 0; k < 4; k++) {
-                        float e[3] = { corners[k][0] - scp[0],
-                                       corners[k][1] - scp[1],
-                                       corners[k][2] - scp[2] };
-                        float uu = e[0] * bu[0] + e[1] * bu[1] + e[2] * bu[2];
-                        float vv = e[0] * bv[0] + e[1] * bv[1] + e[2] * bv[2];
-                        if (uu < u0) u0 = uu;
-                        if (uu > u1) u1 = uu;
-                        if (vv < v0) v0 = vv;
-                        if (vv > v1) v1 = vv;
-                    }
-                    if (u0 < -VSH_CUR_HALF) u0 = -VSH_CUR_HALF;
-                    if (u1 > VSH_CUR_HALF) u1 = VSH_CUR_HALF;
-                    if (v0 < -VSH_CUR_HALF) v0 = -VSH_CUR_HALF;
-                    if (v1 > VSH_CUR_HALF) v1 = VSH_CUR_HALF;
-                    if (u0 < u1 && v0 < v1) {
-                        rp_update_texture(g_vsh_face_tex[face_slots],
-                                          g_vsh_face_cov[face_slots],
-                                          VSH_FIELD_CUR, VSH_FIELD_CUR, 1);
-                        float span = 2.0f * VSH_CUR_HALF;
-                        float pc[4][2] = { { u0, v0 }, { u1, v0 }, { u1, v1 },
-                                           { u0, v1 } };
-                        ame_rp_quad q = {
-                            .tex = g_vsh_face_tex[face_slots],
-                            .tint = { 0.05f, 0.05f, 0.08f, 0.5f },
-                            .layer = 11 };
-                        float *corners[4] = { q.p0, q.p1, q.p2, q.p3 };
-                        for (int k = 0; k < 4; k++) {
-                            corners[k][0] = scp[0] + bu[0] * pc[k][0]
-                                                         + bv[0] * pc[k][1]
-                                            + fn[0] * 0.003f;
-                            corners[k][1] = scp[1] + bu[1] * pc[k][0]
-                                                         + bv[1] * pc[k][1]
-                                            + fn[1] * 0.003f;
-                            corners[k][2] = scp[2] + bu[2] * pc[k][0]
-                                                         + bv[2] * pc[k][1]
-                                            + fn[2] * 0.003f;
-                        }
-                        q.u0 = (u0 + VSH_CUR_HALF) / span;
-                        q.v0 = (v0 + VSH_CUR_HALF) / span;
-                        q.u1 = (u1 + VSH_CUR_HALF) / span;
-                        q.v1 = (v1 + VSH_CUR_HALF) / span;
-                        rp_push_quad(&q);
-                        face_slots++;
-                    }
+                float corners[4][3];
+                card_corners(s, i, corners);
+                float fu0 = 1e9f, fu1 = -1e9f, fv0 = 1e9f, fv1 = -1e9f;
+                for (int k = 0; k < 4; k++) {
+                    float e[3] = { corners[k][0] - scp[0],
+                                   corners[k][1] - scp[1],
+                                   corners[k][2] - scp[2] };
+                    float uu = e[0] * bu[0] + e[1] * bu[1] + e[2] * bu[2];
+                    float vv = e[0] * bv[0] + e[1] * bv[1] + e[2] * bv[2];
+                    if (uu < fu0) fu0 = uu;
+                    if (uu > fu1) fu1 = uu;
+                    if (vv < fv0) fv0 = vv;
+                    if (vv > fv1) fv1 = vv;
                 }
+                if (fu0 < -VSH_CUR_HALF) fu0 = -VSH_CUR_HALF;
+                if (fu1 > VSH_CUR_HALF) fu1 = VSH_CUR_HALF;
+                if (fv0 < -VSH_CUR_HALF) fv0 = -VSH_CUR_HALF;
+                if (fv1 > VSH_CUR_HALF) fv1 = VSH_CUR_HALF;
+                if (!(fu0 < fu1 && fv0 < fv1))
+                    continue; /* face outside the field span: no cost */
+                ame_vshadow_clear(g_vsh_cur);
+                CURSOR_CONE_SOUP();
+                if (!(ame_vshadow_build(g_vsh_cur)
+                      && ame_vshadow_field(g_vsh_cur, VSH_FIELD_CUR,
+                                           VSH_FIELD_CUR, VSH_CUR_HALF,
+                                           VSH_CUR_HALF, scp,
+                                           g_vsh_face_cov[face_slots])))
+                    continue;
+                rp_update_texture(g_vsh_face_tex[face_slots],
+                                  g_vsh_face_cov[face_slots],
+                                  VSH_FIELD_CUR, VSH_FIELD_CUR, 1);
+                float span = 2.0f * VSH_CUR_HALF;
+                float pc[4][2] = { { fu0, fv0 }, { fu1, fv0 }, { fu1, fv1 },
+                                   { fu0, fv1 } };
+                ame_rp_quad q = {
+                    .tex = g_vsh_face_tex[face_slots],
+                    .tint = { 0.05f, 0.05f, 0.08f, 0.5f },
+                    .layer = 11 };
+                float *qc[4] = { q.p0, q.p1, q.p2, q.p3 };
+                for (int k = 0; k < 4; k++) {
+                    qc[k][0] = scp[0] + bu[0] * pc[k][0]
+                                    + bv[0] * pc[k][1] + fn[0] * 0.003f;
+                    qc[k][1] = scp[1] + bu[1] * pc[k][0]
+                                    + bv[1] * pc[k][1] + fn[1] * 0.003f;
+                    qc[k][2] = scp[2] + bu[2] * pc[k][0]
+                                    + bv[2] * pc[k][1] + fn[2] * 0.003f;
+                }
+                q.u0 = (fu0 + VSH_CUR_HALF) / span;
+                q.v0 = (fv0 + VSH_CUR_HALF) / span;
+                q.u1 = (fu1 + VSH_CUR_HALF) / span;
+                q.v1 = (fv1 + VSH_CUR_HALF) / span;
+                rp_push_quad(&q);
+                fc.q_face[face_slots] = q;
+                face_slots++;
             }
 #undef CURSOR_CONE_SOUP
+            fc.valid = 1;
+            fc.nfaces = face_slots;
+            memcpy(fc.sig, sig, sizeof sig);
         }
     }
 

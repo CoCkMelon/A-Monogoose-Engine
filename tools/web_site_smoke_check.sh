@@ -10,5 +10,8 @@ set -eu
 ROOT="${1:-$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)}"
 EXPECT="${SMOKE_EXPECT:-}"
 [ -f "$ROOT/docs/index.html" ] || { echo "smoke: no docs/ - run web/build.sh" >&2; exit 2; }
-# shellcheck disable=SC2086
-node "$ROOT/tools/web_site_smoke_run.mjs" "$ROOT/docs" line_draw $EXPECT
+if [ -n "$EXPECT" ]; then
+    node "$ROOT/tools/web_site_smoke_run.mjs" "$ROOT/docs" line_draw --expect "$EXPECT"
+else
+    node "$ROOT/tools/web_site_smoke_run.mjs" "$ROOT/docs" line_draw
+fi
