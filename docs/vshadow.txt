@@ -73,7 +73,21 @@ API WALKTHROUGH (include/ame/vshadow.h)
      rp_update_texture per frame, one blended quad over the receiver.
    The memory_game example is the worked reference (mem_app.c): the
    card corners feed the soup from the SAME helper the draw uses, so
-   the shadow cannot disagree with the card.
+   the shadow cannot disagree with the card. It runs TWO fields: the
+   cards' (receiver = the table, one quad at +3mm, masked by the cards
+   where they cover it) and the cursor cone's (its own instance, one
+   quad ABOVE the card faces). The cursor's receiver/quad ride the
+   AIM SURFACE the cone points at (the hovered card's face when there
+   is one), so its shadow lands ON the card under the cursor instead
+   of hiding behind it at table level. Two lessons from that port,
+   both measured: the card field's 0.13 penumbra is sized for 57cm
+   cards and swallows an 11cm blob whole (the cursor light uses
+   0.045); and the cone casts as its BASE DISK - the side faces'
+   shared apex-ring edges are topologically interior and cancel,
+   which hardens the tip tail, and keeping them alive with reversed
+   windings cuts interior chords that suppress the core (coverage
+   never passed ~0.7). The fan's spokes cancel, the ring stays: a
+   soft disk with a full core.
 
 THE FIELD (semantics)
 Sample (i,j) coverage: 255 deep inside the projected soup, 0 far
