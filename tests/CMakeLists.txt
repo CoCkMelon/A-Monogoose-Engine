@@ -535,6 +535,17 @@ target_link_libraries(test_vshadow PRIVATE ame::vshadow_2d)
 target_compile_definitions(test_vshadow PRIVATE AME_2D=1)
 add_test(NAME vshadow COMMAND test_vshadow)
 
+# vshadow vs a RAY-TRACED reference: per-texel stratified light-disk
+# sampling with two-sided triangle hits is the ground truth for "how soft
+# should this be". Pins the field approximation to it on the cursor-cone
+# scene: hard contact at the near-touching tip, travel-scaled widening
+# toward the floating rim, solid core (no interior-chord suppression).
+# --dump DIR writes reference-quality PPMs for visual review.
+add_executable(test_vshadow_rt test_vshadow_rt.c)
+target_link_libraries(test_vshadow_rt PRIVATE ame::vshadow_2d)
+target_compile_definitions(test_vshadow_rt PRIVATE AME_2D=1)
+add_test(NAME vshadow_rt COMMAND test_vshadow_rt)
+
 add_executable(test_events test_events.c)
 target_link_libraries(test_events PRIVATE ame::2d Threads::Threads)
 target_compile_definitions(test_events PRIVATE AME_2D=1)
