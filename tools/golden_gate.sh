@@ -65,22 +65,24 @@ REF_BISCUIT_SIZE=1555215
 # RE-RECORDED WITH THE VSHADOW SWAP, STACK-NAMED LIKE line_draw. memory_game
 # now draws its card shadows as a 50%-alpha blended coverage quad, so the
 # capture carries blended colours and lands in the same driver-rounding
-# class the REF_LINE_DRAW note measures. Two known stacks:
+# class the REF_LINE_DRAW note measures. Re-recorded again with the
+# travel-scaled penumbra (sharper contact shadows). Two known stacks:
 #
-#   4d1b81a3bdb4a5d5b564b692f4b5ce3f / 283491  ubuntu-latest, Mesa 24.x llvmpipe
-#   4527c76a59b9226e3a3f688b4c6df82b / 283608  Debian 13, Mesa 25.0.7 llvmpipe
+#   ac50a09626a836a1f7ebda702a4a2675 / 210751  ubuntu-latest, Mesa 24.x llvmpipe
+#   472225f50d14e2451d0922627a65bfad / 210387  Debian 13, Mesa 25.0.7 llvmpipe
 #
-# MEASURED, NOT ASSUMED (pixel diff of the two captures): 170 of 921,600
-# pixels differ, EVERY one by exactly 1/255 in one channel, ALL of them in
-# the shadow blend bands (luminance 134-198); no structural difference and
-# nothing outside the blend moves. The CPU side is not the source: the
-# coverage field is byte-identical under gcc -O0/-O3 and clang-19 -O2/-O3
-# on the probe scene (md5 3f5c10a704f8811c2460904468b66d58). A THIRD hash
-# is a code change and fails.
-REF_GAME_CI=4d1b81a3bdb4a5d5b564b692f4b5ce3f
-REF_GAME_CI_SIZE=283491
-REF_GAME_MESA25=4527c76a59b9226e3a3f688b4c6df82b
-REF_GAME_MESA25_SIZE=283608
+# MEASURED, NOT ASSUMED (pixel diff of the two captures): 5 of 921,600
+# pixels differ, EVERY one by exactly 1/255 in one channel (the sharp
+# shadows left almost no wide blend bands for the drivers to round
+# differently; the pre-sharpness captures differed on 170 px). The CPU
+# side is not the source: the coverage field is byte-identical under gcc
+# -O0/-O3 and clang -O2/-O3 on the probe scene (md5
+# 8993d7837699884cb83e6f3e25dbda2c). A THIRD hash is a code change and
+# fails.
+REF_GAME_CI=ac50a09626a836a1f7ebda702a4a2675
+REF_GAME_CI_SIZE=210751
+REF_GAME_MESA25=472225f50d14e2451d0922627a65bfad
+REF_GAME_MESA25_SIZE=210387
 REF_RENDER=3b3a6c3c2981b22f8b3fedb6f517067b
 # App captures (ci.yml, 320x180). line_draw and text_pad are pinned; the
 # evidence is 3 local runs AND a CI run agreeing byte-for-byte:

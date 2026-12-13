@@ -367,30 +367,34 @@ static bool vsh_project(const ame_vshadow *vs, const float v[3], float p3[3],
     return true;
 }
 
-/* penumbra halfwidth on the plane at the silhouette edge a-b (the
- * reference's per-edge theta scaled by the projection distance) */
+/* penumbra halfwidth on the plane at the silhouette edge a-b. The
+ * reference's sharpness is geometric, not a knob: its per-edge theta is
+ * the light's angular halfsize (lightRadius / light_dist) and the band
+ * scales with the projection travel, so the edge is a step where the
+ * caster touches the receiver and softens with caster height.  Both
+ * light kinds reduce to angular-halfsize x travel: dir has no light
+ * distance (the parameter IS the slope), point divides by it. */
 static float vsh_edge_width(const ame_vshadow *vs, const float a3[3],
                             const float b3[3], const float qa[2],
                             const float qb[2])
 {
     if (vs->penumbra <= 0.0f)
         return 0.0f;
-    if (vs->light_kind == 0)
-        return vs->penumbra;
     float mid[3] = { (a3[0] + b3[0]) * 0.5f, (a3[1] + b3[1]) * 0.5f,
                      (a3[2] + b3[2]) * 0.5f };
     float qm[2] = { (qa[0] + qb[0]) * 0.5f, (qa[1] + qb[1]) * 0.5f };
-    float proj[3], rel[3], tolight[3], dv[3];
-    v3sub(mid, vs->rp, rel);
+    float proj[3], tolight[3], dv[3];
     proj[0] = vs->rp[0] + vs->bu[0] * qm[0] + vs->bv[0] * qm[1];
     proj[1] = vs->rp[1] + vs->bu[1] * qm[0] + vs->bv[1] * qm[1];
     proj[2] = vs->rp[2] + vs->bu[2] * qm[0] + vs->bv[2] * qm[1];
     v3sub(proj, mid, dv);
     float travel = sqrtf(v3dot(dv, dv));
+    if (vs->light_kind == 0)
+        return vs->penumbra * travel;
     v3sub(mid, vs->lpos, tolight);
     float ld = sqrtf(v3dot(tolight, tolight));
     if (ld < 1e-4f)
-        return vs->penumbra;
+        return vs->penumbra * travel;
     return vs->penumbra * travel / ld;
 }
 
@@ -750,7 +754,11 @@ bool ame_vshadow_field(ame_vshadow *vs, int w, int h, float half_u,
         }
     }
 
-    /* pass 3: the coverage levels */
+    /* pass 3: the coverage levels. Sub-texel penumbras are floored at
+     * 0.75 texel (the reference's theta floor) so near-contact edges
+     * antialias as a short ramp instead of aliasing into stair-steps -
+     * the coverage profile itself is unchanged. */
+    float w_floor = 0.75f * (du < dv ? du : dv);
     for (int i = 0; i < n; i++) {
         float cov;
         float d2 = vs->f_dist[i];
@@ -758,6 +766,8 @@ bool ame_vshadow_field(ame_vshadow *vs, int w, int h, float half_u,
         if (d2 >= 1e30f || we <= 0.0f) {
             cov = vs->f_inside[i] ? 1.0f : 0.0f;
         } else {
+            if (we < w_floor)
+                we = w_floor;
             float d = sqrtf(d2);
             float t = (vs->f_inside[i] ? d : -d) / we;
             if (t > 1.0f)
