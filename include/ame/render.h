@@ -892,6 +892,23 @@ typedef struct {
     int  compute_ssbo_bindings; /* usable SSBO binding points; 0 when absent */
     int  compute_max_work_groups; /* smallest of the three work-group-count
                                    * limits; 0 when absent */
+
+    /* DEPTH-STATE TRAFFIC, cumulative since rp_init, counted in EVERY build
+     * (issue #3). The renderer shadows the driver's depth mask and compare so
+     * it never has to ASK for them (glGetBooleanv(GL_DEPTH_WRITEMASK) ~13 ms
+     * and glGetIntegerv(GL_DEPTH_FUNC) ~62 ms, measured on a browser WebGL
+     * context). The shadow was originally worth only the queries it replaced:
+     * every write went to the driver anyway, so it avoided zero calls.
+     *
+     * depth_state_calls counts requests, depth_state_skips counts the ones the
+     * shadow answered without touching the driver. They exist so that a TEST
+     * can assert the skip: tests/test_render.c drives a pass twice with
+     * identical depth state and requires the second to cost nothing, which
+     * fails if the compare is ever removed. Before these were exposed the only
+     * evidence was a manual run under -DAME_RP_STATE_STATS, i.e. a number
+     * nobody could reproduce - the reason they are unconditional now. */
+    unsigned long depth_state_calls;
+    unsigned long depth_state_skips;
 } ame_rp_caps;
 const ame_rp_caps *rp_caps(void);
 

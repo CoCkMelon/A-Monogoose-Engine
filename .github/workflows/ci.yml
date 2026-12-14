@@ -1940,6 +1940,38 @@ jobs:
       # in-sync tree PASSES, and a table left stale after a shader edit FAILS.
       - name: shader bake is current (generated/ matches shaders/)
         run: tools/shader_bake_check.sh "$GITHUB_WORKSPACE"
+      # Same job, same reason: pure source analysis, no build, cannot flake.
+      # A RECORDED CONSTANT THAT NOTHING PRODUCES OR COMPARES (issue #3). Four
+      # pieces of evidence in this tree were true when written and guard
+      # nothing. The sharpest was golden_gate.sh's "byte-identical under gcc
+      # -O0/-O3 and clang -O2/-O3 (md5 8993d783...)" - a compiler matrix
+      # recorded as PROSE that no script, test or artefact could verify or
+      # refute, retyped by hand inside a comment-only commit. A hash that
+      # appears nowhere but inside a comment is a number somebody typed once;
+      # docs/compute.txt had a second one. Both are now deleted or explained.
+      # Two controls are pinned in the checker's header: a lone hash in a gate
+      # comment FAILS, and a prose proof in docs/ FAILS.
+      - name: recorded constants have an executable referent
+        run: tools/dead_constant_check.sh "$GITHUB_WORKSPACE"
+      # tools/check_all.sh's table is hand-maintained, so its failure mode is a
+      # NEW gate nobody adds - and then the one command people run before
+      # pushing silently stops covering the tree, which is the whole point of
+      # having it. This asserts the table matches the directory.
+      - name: check_all covers every gate in the tree
+        run: |
+          missing=""
+          for f in tools/*_check.sh; do
+            b=$(basename "$f")
+            # check_all.sh is itself a *_check.sh; it cannot list itself.
+            [ "$b" = "check_all.sh" ] && continue
+            grep -q "$b" tools/check_all.sh || missing="$missing $b"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::tools/check_all.sh does not cover:$missing"
+            echo "Add the gate(s) to the table in tools/check_all.sh."
+            exit 1
+          fi
+          echo "check_all covers all $(ls tools/*_check.sh | grep -vc 'check_all.sh$') gates"
       - name: GL binding modes both compile
         run: tools/gl_targets_check.sh "$GITHUB_WORKSPACE"
       # Same job, same reason: pure source analysis, nothing to build, nothing to

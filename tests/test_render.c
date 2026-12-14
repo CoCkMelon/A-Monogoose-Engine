@@ -5227,6 +5227,79 @@ ame_rp_desc d_restore = {
         }
         rp_shutdown();
     }
+
+    /* --- THE DEPTH-STATE SKIP MUST ACTUALLY SKIP (issue #3) ----------------
+     * 2cf91a8 made depth_mask_set/depth_func_set compare against the shadow
+     * before calling the driver, which is right - but its evidence was a
+     * manual run under -DAME_RP_STATE_STATS (memory_game 121/121, biscuit
+     * 80/80, walker 121/121). Nothing in the tree asserted it, so the compare
+     * could be deleted in a refactor and every gate would stay green while the
+     * engine quietly went back to 100% redundant driver traffic.
+     *
+     * THIS is the assertion. Two passes with IDENTICAL depth configuration:
+     * the second one asks for exactly what the first already established, so
+     * its requests must be answered by the shadow and cost zero driver calls.
+     * rp_caps()->depth_state_{calls,skips} are counted in every build for
+     * exactly this purpose.
+     *
+     * A "pixels are still right" assertion cannot catch this - the restore
+     * path makes redundant calls harmless, just slow. So the test counts. */
+    UT_CASE("depth state: a repeated depth mask/func is skipped, not re-sent (#3)");
+    {
+        if (rp_init(&(ame_rp_desc){ .width = W, .height = H,
+                                    .max_quads = 4096, .cam = cam3,
+                                    .max_passes = 8, .depth_test = true,
+                                    .blend = false,
+                                    .clear = { 0, 0, 0, 1 } }) != 0)
+            UT_ASSERTF(0, "init: %s", ame_last_error());
+
+        int p1 = rp_pass_create(&(ame_rp_pass_desc){
+            .depth = AME_RP_DEPTH_TEST,
+            .depthfunc = AME_RP_DEPTHFUNC_LEQUAL });
+        int p2 = rp_pass_create(&(ame_rp_pass_desc){
+            .depth = AME_RP_DEPTH_TEST,
+            .depthfunc = AME_RP_DEPTHFUNC_LEQUAL });
+        UT_ASSERTF(p1 >= 0 && p2 >= 0, "pass create failed (%d/%d)", p1, p2);
+
+        /* frame 1: pass 1 establishes TEST + LEQUAL on the driver */
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = p1 });
+        rp_end_frame();
+        /* rp_caps() returns a pointer to ONE static buffer that every call
+         * overwrites, so it must be RE-READ after each frame, never cached
+         * across one - a cached pointer silently reports the same snapshot
+         * twice and makes a delta look like 0. */
+        unsigned long calls1 = rp_caps()->depth_state_calls;
+        unsigned long skips1 = rp_caps()->depth_state_skips;
+
+        /* frame 2: pass 2 asks for THE SAME state. Every request must be
+         * skipped - 0 driver calls - or the shadow is not being consulted. */
+        rp_begin_frame();
+        rp_pass_begin(&(ame_rp_pass_frame){ .pass = p2 });
+        rp_end_frame();
+        unsigned long calls2 = rp_caps()->depth_state_calls;
+        unsigned long skips2 = rp_caps()->depth_state_skips;
+        /* APPLIED = requests the driver actually saw. depth_state_calls counts
+         * REQUESTS (skipped ones included), so the number that must be zero
+         * here is the difference calls - skips, not calls itself. Getting that
+         * wrong is easy in both directions, which is why the fields are two
+         * counters rather than one "applied": a test asserting calls==0 would
+         * be asserting that no pass configures depth at all. */
+        unsigned long applied1 = calls1 - skips1;
+        unsigned long applied2 = calls2 - skips2;
+
+        UT_ASSERTF(calls2 > 0,
+                   "the counters never moved - are they compiled out?");
+        UT_ASSERTF(calls2 > calls1,
+                   "pass 2 requested nothing: the pass did not configure depth, "
+                   "so this case proves nothing");
+        UT_ASSERTF(applied2 == applied1,
+                   "pass 2 sent %lu depth call(s) to the driver that the shadow "
+                   "already answered; the compare in the setters is gone or "
+                   "bypassed (%lu request(s), %lu skipped this frame)",
+                   applied2 - applied1, calls2 - calls1, skips2 - skips1);
+        rp_shutdown();
+    }
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroyContext(dpy, ctx);
     eglTerminate(dpy);
