@@ -486,9 +486,19 @@ PROOF THAT THE 2-D FORM IS EQUIVALENT, NOT MERELY CLOSE. `examples/solar_gpu`
 was converted: the rings stay 1-D (a flat run of segments is honestly 1-D) and
 the spheres became a genuine 2-D grid, one invocation per (longitude, latitude)
 cell, reading `gl_GlobalInvocationID.xy` instead of unpacking an index. The
-frame rendered before and after the change is BYTE-IDENTICAL
-(md5 360b9845d80a1547517a6b4e1f9226f6), so the tessellation, winding, packed
-vertex slots and normals all survived the rewrite exactly.
+frame rendered before and after the change is BYTE-IDENTICAL, so the
+tessellation, winding, packed vertex slots and normals all survived the rewrite
+exactly.
+
+  NOT REPRODUCIBLE FROM THIS TREE, AND SAID SO. The md5 of that frame used to
+  be quoted here (360b9845d80a1547517a6b4e1f9226f6) and nothing in this tree
+  produces or compares it: `solar_gpu` has no golden, no `AME_SCREENSHOT`
+  recipe in CI, and `tools/dead_constant_check.sh` flags exactly this shape - a
+  hash that appears once, in prose, beside an assertion that an equality was
+  verified. The claim itself is not in doubt (the conversion is in the tree and
+  its mutations are tested by test_compute_sim); what was missing was a command.
+  To restore the hash, add solar_gpu to tools/golden_gate.sh with a stack-named
+  reference the way game_shot.png has, and quote the hash the gate compares.
 
 Two mutations confirm the test is load-bearing rather than decorative:
 

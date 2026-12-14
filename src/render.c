@@ -1875,8 +1875,28 @@ static void vbo_write(size_t offset, size_t bytes, const void *src) {
     rhi_buffer_update(S.vbo, offset, src, bytes);
 }
 
-#ifdef AME_RP_STATE_STATS
+/* DEPTH-STATE TRAFFIC, ALWAYS COUNTED (issue #3).
+ *
+ * These used to exist only under -DAME_RP_STATE_STATS, which made the skip
+ * unverifiable in the build nobody instruments: the numbers in 2cf91a8
+ * (memory_game 121/121, biscuit 80/80, walker 121/121) came from a manual run
+ * with the ifdef on, and nothing in the tree could reproduce or refute them.
+ * That is the same shape as a hash typed into a comment.
+ *
+ * The fix is to make the traffic OBSERVABLE in every build and let a test
+ * assert it: rp_caps() exposes the counters below, and tests/test_render.c
+ * requires that a frame re-requesting the same depth state issues fewer driver
+ * calls than the number of requests. That assertion goes red if the compare in
+ * the setters is removed - which is the only way to keep it from rotting back
+ * into "tracked but never consulted".
+ *
+ * Cost: two increments per depth-state request. The skip exists to AVOID driver
+ * round-trips of ~13 ms (mask) and ~62 ms (func) measured on WebGL, so a
+ * counter is not the thing worth #ifdef-ing out. The destructor print stays
+ * behind AME_RP_STATE_STATS for ad-hoc measurement. */
 static unsigned long g_state_calls, g_state_skips;
+
+#ifdef AME_RP_STATE_STATS
 __attribute__((destructor)) static void state_stats_dump(void) {
     fprintf(stderr, "RP_STATE_STATS calls=%lu skipped=%lu applied=%lu\n",
             g_state_calls, g_state_skips, g_state_calls - g_state_skips);
@@ -1889,13 +1909,11 @@ __attribute__((destructor)) static void state_stats_dump(void) {
  * stop querying the driver (a synchronous stall on the web), which is only
  * safe if there is exactly one place that changes it. */
 static void depth_mask_set(bool write) {
-#ifdef AME_RP_STATE_STATS
     g_state_calls++;
-    if (S.live.depth_mask == write) { g_state_skips++; return; }
-#else
-    if (S.live.depth_mask == write)
+    if (S.live.depth_mask == write) {
+        g_state_skips++;
         return; /* shadow already matches the driver: skip the call */
-#endif
+    }
     rhi_depth_mask(write ? GL_TRUE : GL_FALSE);
     S.live.depth_mask = write;
 }
@@ -1903,13 +1921,11 @@ static void depth_mask_set(bool write) {
 /* the same contract for the compare: one writer, so the shadow of it is
  * never stale and the driver never has to be asked */
 static void depth_func_set(GLenum f) {
-#ifdef AME_RP_STATE_STATS
     g_state_calls++;
-    if (S.live.depth_func == (int)f) { g_state_skips++; return; }
-#else
-    if (S.live.depth_func == (int)f)
+    if (S.live.depth_func == (int)f) {
+        g_state_skips++;
         return; /* same: the tracked value is the truth (see S.live) */
-#endif
+    }
     rhi_depth_func(f);
     S.live.depth_func = (int)f;
 }
@@ -5615,6 +5631,8 @@ const ame_rp_caps *rp_caps(void) {
     c.compute_gl_minor = g_compute_minor;
     c.compute_ssbo_bindings = C_SSBO_CAP;
     c.compute_max_work_groups = C_MAX_DISPATCH;
+    c.depth_state_calls = g_state_calls;
+    c.depth_state_skips = g_state_skips;
     return &c;
 }
 

@@ -619,6 +619,35 @@ No creating textures per frame, no leaks. comps == 1 uploads as
 COVERAGE (white RGB + coverage alpha, CPU-expanded); comps 3/4 are
 RGB/RGBA.
 
+DEPTH-STATE TRAFFIC (rp_caps()->depth_state_calls / depth_state_skips; issue
+#3). The renderer shadows the driver's depth mask and compare because ASKING
+for them is a synchronous round-trip on a browser WebGL context: glGetBooleanv
+(GL_DEPTH_WRITEMASK) measured ~13 ms and glGetIntegerv(GL_DEPTH_FUNC) ~62 ms
+under Chromium's software GL. The shadow was once worth only the queries it
+replaced - every write still went to the driver, so it avoided zero calls
+(2cf91a8 measured the redundancy at 100%: memory_game 121/121, biscuit 80/80,
+walker 121/121). depth_mask_set/depth_func_set now compare against the shadow
+first and return without calling the driver when the state already matches.
+
+The two counters are cumulative since rp_init and counted in EVERY build.
+depth_state_calls counts REQUESTS (skipped ones included); the number the
+driver saw is calls - skips. They exist so a test can assert the skip:
+tests/test_render.c drives two passes with identical depth state and requires
+the second frame's applied count not to move. That assertion goes red if the
+compare is removed (verified), which is what keeps the shadow from rotting back
+into "tracked but never consulted". The earlier evidence for this fix was a
+manual run under -DAME_RP_STATE_STATS - a number nobody could reproduce, which
+is why the counters are unconditional now.
+
+Related latent bug, fixed in the same change: rp_init seeded the SHADOW to
+GL_LEQUAL while the DRIVER kept the GL default GL_LESS. Nothing compared
+against the shadow, so the disagreement was unobservable - until the skip made
+"set LEQUAL" a no-op, at which point two passes at equal depth resolved in the
+wrong order (the per-pass depth-compare case in test_render failed: centre
+255,0,0 where 0,0,255 was required). rp_init now writes the tracked state to the
+driver once, so the shadow and the driver are told the same thing at boot. A
+shadow is only trustworthy if the thing it shadows was told the same value.
+
 EXAMPLE API (render.h, extern "C")
   ame_rp_desc d = { .width = w, .height = h, .max_quads = 16384,
                     .depth_test = true, .blend = true,

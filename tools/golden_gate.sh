@@ -75,19 +75,57 @@ REF_BISCUIT_SIZE=1555215
 # pixels differ, EVERY one by exactly 1/255 in one channel (the sharp
 # shadows left almost no wide blend bands for the drivers to round
 # differently; the pre-sharpness captures differed on 170 px). The CPU
-# side is not the source: the coverage field is byte-identical under gcc
-# -O0/-O3 and clang -O2/-O3 on the probe scene (md5
-# 8993d7837699884cb83e6f3e25dbda2c). A THIRD hash is a code change and
-# fails.
+# side is not the source - the sharper shadows left fewer wide blend
+# bands for the driver to round. A THIRD hash on the same capture is a
+# code change and fails.
+#
+# WHAT WAS HERE AND WHY IT IS GONE (issue #3). This block used to continue:
+# "the coverage field is byte-identical under gcc -O0/-O3 and clang -O2/-O3 on
+# the probe scene (md5 8993d783...)". That sentence was TRUE and UNCHECKABLE,
+# which made it worse than absent: no script, test or artifact in the tree
+# produced or reproduced that hash, so `git log -S'8993d783'` finds it typed
+# by hand into a comment-only commit (51fe0c1) - re-measured once in a prior
+# session and retyped. tools/dead_constant_check.sh now fails on exactly this
+# shape: a hash that appears nowhere but inside a comment.
+#
+# The claim is not abandoned, it is scheduled. It becomes real when the FP
+# pin gets a pixel it actually protects: raymarch_arcade's CPU shader pinned
+# deterministic (AME_FIXED_FRAME_DT fixes its only temporal input) and a
+# committed probe that re-runs the four compiler configurations. Until that
+# command exists the sentence stays deleted, because a dead claim in a gate
+# file costs more than no claim - it makes the file look maintained.
 REF_GAME_CI=ac50a09626a836a1f7ebda702a4a2675
 REF_GAME_CI_SIZE=210751
 REF_GAME_MESA25=472225f50d14e2451d0922627a65bfad
 REF_GAME_MESA25_SIZE=210387
 REF_RENDER=3b3a6c3c2981b22f8b3fedb6f517067b
+# THE REFERENCE SET IS LISTED HERE ON PURPOSE, as a comment, because a constant
+# that appears exactly once in the tree is indistinguishable from a dead one
+# (tools/dead_constant_check.sh enforces that rule). These five are the
+# tool's own references; every one is compared below, and this index exists so
+# a reader (and the lint) can see the whole set in one place instead of
+# discovering that REF_RENDER is only mentioned once, at its use site.
+#   REF_BISCUIT  4189d2cd...  biscuit_shot.ppm
+#   REF_GAME_CI  ac50a096...  game_shot.png, Mesa 24.x llvmpipe
+#   REF_GAME_MESA25 472225f5... game_shot.png, Mesa 25.0.7 llvmpipe
+#   REF_RENDER   3b3a6c3c...  render_golden.png
+#   REF_TEXT_PAD 0c10f8bf...  app_text_pad.ppm
+# REF_RENDER has no run history recorded above because it has been stable since
+# the gate was introduced; it is the ONLY reference whose capture path
+# (test_render, no window, no flip) has no driver-rounding axis at all.
 # App captures (ci.yml, 320x180). line_draw and text_pad are pinned; the
-# evidence is 3 local runs AND a CI run agreeing byte-for-byte:
-#   app_line_draw.ppm  76cfd78a64c90a93fa2bef85ac7f05b8
+# evidence is 3 local runs AND a CI run agreeing byte-for-byte.
+#   app_line_draw.ppm  REF_LINE_DRAW_CI / REF_LINE_DRAW_MESA25 (below)
 #   app_text_pad.ppm   0c10f8bf70faedec6255869f311b7189
+#
+# The OLD line_draw reference (76cfd78a...) is deliberately NOT quoted here.
+# It was a BLANK FRAME - one colour across all 57 600 pixels, because headless
+# there is no mouse and line_draw only draws where the mouse has been held. It
+# was pinned, compared and reported ok for months while being incapable of
+# regressing. Quoting its hash would be quoting a constant that no longer names
+# anything real; the story is in the REF_LINE_DRAW note below, which is where a
+# reader looks for it. See tools/dead_constant_check.sh for why a lone hash in
+# prose is a defect in its own right.
 #
 # raymarch_arcade IS NOT PINNED AND MUST NOT BE: it produced a DIFFERENT hash
 # on every one of 3 consecutive local runs (361bf1eb..., c6bff9c5..., and the
