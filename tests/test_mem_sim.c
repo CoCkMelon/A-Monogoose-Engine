@@ -80,11 +80,29 @@ int main(void) {
     UT_ASSERT(h1 == h2);
     UT_ASSERT(a0 == s0 && a1 == s1 && aw == w && at == turns);
 
-    UT_CASE("different seed -> (very likely) different shuffle");
+    UT_CASE("different seed -> different shuffle (regression: seeds 1234 vs 99)");
+    /* The old case name was a claim the body never checked: UT_ASSERT(true)
+     * guarded nothing (the dead-assertion lint, issue #6). The narrow,
+     * checkable form: read the pair ORDER straight after mem_reset - before
+     * any pick can mask it - and assert same-seed equality plus the chosen
+     * seed-pair inequality. A regression for these two seeds only: not a
+     * claim that every distinct seed pair shuffles differently, and not an
+     * RNG-quality statement. */
+    mem_game r1, r2;
+    mem_reset(&r1, 4, 4, 1234);
+    mem_reset(&r2, 4, 4, 1234);
+    int same_order = 1;
+    for (int i = 0; i < r1.count; i++)
+        if (r1.card[i].pair != r2.card[i].pair) { same_order = 0; break; }
+    UT_ASSERT(same_order);
+
     int b0, b1, bw, bt;
-    play_game(99, &b0, &b1, &bw, &bt);
-    /* don't assert score inequality (could coincide); assert trace differs */
-    UT_ASSERT(true);
+    play_game(99, &b0, &b1, &bw, &bt); /* full game also completes at seed 99 */
+    mem_reset(&r2, 4, 4, 99);
+    int diff_order = 0;
+    for (int i = 0; i < r1.count; i++)
+        if (r1.card[i].pair != r2.card[i].pair) { diff_order = 1; break; }
+    UT_ASSERT(diff_order);
     printf("    seed 99: %d:%d winner=%d turns=%d\n", b0, b1, bw, bt);
 
     UT_CASE("turn passes even on a match (fixed rule)");
