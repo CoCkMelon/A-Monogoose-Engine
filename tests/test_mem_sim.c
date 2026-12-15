@@ -80,12 +80,38 @@ int main(void) {
     UT_ASSERT(h1 == h2);
     UT_ASSERT(a0 == s0 && a1 == s1 && aw == w && at == turns);
 
-    UT_CASE("different seed -> (very likely) different shuffle");
+    UT_CASE("different seed -> a different deal (and one seed -> the same deal)");
     int b0, b1, bw, bt;
-    play_game(99, &b0, &b1, &bw, &bt);
-    /* don't assert score inequality (could coincide); assert trace differs */
-    UT_ASSERT(true);
+    uint32_t h3 = play_game(99, &b0, &b1, &bw, &bt);
     printf("    seed 99: %d:%d winner=%d turns=%d\n", b0, b1, bw, bt);
+    /* WHAT THIS CLAIMS: two NAMED seeds on one grid deal differently. It is
+     * checked at reset, before any play, because that is the property the case
+     * is named for - and because the SCORE cannot carry it: seeds 1234 and 99
+     * both finish 5:3, which is precisely why this body asserted nothing for as
+     * long as it did (a named claim with no command behind it).
+     *
+     * WHAT IT DOES NOT CLAIM: that distinct seeds must deal differently in
+     * general (they need not - the deal is a function of the seed, and a
+     * generator may collide), nor anything about the generator's distribution.
+     * The card count is printed, not pinned, so changing the shuffle algorithm
+     * legitimately does not make this fail. */
+    {
+        mem_game once, twice, other;
+        mem_reset(&once, 4, 4, 1234);
+        mem_reset(&twice, 4, 4, 1234);
+        mem_reset(&other, 4, 4, 99);
+        for (int i = 0; i < once.count; i++)
+            UT_ASSERT(once.card[i].pair == twice.card[i].pair);
+        int moved = 0;
+        for (int i = 0; i < once.count; i++)
+            if (once.card[i].pair != other.card[i].pair)
+                moved++;
+        printf("    seed 1234 vs 99: %d of %d cards dealt differently\n", moved, once.count);
+        UT_ASSERT(moved > 0);
+    }
+    /* and the deal has to reach the trace the replay gate would hash, not just
+     * sit in the array: same play policy, different deal, different trace. */
+    UT_ASSERT(h3 != h1);
 
     UT_CASE("turn passes even on a match (fixed rule)");
     mem_game m;
