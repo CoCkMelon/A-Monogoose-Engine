@@ -1,0 +1,47 @@
+ame-next ENGINE SPEC
+File: unity.txt
+
+GOAL
+A SKIN over the public C API: optional Unity-style names that are
+pure renames of the engine's snake_case symbols. The skin can
+change; the symbols cannot. Measured identity, not aspiration -
+see THE FIXTURE below.
+
+WHAT IT IS
+include/ame/unity.h is a header of #define renames (Awake = app_init,
+Setup = app_loop, FixedUpdate = app_fixed, Update = app_step,
+OnRender = app_render, OnResize = app_resize, OnEvent = app_event,
+OnDestroy = app_quit, plus service/input/render/prefab/math
+spellings - TimeScale, Held, InitRenderer, SpawnPrefab, Vector3, ...).
+Usage:
+    #include <ame/ame_all.h>
+    #include <ame/unity.h>          // opt in; nothing else changes
+Nothing else is renamed. The engine keeps calling app_init / app_fixed
+/ ... and the macros make those the same functions. A project can
+define AME_UNITY_STRICT to turn the lowercase spellings into compile
+errors; that is a per-project choice, not an engine default.
+
+WHAT IT IS NOT
+No wrappers (no extra call, no branch, no ABI change), no second set
+of symbols, no component objects. docs/components.txt permits
+"Unity-like FILE organization" and refuses the rest ("no per-entity
+vtable, no virtual Awake/Start/Update/LateUpdate"); principles.txt
+CORE IDEA 2 bans runtime type lookup, so GetComponent/Destroy/Find
+and friends are absent on purpose.
+
+BORDER
+The Unity vocabulary stays at APP level only. Behaviour tables keep
+their lowercase .init/.update/.draw fields: struct members cannot
+collide with a capitalised alias, which is a second reason for the
+border.
+
+THE FIXTURE (tools/unity_alias/check.sh - wired into check_all.sh
+and the CI source-analysis job)
+Bounded proof, issue #6 (ruling 7736083447): for the fixture TU it
+shows both spellings of a hook resolve to one symbol, the Unity
+names vanish at preprocessing, and aliased types are the engine's
+own types. Two negative controls show the detection bites: a
+planted wrapper goes red; a missing include fails VISIBLY and never
+skips to green. What it does NOT prove: repo-wide structure (nm -g
+is blind to statics in other TUs) and nothing about arbitrary code's
+semantics. It runs per toolchain (honours $CC).

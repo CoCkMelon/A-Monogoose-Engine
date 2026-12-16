@@ -1972,6 +1972,16 @@ jobs:
             exit 1
           fi
           echo "check_all covers all $(ls tools/*_check.sh | grep -vc 'check_all.sh$') gates"
+      # The unity alias fixture, wired here because a fixture nobody runs is
+      # a fixture nobody trusts (issue #6 ruling 7736083447). Bounded scope +
+      # negative controls: a planted wrapper must go red, a missing include
+      # must fail visibly - never a green skip. Both toolchains the runner
+      # ships: "on each toolchain that runs it" is a property of the run, not
+      # of a comment.
+      - name: unity alias fixture is a pure rename (with negative controls)
+        run: |
+          CC=gcc   sh tools/unity_alias/check.sh "$GITHUB_WORKSPACE"
+          CC=clang sh tools/unity_alias/check.sh "$GITHUB_WORKSPACE"
       - name: GL binding modes both compile
         run: tools/gl_targets_check.sh "$GITHUB_WORKSPACE"
       # Same job, same reason: pure source analysis, nothing to build, nothing to
