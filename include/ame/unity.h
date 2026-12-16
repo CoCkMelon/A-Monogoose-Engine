@@ -28,7 +28,7 @@
  *
  * USAGE
  *   #include <ame/ame_all.h>
- *   #include <ame/ame_unity.h>      // opt in; nothing else changes
+ *   #include <ame/unity.h>          // opt in; nothing else changes
  *
  *   int Awake(void)               { ... return 0; }   // = app_init
  *   ame_loop_desc Setup(void)     { return ame_loop_defaults(); }  // = app_loop

@@ -125,6 +125,7 @@ GATES='
 3	web_site_smoke	web_site_smoke_check.sh	NODE
 4	web_boot	web_boot_check.sh	CMAKE NINJA NODE CHROME
 4	web_capture_parity	web_capture_parity_check.sh	CMAKE NINJA NODE CHROME PY
+1	unity_alias	unity_alias/check.sh	CC
 '
 
 # --- prerequisite resolution ------------------------------------------------
@@ -151,6 +152,7 @@ have_prereq() {
         # stock SDL3), which is why CI has a dedicated apt step for them.
         WAYLAND) pkg-config --exists wayland-client >/dev/null 2>&1 ;;
         CHROME) [ -n "${CHROME_PATH:-}" ] && [ -x "${CHROME_PATH:-/nonexistent}" ] ;;
+        CC)     command -v "${CC:-cc}" >/dev/null 2>&1 ;;
         *)      return 0 ;;
     esac
 }
