@@ -117,6 +117,9 @@ GATES='
 2	render_gl_surface	render_gl_surface_check.sh	CMAKE NINJA
 2	sdlop_platform	sdlop_platform_check.sh	CMAKE NINJA PY WAYLAND
 3	web_audio	web_audio_check.sh	NODE ZIG
+# The replay-parity gate is the one non-web gate that needs a wasm target:
+# it runs the SAME fixture natively and under wasm32-wasi and compares state.
+3	replay_parity	replay_parity_check.sh	CC NODE ZIG
 3	web_audio_pump	web_audio_pump_check.sh	NODE ZIG PY
 3	web_sdlop	web_sdlop_check.sh	CMAKE NINJA NODE ZIG
 3	web_gpu	web_gpu_check.sh	CMAKE NINJA NODE ZIG
