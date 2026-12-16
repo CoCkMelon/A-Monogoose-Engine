@@ -379,6 +379,15 @@ jobs:
           cd ..
           sh tools/golden_gate.sh build
 
+      # The FP pin made executable (issue #3 menu item 3; 7676583593,
+      # 7676612913): Part A proves the parity-TU #error guards bite (the
+      # fast-math control is the mutation it is certain about); Part B runs
+      # the flag matrix and requires the captures identical WITHIN the run -
+      # one stack, no references, no --bless, so the dual-stack single-hash
+      # inference is never asked to carry a second axis.
+      - name: fp pin gate (parity guards + flag matrix)
+        run: sh tools/fp_pin_check.sh "$GITHUB_WORKSPACE"
+
       - name: release build (warnings-as-errors, -O3, LTO)
         run: |
           cmake -S . -B build-rel -G Ninja \

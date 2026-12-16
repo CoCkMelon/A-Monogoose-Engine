@@ -1,3 +1,26 @@
+/* THE FP PIN, ASSERTED (issue #3 menu item 3; 7676583593: the pin held "by
+ * absence of a flag, not by assertion"). This TU's claims are BIT identity
+ * (memcmp twins below): the SSE2 and scalar math.h paths must agree to the
+ * bit, and cglm is the correctness oracle. Contraction (FMA) or fast-math
+ * anywhere in the flag set can silently break those identities and make a
+ * FLAG look like a math bug - or a math bug look like a flag. The rule this
+ * asserts: no flag may enable FMA or fast-math inside a parity scope. The
+ * x86 FMA macros are gated to x86 because FMA is baseline ISA elsewhere
+ * (arm64) and the pin's measured scope is the SSE2 path (math.h:90-92).
+ * tools/fp_pin_check.sh proves these guards bite (its Part A controls). */
+#if defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
+# error "fast-math inside a parity scope: the math.h bit-identity pin needs -ffp-contract=off and no -ffast-math (tools/fp_pin_check.sh)"
+#endif
+/* __FMA__ (not __FP_FAST_FMA*): measured 2026-12-17, gcc 15 and 14 -
+ * -mno-fma clears __FMA__ but leaves __FP_FAST_FMA defined, because that
+ * macro reports fma() BUILTIN availability on the arch, not contraction or
+ * instruction selection. The hazards here are FMA instruction fusion (which
+ * -mno-fma disables and __FMA__ reports) and cglm's __FMA__-gated
+ * _mm_fmadd_ps path (7676583593); both track __FMA__, so that is the key. */
+#if (defined(__x86_64__) || defined(__i386__)) && defined(__FMA__)
+# error "FMA inside a parity scope: a -mfma/-march=* flag reached a parity TU (tools/fp_pin_check.sh)"
+#endif
+
 /* math parity vs cglm: CORRECTNESS oracle (asserted) + perf table
  * (informational). Built only when cglm is installed (pkg-config);
  * cglm never becomes an engine dependency - it is a test oracle, the
