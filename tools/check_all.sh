@@ -126,6 +126,7 @@ GATES='
 4	web_boot	web_boot_check.sh	CMAKE NINJA NODE CHROME
 4	web_capture_parity	web_capture_parity_check.sh	CMAKE NINJA NODE CHROME PY
 1	unity_alias	unity_alias/check.sh	CC
+1	api_census	api_census_check.sh	PY
 '
 
 # --- prerequisite resolution ------------------------------------------------
