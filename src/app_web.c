@@ -43,6 +43,7 @@
 /* rhi_start/rhi_ready: the backend bring-up contract (src/internal/rhi.h).
  * Internal on purpose - the bootstrap is engine code, and the PUBLIC headers
  * do not grow a GPU-backend concept for one target's wiring. */
+#include "internal/audio_backend_impl.h"
 #include "internal/capture_shot.h"
 #include "internal/rhi.h"
 
@@ -148,7 +149,9 @@ void ame_loop_set_scale(float scale) { ame_time_set_scale(&g_time, scale); }
  * 30 Hz runs the sim slow - as it should, because it IS slow - instead of
  * bursting. Web-only on purpose: dt stays exactly 1/hz and steps stay whole,
  * so the step policy, determinism and replays are untouched. */
-#define AME_WEB_MIN_FRAME_HZ 30.0
+/* AME_WEB_MIN_FRAME_HZ lives in internal/audio_backend_impl.h: the number is
+ * one side of THE audio capacity relation (ring_seconds > 2/min_frame_hz),
+ * and a constant asserted between two TUs must have ONE home. */
 
 static void resolve_loop(void) {
     ame_loop_desc d = app_loop();

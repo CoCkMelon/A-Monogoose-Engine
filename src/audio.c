@@ -159,7 +159,7 @@ bool audio_init_cap(int sample_rate, int channels, int n) {
         free(S.ring_heap);   /* safe: detached above */
 
     memset(&S, 0, sizeof S);
-    S.rate = sample_rate > 0 ? sample_rate : 48000;
+    S.rate = sample_rate > 0 ? sample_rate : AME_AUDIO_DEFAULT_RATE;
     S.channels = channels == 2 ? 2 : 1;
     S.master = 1.0f;
     S.ring_heap = fresh;

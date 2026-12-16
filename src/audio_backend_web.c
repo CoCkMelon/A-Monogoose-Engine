@@ -122,10 +122,11 @@ ame_audio_backend *ame_audio_backend_web_create(int sample_rate, int channels,
     /* power-of-two in SAMPLES, rounded AFTER the multiply (#266 review:
      * pow2(frames) * channels is not a power of two for 3+ channels, and
      * the mask arithmetic below would corrupt - 5.1/6.1/7.1 were traps) */
-    uint32_t request = buffer_frames > 0 ? (uint32_t)buffer_frames : 4096u;
+    uint32_t request = buffer_frames > 0 ? (uint32_t)buffer_frames
+                                         : (uint32_t)AME_WEB_AUDIO_DEFAULT_BUFFER_FRAMES;
     uint32_t want = request * 2u * (uint32_t)channels;
-    if (want < 4096u * (uint32_t)channels)
-        want = 4096u * (uint32_t)channels;
+    if (want < (uint32_t)AME_WEB_AUDIO_DEFAULT_BUFFER_FRAMES * (uint32_t)channels)
+        want = (uint32_t)AME_WEB_AUDIO_DEFAULT_BUFFER_FRAMES * (uint32_t)channels;
     be->cap_samples = web_pow2_at_least(want);
     be->ring = calloc(be->cap_samples, sizeof(float));
     if (!be->ring) {
