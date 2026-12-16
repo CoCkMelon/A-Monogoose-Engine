@@ -1982,6 +1982,12 @@ jobs:
         run: |
           CC=gcc   sh tools/unity_alias/check.sh "$GITHUB_WORKSPACE"
           CC=clang sh tools/unity_alias/check.sh "$GITHUB_WORKSPACE"
+      # The tracked-census recipe's acceptance test (issue #6, 7736258972):
+      # every reference class lands in its own column, and a planted
+      # header-only call moves the count. The census is an instrument - the
+      # dispositions come later, in the docs PR.
+      - name: census recipe columns hold (planted-call control)
+        run: sh tools/api_census_check.sh "$GITHUB_WORKSPACE"
       - name: GL binding modes both compile
         run: tools/gl_targets_check.sh "$GITHUB_WORKSPACE"
       # Same job, same reason: pure source analysis, nothing to build, nothing to
