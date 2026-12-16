@@ -908,7 +908,18 @@ if(CGLM_FOUND)
     add_executable(test_math_cglm test_math_cglm.c)
     target_link_libraries(test_math_cglm PRIVATE ame::3d ${CGLM_LIBRARIES})
     target_include_directories(test_math_cglm PRIVATE ${CGLM_INCLUDE_DIRS})
+    # THE PARITY PIN, ARMED (issue #3, 7676583593 + PR #331): contraction
+    # off AND FMA disarmed where the toolchain has it. Measured on CI
+    # (Ubuntu gcc 15.2): __FMA__ is already defined at the DEFAULT baseline,
+    # so "not enabling FMA" is no longer enough - a parity TU must turn it
+    # OFF. tools/fp_pin_check.sh's Part A proves the guards and this pin
+    # agree. -mno-fma is probe-gated: unknown on non-x86 toolchains.
+    include(CheckCCompilerFlag)
+    check_c_compiler_flag(-mno-fma AME_HAVE_MNO_FMA)
     target_compile_options(test_math_cglm PRIVATE -ffp-contract=off)
+    if(AME_HAVE_MNO_FMA)
+        target_compile_options(test_math_cglm PRIVATE -mno-fma)
+    endif()
     add_test(NAME math_cglm COMMAND test_math_cglm)
 else()
     message(STATUS "ame: cglm not found - math parity oracle test skipped")
