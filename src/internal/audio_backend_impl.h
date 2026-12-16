@@ -28,12 +28,17 @@
  * ring holds ~5.1 worst-case frames).
  *
  * WHAT THIS ASSERTS (named assumptions; caveat 7736310680): a CAPACITY
- * relation only. The web pump (web/ame_audio.mjs) drains the ring ONCE PER
- * WAKE and schedules `chunksAhead` deep, so a main-thread hitch stops
- * REPLENISHMENT (already-scheduled sources keep playing); what the ring
- * covers is the gap between drains. The step cap is not a guaranteed
- * browser wake cadence - a stall longer than 2/min_frame_hz is out of scope,
- * and passing this relation establishes capacity under these assumptions,
+ * relation only. The web pump (web/ame_audio.mjs) drains the ring from
+ * INSIDE its scheduling while-loop - once per chunk it schedules, so one
+ * pump() call can drain several times (correction to the first draft of
+ * this comment, which said once-per-wake: a pump invocation is not one
+ * drain). A main-thread hitch stops that loop mid-fill; already-scheduled
+ * sources keep playing. What the ring covers is the gap between drains,
+ * and how drain cadence, ring fill, scheduled horizon and audible gaps
+ * relate around a stall is a MEASUREMENT BASELINE (issue #3: being
+ * measured, not assumed). The step cap is not a guaranteed browser wake
+ * cadence - a stall longer than 2/min_frame_hz is out of scope, and
+ * passing this relation establishes capacity under these assumptions,
  * NOT underrun safety (that claim needs occupancy and scheduler evidence
  * this tree does not have). */
 #define AME_AUDIO_DEFAULT_RATE 48000                /* mixer fallback, Hz */
