@@ -13,6 +13,40 @@
 
 #include <stdatomic.h>
 
+/* --- THE audio capacity relation (issue #3 menu item 2; agreed in #6) ----
+ * ring_seconds > 2 / min_frame_hz
+ *
+ * Both sides are named HERE so the relation is one assertion, not two
+ * coincidental constants: the web PCM ring is double-buffered at
+ * 2 * AME_WEB_AUDIO_DEFAULT_BUFFER_FRAMES frames (audio_backend_web.c, which
+ * rounds to a power of two in SAMPLES after the multiply - the exact depth
+ * past the bound is that pow2 rounding, not a tuned number), the mixer falls
+ * back to AME_AUDIO_DEFAULT_RATE (audio.c), and the loop floor is
+ * AME_WEB_MIN_FRAME_HZ (app_web.c's step cap). At the defaults the ring is
+ * at least 8192 frames = 170.7 ms at 48 kHz, and two worst-case frames at
+ * the 30 Hz floor are 66.7 ms: 8192 * 30 > 2 * 48000, ~2.6x the bound (the
+ * ring holds ~5.1 worst-case frames).
+ *
+ * WHAT THIS ASSERTS (named assumptions; caveat 7736310680): a CAPACITY
+ * relation only. The web pump (web/ame_audio.mjs) drains the ring ONCE PER
+ * WAKE and schedules `chunksAhead` deep, so a main-thread hitch stops
+ * REPLENISHMENT (already-scheduled sources keep playing); what the ring
+ * covers is the gap between drains. The step cap is not a guaranteed
+ * browser wake cadence - a stall longer than 2/min_frame_hz is out of scope,
+ * and passing this relation establishes capacity under these assumptions,
+ * NOT underrun safety (that claim needs occupancy and scheduler evidence
+ * this tree does not have). */
+#define AME_AUDIO_DEFAULT_RATE 48000                /* mixer fallback, Hz */
+#define AME_WEB_MIN_FRAME_HZ 30                     /* slowest healthy frame */
+#define AME_WEB_AUDIO_DEFAULT_BUFFER_FRAMES 4096    /* request default */
+#define AME_WEB_AUDIO_DEFAULT_RING_FRAMES \
+    (2 * AME_WEB_AUDIO_DEFAULT_BUFFER_FRAMES)       /* double-buffered */
+
+_Static_assert(AME_WEB_AUDIO_DEFAULT_RING_FRAMES * AME_WEB_MIN_FRAME_HZ
+                   > 2 * AME_AUDIO_DEFAULT_RATE,
+               "audio capacity relation: ring_seconds must exceed "
+               "2 / min_frame_hz at the default rate");
+
 typedef struct {
     bool (*submit)(ame_audio_backend *b, const float *pcm, int frames);
     void (*destroy)(ame_audio_backend *b); /* frees the wrapper too */
