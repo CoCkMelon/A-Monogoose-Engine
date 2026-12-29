@@ -21,3 +21,5 @@ delivery/
 android/app/src/main/jniLibs/*.so
 android/.gradle/
 build-android-tmp/
+
+generated/
